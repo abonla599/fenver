@@ -250,3 +250,37 @@ def test_a_one_byte_change_in_the_body_breaks_the_match():
     mutated = script.replace("window.__ASSETS__", "window.__ASSETX__", 1)
     assert mutated != script
     assert _sha256_b64(mutated) not in header_hashes
+
+
+def test_probe_path_variants_all_get_the_probe_connect_src_bucket():
+    """#278 (2026-11-29): CSP bucket must be chosen by the resolved file, not the literal path.
+
+    StaticFiles.get_path resolves /site/probe.html/ , /site//probe.html and /site/./probe.html
+    to the same probe.html (curl: all 200, same fetch-bearing body). The old check compared
+    scope[path] to PROBE_PAGE_PATH literally, so those variants fell into bare self:
+    the page still ran its probes, the browser still blocked them, and the only symptom
+    was an all-red result with no hint that the path was wrong.
+
+    This pins: every variant resolving to probe.html gets the relaxed bucket; nothing else
+    is relaxed; and posixpath (not os.path) is used - os.path.normpath on Windows turns
+    forward slashes into backslashes and breaks even the exact path.
+    """
+    variants = (
+        "/site/probe.html",
+        "/site/probe.html/",
+        "/site//probe.html",
+        "/site/probe.html/.",
+        "/site/./probe.html",
+    )
+    for path in variants:
+        res = client.get(path)
+        assert res.status_code == 200
+        got = set(_directives(res)["connect-src"].split())
+        assert got == {"'self'", "https:"}, path + " got " + str(got)
+
+    for path in ("/", "/changelog", "/admin/"):
+        got = set(_directives(client.get(path))["connect-src"].split())
+        assert got == {"'self'"}, path + " must not be relaxed: " + str(got)
+
+    import posixpath
+    assert posixpath.normpath(web_router.PROBE_PAGE_PATH) == web_router.PROBE_PAGE_PATH

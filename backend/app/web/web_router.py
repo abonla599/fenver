@@ -10,6 +10,7 @@
 import base64
 import hashlib
 import os
+import posixpath
 import re
 import sys
 import threading
@@ -214,7 +215,17 @@ def content_security_policy(script_hashes=(), page_path: str = "/") -> str:
     每一条指令的代价见 `site_headers` 的注释。
     """
     scripts = " ".join(["'self'", *[f"'sha256-{h}'" for h in script_hashes]])
-    connect_src = CONNECT_SRC_PROBE if page_path == PROBE_PAGE_PATH else CONNECT_SRC_STRICT
+    # #278 (2026-11-29): `page_path` 是浏览器送来的**原始**路径，不是 StaticFiles 解析出的
+    # 目标文件。os.path.normpath 把 `/site/probe.html/`、`/site//probe.html`、`/site/./probe.html`
+    # 都收敛到那一个文件——StaticFiles.get_path 用的正是同一把尺子。不归一化时，这些变体
+    # 拿到的是**同一份 probe.html**（里面有 fetch 的探测脚本），却落进裸 `'self'` 档：探测
+    # 在浏览器里全红，而 changelog 还在教用户跑它，屏幕上没有任何“这是路径写错了”的提示。
+    # 归一化只在这里做：其余指令两档一字不差，page_path 不许扩成按页面配策略的口子。
+    # posixpath（不是 os.path）：URL 路径永远是正斜杠；os.path.normpath 在这台 Windows
+    # 上会把 `/site/probe.html` 变成 `\site\probe.html`，连精确路径都匹配不上——
+    # 第一版就是这么把探测页自己判红的。
+    normalized = posixpath.normpath(page_path) if page_path else page_path
+    connect_src = CONNECT_SRC_PROBE if normalized == PROBE_PAGE_PATH else CONNECT_SRC_STRICT
     return (
         "default-src 'self'; "
         f"script-src {scripts}; "
