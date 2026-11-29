@@ -250,3 +250,4 @@ safe-verify-*/
 g291-*/
 changelog-render-*/
 backend/*-js-*/
+backend/model-cockpit-*/
