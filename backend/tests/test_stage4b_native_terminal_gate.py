@@ -13,7 +13,7 @@ def assert_terminal_gate(chat):
     assert "is ChatEvent.CannotResume -> { sawCannotResume = true }" in stream
     assert "classifyStreamTerminal(doneStatus, sawCancelled, sawCannotResume, failed)" in stream
     assert "needHistory = requiresCanonicalHistory(outcome)" in stream
-    cancelled = stream.split("catch (e: CancellationException)", 1)[1].split("catch (e: StreamNeedHistoryException)", 1)[0]
+    cancelled = stream.split("catch (e: StreamNeedHistoryException)", 1)[0].rsplit("catch (e: CancellationException)", 1)[1]
     assert "needHistory = true" in cancelled
     assert "stopped = true" not in cancelled and "已停止生成" not in cancelled
     unknown = stream.split("if (needHistory && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
@@ -24,8 +24,8 @@ def assert_terminal_gate(chat):
     assert "val thisTurnInHistory = !doneId.isNullOrBlank()" in stream
     assert 'it.role == "assistant" && it.messageId == doneId' in stream
     assert "verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()" in stream
-    assert stream.index("withContext(NonCancellable)") < stream.index("busy = false") < stream.index("afterStreamEnd(sidAtSend")
-    assert stream.count("busy = false") == 1
+    assert stream.index("withContext(NonCancellable)") < stream.index("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") < stream.index("afterStreamEnd(sidAtSend")
+    assert stream.count("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") == 1
     forced = chat.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
     assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked() && verifiedTerminal" in forced
     assert "relayQueue.retain(fk, fn.item)" in forced

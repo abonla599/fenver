@@ -27,6 +27,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,10 +47,14 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.ApiException
 import xyz.fenever.assistant.nativeapp.AuthResult
 import xyz.fenever.assistant.nativeapp.Prefs
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderStore
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
 import xyz.fenever.assistant.nativeapp.theme.text3Color
@@ -74,6 +79,10 @@ val RECOVERY_QUESTIONS = listOf(
 fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                onAuthed: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val authority = remember { AuthFormAuthority(Prefs.requestIdentity()) }
+    DisposableEffect(authority) { onDispose { authority.dispose() } }
+    fun originCurrent() = authority.originCurrent(Prefs.requestIdentity())
+    fun current(lease: AuthFormLease) = authority.current(lease, Prefs.requestIdentity())
 
     // authMode: login | register；recovering 是同一层里换的另一张表单
     var mode by remember { mutableStateOf(if (initialMode == "register") "register" else "login") }
@@ -97,19 +106,42 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
     var serverFixOpen by remember { mutableStateOf(false) }
     var serverDraft by remember { mutableStateOf(Prefs.baseUrl) }
 
-    // afterAuth（网页同名）：令牌进本机加密区 + 告诉提醒排期器"现在是谁"。
-    fun afterAuth(res: AuthResult) {
-        val evicted = Prefs.addIdentity(res)
-        ReminderStore.setOwner(res.user_id)
-        scope.launch {
-            // 超上限被挤掉的身份：本机忘掉之前先撤掉服务端那枚令牌（M-8 第 3 条）。
-            // logout 的既有语义会连带清掉这个人的 device_secrets：另一台设备到点要重输口令。
-            evicted.forEach { runCatching { Api.logout(it) } }
-            runCatching { Api.me() }.onSuccess {
-                Prefs.touchIdentity(it.username, it.role)
+    // Only the exact still-mounted form lease may commit a credential response.
+    // Cleanup of evicted credentials and profile uses the accepted new identity,
+    // not whichever account happens to be active after the auth screen exits.
+    suspend fun afterAuth(res: AuthResult, lease: AuthFormLease) {
+        val (evicted, accepted) = synchronized(Prefs) {
+            if (!current(lease)) return
+            require(res.user_id.isNotBlank() && res.token.isNotBlank()) { "身份响应不完整" }
+            val evicted = Prefs.addIdentity(res)
+            val accepted = Prefs.requestIdentity()
+            authority.finish(lease)
+            ReminderStore.setOwner(res.user_id)
+            onAuthed()
+            evicted to accepted
+        }
+        withContext(NonCancellable) {
+            for (dead in evicted) {
+                if (Prefs.requestIdentity() != accepted) break
+                try { Api.logout(dead, accepted) }
+                catch (ce: CancellationException) { throw ce }
+                catch (_: Exception) { /* best effort, no replay */ }
+            }
+            if (Prefs.requestIdentity() == accepted) {
+                try {
+                    val info = Api.me(accepted)
+                    synchronized(Prefs) {
+                        if (Prefs.requestIdentity() == accepted && info.user_id == accepted.owner)
+                            Prefs.touchIdentity(info.username, info.role)
+                    }
+                } catch (ce: CancellationException) { throw ce }
+                catch (_: Exception) { /* login already succeeded */ }
             }
         }
-        onAuthed()
+    }
+
+    fun finish(lease: AuthFormLease) {
+        if (authority.finish(lease) && originCurrent()) busy = false
     }
 
     fun failLike(text: String): Boolean =
@@ -122,22 +154,28 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
             text == "新密码不能空着" || text == "两次输入的新密码不一样"
 
     fun submitLogin() {
-        if (busy) return
+        if (busy || !originCurrent()) return
         hint = ""; userErr = ""
         if (user.isBlank() || pass.isBlank()) { hint = "用户名和密码都要填"; return }
+        val lease = authority.begin(Prefs.requestIdentity()) ?: return
+        val name = user.trim()
+        val password = pass
         busy = true; hint = "登录中…"
         scope.launch {
             try {
-                afterAuth(Api.login(user.trim(), pass))
+                if (!current(lease)) return@launch
+                afterAuth(Api.login(name, password, lease.identity), lease)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
+                if (!current(lease)) return@launch
                 hint = if (e is ApiException)
                     "登录失败：" + e.message
                 else {
                     serverFixOpen = true; "网络不可达，检查服务地址"
                 }
                 pass = ""
-                busy = false
-            }
+            } finally { finish(lease) }
         }
     }
 
@@ -150,24 +188,28 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
     }
 
     fun submitRegister() {
-        if (busy) return
+        if (busy || !originCurrent()) return
         hint = ""; userErr = ""
         if (answers.any { it.value.isBlank() }) {
             hint = "三道题的答案都要填，空一格就没法自救"; return
         }
+        val lease = authority.begin(Prefs.requestIdentity()) ?: return
+        val name = user.trim()
+        val password = pass
+        val answerSnapshot = answers.map { it.value.trim() }
         busy = true; hint = "注册中…"
         scope.launch {
             try {
-                afterAuth(Api.register(user.trim(), pass, answers.map { it.value.trim() }))
+                if (!current(lease)) return@launch
+                afterAuth(Api.register(name, password, answerSnapshot, lease.identity), lease)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
-                if (e is ApiException && e.status == 409) {
-                    // 重名是"改一下就好"的事：只挂在用户名那一格下面，表单末尾不跟着染红
+                if (!current(lease)) return@launch
+                if (e is ApiException && e.status == 409)
                     userErr = e.message ?: "用户名已存在，换一个试试"
-                } else {
-                    hint = "注册失败：" + (e.message ?: "")
-                }
-                busy = false
-            }
+                else hint = "注册失败：" + (e.message ?: "")
+            } finally { finish(lease) }
         }
     }
 
@@ -179,32 +221,40 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
     }
 
     fun submitRecovery() {
-        if (busy) return
+        if (busy || !originCurrent()) return
         rcHint = ""
         if (rcStep == 1) { rcNext(); return }
         if (answers.any { it.value.isBlank() }) { rcHint = "三道题的答案都要填"; return }
         if (rcNew.isEmpty()) { rcHint = "新密码不能空着"; return }
         if (rcNew != rcNew2) { rcHint = "两次输入的新密码不一样"; return }
+        val lease = authority.begin(Prefs.requestIdentity()) ?: return
+        val name = rcName
+        val password = rcNew
+        val answerSnapshot = answers.map { it.value.trim() }
         busy = true; rcHint = "改密码中…"
         scope.launch {
             try {
-                Api.resetPassword(rcName, answers.map { it.value.trim() }, rcNew)
-                // 服务端会把旧令牌全部作废——网页那侧只能回登录页重敲一遍；
-                // 手机上新密码就在手里，直接静默登录续用，改完即回到聊天。
-                // 只有自动登录真失败了才落回登录表单兜底（提示语保留那句"其他设备"）。
-                runCatching { Api.login(rcName, rcNew) }
-                    .onSuccess { afterAuth(it) }
-                    .onFailure {
-                        rcStep = 1; recovering = false; mode = "login"; regStep = 1
-                        answers.forEach { a -> a.value = "" }
-                        pass = ""; pass2 = ""
-                        user = rcName
-                        hint = "密码已重置，但自动登录没成：请用新密码再登一次。其他设备需要重新登录一次。"
-                    }
+                if (!current(lease)) return@launch
+                Api.resetPassword(name, answerSnapshot, password, lease.identity)
+                // Only this same form may perform the existing automatic login.
+                if (!current(lease)) return@launch
+                try {
+                    afterAuth(Api.login(name, password, lease.identity), lease)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    if (!current(lease)) return@launch
+                    rcStep = 1; recovering = false; mode = "login"; regStep = 1
+                    answers.forEach { a -> a.value = "" }
+                    pass = ""; pass2 = ""
+                    user = name
+                    hint = "密码已重置，但自动登录没成：请用新密码再登一次。其他设备需要重新登录一次。"
+                }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
-                rcHint = e.message ?: "重置失败"
-            }
-            busy = false
+                if (current(lease)) rcHint = e.message ?: "重置失败"
+            } finally { finish(lease) }
         }
     }
 
@@ -213,8 +263,12 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
     // 返回键与 × 走同一条路（goBack），不把人在改密码页上关死。
     fun goBack() {
         if (recovering && initialMode != "recover") {
+            authority.invalidate()
             recovering = false; rcStep = 1; rcHint = ""
-        } else onBack?.invoke()
+        } else if (onBack != null) {
+            authority.dispose()
+            onBack.invoke()
+        }
     }
     val canGoBack = onBack != null || (recovering && initialMode != "recover")
     if (canGoBack) BackHandler(enabled = true) { goBack() }
@@ -268,8 +322,18 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                             )
                             if (serverDraft.isNotBlank()) {
                                 FenverButton("保存", onClick = {
-                                    Prefs.setBaseUrlAndReauth(serverDraft.trim())
-                                    serverFixOpen = false; hint = ""
+                                    if (!busy) synchronized(Prefs) {
+                                        val before = Prefs.requestIdentity()
+                                        if (authority.originCurrent(before)) {
+                                            Prefs.setBaseUrlAndReauth(serverDraft.trim())
+                                            authority.rebind(before, Prefs.requestIdentity())
+                                            ReminderStore.setOwner("")
+                                            pass = ""; pass2 = ""; rcNew = ""; rcNew2 = ""
+                                            answers.forEach { it.value = "" }
+                                            regStep = 1; rcStep = 1; rcName = ""; rcHint = ""; userErr = ""
+                                            serverFixOpen = false; hint = ""
+                                        }
+                                    }
                                 }, kind = FenverButtonKind.Ghost, modifier = Modifier.width(64.dp))
                             }
                         }
@@ -318,15 +382,15 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically) {
                             if (reg && regStep == 2) {
-                                AuthLink("上一步") { regStep = 1 }
+                                AuthLink("上一步") { if (!busy) regStep = 1 }
                             } else if (reg) {
                                 // 注册时收起「忘记密码」：还没有账号就没有可找回的东西
                                 Spacer(Modifier.width(1.dp))
                             } else {
-                                AuthLink("忘记密码") { recovering = true; rcStep = 1; rcHint = ""; hint = "" }
+                                AuthLink("忘记密码") { if (!busy) { recovering = true; rcStep = 1; rcHint = ""; hint = "" } }
                             }
                             AuthLink(if (reg) "已有账号？去登录" else "立即注册") {
-                                mode = if (reg) "login" else "register"; regStep = 1; hint = ""
+                                if (!busy) { mode = if (reg) "login" else "register"; regStep = 1; hint = "" }
                             }
                         }
 

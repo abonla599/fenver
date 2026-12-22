@@ -86,12 +86,14 @@ internal data class TurnCompletion(
     val interrupt: TurnInterruptResolution?,
 )
 
-internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
+internal class StreamTurnLifecycle(private val identity: TurnIdentity,
+                                   private val phaseChanged: (TurnPhase?) -> Unit = {}) {
     private class Turn(
         var ticket: TurnTicket,
         val claim: TurnQueueClaim?,
     ) {
         var phase = TurnPhase.PREPARING
+        var legacyStarted = false
         var runId: String? = null
         var requestedStop = false
         var stopAwaitingReply = false
@@ -134,6 +136,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
             historyLocked(scope) || (claim != null && (claim.origin != scope || claim.itemId.isBlank()))) return null
         val ticket = TurnTicket(scope, ++nextOperation)
         active = Turn(ticket, claim)
+        phaseChanged(TurnPhase.PREPARING)
         return ticket
     }
 
@@ -162,6 +165,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
         if (turn.phase != TurnPhase.PREPARING || !canPublish(ticket, current) ||
             ticket.scope.sessionId.isBlank() || historyLocked(current)) return false
         active = null
+        phaseChanged(null)
         return true
     }
 
@@ -170,6 +174,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
         val turn = owned(ticket) ?: return false
         if (turn.phase != TurnPhase.PREPARING) return false
         active = null
+        phaseChanged(null)
         return true
     }
 
@@ -181,6 +186,40 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
         if (turn.phase != TurnPhase.PREPARING || !canPublish(ticket, current) ||
             ticket.scope.sessionId.isBlank() || historyLocked(current)) return false
         turn.phase = TurnPhase.OPENING_OR_STREAMING
+        phaseChanged(turn.phase)
+        return true
+    }
+
+    /** Legacy runtime remains the sole terminal policy. Keep its exact ticket
+     * through reconciliation, and prove transport never opened before release. */
+    fun markLegacyTransportStarted(ticket: TurnTicket): Boolean {
+        val turn = owned(ticket) ?: return false
+        if (turn.phase != TurnPhase.OPENING_OR_STREAMING || turn.legacyStarted || turn.outcome != null) return false
+        turn.legacyStarted = true
+        return true
+    }
+
+    fun abortOpeningBeforeTransport(ticket: TurnTicket): Boolean {
+        val turn = owned(ticket) ?: return false
+        if (turn.phase != TurnPhase.OPENING_OR_STREAMING || turn.legacyStarted || turn.outcome != null) return false
+        active = null
+        phaseChanged(null)
+        return true
+    }
+
+    fun enterLegacyReconciliation(ticket: TurnTicket): Boolean {
+        val turn = owned(ticket) ?: return false
+        if (turn.phase != TurnPhase.OPENING_OR_STREAMING || !turn.legacyStarted || turn.outcome != null) return false
+        turn.phase = TurnPhase.RECONCILING
+        phaseChanged(turn.phase)
+        return true
+    }
+
+    fun releaseAfterLegacyReconciliation(ticket: TurnTicket): Boolean {
+        val turn = owned(ticket) ?: return false
+        if (turn.phase != TurnPhase.RECONCILING || !turn.legacyStarted || turn.outcome != null) return false
+        active = null
+        phaseChanged(null)
         return true
     }
 
@@ -266,6 +305,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
     private fun reconcile(turn: Turn, outcome: TurnOutcome) {
         turn.phase = TurnPhase.RECONCILING
         turn.outcome = outcome
+        phaseChanged(turn.phase)
         turn.stopAwaitingReply = false
         if (outcome != TurnOutcome.NOT_STARTED) blockedHistory.add(turn.ticket.scope.sessionId)
     }
@@ -308,6 +348,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
             })
         }
         active = null // No future old callback can release a newer reservation.
+        phaseChanged(null)
         return TurnCompletion(outcome, currentSession, ticket.scope.sessionId in blockedHistory,
             relay, queue, interrupt)
     }
@@ -326,6 +367,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity) {
     fun dispose() {
         mounted = false
         active = null
+        phaseChanged(null)
         blockedHistory.clear()
     }
 }

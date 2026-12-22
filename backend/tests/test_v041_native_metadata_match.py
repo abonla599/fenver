@@ -33,7 +33,7 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     assert persist.index("if (messageScope?.current() == false || !allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
     send = UI.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
     assert send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("if (busy)")
-    assert send.index("if (!stillPreparing()) return@launch", send.index("ensureSession(")) < send.index("pending = pending.filterNot", send.index("ensureSession("))
+    assert send.index("if (!stillPreparing()) return@launch", send.index("ensureSession(")) < send.index("composer.accepted(draftCapture, intent.text, intent.attachments)", send.index("ensureSession("))
     assert "!historyWritesBlocked()" in send
     assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
     regen = UI.split("onRegen = {", 1)[1].split("onFeedback =", 1)[0]

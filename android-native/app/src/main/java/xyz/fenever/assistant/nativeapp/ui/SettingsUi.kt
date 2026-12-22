@@ -100,6 +100,7 @@ import xyz.fenever.assistant.nativeapp.export.ExportIntent
 import xyz.fenever.assistant.nativeapp.export.SessionDownloads
 import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.Prefs
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import xyz.fenever.assistant.nativeapp.ReminderScheduler
 import xyz.fenever.assistant.nativeapp.ReminderStore
@@ -186,6 +187,7 @@ private const val ABOUT_LICENSE = "Apache-2.0"
 @Composable
 internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                   cachedProviderScope: ProviderScopeKey?,
+                  accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
                   onOpenPage: (String?) -> Unit,
                   onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                   onModelsChanged: () -> Unit, onLoggedOut: () -> Unit,
@@ -318,7 +320,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 top = 4.dp, bottom = 22.dp)) {
             when (page) {
                 "providers" -> key(providerScope) { ProvidersPage(providerScope, onChanged = { reloadProviders() }) }
-                "accounts" -> AccountsPage(identityTick,
+                "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
                     onTick = { identityTick++ },
                     onRequireAuth = onRequireAuth,
                     onSwitched = { reenterRequested = true; onLoggedOut() })
@@ -339,6 +341,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     onClose = { onOpenPage("") })
                 "reminders" -> RemindersPage(onNote = { t, err -> setStatus(t, err) })
                 else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
+                    accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
                     providers = providers, memoryCount = memoryCount,
                     scheduleVal = scheduleVal,
                     identityTick = identityTick,
@@ -533,6 +536,7 @@ private fun SetMiniPrimary(text: String, icon: FenverIcon? = null,
 private fun SettingsList(onOpenPage: (String?) -> Unit,
                          onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                          onLoggedOut: () -> Unit,
+                         accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
                          providers: List<ModelInfo>, memoryCount: String,
                          scheduleVal: String,
                          identityTick: Int,
@@ -542,6 +546,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
                          onModelsChanged: () -> Unit, canExport: Boolean) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
+    val accountActions = remember(accountIdentity) { AccountPageAuthority(accountIdentity) }
+    DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
+    fun accountCurrent() = accountHostCurrent() && accountActions.current(Prefs.requestIdentity())
 
     // ---------- 导出（T2.5）：一次点击汇到 startExport ----------
     // 落点是 App 私有外部目录（M-8 第 5 条）：公共 Downloads 里的整段对话对
@@ -817,12 +824,35 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // —— 退出（.set-last + .set-danger）——
     Spacer(Modifier.height(18.dp))
     SetRow(FenverIcon.Logout, "退出登录", danger = true, trailing = null, divider = false) {
-        val hit = Prefs.currentEntry() ?: run { onLoggedOut(); return@SetRow }
-        val tok = Prefs.tokenFor(hit.userId)
+        val (target, tok) = synchronized(Prefs) {
+            if (!accountCurrent()) return@SetRow
+            val hit = Prefs.readIdentities().find { it.userId == accountIdentity.owner } ?: return@SetRow
+            val ref = LocalAccountRef(hit.userId, hit.addedAt)
+            if (!accountActions.claimLogout(Prefs.requestIdentity(), ref)) return@SetRow
+            ref to Prefs.tokenFor(ref.userId)
+        }
+        fun stillCurrent() = synchronized(Prefs) {
+            accountCurrent() && accountActions.matches(Prefs.requestIdentity(), target,
+                Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = true)
+        }
         scope.launch {
-            runCatching { Api.logout(tok) }   // 服务端不作数也得把本机忘掉
-            Prefs.dropIdentity(hit.userId)
-            onLoggedOut()
+            try {
+                revokeThenForgetAccount(::stillCurrent,
+                    revoke = { if (tok.isNotEmpty()) Api.logout(tok, accountIdentity) },
+                    forget = {
+                        synchronized(Prefs) {
+                            if (!stillCurrent()) false
+                            else {
+                                Prefs.dropIdentity(target.userId)
+                                reenterRequested = false
+                                onLoggedOut()
+                                true
+                            }
+                        }
+                    })
+            } finally {
+                accountActions.finishLogout()
+            }
         }
     }
 
@@ -951,16 +981,27 @@ private fun openSystemNotificationSettings(ctx: android.content.Context): Boolea
 
 /* ---------------- 账户页（renderAccounts 逐行） ---------------- */
 @Composable
-private fun AccountsPage(tick: Int, onTick: () -> Unit,
+private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -> Boolean,
+                         onTick: () -> Unit,
                          onRequireAuth: (String) -> Unit, onSwitched: () -> Unit) {
     tick
     val scope = rememberCoroutineScope()
-    val here = Prefs.currentEntry()?.userId ?: ""
-    val list = Prefs.readIdentities().sortedByDescending { it.addedAt }
+    val accountActions = remember(identity) { AccountPageAuthority(identity) }
+    DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
+    fun current() = hostCurrent() && accountActions.current(Prefs.requestIdentity())
+    fun targetCurrent(target: LocalAccountRef): Boolean = current() &&
+        accountActions.matches(Prefs.requestIdentity(), target,
+            Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = false)
+    val list = synchronized(Prefs) {
+        if (!current()) emptyList() else Prefs.readIdentities().sortedByDescending { it.addedAt }
+    }
+    if (!current()) return
+    val here = identity.owner
     Spacer(Modifier.height(12.dp))
     SetCard {
         list.forEachIndexed { i, x ->
             val isHere = x.userId == here
+            val target = LocalAccountRef(x.userId, x.addedAt)
             FenverRow(
                 title = x.username.ifBlank { x.userId },
                 leading = if (isHere) ({ Box(Modifier.width(2.dp).height(18.dp)
@@ -969,16 +1010,25 @@ private fun AccountsPage(tick: Int, onTick: () -> Unit,
                     if (isHere) SetValText("当前")
                     else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         SetMini("切换账号") {
-                            if (Prefs.switchTo(x.userId)) onSwitched()
+                            synchronized(Prefs) {
+                                if (targetCurrent(target) && Prefs.switchTo(target.userId)) onSwitched()
+                            }
                         }
                         SetMini("删除账号", del = true) {
                             // 先拿到令牌再去掉本机条目：服务端那枚也撤掉，别留看不见的活凭据。
                             // logout 的既有语义会连带清掉这个人的 device_secrets（其他设备到点重输口令）。
-                            val dead = Prefs.tokenFor(x.userId)
-                            Prefs.dropIdentity(x.userId)
-                            onTick()
+                            val dead = synchronized(Prefs) {
+                                if (!targetCurrent(target)) return@SetMini
+                                val tok = Prefs.tokenFor(target.userId)
+                                Prefs.dropIdentity(target.userId)
+                                onTick()
+                                tok
+                            }
                             if (dead.isNotEmpty()) scope.launch {
-                                runCatching { Api.logout(dead) }
+                                if (!current()) return@launch
+                                try { Api.logout(dead, identity) }
+                                catch (ce: CancellationException) { throw ce }
+                                catch (_: Exception) { /* local removal complete, never replay */ }
                             }
                         }
                     }
@@ -987,7 +1037,7 @@ private fun AccountsPage(tick: Int, onTick: () -> Unit,
             )
         }
     }
-    val me = Prefs.currentEntry()
+    val me = list.find { it.userId == here }
     Spacer(Modifier.height(12.dp))
     // .pane-note whoInfo：当前身份那一行
     Text(if (me == null) "未登录"
@@ -995,7 +1045,7 @@ private fun AccountsPage(tick: Int, onTick: () -> Unit,
             "（${if (me.role == "admin") "管理员" else "普通用户"}）",
         fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(bottom = 14.dp))
-    SetMini("添加账户") { onRequireAuth("register") }
+    SetMini("添加账户") { if (current()) onRequireAuth("register") }
 }
 
 /* ---------------- 角色设定页（personaInput + 保存/清除） ---------------- */

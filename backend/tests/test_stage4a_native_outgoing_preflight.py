@@ -10,10 +10,10 @@ STATE = (DIR / "StreamTurnLifecycle.kt").read_text()
 def assert_preflight_contract(chat, state):
     send = chat.split("fun sendNow(", 1)[1].split("/* 接力（网页 maybeRelay", 1)[0]
     assert "val origin = turnScope()" in send and "val originNavigation = navigation.capture()" in send
-    assert send.index("if (outgoingPreflight.busy)") < send.index("if (busy) {")
+    assert send.index("if (preparingSend)") < send.index("if (busy) {")
     assert "val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)" in send
     assert send.index("OutgoingIntent.capture(") < send.index("outgoingPreflight.reserve(") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
-    assert "val draftAtClick = input" in send and "val historyAtClick = messages" in send
+    assert "val draftAtClick = draftCapture.value" in send and "val historyAtClick = messages" in send
     assert "hostCurrent() && outgoingPreflight.canPublish(it, turnScope())" in send
     assert "(queuedItem == null || foreground)" in send
     assert "loadModelsNow(::stillPreparing)" in send and "if (!stillPreparing()) return@launch" in send
@@ -22,8 +22,8 @@ def assert_preflight_contract(chat, state):
     assert "if (queuedItem == null && !intent.attachments.all { it in pending })" in send
     accepted = send.split("onAccepted = {", 1)[1].split("finally {", 1)[0]
     assert "UiMsg(\"user\", intent.text, attachments = intent.attachments)" in accepted
-    assert "pending = pending.filterNot { it.id in sentAttachmentIds }" in accepted
-    assert "if (input === draftAtClick && intent.text == draftAtClick.text.trim())" in accepted
+    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in accepted
+    assert "val draftCapture = composer.capture()" in send
     assert "if (queuedItem == null)" in accepted
     assert "replyDraftScope === replyScope" in accepted and "awaitingReplySync = true" in accepted
     assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
@@ -31,10 +31,10 @@ def assert_preflight_contract(chat, state):
     assert "relayQueue.retain(originalQueueKey, item)" in send
     assert "relayQueue.retain(originalQueueKey, item)" in send
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
-    assert stream.index("navigation.capture()") < stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())")
-    assert stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())") < stream.index("busy = true")
-    assert stream.index("busy = true") < stream.index("onAccepted?.invoke()") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
-    assert "else if (outgoingPreflight.busy) return false" in stream
+    assert stream.index("navigation.capture()") < stream.index("outgoingPreflight.beginOpening(operation, turnScope())")
+    assert stream.index("outgoingPreflight.beginOpening(operation, turnScope())") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)") < stream.index("prelaunch.invokeAccepted(onAccepted)") < stream.index("prelaunch.markStarted") < stream.index("Api.streamChat(")
+    assert "val operation = preparation ?: outgoingPreflight.reserve(" in stream
     assert "streamJob = coroutineContext[Job]" in stream
     assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent)" in stream
     assert "outboundMsgs(pid.orEmpty()), atts, sidAtSend," in stream
@@ -43,7 +43,7 @@ def assert_preflight_contract(chat, state):
     assert "if (onCreatedForSend != null && sessionId.isNotEmpty())" in ensure
     assert ensure.index("navigation.current(ticket, ::identityCurrent)") < ensure.index("onCreatedForSend(created.session_id)") < ensure.index("sessionId = created.session_id")
     relay = chat.split("fun maybeRelay(", 1)[1].split("/* 立即插话", 1)[0]
-    assert "busy || outgoingPreflight.busy" in relay
+    assert "busy || preparingSend" in relay
     assert "sendNow(item.text, reply = null, queuedItem = item)" in relay
     assert "pending = item.attachments" not in chat and "pending = fn.item.attachments" not in chat
     assert "sendNow(fn.item.text, reply = null, queuedItem = fn.item)" in chat
@@ -59,10 +59,10 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("hostCurrent() && outgoingPreflight.canPublish(it, turnScope())", "true"),
         ("loadModelsNow(::stillPreparing)", "loadModelsNow()"),
         ("outgoingPreflight.bindCreatedSession(previous, turnScope(), created)", "previous"),
-        ("input === draftAtClick && intent.text == draftAtClick.text.trim()", "true"),
-        ("pending.filterNot { it.id in sentAttachmentIds }", "emptyList()"),
+        ("val draftCapture = composer.capture()", "val draftCapture = composer.captureLater()"),
+        ("composer.accepted(draftCapture, intent.text, intent.attachments)", "composer.accepted(draftCapture, intent.text, emptyList())"),
         ("relayQueue.retain(originalQueueKey, item)", "relayQueue.retain(queueKeyOf(sessionId), item)"),
-        ("outgoingPreflight.handoffPreparation(preparation, turnScope())", "true"),
+        ("outgoingPreflight.beginOpening(operation, turnScope())", "true"),
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
         ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
         ("sendNow(fn.item.text, reply = null, queuedItem = fn.item)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
@@ -84,7 +84,7 @@ def assert_generation_scope(chat):
     assert "requestIdentity = requestIdentity, runScope = runScope, onAccepted = {" in send
     assert "if (queuedItem == null && sameRequest() && navigation.current(originNavigation" in send
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
-    assert stream.index("requestIdentity != Prefs.requestIdentity() || !runScope.current()") < stream.index("busy = true")
+    assert stream.index("requestIdentity != Prefs.requestIdentity() || !runScope.current()") < stream.index("outgoingPreflight.beginOpening(operation, turnScope())")
     assert "fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()" in stream
     assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()" in stream
     assert "messageScope = runScope," in stream

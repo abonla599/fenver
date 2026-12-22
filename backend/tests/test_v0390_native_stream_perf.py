@@ -83,7 +83,7 @@ def test_finally_cancels_ticker_before_clearing_slots():
     assert "publishJob?.cancel()" in tail, "finally 没先撤 ticker"
     assert tail.index("publishJob?.cancel()") < tail.index("streamUi.finish()"), \
         "先清槽后撤表：被撤的 ticker 可能又写回一份孤儿快照"
-    assert "streamUi.finish()" in tail and "busy = false" in tail, \
+    assert "streamUi.finish()" in tail and "outgoingPreflight.releaseAfterLegacyReconciliation(operation)" in tail, \
         "finally 没落 streamActive/busy：is-streaming 语义与 busy 闸一起漏"
 
 

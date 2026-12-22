@@ -239,7 +239,7 @@ def test_native_relay_relay_and_force_next():
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
-    assert "if (input === draftAtClick && intent.text == draftAtClick.text.trim())" in send, "没判正文是否就是输入框内容"
+    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send and "current(capture) && sentText == text(capture.value).trim()" in _c("ui/ComposerDraftState.kt"), "没判正文是否就是输入框内容"
     assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"
     assert "Web" not in _block(c, "private fun QueueStrip("), \

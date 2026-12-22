@@ -90,16 +90,24 @@ private fun AppRoot() {
     var showAuth by remember { mutableStateOf(!authed) }
 
     if (showAuth) {
-        AuthScreen(initialMode = authMode,
-            onBack = if (authed) {
-                { showAuth = false; authMode = "login"; bootTick++ }
-            } else null,
-            onAuthed = {
-                showAuth = false; authMode = "login"
-                authed = true
-                ReminderStore.setOwner(Prefs.currentEntry()?.userId ?: "")
-                bootTick++
-            })
+        key(bootTick) {
+            AuthScreen(initialMode = authMode,
+                onBack = if (authed) {
+                    {
+                        authed = Prefs.isAuthed
+                        showAuth = !authed
+                        authMode = "login"
+                        if (!authed) ReminderStore.setOwner("")
+                        bootTick++
+                    }
+                } else null,
+                onAuthed = {
+                    showAuth = false; authMode = "login"
+                    authed = true
+                    ReminderStore.setOwner(Prefs.currentEntry()?.userId ?: "")
+                    bootTick++
+                })
+        }
     } else {
         key(bootTick) {
             LaunchedEffect(bootTick) {

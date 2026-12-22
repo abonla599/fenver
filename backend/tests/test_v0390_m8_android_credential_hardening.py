@@ -46,13 +46,13 @@ def test_evicted_identities_are_logged_out_server_side():
     assert "evicted += dead" in prefs
     # 两个调用点都拿这份清单去调服务端 logout
     assert "val evicted = Prefs.addIdentity(res)" in auth
-    assert "evicted.forEach { runCatching { Api.logout(it) } }" in auth
+    assert "Api.logout(dead, accepted)" in auth and "Prefs.requestIdentity() != accepted" in auth
     assert "val evicted = Prefs.addIdentity(AuthResult(" in settings
     assert "evicted.forEach { runCatching { Api.logout(it) } }" in settings
     # 退出/删除账号也不再读条目里那个已搬走的 token 字段
-    assert "val tok = Prefs.tokenFor(hit.userId)" in settings
-    assert "Api.logout(tok)" in settings
-    assert "val dead = Prefs.tokenFor(x.userId)" in settings
+    assert "Prefs.tokenFor(ref.userId)" in settings
+    assert "Api.logout(tok, accountIdentity)" in settings
+    assert "Prefs.tokenFor(target.userId)" in settings and "Api.logout(dead, identity)" in settings
 
 
 def test_login_copy_stops_claiming_data_never_leaves_the_phone():

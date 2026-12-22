@@ -512,7 +512,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     // TextFieldValue 而不是 String：程序改文案（点建议标语、发送后清空）时
     // String 版 BasicTextField 会把光标弹回句首，用户接着打字很别扭。
-    var input by remember { mutableStateOf(TextFieldValue("")) }
+    val composerVm = remember(navigationStore) { ComposerViewModel.obtain(navigationStore) }
+    val composer = composerVm.composer
+    var input by composer.draft
     var replyDraft by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<ReplyTarget?>(null) }
     var replyDraftScope by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<MessageScope?>(null) }
     var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
@@ -527,17 +529,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var providers by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.models else emptyList()) }
     var serverDefault by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.serverDefault else null) }
     var providerProvenance by remember(bootProviderScope) { mutableStateOf(bootProviderScope.takeIf { bootModelsValid }) }
-    var pending by remember { mutableStateOf(listOf<AttItem>()) }
+    var pending by composer.attachments
     val streamUi = remember(navigationStore) { StreamUiViewModel.obtain(navigationStore) }
     val status by streamUi.statusState
     val statusErr by streamUi.statusErrorState
-    var busy by remember { mutableStateOf(false) }
-    // Stage4A: local preflight has one authority; legacy busy owns the paid stream
-    // only after the synchronous handoff. Later stages migrate terminal/stop/relay.
-    val outgoingIdentity = remember(navigationStore) { newTurnIdentity(identityId, navigationServer) }
-    val outgoingPreflight = remember(navigationStore) { StreamTurnLifecycle(outgoingIdentity) }
-    var preparingSend by remember(navigationStore) { mutableStateOf(false) }
-    DisposableEffect(outgoingPreflight) { onDispose { outgoingPreflight.dispose() } }
+    val executionVm = remember(navigationStore) { StreamExecutionViewModel.obtain(navigationStore, identityId, navigationServer) }
+    val outgoingIdentity = executionVm.identity
+    val outgoingPreflight = executionVm.lifecycle
+    val busy by executionVm.busyState
+    val preparingSend by executionVm.preparingState
     val streamText by streamUi.textState
     val streamActive by streamUi.activeState
     val streamVisible by streamUi.visibleState
@@ -1508,20 +1508,37 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var afterStreamEnd: (String, Int, Boolean, Boolean) -> Unit = { _, _, _, _ -> }
     fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,
                    preparation: TurnTicket? = null, onAccepted: (() -> Unit)? = null,
+                   onUndispatched: (() -> Unit)? = null,
                    requestIdentity: RenewalIdentity = Prefs.requestIdentity(),
                    runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer)): Boolean {
         if (!allowHistoryWrite() || busy || !scope.isActive) return false
         val navigationAtSend = navigation.capture()
         if (!navigation.current(navigationAtSend, ::identityCurrent) ||
             requestIdentity != Prefs.requestIdentity() || !runScope.current() || replyScope?.current() == false) return false
-        if (preparation != null) {
-            if (!outgoingPreflight.handoffPreparation(preparation, turnScope())) return false
-        } else if (outgoingPreflight.busy) return false
-        // No suspend between claiming legacy busy, consuming the click-time
-        // payload, and entering the stream. UNDISPATCHED avoids a launch gap;
-        // assign the job from its own context BEFORE the first suspension.
-        busy = true
-        onAccepted?.invoke()
+        val operation = preparation ?: outgoingPreflight.reserve(turnScope(), historyReady = true, foreground = true)
+            ?: return false
+        if (!outgoingPreflight.beginOpening(operation, turnScope())) {
+            outgoingPreflight.abandonPreparation(operation)
+            return false
+        }
+        val prelaunch = StreamPrelaunchBoundary()
+        val historyBefore = messages
+        val replySyncBefore = awaitingReplySync
+        fun originalCurrent() = requestIdentity == Prefs.requestIdentity() &&
+            navigation.current(navigationAtSend, ::identityCurrent) && hostCurrent()
+        fun abortUnstarted() {
+            prelaunch.abortUnstarted({ outgoingPreflight.abortOpeningBeforeTransport(operation) }) { entered ->
+                if (entered && originalCurrent()) {
+                    messages = historyBefore
+                    awaitingReplySync = replySyncBefore
+                    metadataRefreshBlocked = true
+                    relayQueue.pause(queueKeyOf(navigationAtSend.sessionId))
+                    runCatching { onUndispatched?.invoke() }
+                    setStatus("本轮未启动，请重新打开会话确认。草稿已尽量保留。", true)
+                }
+            }
+        }
+        try {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             streamJob = coroutineContext[Job]
             // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
@@ -1533,16 +1550,39 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 经 openSession 取回——这是"先不落错会话"下的可接受最小行为。
             val epochAtSend = navigationAtSend.epoch
             val sidAtSend = navigationAtSend.sessionId
-            val control = streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)
+            val control = try {
+                streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)
+            } catch (e: CancellationException) {
+                streamJob = null
+                abortUnstarted()
+                throw e
+            } catch (_: Exception) {
+                streamJob = null
+                abortUnstarted()
+                return@launch
+            }
+            try {
+                if (!originalCurrent() || !runScope.current()) return@launch
+                prelaunch.invokeAccepted(onAccepted)
+                if (!originalCurrent() || !runScope.current()) return@launch
+                if (!prelaunch.markStarted { outgoingPreflight.markLegacyTransportStarted(operation) }) return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            } finally {
+                if (!prelaunch.started) {
+                    streamControls.release(control)
+                    streamJob = null
+                    abortUnstarted()
+                }
+            }
             // Same-generation credential renewal may happen after the stream is consumed.
             // UI authority is the original noncredential generation + navigation ticket;
             // transport alone uses the original strict credential scope.
             fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()
             fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()
             stopRequested = false
-            streamUi.begin()
-            streamApproval = null
-            setStatus("生成中…")
             val acc = StringBuilder()
             // 过程步的本地累积（网页 holder.trace 的原生对位）：只 append 不重排，
             // 每帧发布一份快照给组合读（思考帧服务端已按 120 字/0.4 秒攒片，频率可控）。
@@ -1579,6 +1619,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 是发消息的闸，streamActive 还把上面的跟随环钉死在空转。构造仍排在
             // publishJob = launch 之前：payload 抛错时 ticker 还没起来，不会留下孤儿快照。
             try {
+                streamUi.begin()
+                streamApproval = null
+                setStatus("生成中…")
                 val pid = currentProvider()?.id
                 // v0.39.x 驾驶舱：出发锚点——usage 与校准 clientK 都只写给「出发时那个
                 // 会话+模型」的账（Done 分支过 mine() 闸才落）；预算与 payload 的 provider
@@ -1776,6 +1819,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 streamControls.release(control)
                 streamUi.finish(); streamJob = null; streamApproval = null
             }
+            outgoingPreflight.enterLegacyReconciliation(operation)
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
             if (needHistory && mine()) {
                 metadataRefreshBlocked = true
@@ -1845,7 +1889,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         setStatus("会话同步未确认，请重新打开会话查看。", true)
                     }
                 } finally {
-                    busy = false
+                    outgoingPreflight.releaseAfterLegacyReconciliation(operation)
                 }
                 // No suspension after releasing busy, and no cleanup after the callback
                 // (forceNext may synchronously start the next stream).
@@ -1853,7 +1897,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     afterStreamEnd(sidAtSend, epochAtSend, normal, verifiedTerminal)
             }
         }
-        return true
+        } finally {
+            if (!prelaunch.started) abortUnstarted()
+        }
+        return prelaunch.started
     }
 
     /* app.js stop()：「停止」终于是一个动作，不再只是关页面/断连的副作用。
@@ -1946,7 +1993,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             retainUnsentQueue()
             return
         }
-        if (outgoingPreflight.busy) {
+        if (preparingSend) {
             if (queuedItem == null && input.text.isEmpty() && text.isNotBlank())
                 input = TextFieldValue(text, selection = TextRange(text.length))
             setStatus("正在准备发送，请稍等，草稿已保留")
@@ -1994,13 +2041,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             setStatus("已加入接力队列")
             return
         }
-        val draftAtClick = input
+        val draftCapture = composer.capture()
+        val draftAtClick = draftCapture.value
         val historyAtClick = messages
         val modelAtClick = currentProvider()?.id
         var reservation = outgoingPreflight.reserve(origin, historyReady = true, foreground = foreground,
             claim = queuedItem?.let { TurnQueueClaim(it.id, origin) })
         if (reservation == null) { retainUnsentQueue(); return }
-        preparingSend = true
         if (queuedItem != null) sendingQueueId = queuedItem.id
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var accepted = false
@@ -2054,12 +2101,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 accepted = streamInto(intent.replyRef, replyScope, preparation = ticket,
                     requestIdentity = requestIdentity, runScope = runScope, onAccepted = {
                     if (queuedItem == null) {
-                        val sentAttachmentIds = intent.attachments.map { it.id }.toSet()
-                        pending = pending.filterNot { it.id in sentAttachmentIds }
-                        // A changed draft never belongs to this click, even if
-                        // it later happens to contain the same text.
-                        if (input === draftAtClick && intent.text == draftAtClick.text.trim())
-                            input = TextFieldValue("")
+                        composer.accepted(draftCapture, intent.text, intent.attachments)
                     }
                     messages = messages + UiMsg("user", intent.text, attachments = intent.attachments)
                     runCatching { stashIme() }
@@ -2069,16 +2111,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             replyDraft = null; replyDraftScope = null
                         }
                     }
+                }, onUndispatched = {
+                    if (queuedItem == null) {
+                        if (input.text.isEmpty()) input = if (draftAtClick.text.isNotEmpty()) draftAtClick
+                            else TextFieldValue(intent.text, selection = TextRange(intent.text.length))
+                        val currentIds = pending.map { it.id }.toSet()
+                        pending = pending + intent.attachments.filterNot { it.id in currentIds }
+                    }
                 })
             } finally {
                 reservation?.let { outgoingPreflight.abandonPreparation(it) }
-                preparingSend = outgoingPreflight.busy
                 if (!accepted) {
                     retainUnsentQueue()
                     // Voice may not have text in the composer. Recover only
                     // into the same still-current empty draft, never another session.
                     if (queuedItem == null && sameRequest() && navigation.current(originNavigation, ::identityCurrent) &&
-                        input === draftAtClick && input.text.isEmpty() && intent.text.isNotBlank())
+                        composer.current(draftCapture) && input.text.isEmpty() && intent.text.isNotBlank())
                         input = TextFieldValue(intent.text, selection = TextRange(intent.text.length))
                 }
             }
@@ -2099,7 +2147,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         if (!canRelay(normal, sameSession, foreground, relayQueue.isPaused(key),
-                busy || outgoingPreflight.busy, items.isNotEmpty())) {
+                busy || preparingSend, items.isNotEmpty())) {
             if (!normal || !sameSession) relayQueue.pause(key)
             return
         }
@@ -2114,7 +2162,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return@launch
             }
             if (!canRelay(true, epochAtSend == sessionEpoch && sidAtSend == sessionId,
-                    foreground, relayQueue.isPaused(key), busy || outgoingPreflight.busy, fresh.isNotEmpty()) ||
+                    foreground, relayQueue.isPaused(key), busy || preparingSend, fresh.isNotEmpty()) ||
                 sendingQueueId != null) return@launch
             val item = fresh.first()
             if (relayImageBlocked(item.attachments,
@@ -2151,7 +2199,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val item = confirmation.item
         val key = queueKeyOf(sessionId)
         if (item !in relayQueue.items(key)) return
-        if (outgoingPreflight.busy) {
+        if (preparingSend) {
             setStatus("正在准备发送，这条仍保留在队列")
             return
         }
@@ -2326,7 +2374,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceHoldMod = Modifier.voiceHold(
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
-        enabled = { !busy && !voice.listening && !outgoingPreflight.busy &&
+        enabled = { !busy && !voice.listening && !preparingSend &&
             (voiceMode || (input.text.isEmpty() && !keyboardUp)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
         onTap = { if (!voiceMode) fieldPending = true },
@@ -2661,7 +2709,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     Prefs.baseUrl == actionServer &&
                                     messages.getOrNull(index)?.localId == m.localId
                                 fun editableRow(): Boolean = currentRow() && m.role == "user" &&
-                                    !m.transient && !busy && !outgoingPreflight.busy &&
+                                    !m.transient && !busy && !preparingSend &&
                                     !streamVisible && !awaitingReplySync && !historyWritesBlocked()
                                 MessageRow(
                                     m = m,
@@ -2714,7 +2762,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     },
                                     reactionPending = m.messageRef?.let { reactionsPending[it] == true } ?: false,
                                     onReply = {
-                                        if (currentRow() && !busy && !outgoingPreflight.busy && !streamVisible && !awaitingReplySync && !m.transient &&
+                                        if (currentRow() && !busy && !preparingSend && !streamVisible && !awaitingReplySync && !m.transient &&
                                             messages[index].messageRef == m.messageRef) {
                                             val ref = m.messageRef
                                             if (!ref.isNullOrBlank()) {
@@ -2780,7 +2828,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         scope.launch {
                                             if (!live || awaitingReplySync || !currentRow()) return@launch
                                             if (!allowHistoryWrite()) return@launch
-                                            if (busy || outgoingPreflight.busy || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
+                                            if (busy || preparingSend || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val requestIdentity = Prefs.requestIdentity()
@@ -3295,6 +3343,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         page = settingsPage ?: "",
                         cachedProviders = providers,
                         cachedProviderScope = providerProvenance,
+                        accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
                         onOpenPage = { settingsPage = it },
                         onRequireAuth = { mode -> settingsPage = null; onRequireAuth(mode) },
                         onOpenUrl = onOpenUrl,

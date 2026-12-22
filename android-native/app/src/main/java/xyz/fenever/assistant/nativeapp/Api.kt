@@ -260,9 +260,12 @@ object Api {
         // identity, never the account selected while the old response was in flight.
         if (expectedIdentity != null && Prefs.requestIdentity() != expectedIdentity)
             throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
-        val requestCapture = Prefs.requestCapture()
+        // Explicit scoped credentials (including an empty bearer for login/reset)
+        // must not resolve a remembered fallback account or require its token.
+        val requestCapture = if (expectedIdentity != null && tokenOverride != null)
+            RenewalScope(expectedIdentity, "") else Prefs.requestCapture()
         if (expectedIdentity != null && (requestCapture.identity != expectedIdentity ||
-                requestCapture.token.isEmpty()))
+                (tokenOverride == null && requestCapture.token.isEmpty())))
             throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
         val origin = requestCapture.identity.server
         val token = tokenOverride ?: requestCapture.token
@@ -442,7 +445,26 @@ object Api {
                        "new_password" to s(newPassword))))
     }
 
+    internal suspend fun login(username: String, password: String, identity: RenewalIdentity): AuthResult =
+        json.decodeFromString(call("/v1/auth/login", "POST",
+            obj(listOf("username" to s(username), "password" to s(password))),
+            tokenOverride = "", expectedIdentity = identity))
+
+    internal suspend fun register(username: String, password: String, answers: List<String>,
+                                  identity: RenewalIdentity): AuthResult =
+        json.decodeFromString(call("/v1/auth/register", "POST",
+            obj(listOf("username" to s(username), "password" to s(password), "security_answers" to arr(answers))),
+            tokenOverride = "", expectedIdentity = identity))
+
+    internal suspend fun resetPassword(username: String, answers: List<String>, newPassword: String,
+                                       identity: RenewalIdentity) {
+        call("/v1/auth/reset", "POST", obj(listOf("username" to s(username), "answers" to arr(answers),
+            "new_password" to s(newPassword))), tokenOverride = "", expectedIdentity = identity)
+    }
+
     suspend fun me(): MeResult = callJson("/v1/auth/me")
+    internal suspend fun me(identity: RenewalIdentity): MeResult =
+        json.decodeFromString(call("/v1/auth/me", expectedIdentity = identity))
 
     /** 手工令牌收编：POST /v1/auth/adopt 用头凭据换回真实身份（响应与 /v1/auth/me 同形）。 */
     suspend fun adopt(token: String): MeResult =
@@ -451,6 +473,10 @@ object Api {
     /** 撤销指定那一枚令牌（删掉清单里某个人时用它自己的令牌，不当场切换身份）。 */
     suspend fun logout(tokenOverride: String) {
         call("/v1/auth/logout", "POST", "{}", tokenOverride)
+    }
+
+    internal suspend fun logout(tokenOverride: String, expectedIdentity: RenewalIdentity) {
+        call("/v1/auth/logout", "POST", "{}", tokenOverride, expectedIdentity)
     }
 
     // ---------- 会话 ----------
