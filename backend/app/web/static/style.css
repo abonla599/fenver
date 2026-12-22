@@ -1355,3 +1355,159 @@ a.set-mini { text-decoration: none; }
   .model-menu .mm-list { max-height: 58vh; overflow-y: auto; }
   .model-menu .mm-manage-btn { grid-column: 1 / -1; }
 }
+
+/* ---------- Fenver 私人工作室 ----------
+ * 仅调整应用工作区的呈现层。官网、安卓与管理台的令牌仍以根色板为准；
+ * 更深的阅读底、细线与留白都从已有色阶派生，不增加主题状态和新资源。
+ * 用 .app / #settings 限定，管理台继续共用原来那组基础组件。
+ */
+.app .sidebar {
+  gap: 10px;
+  padding: calc(18px + var(--safe-top)) 14px 12px;
+  background: var(--fv-bg);
+}
+.app .sb-head { padding: 2px 4px 16px; }
+.app .brand { gap: 11px; font-family: var(--fv-wordmark); font-size: 19px; letter-spacing: -.035em; }
+.app .brand-logo { width: 30px; height: 30px; border-radius: var(--fv-radius-xs); }
+.app .sb-nav { gap: 3px; }
+.app .nav-item { min-height: 44px; padding: 9px 11px; border-radius: var(--fv-radius-xs); }
+.app #newChatBtn {
+  background: var(--fv-surface-2); border: 1px solid var(--fv-line);
+  color: var(--fv-text); font-weight: 650; margin-bottom: 7px;
+}
+.app #newChatBtn .ni-ico { color: var(--fv-accent); }
+.app #newChatBtn:hover { border-color: var(--fv-accent); background: var(--fv-surface-3); }
+.app .search-box input { background: transparent; padding: 10px 12px; }
+.app .sb-label { padding: 12px 8px 0; font-weight: 600; letter-spacing: .12em; }
+.app .sb-group { padding: 12px 8px 4px; }
+.app .sb-item { border-radius: var(--fv-radius-xs); }
+.app .sb-item .title { padding: 11px 10px; }
+.app .sb-item.active { background: var(--fv-surface-2); }
+.app .sb-item.active .title { color: var(--fv-text); font-weight: 600; }
+.app .sb-foot { padding-top: 12px; }
+.app .who-row { min-height: 48px; padding: 8px 4px; }
+
+.app .main {
+  background: var(--fv-bg);
+  background: color-mix(in srgb, var(--fv-bg) 65%, var(--fv-accent-ink));
+}
+.app .topbar {
+  min-height: 65px;
+  padding: calc(12px + var(--safe-top)) 26px 12px;
+  background: transparent;
+  border-color: var(--fv-line);
+}
+.app .top-title { font-size: 17px; letter-spacing: -.015em; }
+.app .model-chip { border-radius: var(--fv-radius-xs); }
+.app .messages { padding: 32px 30px 12px; }
+.app .messages-inner { gap: 28px; }
+.app .msg { gap: 7px; }
+.app .msg-atts:empty { display: none; }
+.app .msg-role { font-size: 12px; font-weight: 600; }
+.app .msg.assistant .msg-role {
+  padding-left: 12px;
+  border-left: 2px solid var(--fv-accent);
+  color: var(--fv-text-2);
+}
+.app .msg.assistant .msg-body {
+  /* 助手是可连续阅读的内容，不再为每段长文套一个大卡片。 */
+  background: transparent; border: 0; border-radius: 0; padding: 8px 0;
+  line-height: 1.82;
+}
+.app .msg.assistant .msg-body h1,
+.app .msg.assistant .msg-body h2,
+.app .msg.assistant .msg-body h3 { margin-top: 1.25em; letter-spacing: -.018em; }
+.app .msg.assistant .msg-body h1:first-child,
+.app .msg.assistant .msg-body h2:first-child,
+.app .msg.assistant .msg-body h3:first-child { margin-top: 0; }
+.app .msg.assistant .msg-body p { margin-bottom: .9em; }
+.app .msg.assistant .msg-body p:last-child { margin-bottom: 0; }
+.app .msg.user .msg-body {
+  padding: 13px 17px;
+  border-radius: var(--fv-radius-md) var(--fv-radius-xs) var(--fv-radius-md) var(--fv-radius-md);
+}
+.app .msg-tools { border-top: 1px solid var(--fv-line); padding-top: 5px; }
+.app .msg:focus-within .msg-tools { opacity: 1; }
+.app .msg.user .msg-tools { border-top: 0; }
+
+.app .empty-state {
+  width: 100%; max-width: 780px; text-align: left;
+  margin: clamp(36px, 12vh, 110px) auto 0;
+  padding: 28px 0 12px; border-top: 1px solid var(--fv-line);
+}
+.app .empty-state img { width: 48px; height: 48px; border-radius: var(--fv-radius-sm); margin-bottom: 20px; }
+.app .empty-state h2 {
+  font-size: clamp(1.85rem, 1.4rem + 1.6vw, 2.6rem);
+  line-height: 1.35; font-weight: 550; letter-spacing: -.045em;
+  font-family: "Noto Serif CJK SC", "Songti SC", SimSun, var(--fv-display);
+}
+.app .empty-state p { font-size: 14px; margin: 10px 0 0; line-height: 1.7; }
+@media (min-width: 861px) and (min-height: 700px) {
+  /* 新对话像一页待写的纸：标题、建议与输入框靠在一起，而非分散在两端。
+     有消息后马上回到原有的滚动区与底部输入框；手机保持底部输入便于单手操作。 */
+  .app .main:has(.empty-state) .messages { flex: 0 1 auto; }
+  .app .main:has(.empty-state) .composer { padding-top: 18px; }
+}
+.app .composer { padding: 8px 26px calc(22px + var(--safe-bottom)); }
+.app .suggestions {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px; margin-bottom: 12px;
+}
+.app .suggestions:empty { display: none; }
+.app .suggestions button {
+  min-height: 48px; text-align: left;
+  padding: 10px 12px;
+  white-space: normal; border-radius: var(--fv-radius-xs);
+  background: transparent; color: var(--fv-text-2);
+}
+.app .suggestions button:hover { background: var(--fv-surface); color: var(--fv-text); }
+.app .input-card {
+  border-radius: var(--fv-radius-lg); border-color: var(--site-line-strong);
+  padding: 12px 12px 10px; background: var(--fv-surface);
+  box-shadow: var(--fv-shadow-sm);
+}
+.app #input { padding: 7px 6px; min-height: 44px; }
+.app .input-foot { gap: 9px; }
+.app .btn-send { width: 44px; height: 44px; border-radius: var(--fv-radius-sm); }
+.app .icon-btn.plus-btn { min-height: 44px; min-width: 44px; border-radius: var(--fv-radius-sm); }
+
+#settings .set-sheet { border-radius: var(--fv-radius-lg); box-shadow: var(--fv-shadow); }
+#paneTasks .task-panel { gap: 13px; }
+#paneTasks .task-head { padding: 9px 0 4px; border-bottom: 1px solid var(--fv-line); }
+#paneTasks .sched-h1 { font-size: 21px; font-weight: 650; letter-spacing: -.025em; }
+#paneTasks .task-compose, #paneTasks .task-details {
+  border-radius: var(--fv-radius-sm); padding: 15px; background: var(--fv-bg);
+}
+#paneTasks .task-compose { border-color: var(--site-line-strong); }
+#paneTasks .task-compose textarea { padding: 7px 4px; min-height: 62px; }
+#paneTasks .task-tools .btn, #paneTasks .task-controls .btn, #paneTasks .task-answer .btn {
+  min-height: 44px; border-radius: var(--fv-radius-xs);
+}
+#paneTasks .task-pick { min-height: 52px; padding: 11px 13px; background: transparent; }
+#paneTasks .task-pick.on { background: var(--fv-surface-2); border-color: var(--fv-accent); }
+#paneTasks .task-pick.on .task-goal { font-weight: 650; }
+#paneTasks .task-details h4 { font-size: 17px; line-height: 1.4; }
+#paneTasks .task-steps li { padding: 7px 0; }
+#paneTasks .task-approval, #paneTasks .msg-task {
+  border-radius: var(--fv-radius-sm); padding: 13px;
+  border: 1px solid var(--fv-line); border-left: 3px solid var(--fv-accent);
+  background: var(--fv-surface-2);
+}
+#paneTasks .task-answer input { min-height: 44px; }
+
+@media (max-width: 860px) {
+  .app .sidebar { padding: calc(14px + var(--safe-top)) 12px 10px; }
+  .app .topbar { min-height: 56px; padding: calc(8px + var(--safe-top)) 12px 8px; }
+  .app .top-title { font-size: 15px; }
+  .app .messages { padding: 21px 15px 8px; }
+  .app .messages-inner { gap: 23px; }
+  .app .msg.assistant .msg-body { line-height: 1.72; }
+  .app .msg.user .msg-body { padding: 11px 13px; }
+  .app .composer { padding: 6px 12px calc(12px + var(--safe-bottom)); }
+  .app .input-card { padding: 9px 10px 8px; }
+  .app .suggestions { gap: 6px; }
+  .app .suggestions button { font-size: 12px; padding: 8px; }
+  .app .empty-state { margin-top: clamp(20px, 8vh, 64px); padding-top: 22px; }
+  #settings .set-sheet { border-radius: var(--fv-radius-lg) var(--fv-radius-lg) 0 0; }
+  #paneTasks .task-compose, #paneTasks .task-details { padding: 12px; }
+}

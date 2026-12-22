@@ -1,6 +1,7 @@
 package xyz.fenever.assistant.nativeapp.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -13,6 +14,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.style.TextOverflow
@@ -198,17 +200,20 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
         }
     }
 
-    Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        FenverTextField(goal, { input ->
-            if (goal.trim() != input.trim()) requestId = UUID.randomUUID().toString()
-            goal = input.take(32000)
-        }, "想让助手分几步做什么？", singleLine = false, minHeight = 72.dp,
-            enabled = !creating, modifier = Modifier.fillMaxWidth())
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("离开后继续执行，会消耗模型额度", style = MaterialTheme.typography.bodySmall,
-                color = scheme.onSurfaceVariant, modifier = Modifier.weight(1f))
-            FenverButton(if (creating) "提交中…" else "后台执行", ::create,
-                enabled = !creating && goal.isNotBlank(), modifier = Modifier.width(116.dp))
+    Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        // Intake is one work surface; the queue below remains independent of the form.
+        FenverCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FenverTextField(goal, { input ->
+                    if (goal.trim() != input.trim()) requestId = UUID.randomUUID().toString()
+                    goal = input.take(32000)
+                }, "想让助手分几步做什么？", singleLine = false, minHeight = 96.dp,
+                    enabled = !creating, modifier = Modifier.fillMaxWidth())
+                Text("离开后继续执行，会消耗模型额度", style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant)
+                FenverButton(if (creating) "提交中…" else "后台执行", ::create,
+                    enabled = !creating && goal.isNotBlank(), modifier = Modifier.fillMaxWidth())
+            }
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -232,12 +237,15 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
         }
         if (rows != null) {
             key(offset, status) {
-                Column(Modifier.fillMaxWidth().heightIn(max = 224.dp).verticalScroll(rememberScrollState())) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 272.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (row in rows.rows) {
                         val chosen = detail?.row?.id == row.id
-                        Column(Modifier.fillMaxWidth()
-                            .background(if (chosen) scheme.surfaceVariant else scheme.surface,
-                                RoundedCornerShape(12.dp))
+                        val shape = RoundedCornerShape(14.dp)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+                            .clip(shape)
+                            .background(if (chosen) scheme.surfaceVariant else scheme.background, shape)
+                            .border(1.dp, if (chosen) scheme.primary else scheme.outline, shape)
                             .clickable {
                                 if (!chosen) {
                                     selected = row.id
@@ -245,12 +253,19 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
                                     error = ""
                                     refresh++
                                 }
-                            }.padding(12.dp)) {
-                            Text(row.goal, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.bodyMedium)
-                            Text(listOf(row.label, row.progress).filter { it.isNotEmpty() }.joinToString(" · "),
-                                color = if (chosen) scheme.primary else scheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodySmall)
+                            }.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Box(Modifier.width(4.dp).height(24.dp)
+                                .background(if (chosen || row.waiting || row.running) scheme.primary
+                                    else scheme.outline, RoundedCornerShape(4.dp)))
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(row.goal, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                                Text(listOf(row.label, row.progress).filter { it.isNotEmpty() }.joinToString(" · "),
+                                    color = if (chosen) scheme.primary else scheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
                         }
                     }
                 }
@@ -288,9 +303,14 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
     val scheme = MaterialTheme.colorScheme
     var confirmStop by remember(task.card.waitingSince) { mutableStateOf(false) }
     var confirmAllow by remember(task.card.waitingSince, task.approvalPlan) { mutableStateOf(false) }
-    FenverCard(Modifier.fillMaxWidth()) {
-        Text(task.row.goal, style = MaterialTheme.typography.titleMedium)
-        Text(task.statusLine, color = scheme.primary, style = MaterialTheme.typography.bodySmall)
+    FenverCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
+        Text(task.row.goal, style = MaterialTheme.typography.titleLarge, color = scheme.onSurface)
+        Spacer(Modifier.height(8.dp))
+        Text(task.statusLine, color = scheme.primary, style = MaterialTheme.typography.labelMedium)
+        if (task.steps.isNotEmpty()) {
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(scheme.outline))
+        }
         for ((index, step) in task.steps.withIndex()) {
             var expanded by remember(index) { mutableStateOf(false) }
             val result = task.results.getOrNull(index).orEmpty()
@@ -300,17 +320,46 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
                 else -> "未完成"
             }
             val suffix = if (result.isBlank()) "" else if (expanded) " · 收起结果" else " · 查看结果"
-            Text("${index + 1}. $label · $step$suffix", modifier = Modifier.fillMaxWidth()
-                .clickable(enabled = result.isNotBlank()) { expanded = !expanded }.padding(vertical = 8.dp),
-                style = MaterialTheme.typography.bodyMedium)
-            if (expanded) SelectionContainer { Text(result, color = scheme.onSurfaceVariant) }
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .clickable(enabled = result.isNotBlank()) { expanded = !expanded }
+                .padding(vertical = 10.dp),
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Box(Modifier.size(28.dp)
+                    .background(if (index < task.done) scheme.primaryContainer else scheme.surfaceVariant,
+                        RoundedCornerShape(10.dp)),
+                    contentAlignment = Alignment.Center) {
+                    Text("${index + 1}", style = MaterialTheme.typography.labelMedium,
+                        color = if (index < task.done) scheme.primary else scheme.onSurfaceVariant)
+                }
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(step, style = MaterialTheme.typography.bodyLarge, color = scheme.onSurface)
+                    Text(label + suffix, style = MaterialTheme.typography.bodySmall,
+                        color = if (index < task.done) scheme.primary else scheme.onSurfaceVariant)
+                }
+            }
+            if (expanded) SelectionContainer {
+                Text(result, color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 40.dp, bottom = 12.dp))
+            }
         }
-        if (task.outcome.isNotBlank()) SelectionContainer { Text(task.outcome) }
+        if (task.outcome.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+            FenverSurface(modifier = Modifier.fillMaxWidth(), color = scheme.background,
+                contentPadding = PaddingValues(14.dp)) {
+                SelectionContainer { Text(task.outcome, color = scheme.onSurface,
+                    style = MaterialTheme.typography.bodyLarge) }
+            }
+        }
         if (task.issue.isNotBlank()) Text(task.issue, color = scheme.error)
         if (task.usage.isNotBlank()) Text(task.usage, style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant)
         if (task.row.approval) {
-            Text(task.approvalPlan, style = MaterialTheme.typography.bodyMedium)
+            Spacer(Modifier.height(14.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(scheme.outline))
+            Spacer(Modifier.height(12.dp))
+            Text(task.approvalPlan, style = MaterialTheme.typography.bodyLarge, color = scheme.onSurface)
             if (task.canDecide) {
                 val until = DateFormat.getTimeInstance().format(Date(task.approvalDeadline))
                 Text("仅授权这一次操作，截止 $until", style = MaterialTheme.typography.bodySmall)

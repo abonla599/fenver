@@ -102,7 +102,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
     val visibleCount = groupedList.values.sumOf { it.size }
 
     val screenW = LocalConfiguration.current.screenWidthDp.dp
-    val drawerW = minOf(screenW * 0.84f, 300.dp)
+    val drawerW = minOf(screenW * 0.86f, 320.dp)
 
     FenverSurface(
         modifier = Modifier.width(drawerW).fillMaxSize(),
@@ -112,12 +112,12 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
         contentPadding = PaddingValues(0.dp),
     ) {
         Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                .padding(start = 16.dp, end = 4.dp),
+            Row(Modifier.fillMaxWidth().heightIn(min = 72.dp)
+                .padding(start = 18.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                xyz.fenever.assistant.nativeapp.theme.AiBrandMark(22)
+                xyz.fenever.assistant.nativeapp.theme.AiBrandMark(32)
                 Spacer(Modifier.width(10.dp))
-                BrandText("Fenver", 16)
+                BrandText("Fenver", 20)
                 Spacer(Modifier.weight(1f))
                 FenverTopBarAction(onClose) {
                     FenverIcon(FenverIcon.Close,
@@ -125,10 +125,27 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 }
             }
 
-            DrawerNav(FenverIcon.Plus, "新对话", onNewChat)
-            DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
-            DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
-            DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
+            FenverSurface(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                color = MaterialTheme.colorScheme.primary,
+                border = null,
+                shape = RoundedCornerShape(14.dp),
+                onClick = onNewChat,
+            ) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FenverIcon(FenverIcon.Plus, MaterialTheme.colorScheme.onPrimary, Modifier.size(20.dp))
+                    Text("新对话", style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onPrimary)
+                }
+            }
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
+                DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
+                DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
+            }
 
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(12.dp))
@@ -149,9 +166,14 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                     modifier = Modifier.fillMaxWidth())
             }
 
-            Text("会话", fontSize = 12.sp,
-                color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
-                modifier = Modifier.padding(start = 16.dp, top = 12.dp, bottom = 2.dp))
+            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("会话", style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface)
+                Box(Modifier.weight(1f).height(1.dp)
+                    .background(MaterialTheme.colorScheme.outline))
+            }
 
             LazyColumn(Modifier.fillMaxWidth().weight(1f),
                 contentPadding = PaddingValues(bottom = 8.dp)) {
@@ -245,8 +267,9 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
 @Composable
 private fun DrawerNav(ico: FenverIcon, label: String, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .clip(RoundedCornerShape(12.dp))
         .clickable(onClick = onClick)
-        .padding(horizontal = 16.dp),
+        .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
@@ -261,12 +284,13 @@ private fun DrawerNav(ico: FenverIcon, label: String, onClick: () -> Unit) {
 private fun SessionDrawerRow(s: xyz.fenever.assistant.nativeapp.SessionSummary,
                              active: Boolean, onOpen: () -> Unit, onDelete: () -> Unit) {
     val title = s.title.ifBlank { "新对话" }
-    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-        .then(if (active) Modifier.background(
-            MaterialTheme.colorScheme.primaryContainer)
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).heightIn(min = 48.dp)
+        .clip(RoundedCornerShape(12.dp))
+        .then(if (active) Modifier.background(MaterialTheme.colorScheme.primaryContainer)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
         else Modifier)
         .combinedClickable(onClick = onOpen, onLongClick = onDelete)
-        .padding(start = 16.dp, end = 8.dp),
+        .padding(start = 12.dp, end = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         if (active) {
             Box(Modifier.width(2.dp).height(24.dp)

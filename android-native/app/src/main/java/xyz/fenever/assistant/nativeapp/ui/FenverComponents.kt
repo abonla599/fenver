@@ -235,11 +235,13 @@ fun FenverTopBar(
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
     leading: (@Composable () -> Unit)? = null,
+    eyebrow: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
         Row(
-            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 4.dp),
+            Modifier.fillMaxWidth().heightIn(min = if (eyebrow == null) 56.dp else 64.dp)
+                .padding(start = 4.dp, end = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             when {
@@ -249,14 +251,20 @@ fun FenverTopBar(
                 }
                 leading != null -> leading()
             }
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
-            )
+            Column(Modifier.weight(1f).padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                if (eyebrow != null) Text(eyebrow,
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             actions()
         }
         Box(Modifier.fillMaxWidth().height(1.dp)

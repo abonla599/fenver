@@ -2033,6 +2033,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // ---------- 顶栏：56dp，菜单 44dp 可点区，右侧模型胶囊 ----------
                 FenverTopBar(
                     title = topTitle,
+                    eyebrow = "Fenver",
                     leading = {
                         FenverTopBarAction(onClick = { scope.launch { drawerState.open() } }) {
                             FenverIcon(FenverIcon.Menu,
@@ -2274,15 +2275,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .padding(top = 4.dp, bottom = 12.dp)) {
                     if (pending.isNotEmpty())
                         AttRow(pending) { a -> pending = pending.filter { it.id != a.id } }
-                    if (messages.isEmpty() && !busy && !streamVisible) {
+                    if (messages.isEmpty() && !busy && !streamVisible && !keyboardUp) {
+                        // 键盘打开后让出空间给输入区，收起仍展示原建议。
                         // 网页 .suggestions 是 flex-wrap：换行摊开、每条都看得见读得完。
                         // 原来是横滑一行——第二条起就被屏幕切半，既看不清也懒得滑
                         //（2026-09-28 真机反馈"横向排列不够直观"）。
                         FlowRow(Modifier.fillMaxWidth().padding(bottom = 8.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            maxItemsInEachRow = 2) {
                             CHAT_SUGGESTIONS.forEach { s ->
-                                SuggestionPill(s) {
+                                SuggestionPill(s, Modifier.weight(1f)) {
                                     // 光标落在句尾：填完标语直接接着打字，不用手动挪
                                     input = TextFieldValue(s, selection = TextRange(s.length))
                                     runCatching { inputFocus.requestFocus() }
@@ -2661,18 +2664,31 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 }
 
-/* ---------------- 空对话首屏（.empty-state：icon.png +「开始一段对话」，就这两样） ---------------- */
+/* 空对话首屏：左对齐的品牌封面。保留原文案，不把功能入口挪进装饰层。 */
 @Composable
 private fun EmptyHero() {
-    Column(Modifier.fillMaxWidth().padding(top = 60.dp),
-        horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.padding(bottom = 14.dp)
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                RoundedCornerShape(16.dp))) {
-            AiBrandMark(54)
+    val scheme = MaterialTheme.colorScheme
+    Box(Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 12.dp),
+        contentAlignment = Alignment.Center) {
+        FenverSurface(
+            modifier = Modifier.widthIn(max = 540.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = scheme.surface,
+            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 24.dp),
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
+                AiBrandMark(40)
+                Box(Modifier.width(38.dp).height(3.dp)
+                    .background(scheme.primary, RoundedCornerShape(3.dp)))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("今天，想推进哪件事？", style = MaterialTheme.typography.headlineSmall,
+                        color = scheme.onSurface)
+                    Text("开始一段对话", style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.height(14.dp))
+            }
         }
-        Text("开始一段对话", style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurface)
     }
 }
 
@@ -2927,11 +2943,11 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     )
     FenverSurface(
         modifier = Modifier.fillMaxWidth(),
-        color = scheme.surface,
+        color = scheme.surfaceVariant,
         border = BorderStroke(1.dp, scheme.outline),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(24.dp),
     ) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             // 输入位行：锚点 Box 三态同一个节点——收起/展开切换不销毁它，
             // 已按下的手指不会半路丢录音状态机（第 11 轮锚点槽位教训）。
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
@@ -3872,15 +3888,20 @@ private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -
     }
 }
 
-/* .suggestions button：胶囊、surface 底、line 描边、13sp text-2。 */
+/* 建议词保持原行为：只填输入框。宽度不足时换行，触控区至少 48dp。 */
 @Composable
-private fun SuggestionPill(text: String, onClick: () -> Unit) {
+private fun SuggestionPill(text: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    Box(Modifier.background(scheme.surface, CircleShape)
-        .border(BorderStroke(1.dp, scheme.outline), CircleShape)
+    Row(modifier.clip(RoundedCornerShape(14.dp))
+        .background(scheme.surface, RoundedCornerShape(14.dp))
+        .border(BorderStroke(1.dp, scheme.outline), RoundedCornerShape(14.dp))
         .clickable(onClick = onClick)
-        .padding(horizontal = 14.dp, vertical = 6.dp)) {
-        Text(text, fontSize = 13.sp, color = scheme.onSurfaceVariant, maxLines = 1)
+        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.size(5.dp)
+            .background(scheme.primary, CircleShape))
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface)
     }
 }
 
@@ -3888,6 +3909,7 @@ private fun SuggestionPill(text: String, onClick: () -> Unit) {
  * 工具行手机上常显（style.css @media：.msg-tools{opacity:1}）；
  * 「重新生成」只在最后一条助手消息上出现，👍/👎 只属于助手 —— 与 messageNode 的两条
  * classList.toggle 同规则。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
@@ -3904,10 +3926,7 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
     Column(Modifier.fillMaxWidth(),
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        // .msg-role：「我」/「助手 · 模型名」，11px text-3
-        Text(if (mine) "我" else "助手" + (m.model?.let { " · $it" } ?: ""),
-            fontSize = 11.sp, color = text3Color(),
-            modifier = Modifier.padding(horizontal = 4.dp))
+        ConversationRoleLabel(if (mine) "我" else "助手" + (m.model?.let { " · $it" } ?: ""), mine)
         if (editing) {
             // .edit-box：accent 描边、圆角 10、surface 底；Enter 保存 / Esc 取消
             // 第 15 轮：编辑框同款工具条（和聊天输入框一个病、一个药）；
@@ -3938,18 +3957,19 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
             )
             }
         } else {
-            // 助手 surface、用户 surfaceVariant；两边同为 16dp 圆角 + 发丝线，不再有
-            // 不对称气泡、渐变用户气泡与彩色阴影。
+            // 用户留言保留纸签式卡片，助手正文直接进入阅读区；两者都用既有主题色。
             if (mine) {
                 FenverCard(
                     modifier = Modifier.widthIn(max = 320.dp),
                     color = scheme.surfaceVariant,
+                    shape = RoundedCornerShape(24.dp),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                 ) {
                     Text(m.content, style = MaterialTheme.typography.bodyLarge,
                         color = scheme.onSurface)
                 }
             } else {
-                FenverCard(modifier = Modifier.fillMaxWidth(), color = scheme.surface) {
+                WorkspaceResponse {
                     // 过程面板排在正文上方（网页 .msg-trace 同位）：历史落定态默认折叠，
                     // 点标题行展开。只有助手消息带得到 trace。
                     if (m.trace.isNotEmpty())
@@ -3967,8 +3987,9 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
             }
         }
         // .msg-tools：复制 / 编辑(→保存) / 重新生成 / 👍 / 👎 / 删除
-        Row(Modifier.fillMaxWidth().padding(horizontal = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)) {
             ToolBtn(copyTip ?: "复制") {
                 val ok = runCatching {
                     clipboard.setText(AnnotatedString(m.content)); true
@@ -3990,6 +4011,26 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
     }
 }
 
+/** Shared reading surface for completed and streaming assistant text. */
+@Composable
+private fun WorkspaceResponse(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
+}
+
+@Composable
+private fun ConversationRoleLabel(label: String, mine: Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.padding(horizontal = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (!mine) Box(Modifier.width(12.dp).height(3.dp)
+            .background(scheme.primary, RoundedCornerShape(3.dp)))
+        Text(label, style = MaterialTheme.typography.labelMedium,
+            color = if (mine) scheme.onSurfaceVariant else scheme.onSurface)
+    }
+}
+
 private fun UiMsg.textOrEmpty(): String = content
 
 
@@ -4007,12 +4048,20 @@ private fun ToolBtn(label: String = "", icon: FenverIcon? = null,
         on -> scheme.primary
         else -> text3Color()
     }
-    Box(Modifier.background(
-            if (on) scheme.primaryContainer else Color.Transparent,
-            RoundedCornerShape(7.dp))
+    Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+        .clip(RoundedCornerShape(10.dp))
+        .background(if (on) scheme.primaryContainer else Color.Transparent)
         .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
-        .padding(horizontal = 8.dp, vertical = 3.dp)) {
-        if (icon != null) FenverIcon(icon, ink, Modifier.size(16.dp))
+        .then(if (icon != null) Modifier.semantics {
+            contentDescription = when (icon) {
+                FenverIcon.ThumbUp -> "赞"
+                FenverIcon.ThumbDown -> "踩"
+                else -> label
+            }
+        } else Modifier)
+        .padding(horizontal = 8.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center) {
+        if (icon != null) FenverIcon(icon, ink, Modifier.size(18.dp))
         else Text(label, fontSize = 12.sp, color = ink)
     }
 }
@@ -4031,9 +4080,8 @@ private fun StreamingBubble(text: String, trace: List<TraceItem>, traceExpanded:
     Column(Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text("助手", fontSize = 11.sp, color = text3Color(),
-            modifier = Modifier.padding(horizontal = 4.dp))
-        FenverCard(modifier = Modifier.fillMaxWidth(), color = scheme.surface) {
+        ConversationRoleLabel("助手", false)
+        WorkspaceResponse {
             if (trace.isNotEmpty())
                 TracePanel(trace, traceExpanded,
                     if (text.isEmpty()) "正在思考" else "正在生成", onToggleTrace, onOpenUrl)

@@ -57,6 +57,7 @@ adb -s <test_serial> shell dumpsys package xyz.fenever.assistant.native
 | D10 | 专用测试机 A 等待响应时切换 B，再回任务页；切换临时服务器 origin；模拟 A 请求迟到 401/200 | B 不显示 A 私有任务/草稿，不被 A 的迟到 401 注销；任务写的 origin/owner/token 来自原展示范围，切换时不发到 B；旧成功只可由原 A 查询 |
 | D11 | fixture 重启：分别测试等待输入、确定断点、已执行状态不明的工具 | 等待仍可回复；确定断点能恢复；不确定工具不得重放或给虚假 checkpoint |
 | D12 | 旧 APK 连新隔离服务，原聊天等待卡/回复；新 APK 连旧隔离服务，尝试后台启动和筛选 | 旧入口支持仍有的操作；不把新任务错认作旧同步任务；旧服务不支持新 POST 时清楚提示升级，功能降级而非崩溃 |
+| D13 | 在手机输入与粘贴「嘿嘿😁 👩🏽‍💻 ❤️ 🏳️‍🌈」，发送给隔离模型替身；同时验证流式回复、历史恢复与 Web 查看 | 发送内容与模型输入保持 Unicode 原样，跨 UTF-8 分块的回复不乱码、不截断组合字符，不把消息中的表情作为界面工具图标。关闭重开、复制和另一端查看仍显示原文 |
 
 每项需记录操作时间、客户端/服务端版本、网络条件、假任务 ID、前后状态、请求次数、模拟模型/工具计数、截图或脱敏日志。安全关键项失败立即停止该路径；不明确结果先查已受理状态，不能用新请求“补一枪”。
 
@@ -71,7 +72,7 @@ python -m pytest -q backend/tests/test_task_center.py \
   backend/tests/test_egress_gate.py
 ```
 
-Android pure Java 任务状态、旧/新服务列表和身份绑定可用 JDK17 本地 JVM 跑；项目的 Gradle 单元测试包含 Kotlin/OkHttp loopback fixture（307、503、401、响应丢失、身份切换），它不需要真设备或真实模型。模块编译和网络替身只能证明受测代码/契约，服务端并发由 ASGI fixture 证明；D01–D12 真机/UI/跨真实客户端与签名升级均需独立记录。
+Android pure Java 任务状态、旧/新服务列表和身份绑定可用 JDK17 本地 JVM 跑；项目的 Gradle 单元测试包含 Kotlin/OkHttp loopback fixture（307、503、401、响应丢失、身份切换），它不需要真设备或真实模型。模块编译和网络替身只能证明受测代码/契约，服务端并发由 ASGI fixture 证明；D01–D13 真机/UI/跨真实客户端与签名升级均需独立记录。
 
 ## 4. 验收回执模板
 
@@ -79,7 +80,7 @@ Android pure Java 任务状态、旧/新服务列表和身份绑定可用 JDK17 
 - 旧 APK 来源 / SHA-256 / cert SHA-256 / versionName、versionCode：
 - Android 型号与系统（设备序列号掩码）、浏览器版本 / 测试服务 commit 与临时数据根：
 - 隔离/HTTPS/出网闸证明、假模型/工具调用计数：
-- D01–D12：PASS/FAIL/BLOCKED（附每项可复现证据）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
+- D01–D13：PASS/FAIL/BLOCKED（附每项可复现证据）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
 - 未通过项和阻碍：不能用“未发现问题”替代成功证据。
 - 清理确认：测试服务、临时权限和测试账号；生产未改动。
 

@@ -2678,10 +2678,12 @@ function emptyState() {
   const img = document.createElement("img");
   img.src = "icon.png"; img.alt = "";
   const h = document.createElement("h2");
-  h.textContent = "开始一段对话";
+  h.textContent = "今天，想推进哪件事？";
+  const sub = document.createElement("p");
+  sub.textContent = "开始一段对话";
   // 这里原先有一段"支持 Markdown…模型在设置里怎么挑"的说明：界面不教人怎么用，
   // 而且它指的那一页名已经变了。要读说明去 docs/用户手册.md。
-  el.append(img, h);
+  el.append(img, h, sub);
   return el;
 }
 
