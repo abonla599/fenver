@@ -45,6 +45,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -147,6 +148,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -407,6 +409,17 @@ val CHAT_SUGGESTIONS = listOf(
     "帮我写条请假消息，自然一点",
     "这段话帮我改得更客气一点",
     "周末在家无聊，推荐点事做",
+)
+
+// Upper deck suggestions are independently curated conversation templates, not service integrations.
+private data class HomeRecommendation(val title: String, val description: String, val prompt: String)
+private val HOME_RECOMMENDATIONS = listOf(
+    HomeRecommendation("整理今天的任务", "列清优先级，找出今天最值得先做的事。",
+        "帮我整理今天的任务。先问我有哪些待办、截止时间和可用时间，再给出优先级和可执行计划。"),
+    HomeRecommendation("读一份资料", "把资料中的结论、要点和疑问梳理清楚。",
+        "我想读一份资料。请等我提供资料，再帮我提炼核心结论、重点和需要进一步确认的问题。"),
+    HomeRecommendation("继续推进一个项目", "回顾目标和阻塞，明确下一步行动。",
+        "帮我推进一个项目。先问我项目目标、当前进度和遇到的阻塞，再一起确定下一步行动。"),
 )
 
 /* v0.28 贴底的统一手段：超出条目高度的 offset 会被 LazyList 夹到**最大滚动位置**——
@@ -2111,6 +2124,28 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val taskView = remember(taskUi?.detailJson, taskUi?.busy) {
         taskUi?.let { TaskCard.view(it.detailJson, it.busy) }
     }
+    // Home lives in the weighted message scroll area, never in the fixed composer.
+    val showHome = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
+        !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
+        !voice.listening && !historyWritesBlocked() && taskView?.visible != true &&
+        queues[queueKeyOf(sessionId)].isNullOrEmpty()
+    val currentHomeAllowed by rememberUpdatedState(showHome)
+    val homeEpoch = sessionEpoch
+    val homeServer = Prefs.baseUrl
+    var homeExpanded by remember(identityId, homeServer, sessionId, homeEpoch, showHome) {
+        mutableStateOf(false)
+    }
+    fun homeStillCurrent() = currentHomeAllowed && homeEpoch == sessionEpoch &&
+        identityId == Prefs.currentEntry()?.userId.orEmpty() && homeServer == Prefs.baseUrl &&
+        messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
+        input.text.isEmpty() && pending.isEmpty() && replyDraft == null && !voice.listening &&
+        !historyWritesBlocked()
+    fun chooseHomeSuggestion(text: String) {
+        if (!homeStillCurrent()) return
+        homeExpanded = false
+        input = TextFieldValue(text, selection = TextRange(text.length))
+        runCatching { inputFocus.requestFocus() }
+    }
 
     // 第 11 轮改判（对齐 DeepSeek/豆包）：输入框恢复系统默认文字工具条——键盘起着
     // 时长按输入框出复制/粘贴/全选（光标旁）；键盘没起时输入位是占位条，单点不挂框
@@ -2266,7 +2301,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             .padding(horizontal = 12.dp),
                             state = areaListState,
                             contentPadding = PaddingValues(top = 14.dp, bottom = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(22.dp)) {
+                            verticalArrangement = if (live && showHome && !homeExpanded)
+                                Arrangement.SpaceBetween else Arrangement.spacedBy(22.dp)) {
                             if (card.msgs.isEmpty() && (!live || (!busy && !streamVisible))) {
                                 if (card.loading) item {
                                     // v0.36.1 读取中：旧消息已清、空态英雄不画——一行了无负担的
@@ -2274,8 +2310,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     // 不发生第二次转场。
                                     Text("正在读取会话…", fontSize = 13.sp, color = text3Color(),
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp))
-                                } else if (live) item {
-                                    EmptyHero()
+                                } else if (live && showHome) {
+                                    item(key = "home-recommendation-deck") {
+                                        EmptyHero(homeExpanded, onExpandedChange = { expanded ->
+                                            if (card.sid == sessionId && homeStillCurrent()) homeExpanded = expanded
+                                        }, onSuggestion = { text ->
+                                            if (card.sid == sessionId) chooseHomeSuggestion(text)
+                                        })
+                                    }
+                                    if (!homeExpanded) item(key = "home-quick-suggestions") {
+                                        Column(Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            CHAT_SUGGESTIONS.forEach { text ->
+                                                SuggestionPill(text, Modifier.fillMaxWidth()) {
+                                                    if (card.sid == sessionId) chooseHomeSuggestion(text)
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             itemsIndexed(card.msgs, key = { _, m -> m.messageId ?: "local-${m.localId}" }, contentType = { _, m -> m.role }) { index, m ->
@@ -2476,6 +2528,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
                 // ---------- .composer：附件行 / 建议 / 输入卡 / 下挂两张玻璃面板 ----------
                 Column(Modifier.fillMaxWidth().imePadding()
+                    // 录音卡顶部有圆角，且识别文字/IME 会改变覆盖范围，不能靠它的高度遮住输入卡。
+                    // 只停画整块 composer：保留原测量、布局与按住事件的 Box，结束恢复同一节点。
+                    .graphicsLayer { alpha = if (voice.listening) 0f else 1f }
                     .onSizeChanged { composerPx = it.height }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
@@ -2494,24 +2549,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     }
                     if (pending.isNotEmpty())
                         AttRow(pending) { a -> pending = pending.filter { it.id != a.id } }
-                    if (messages.isEmpty() && !busy && !streamVisible && !keyboardUp) {
-                        // 键盘打开后让出空间给输入区，收起仍展示原建议。
-                        // 网页 .suggestions 是 flex-wrap：换行摊开、每条都看得见读得完。
-                        // 原来是横滑一行——第二条起就被屏幕切半，既看不清也懒得滑
-                        //（2026-09-28 真机反馈"横向排列不够直观"）。
-                        FlowRow(Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            maxItemsInEachRow = 2) {
-                            CHAT_SUGGESTIONS.forEach { s ->
-                                SuggestionPill(s, Modifier.weight(1f)) {
-                                    // 光标落在句尾：填完标语直接接着打字，不用手动挪
-                                    input = TextFieldValue(s, selection = TextRange(s.length))
-                                    runCatching { inputFocus.requestFocus() }
-                                }
-                            }
-                        }
-                    }
                     // 接力队列条（网页 .queue-strip 对位）：只有待发才挂；暂停态写在
                     // 头行按钮上——排队的人要看得见「为什么还没发」和出口在哪。
                     val qKey = queueKeyOf(sessionId)
@@ -2703,8 +2740,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
             }
             // 第 13 轮（用户点名全屏版「占据整个屏幕很不美观」）：录音界面收小成
-            // 贴在屏幕底部的圆角卡片，正好盖住输入卡——输入框、模型钮、＋都藏进
-            // 卡片后面，但不再糊满全屏。手势锚点仍在输入位那个 Box：卡片不挂
+            // 贴在屏幕底部的圆角卡片；原 composer 在录音期间只停止绘制、不卸载，
+            // 不再依赖卡片高度遮挡圆边。手势锚点仍在输入位那个 Box：卡片不挂
             // pointerInput、不吃事件，已按下手指的后续事件照常发给锚点。
             // v0.41（用户真机截图：「语音输入还是没有填满」）：原来这里留了 14dp，
             // 卡片下面露出一条窗口底色，和卡片自身的表面色是两个色阶，看着就是没铺满。
@@ -2718,6 +2755,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // BackHandler 属于设置弹层（下面那枚），modelMenuOpen 从来没接返回键，
             // 真机上按返回可能直接退到会话外面。enabled 必须绑 modelMenuOpen：不绑就是
             // 常驻吃返回键。收尾走 closeModelMenu()，与 × 同一条路（两份收体会漂移）。
+            BackHandler(enabled = showHome && homeExpanded && !modelMenuOpen && !voice.listening &&
+                drawerState.currentValue == DrawerValue.Closed && settingsPage == null) {
+                homeExpanded = false
+            }
             BackHandler(enabled = modelMenuOpen) { closeModelMenu() }
             // 点模型钮弹出全屏「选择模型」页（对标图 3）：标题 + 右上 × + 模型清单，当前项 ✓。
             if (modelMenuOpen) {
@@ -2883,31 +2924,97 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 }
 
-/* 空对话首屏：左对齐的品牌封面。保留原文案，不把功能入口挪进装饰层。 */
+/* Compact deck: short tap chooses an actual recommendation; a deliberate vertical
+ * drag on the compact card or grip changes deck mode, not the input or server. */
 @Composable
-private fun EmptyHero() {
+private fun EmptyHero(expanded: Boolean, onExpandedChange: (Boolean) -> Unit,
+                      onSuggestion: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    Box(Modifier.fillMaxWidth().padding(top = 32.dp, bottom = 12.dp),
-        contentAlignment = Alignment.Center) {
-        FenverSurface(
-            modifier = Modifier.widthIn(max = 540.dp).fillMaxWidth(),
-            shape = RoundedCornerShape(24.dp),
-            color = scheme.surface,
-            contentPadding = PaddingValues(horizontal = 24.dp, vertical = 24.dp),
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-                AiBrandMark(40)
-                Box(Modifier.width(38.dp).height(3.dp)
-                    .background(scheme.primary, RoundedCornerShape(3.dp)))
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("今天，想推进哪件事？", style = MaterialTheme.typography.headlineSmall,
-                        color = scheme.onSurface)
-                    Text("开始一段对话", style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurfaceVariant)
+    val latestChange by rememberUpdatedState(onExpandedChange)
+    val threshold = with(LocalDensity.current) { 36.dp.toPx() }
+    val shape = RoundedCornerShape(22.dp)
+    val gesture = Modifier.pointerInput(expanded, threshold) {
+        var dy = 0f
+        detectVerticalDragGestures(
+            onDragStart = { dy = 0f },
+            onDragCancel = { dy = 0f },
+            onDragEnd = {
+                if (!expanded && dy <= -threshold) latestChange(true)
+                else if (expanded && dy >= threshold) latestChange(false)
+                dy = 0f
+            },
+            onVerticalDrag = { change, amount -> change.consume(); dy += amount }
+        )
+    }
+    Column(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        AiBrandMark(36)
+        Text("今天，想推进哪件事？", style = MaterialTheme.typography.headlineSmall,
+            color = scheme.onSurface, textAlign = TextAlign.Center)
+        // The grip is a distinct accessible toggle. Its short tap never chooses a prompt.
+        Column(Modifier.widthIn(max = 440.dp).fillMaxWidth().then(gesture)
+            .clickable(onClickLabel = if (expanded) "收起推荐" else "展开推荐") {
+                latestChange(!expanded)
+            }
+            .semantics { stateDescription = if (expanded) "推荐已展开" else "推荐已收起" }
+            .heightIn(min = 48.dp).padding(vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center) {
+            Box(Modifier.width(32.dp).height(3.dp)
+                .background(scheme.primary, RoundedCornerShape(3.dp)))
+            Spacer(Modifier.height(5.dp))
+            Text(if (expanded) "下滑或点击收起" else "上滑或点击展开全部推荐",
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant,
+                textAlign = TextAlign.Center)
+        }
+        if (!expanded) {
+            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
+                // Decorative rear cards have no duplicate touch targets or accessibility nodes.
+                Box(Modifier.matchParentSize().padding(start = 24.dp, end = 24.dp, top = 13.dp)
+                    .background(scheme.surfaceVariant, shape)
+                    .border(BorderStroke(1.dp, scheme.outline), shape))
+                Box(Modifier.matchParentSize().padding(start = 12.dp, end = 12.dp, top = 7.dp, bottom = 6.dp)
+                    .background(scheme.surfaceVariant, shape)
+                    .border(BorderStroke(1.dp, scheme.outline), shape))
+                val first = HOME_RECOMMENDATIONS.first()
+                HomeRecommendationCard(first,
+                    Modifier.fillMaxWidth().padding(bottom = 15.dp).then(gesture)) {
+                    onSuggestion(first.prompt)
                 }
-                Spacer(Modifier.height(14.dp))
+            }
+        } else {
+            // Expanded cards remain in the regular scroll area; stagger the edges to retain
+            // the deck hierarchy without covering any text or making cards hard to select.
+            Column(Modifier.widthIn(max = 440.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
+                    HomeRecommendationCard(recommendation,
+                        Modifier.fillMaxWidth().padding(horizontal = (index * 6).dp)) {
+                        onSuggestion(recommendation.prompt)
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier: Modifier = Modifier,
+                                   onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(22.dp)
+    Column(modifier.clip(shape).background(scheme.surface, shape)
+        .border(BorderStroke(1.dp, scheme.outline), shape)
+        .clickable(onClickLabel = "使用推荐", onClick = onClick)
+        .heightIn(min = 80.dp).padding(horizontal = 18.dp, vertical = 15.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Box(Modifier.width(24.dp).height(3.dp)
+            .background(scheme.primary, RoundedCornerShape(3.dp)))
+        Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
+            color = scheme.onSurface)
+        Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
+            color = scheme.onSurfaceVariant)
     }
 }
 

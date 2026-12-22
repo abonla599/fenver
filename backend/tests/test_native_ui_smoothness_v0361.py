@@ -193,7 +193,7 @@ def test_stale_messages_never_sit_under_the_new_title():
     assert '"正在读取会话…"' in c, "加载中没有可读的轻量提示"
     assert "if (card.loading) item {" in c, \
         "加载提示没有接进转场快照卡的消息列表（动效批：消息区改画 SwapTarget 快照）"
-    assert "} else if (live) item {" in c, \
+    assert "} else if (live && showHome) {" in c and 'item(key = "home-recommendation-deck")' in c, \
         "空态英雄没有挂在加载态的 else 分支上（接线被改形）"
 
 
