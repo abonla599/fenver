@@ -120,10 +120,20 @@ class TaskPool:
                     if action is None:
                         raise HTTPException(409, "这次授权已失效，没有执行。请刷新查看。")
                     if decision == "reject":
-                        if action.reject(user_id) is None:
-                            raise HTTPException(409, "授权已失效，请刷新查看。")
-                        task.set_status(TaskStatus.CANCELLED, cancelled=True,
-                                        error="已拒绝本次授权，工具未执行。")
+                        # A durable terminal task is the authoritative rejection: persist
+                        # it before burning the independently stored approval ticket.
+                        # Otherwise a task-store failure strands the original question.
+                        try:
+                            task.set_status(TaskStatus.CANCELLED, cancelled=True,
+                                            error="已拒绝本次授权，工具未执行。")
+                        except OSError as exc:
+                            raise HTTPException(503, "拒绝未能保存，请刷新后重试。") from exc
+                        try:
+                            action.reject(user_id)
+                        except OSError:
+                            # The task is already durably cancelled. The task-bound
+                            # ticket cannot be used via either resume or chat.
+                            print(f"[TaskPool] 任务 {task.task_id} 的拒绝票据未能清理")
                         return _accepted(task)
                     pending = action
                 else:

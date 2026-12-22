@@ -42,8 +42,9 @@ class ApprovalNeeded(Exception):
 
 
 def check_tool(task, name, arguments):
-    if (isinstance(arguments, dict) and _eligible(name)
-            and not approval.is_round_fused(task.user_id, name)):
+    # Chat's user/tool round fuse has no authority over an independent task.
+    # Each task is stopped at its own reject decision instead.
+    if isinstance(arguments, dict) and _eligible(name):
         raise ApprovalNeeded(name, arguments)
 
 

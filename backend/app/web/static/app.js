@@ -3509,7 +3509,13 @@ async function loadTasks(listOnly = false, quiet = false) {
   const chosen = state.tasks.find(t => t.task_id === state.taskOpenId)
     || (quiet && state.taskDetail) || state.tasks[0];
   await openTaskDetail(chosen && chosen.task_id, true);
-  if (epoch === state.taskEpoch && read === state.taskListRead && state.taskDetail) watchTasks();
+  if (epoch === state.taskEpoch && read === state.taskListRead) {
+    // The selected task can disappear after moving off this page. Do not retry its 404,
+    // but keep watching other listed active tasks; the next read can select a surviving row.
+    if (state.taskDetail || (quiet && !state.tasks.some(t => t.task_id === state.taskOpenId))) {
+      watchTasks();
+    }
+  }
 }
 
 async function submitTaskAnswer() {

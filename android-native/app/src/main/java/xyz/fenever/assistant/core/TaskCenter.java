@@ -79,6 +79,12 @@ public final class TaskCenter {
         public final String approvalPlan;
         public final long approvalDeadline;
 
+        /** A polling refresh may replace a snapshot without changing the question. */
+        public boolean sameAnswerQuestion(Detail other) {
+            return other != null && card.canAnswer && other.card.canAnswer
+                    && card.sameQuestion(other.card);
+        }
+
         private Detail(Map<?, ?> record, String raw) {
             row = new Row(record);
             card = TaskCard.view(raw, false);

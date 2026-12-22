@@ -1201,6 +1201,30 @@ def test_task_poll_only_reads_in_the_foreground_and_keeps_the_current_running_ta
     assert out == [[3000, 3000], 1, ["A", "A"], "A", []]
 
 
+def test_task_poll_keeps_other_active_rows_after_off_page_selection_disappears():
+    out = _run_tasks(r"""
+      const timers = [];
+      globalThis.tasksPageOpen = () => true;
+      globalThis.setTimeout = (callback, ms) => { timers.push({callback, ms}); return timers.length; };
+      globalThis.clearTimeout = () => {};
+      document.visibilityState = "visible";
+      const a = {...wait("A"), status:"running", can_resume:false, background:true};
+      const b = {...wait("B"), status:"running", can_resume:false, background:true};
+      let deleted = false;
+      API.getTask = async id => { if (id === "A" && deleted) throw {status:404};
+        return id === "A" ? a : b; };
+      API.listTasks = async () => ({tasks:[a]});
+      await loadTasks();
+      deleted = true;
+      API.listTasks = async () => ({tasks:[b]});
+      await loadTasks(false, true);
+      const after = [state.taskDetail, timers.length];
+      await loadTasks(false, true);
+      return [after, state.taskOpenId, state.taskDetail.task_id, timers.map(t => t.ms)];
+    """)
+    assert out == [[None, 2], "B", "B", [3000, 3000, 3000]]
+
+
 def test_task_selection_ignores_late_success_and_failure_even_after_reselect():
     out = _run_tasks(r"""
       const a = gate(), b = gate();

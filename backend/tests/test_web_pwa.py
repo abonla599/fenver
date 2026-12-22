@@ -1270,7 +1270,9 @@ def test_the_recovery_flow_collects_everything_before_it_asks_the_server():
 
 def test_memory_calls_no_longer_send_user_id():
     api = _js("api.js")
-    assert "user_id" not in api, "记忆接口已不接受客户端身份"
+    # expected_user_id 是后台任务创建时核对登录账号是否变化的保护字段，
+    # 并非记忆接口提交的身份；这里只拦完整的 user_id 字段名。
+    assert re.search(r"\buser_id\b", api) is None, "记忆接口已不接受客户端身份"
 
 
 # 浏览器这一侧发出去的三格：register 的三条答案与 reset 的三条答案是同一个东西，

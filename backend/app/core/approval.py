@@ -443,7 +443,9 @@ def consume_ticket(ticket_id: Optional[str], decision: str, requester_user_id: s
             ticket.consumed = True
             ticket.decision = decision
             dirty = True
-            if decision == "reject":
+            if decision == "reject" and ticket.task_ref is None:
+                # Chat approvals retain the existing round fuse; background
+                # rejection closes its own task, not other tasks or chat.
                 _round_fused[(ticket.user_id, ticket.tool_name)] = time.time() + 300
             return ticket
         finally:

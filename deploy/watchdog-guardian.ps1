@@ -32,13 +32,16 @@ swap-package.ps1 writes data\swap-in-progress.marker right after disabling the g
 and removes it right after re-enabling. So:
 
   marker present and fresh   -> a swap is running: stay out, do nothing
-  marker present but STALE   -> a swap died mid-flight: re-enable (the swap is gone)
+  marker present but STALE   -> legacy recovery heuristic: re-enable
+  marker invalid/unreadable or future-dated -> state unknown: do not touch the guard
   marker absent              -> an abort left it down (by design for an unverified
                                 package) or someone disabled it by hand: re-enable
 
 Staleness is measured against -StaleMinutes (default 15). A normal swap is 2-5
 minutes, so 15 is comfortably past any healthy run while still short enough that a
-dead swap does not leave production unprotected for long.
+dead swap does not leave production unprotected for long. Age alone does not prove a
+package has been accepted; a stage-aware recovery protocol is still needed for stale or
+absent markers. See docs/guardian-recovery-design.md before claiming P0 acceptance.
 
 USAGE
 
@@ -60,6 +63,7 @@ $LogPath     = Join-Path $ProjectRoot 'logs\watchdog-guardian.log'
 
 function Write-Log([string] $Level, [string] $Message) {
     $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '] ' + $Level.PadRight(7) + ' ' + $Message
+    if ($DryRun) { Write-Output $line; return }
     try {
         $dir = Split-Path -Parent $LogPath
         if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
@@ -96,7 +100,15 @@ function Get-GuardEnabled([object] $Task) {
 }
 
 function Get-MarkerAgeMinutes {
-    if (-not (Test-Path -LiteralPath $MarkerPath)) { return $null }
+    # Distinguish a missing file from an inaccessible marker. A read error does
+    # not authorize re-enabling the guard.
+    try {
+        $null = Get-Item -LiteralPath $MarkerPath -ErrorAction Stop
+    } catch [System.Management.Automation.ItemNotFoundException] {
+        return $null
+    } catch {
+        return -1.0
+    }
     try {
         $raw = (Get-Content -LiteralPath $MarkerPath -Raw -ErrorAction Stop).Trim()
         $epoch = 0L
@@ -131,14 +143,18 @@ if ($state.Enabled) {
 }
 
 $age = Get-MarkerAgeMinutes
-if ($null -ne $age -and $age -ge 0 -and $age -lt $StaleMinutes) {
+if ($null -ne $age -and $age -lt 0) {
+    Write-Log 'ERROR' 'GUARDIAN-RESULT readable=no guard=down action=marker-unproven - marker unreadable, invalid or future-dated; guard not touched'
+    exit 2
+}
+if ($null -ne $age -and $age -lt $StaleMinutes) {
     Write-Log 'INFO' ('GUARDIAN-RESULT readable=yes guard=down action=wait marker-age-min=' + [math]::Round($age, 1) + ' - a swap is in progress, staying out')
     exit 0
 }
 
 $markerNote = 'absent'
 if ($null -ne $age) {
-    if ($age -lt 0) { $markerNote = 'unparsable' } else { $markerNote = 'stale:' + [math]::Round($age, 1) }
+    $markerNote = 'stale:' + [math]::Round($age, 1)
 }
 
 if ($DryRun) {

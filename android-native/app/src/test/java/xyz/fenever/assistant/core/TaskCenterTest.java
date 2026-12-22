@@ -37,6 +37,20 @@ public class TaskCenterTest {
         assertTrue(task.checkpoint.isEmpty());
     }
 
+    @Test public void pollingSnapshotKeepsOnlyTheSameAnswerQuestion() {
+        TaskCenter.Detail initial = TaskCenter.detail(WAITING, "u", "task-1");
+        TaskCenter.Detail refresh = TaskCenter.detail(WAITING, "u", "task-1");
+        assertNotSame(initial, refresh);
+        assertTrue(initial.sameAnswerQuestion(refresh));
+        assertFalse(initial.sameAnswerQuestion(TaskCenter.detail(
+                WAITING.replace("when", "later"), "u", "task-1")));
+        assertFalse(initial.sameAnswerQuestion(TaskCenter.detail(
+                WAITING.replace("true,\"resume_cursor", "false,\"resume_cursor"), "u", "task-1")));
+        assertFalse(initial.sameAnswerQuestion(TaskCenter.detail(
+                WAITING.replace("task-1", "task-2"), "u", "task-2")));
+        assertFalse(initial.sameAnswerQuestion(null));
+    }
+
     @Test public void approvalRequiresItsOwnDecisionAndCannotTakeAChatReply() {
         String raw = OWNER + "\"background\":true,\"status\":\"waiting_user\",\"waiting_since\":\"now\","
                 + "\"can_resume\":true,\"approval\":{\"pending\":true,\"plan_summary\":\"计算\","

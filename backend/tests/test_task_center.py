@@ -364,6 +364,65 @@ def test_closed_approval_never_executes_or_charges(client, owner, confirmation, 
     assert not calls and not ticket.executed and len(charges) == 1
 
 
+
+@pytest.mark.parametrize("failure", ["task_disk", "approval_disk"])
+def test_background_rejection_persists_terminal_state_before_burning_ticket(
+        client, owner, monkeypatch, confirmation, charges, failure):
+    from app.core import approval
+    calls, _ = confirmation
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    parked = read(client, owner, tid)
+    url = f"/v1/tasks/{tid}/resume"
+    body = {"expected_waiting_since": parked["waiting_since"], "approval_decision": "reject"}
+
+    def fail():
+        raise OSError("disk full")
+
+    if failure == "task_disk":
+        with monkeypatch.context() as scoped:
+            scoped.setattr(ts, "_write_unlocked", fail)
+            assert client.post(url, headers=owner, json=body).status_code == 503
+        ts.restore()
+        approval.restore()
+        unchanged = read(client, owner, tid)
+        assert unchanged["status"] == "waiting_user"
+        assert unchanged["approval"]["pending"]
+        assert unchanged["waiting_since"] == parked["waiting_since"]
+        assert client.post(url, headers=owner, json=body).status_code == 202
+    else:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(approval, "_flush_locked", fail)
+            response = client.post(url, headers=owner, json=body)
+            assert response.status_code == 202
+            assert response.json()["status"] == "cancelled"
+        approval.restore()   # old pending ticket may remain, but task has been closed
+    ts.restore()
+    assert read(client, owner, tid)["status"] == "cancelled"
+    assert client.post(url, headers=owner, json=dict(body, approval_decision="allow")).status_code == 409
+    assert not calls and len(charges) == 1
+
+
+def test_background_rejection_does_not_fuse_independent_task(
+        client, owner, confirmation, charges):
+    from app.core import approval
+    calls, _ = confirmation
+    first = create(client, owner)
+    task_center.pool.shutdown()
+    parked = read(client, owner, first)
+    reject = {"expected_waiting_since": parked["waiting_since"], "approval_decision": "reject"}
+    assert client.post(f"/v1/tasks/{first}/resume", headers=owner, json=reject).status_code == 202
+    assert not approval.is_round_fused(parked["user_id"], "execute_code")
+    # Conversely, a chat round fuse must not suppress an independent task approval.
+    approval.fuse_round(parked["user_id"], "execute_code")
+    second = create(client, owner)
+    task_center.pool.shutdown()
+    pending = read(client, owner, second)
+    assert pending["status"] == "waiting_user"
+    assert pending["approval"]["pending"]
+    assert not calls and len(charges) == 2
+
+
 def test_no_tool_and_no_ghost_success_on_failed_checkpoints(client, owner, monkeypatch):
     calls = []
     actual_write = ts._write_unlocked

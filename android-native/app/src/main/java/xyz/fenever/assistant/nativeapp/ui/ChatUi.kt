@@ -731,6 +731,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             var cancelled = false
             var failure = ""
             try {
+                if (Prefs.currentEntry()?.userId != owner) return@launch
                 val response = Api.answerTask(view.goal, view.taskId, text, view.waitingSince,
                     background = TaskCard.isBackground(cur.detailJson))
                 if (TaskCard.answerRefused(response)) failure = "回答未采用，请查看最新任务状态。"
@@ -738,6 +739,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 cancelled = true
                 throw e
             } catch (e: Exception) {
+                // An old account response must never clear the newly selected account.
+                if (Prefs.currentEntry()?.userId != owner) return@launch
                 if (logoutIf401(e)) {
                     loggedOut = true
                     taskCard = null

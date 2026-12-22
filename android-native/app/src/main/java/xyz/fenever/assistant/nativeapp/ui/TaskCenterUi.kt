@@ -162,13 +162,27 @@ private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
         }
     }
 
-    fun submit(task: TaskCenter.Detail, operation: suspend () -> String) {
+    fun submit(task: TaskCenter.Detail, answering: Boolean = false, operation: suspend () -> String) {
         val id = task.row.id
-        if (!current() || detail !== task || id in pending) return
+        if (!current() || id in pending) return
+        fun sameTarget(): Boolean {
+            val latest = detail
+            return latest === task || (answering && task.sameAnswerQuestion(latest))
+        }
+        if (!sameTarget()) {
+            error = "任务状态已更新，请核对后重试。"
+            refresh++
+            return
+        }
         pending = pending + id
         error = ""
         scope.launch {
             try {
+                if (!current()) return@launch
+                if (!sameTarget()) {
+                    error = "任务状态已更新，请核对后重试。"
+                    return@launch
+                }
                 val response = operation()
                 if (current() && detail?.row?.id == id && TaskCard.answerRefused(response))
                     error = "回答未采用，请查看最新任务状态。"
@@ -259,7 +273,7 @@ private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
                     }
                 },
                 onAnswer = { text ->
-                    submit(task) { Api.answerTask(task.card.goal, task.row.id, text,
+                    submit(task, answering = true) { Api.answerTask(task.card.goal, task.row.id, text,
                         task.card.waitingSince, task.row.background) }
                 })
         }
@@ -316,11 +330,11 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
     }
     val view = task.card
     if (view.visible && view.canAnswer) {
-        var draft by remember(view.waitingSince, view.question) { mutableStateOf("") }
+        var draft by remember(view.owner, view.taskId, view.waitingSince, view.question) { mutableStateOf("") }
         TaskWaitingCard(view, draft, busy, "", { draft = it.take(32000) }) {
             if (!busy && draft.isNotBlank()) {
+                // Keep the draft until the server changes or removes this question.
                 onAnswer(draft.trim())
-                draft = ""
             }
         }
     }
