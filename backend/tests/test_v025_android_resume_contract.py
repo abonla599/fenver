@@ -142,7 +142,8 @@ def test_native_reconnect_reopens_the_stream_with_last_event_id():
     不叫模型不记账。钉三件：头名对、游标由已收到的最后一个 id 拼出、重开打的是流端点。
     """
     api = _kt_code(API_KT)
-    assert "Last-Event-ID" in api, "续播没带 Last-Event-ID 头"
+    transport = _kt_code(API_KT.with_name("ScopedStreamTransport.kt"))
+    assert "Last-Event-ID" in transport, "续播没带 Last-Event-ID 头"
     assert 'id:' in api or '"id:"' in api or "startsWith(\"id:\")" in api, \
         "解析器没从 id: 行取游标，续播的 seq 无从累计"
     assert "$runId:" in api or "runId" in api and ":" in api, \
@@ -159,11 +160,27 @@ def test_native_stream_open_still_posts_the_payload_body():
     识别续播，只补缓冲帧、不叫模型）。上一条测试只钉了头名，没钉方法——这条把方法钉上。
     """
     api = _kt_code(API_KT)
-    m = re.search(r"fun openStream\([^)]*\)[^{]*\{(.*?)\n    \}", api, re.S)
-    assert m, "找不到 openStream：开流实现搬家了，这条锁要跟着搬，不许直接删"
-    body = m.group(1)
-    assert re.search(r"\.post\(\s*payload\.toRequestBody", body), \
-        "openStream 没把 payload POST 出去——OkHttp 会默认 GET，打 POST-only 路由必 405"
+    transport = _kt_code(API_KT.with_name("ScopedStreamTransport.kt"))
+    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)" in api
+    assert "payload.toRequestBody(" in transport and ".post(oneShot)" in transport
+    assert "override fun isOneShot() = true" in transport
+    assert "origin.trimEnd('/') + \"/v1/chat/stream\"" in transport
+    assert '.header("Authorization", "Bearer " + token)' in transport
+    assert 'header("Last-Event-ID", lastEventId)' in transport
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in transport
+
+
+def test_native_rejects_conflicting_frame_identity_before_callback_or_cursor():
+    api = _kt_code(API_KT)
+    emit = api.split("private suspend fun emitFrame(", 1)[1].split("suspend fun addMemory(", 1)[0]
+    assert 'takeIf { it.isString }?.contentOrNull' in emit
+    assert 'st.runId, idValue, o.containsKey("run_id"), reportedRun)' in emit
+    assert emit.index("StreamResumePolicy.frameIdentity(") < emit.index("onRun?.invoke")
+    assert emit.index("StreamResumePolicy.frameIdentity(") < emit.index("st.lastEventId = cursor")
+    assert emit.index("StreamNeedHistoryException(") < emit.index("col.emit(")
+    assert "if (data == null || st.terminal) return" in emit
+    assert "st.errorSeen = true" in emit
+    assert "!st.cancelledSeen && !st.errorSeen && st.resumable" in emit
 
 
 def test_native_reconnect_backoff_and_cap_match_the_web_to_the_number():

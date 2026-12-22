@@ -58,7 +58,11 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert 'replyScope?.current() == true' in UI
     assert 'sendNow(item.text, reply = null)' in UI
     assert 'if (replyRef != null) {' in UI
-    assert 'messageScope != null && (!messageScope.current() || st.runId.isEmpty())' in API
+    assert "val scope = messageScope ?: Prefs.requestCapture().let" in API
+    assert "openStream(payload, cursor, scope)" in API
+    assert "StreamResumePolicy.canResume(st.runId, st.lastEventId, st.resumable" in API
+    assert "if (attempt > 0 && cursor == null) needHistory()" in API
+    assert "Prefs.requestIdentity() == renewal.identity" in API
     assert 'detail.messages.zip(snapshot)' in UI
     assert "refreshMessageMetadata(replyScope)" in UI
     assert "awaitingReplySync" in UI

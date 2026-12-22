@@ -34,8 +34,8 @@ object SessionRenew {
     internal fun noteExpiry(scope: RenewalScope, raw: String?, status: Int) =
         coordinator.noteExpiry(scope, raw, status)
 
-    fun streamOpen() = coordinator.streamOpen()
-    fun streamClose() = coordinator.streamClose()
+    internal fun streamOpen(scope: RenewalScope) = coordinator.streamOpen(scope)
+    internal fun streamClose(scope: RenewalScope) = coordinator.streamClose(scope)
 
     internal fun renewIfDue(scope: RenewalScope? = Prefs.renewalScope()) {
         if (scope != null) coordinator.renewIfDue(scope)

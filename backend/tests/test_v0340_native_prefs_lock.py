@@ -247,10 +247,13 @@ def test_the_stream_counter_is_handed_back_when_the_flow_ends_however_it_ends():
     只有第一条算数。streamOpen 与 streamClose 必须成对，缺一边这条就红。
     """
     api = _code("Api.kt")
-    assert "SessionRenew.streamOpen()" in api, "流开始不计数：判据 9 形同虚设"
-    m = re.search(r"\.onCompletion\s*\{(.*?)\}\s*\.flowOn", api, re.S)
-    assert m, "streamClose 不在 onCompletion 里：被停止/报错的那一轮会把计数永远留在 >0"
-    assert "streamClose()" in m.group(1), "onCompletion 里减的不是 streams"
+    assert "SessionRenew.streamOpen(renewal)" in api
+    stream = api.split("internal fun streamChat(", 1)[1].split("private suspend fun emitFrame", 1)[0]
+    assert stream.index("SessionRenew.streamOpen(renewal)") < stream.index("try {")
+    assert "finally {\n                SessionRenew.streamClose(renewal)" in stream
+    assert "SessionRenew.renewIfDue(renewal)" in stream
+    assert "cause == null && normalTerminal.get() && renewal != null && scope.current()" in stream
+    assert ".flowOn(Dispatchers.IO).onCompletion" in stream
 
 
 def test_the_ladder_judge_is_the_single_gate_and_the_stream_guard_comes_first():
@@ -262,7 +265,7 @@ def test_the_ladder_judge_is_the_single_gate_and_the_stream_guard_comes_first():
     """
     renewer = _code("RenewalCoordinator.kt")
     body = renewer.split("private fun shouldRenew(", 1)[1].split("fun renewIfDue(", 1)[0]
-    marks = ["remainingSeconds <= THRESHOLD_SECONDS", "streams == 0", "!s.busy", "cooled("]
+    marks = ["remainingSeconds <= THRESHOLD_SECONDS", "(streams[s.identity] ?: 0) == 0", "!s.busy", "cooled("]
     pos = [body.index(x) for x in marks]
     assert pos == sorted(pos), "守卫顺序倒了：阈值/活动流/单飞/冷却"
     assert "if (!shouldRenew(s, time)) return" in renewer

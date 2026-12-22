@@ -125,10 +125,10 @@ class RenewalCoordinatorTest {
         f.coordinator.noteExpiry(a, (RenewalCoordinator.THRESHOLD_SECONDS+1).toString(), 200)
         f.coordinator.renewIfDue(a)
         f.due(a)
-        f.coordinator.streamOpen()
+        assertTrue(f.coordinator.streamOpen(a))
         f.coordinator.renewIfDue(a)
         assertEquals(0, f.calls)
-        f.coordinator.streamClose()
+        f.coordinator.streamClose(a)
         f.answer = { _, _ -> RenewalReply(503) }
         f.coordinator.renewIfDue(a)
         f.coordinator.renewIfDue(a)
@@ -218,5 +218,34 @@ class RenewalCoordinatorTest {
         f.answer = { _, _ -> RenewalReply(401) }
         assertEquals(ReauthOutcome.Terminal, f.coordinator.reauth(a))
         assertEquals(3, f.calls)
+    }
+
+    @Test fun oldScopeStreamCloseNeverReleasesNewScopeLease() {
+        val f = Fixture()
+        val a = f.store.scope()
+        f.due(a)
+        assertTrue(f.coordinator.streamOpen(a))
+        f.store.switch()
+        val b = f.store.scope()
+        f.due(b)
+        assertTrue(f.coordinator.streamOpen(b))
+        f.coordinator.streamClose(a)
+        f.coordinator.renewIfDue(a)
+        f.coordinator.renewIfDue(b)
+        assertEquals(0, f.calls)
+        f.coordinator.streamClose(b)
+        f.coordinator.renewIfDue(b)
+        assertEquals(1, f.calls)
+    }
+
+    @Test fun staleCaptureCannotOpenLease() {
+        val f = Fixture()
+        val a = f.store.scope()
+        f.store.switch()
+        assertFalse(f.coordinator.streamOpen(a))
+        val b = f.store.scope()
+        f.due(b)
+        f.coordinator.renewIfDue(b)
+        assertEquals(1, f.calls)
     }
 }

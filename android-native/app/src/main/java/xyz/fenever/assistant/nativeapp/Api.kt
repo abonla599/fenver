@@ -30,6 +30,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ApiException(val status: Int, message: String) : Exception(message)
 
@@ -58,10 +59,14 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
 @Serializable internal data class FollowUpReply(val suggestions: List<String> = emptyList(), val source: String = "none")
 @Serializable data class MessageReaction(val message_ref: String = "", val reaction: String? = null)
 internal val MESSAGE_REACTIONS = listOf("❤️", "👍", "👎", "‼️", "😂", "✅")
-internal class MessageScope(val owner: String, val server: String, val token: String) {
-    fun current() = xyz.fenever.assistant.core.TaskCenter.sameRequestScope(
-        owner, server, token, Prefs.currentEntry()?.userId.orEmpty(),
-        Prefs.baseUrl, Prefs.tokenFor(owner))
+internal class MessageScope(val owner: String, val server: String,
+                            internal val renewal: RenewalScope?) {
+    val token: String get() = renewal?.token.orEmpty()
+    fun identityCurrent() = owner.isNotBlank() && server.isNotBlank() && renewal != null &&
+        renewal.identity.owner == owner &&
+        renewal.identity.server == server && Prefs.requestIdentity() == renewal.identity
+    fun current() = identityCurrent() && renewal != null && token.isNotEmpty() &&
+        Prefs.renewalCurrent(renewal)
 }
 @Serializable data class StoredMessage(val role: String, val content: String,
                                        val message_id: String? = null,
@@ -448,8 +453,12 @@ object Api {
             else "?model=" + java.net.URLEncoder.encode(model, "UTF-8")), "POST")
     suspend fun getSession(id: String): SessionDetail =
         callJson("/v1/sessions/" + enc(id))
-    internal fun messageScope(owner: String, server: String): MessageScope =
-        MessageScope(owner, server, Prefs.tokenFor(owner))
+    internal fun messageScope(owner: String, server: String): MessageScope {
+        val capture = Prefs.requestCapture()
+        return MessageScope(owner, server, capture.takeIf {
+            it.identity.owner == owner && it.identity.server == server && it.token.isNotEmpty()
+        })
+    }
 
     private suspend fun messageRequest(path: String, body: String?, method: String,
                                        scope: MessageScope): String {
@@ -727,6 +736,10 @@ object Api {
         call("/v1/chat/stream/" + enc(runId) + "/cancel", "POST")
     }
 
+    internal suspend fun cancelStreamRun(runId: String, scope: MessageScope) {
+        messageRequest("/v1/chat/stream/" + enc(runId) + "/cancel", null, "POST", scope)
+    }
+
     /* v0.31 审批层：一次性票据确认。与网页 api.js 的 confirmApproval / getApprovalStatus
      * 同一条路径。decision 只接受 "allow" / "reject"；票据超时或已消费时服务端返回 404。 */
     suspend fun confirmApproval(ticketId: String, decision: String): String {
@@ -737,9 +750,21 @@ object Api {
         return call("/v1/approval/confirm", "POST", body)
     }
 
+    internal suspend fun confirmApproval(ticketId: String, decision: String,
+                                         scope: MessageScope): String {
+        val body = buildJsonObject {
+            put("ticket_id", JsonPrimitive(ticketId))
+            put("decision", JsonPrimitive(decision))
+        }.toString()
+        return messageRequest("/v1/approval/confirm", body, "POST", scope)
+    }
+
     suspend fun getApprovalStatus(ticketId: String): String {
         return call("/v1/approval/" + enc(ticketId))
     }
+
+    internal suspend fun getApprovalStatus(ticketId: String, scope: MessageScope): String =
+        messageRequest("/v1/approval/" + enc(ticketId), null, "GET", scope)
 
     /* ---------- 任务面（v0.35 #99）：读侧只有一个真相源 ----------
      * 卡片状态一律由 GET /v1/tasks/{id} 现读，流上的 tool_result 最多算"去读一次"的
@@ -830,6 +855,9 @@ object Api {
         var lastEventId = ""      // "<run_id>:<seq>"，续播时放进 Last-Event-ID
         var resumable = true
         var terminal = false
+        var cancelledSeen = false
+        var errorSeen = false
+        var normalTerminal = false
     }
 
     /* 打开这一条流：首次不带游标 = 开这一轮（一次付费）；续播带 Last-Event-ID 头重开
@@ -837,136 +865,134 @@ object Api {
        所以续播凭据由这里手动塞进头里（协议上这是 SSE 的合法用法）。
        body 每次照发（与网页 api.js 的 open 逐字同语义）：路由是 POST-only，Builder 不挂
        方法就是 GET——v0.25.0 壳在这里漏过一次 .post()，线上整轮 405。 */
-    private val scopedStreamClient = client.newBuilder()
-        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+    private val streamTransport = ScopedStreamTransport(client)
 
-    private fun openStream(payload: String, lastEventId: String?, messageScope: MessageScope? = null): okhttp3.Response {
-        if (messageScope != null) {
-            if (!messageScope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
-            val bytes = payload.toRequestBody(JSON_MT)
-            val oneShot = object : okhttp3.RequestBody() {
-                override fun contentType() = bytes.contentType()
-                override fun contentLength() = bytes.contentLength()
-                override fun writeTo(sink: okio.BufferedSink) = bytes.writeTo(sink)
-                override fun isOneShot() = true
-            }
-            val req = Request.Builder().url(messageScope.server.trimEnd('/') + "/v1/chat/stream")
-                .header("Authorization", "Bearer " + messageScope.token).post(oneShot)
-                .apply { if (lastEventId != null) header("Last-Event-ID", lastEventId) }.build()
-            if (!messageScope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
-            return scopedStreamClient.newCall(req).execute()
+    private fun openStream(payload: String, lastEventId: String?, scope: MessageScope): okhttp3.Response {
+        return try {
+            streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "账号或服务器已变化，请刷新会话。")
         }
-        val rb = request("/v1/chat/stream").post(payload.toRequestBody(JSON_MT)).apply {
-            if (lastEventId != null) header("Last-Event-ID", lastEventId)
-        }
-        return client.newCall(rb.build()).execute()
     }
 
-    /* 流式对话（可续播内核，对应网页 api.js:149 的 runResilientStream）。
-       服务端帧形状固定：每帧 `id: <run_id>:<seq>\ndata: {json}\n\n`，JSON 内不含裸换行，
-       所以按行读、空行封帧即可，无需引入 SSE 库。
-
-       断线不重发整轮，这是 T2.4 的核心：
-       - 首次 open 不带游标开这一轮；之后每次重开都带 Last-Event-ID 续播，绝不 POST 回
-         /v1/chat 重跑生成（老代码 retryable→Api.chat 那一手就是断线烧钱的病根）。
-       - 服务端回 410、或帧里说 cannot_resume（这一轮续不上了），或试到
-         STREAM_RESUME_MAX_ATTEMPTS 上限，一律抛 StreamNeedHistoryException 让界面去会话
-         历史取回已落库的最终答案——那一轮的钱要么已花、要么被服务端的轮次边界钱闸停在边界，
-         结果都在 sessions 里，重发只会再付一次、再落一条一样的助手消息。
-       - 断线重连那一句话人话走 onStatus；run_id 一旦取到交 onRun（界面存起来给"停止"用）。 */
+    /** Capture once at invocation, before cold Flow collection. An unavailable or
+     * stale scope cannot dispatch under another account. An unknown first POST
+     * outcome goes to history; reconnect only with a server cursor for this run. */
     internal fun streamChat(payload: String,
                    onStatus: ((String) -> Unit)? = null,
                    onRun: ((String) -> Unit)? = null,
-                   messageScope: MessageScope? = null): Flow<ChatEvent> = flow {
-        val st = StreamResumeState()
-        /* 判据 9 的原生落点：这一轮流在跑的时候续期一律不动手（见 SessionRenew）。
-           计数在 onCompletion 里减——正常收尾、异常、上层取消（"停止"）三条路都算
-           流结束，少一条都会把 streams 永远留在 >0，判据 9 反过来变成"永不续期"。 */
-        SessionRenew.streamOpen()
-        var attempt = 0           // 已经续播过几次
-        resumeLoop@ while (!st.terminal) {
-            // open 抛出 = 这一枪根本没到服务端（断网 / DNS / 连不上）。
-            val res = try {
-                openStream(payload, st.lastEventId.ifEmpty { null }, messageScope)
-            } catch (ce: CancellationException) {
-                throw ce           // 上层取消（"停止"的本地兜底）不能被当断线吞掉
-            } catch (e: Exception) {
-                if (messageScope != null && (!messageScope.current() || st.runId.isEmpty())) throw e
-                null
+                   messageScope: MessageScope? = null): Flow<ChatEvent> {
+        val scope = messageScope ?: Prefs.requestCapture().let {
+            MessageScope(it.identity.owner, it.identity.server, it.takeIf { c -> c.token.isNotEmpty() })
+        }
+        // This Flow represents a single paid intent, not a repeatable cold
+        // request. A second collector must not silently dispatch another start.
+        val started = AtomicBoolean(false)
+        val normalTerminal = AtomicBoolean(false)
+        return flow {
+            if (!started.compareAndSet(false, true))
+                throw ApiException(409, "这一轮已经开始，请刷新会话取回结果。")
+            val renewal = scope.renewal ?: throw ApiException(409, "登录状态已变化，请刷新会话。")
+            fun requireIdentity() {
+                if (!scope.identityCurrent()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
             }
-            if (res == null) {
-                // 从没握手成功 = 还没开这轮，退避后重开同一条流端点是安全的；
-                // 已经拿到 run_id = 服务端正跑这一轮，只能带游标续播，不能重发生成。
-                if (attempt < STREAM_RESUME_MAX_ATTEMPTS) {
-                    attempt += 1
-                    if (st.runId.isNotEmpty()) onStatus?.invoke(STREAM_RESUME_STATUS)
-                    delay(BACKOFF_BASE_MS shl (attempt - 1))
-                    continue@resumeLoop
-                }
-                throw StreamNeedHistoryException(
-                    "试了几次都没能接上这一轮：不用重发原文，结果会写进会话历史，刷新会话取回")
+            fun requireCurrent() {
+                if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
             }
-
+            fun needHistory(): Nothing = throw StreamNeedHistoryException(
+                "这一轮接不上了：不用重发原文，结果若已生成会写进会话历史，刷新会话取回")
+            val st = StreamResumeState()
+            requireCurrent()
+            if (!SessionRenew.streamOpen(renewal)) throw ApiException(409, "登录状态已变化，请刷新会话。")
+            var attempt = 0
             try {
-                if (res.code == 410) {
-                    // 410 是明确的"续不上，别重发，去会话里取"；绝不回头重发生成。
-                    throw StreamNeedHistoryException(
-                        "这一轮接不上了：不用重发原文，结果会写进会话历史，刷新会话取回")
-                }
-                if (!res.isSuccessful) {
-                    // 有 run_id、还能续、且没到上限的意外状态，当作断线退避后带游标重试。
-                    if ((messageScope == null || res.code != 401) && st.runId.isNotEmpty() && st.resumable &&
-                        attempt < STREAM_RESUME_MAX_ATTEMPTS) {
-                        attempt += 1
-                        onStatus?.invoke(STREAM_RESUME_STATUS)
-                        delay(BACKOFF_BASE_MS shl (attempt - 1))
-                        continue@resumeLoop
-                    }
-                    val text = runCatching { res.body?.string() }.getOrNull() ?: ""
-                    throw ApiException(res.code, failDetail(text, res.code))
-                }
-
-                val src = res.body!!.source()
-                var idValue: String? = null
-                var dataLine: String? = null
-                while (true) {
-                    val line = src.readUtf8Line() ?: break
-                    if (line.isEmpty()) {
-                        emitFrame(this, dataLine, idValue, st, onRun)
-                        idValue = null; dataLine = null
-                        if (st.terminal) break
-                        continue
-                    }
-                    if (line.startsWith("id:")) idValue = line.substring(3).trim()
-                    else if (line.startsWith("data:")) dataLine = line.substring(5).trim()
-                }
-                if (!st.terminal) emitFrame(this, dataLine, idValue, st, onRun)
-
-                // 连接关闭却没有终帧 = 断线。拿不到 run_id、或服务端已说续不上，就没有可
-                // 续播的东西：转取历史，绝不重发生成；否则带游标退避重开续播，到上限同样转取历史。
-                if (!st.terminal) {
-                    if (st.runId.isEmpty() || !st.resumable) {
-                        throw StreamNeedHistoryException(
-                            "这一轮接不上了：不用重发原文，结果会写进会话历史，刷新会话取回")
-                    }
-                    if (attempt >= STREAM_RESUME_MAX_ATTEMPTS) {
-                        throw StreamNeedHistoryException(
-                            "试了几次都没能接上这一轮：不用重发原文，结果会写进会话历史，刷新会话取回")
-                    }
-                    attempt += 1
+                suspend fun backoff() {
+                    requireCurrent()
+                    if (!StreamResumePolicy.canResume(st.runId, st.lastEventId, st.resumable,
+                            attempt, STREAM_RESUME_MAX_ATTEMPTS)) needHistory()
+                    attempt++
                     onStatus?.invoke(STREAM_RESUME_STATUS)
                     delay(BACKOFF_BASE_MS shl (attempt - 1))
+                    requireCurrent()
                 }
+                resumeLoop@ while (!st.terminal) {
+                    requireCurrent()
+                    val cursor = StreamResumePolicy.cursorFor(st.runId, st.lastEventId)
+                    // Once any reconnect is attempted, never allow a null cursor.
+                    if (attempt > 0 && cursor == null) needHistory()
+                    val res = try {
+                        openStream(payload, cursor, scope)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: java.io.IOException) {
+                        // A lost connection before the first frame does not prove
+                        // the server did not receive or bill the initial request.
+                        backoff()
+                        continue@resumeLoop
+                    }
+                    try {
+                        // Scope may have changed while execute() was blocking.
+                        requireCurrent()
+                        if (res.code == 410) needHistory()
+                        if (!res.isSuccessful) {
+                            if (res.code != 401 && cursor != null) {
+                                res.close()
+                                // A failed resume at its limit becomes history recovery,
+                                // not an invitation to POST a fresh paid generation.
+                                backoff()
+                                continue@resumeLoop
+                            }
+                            val text = try { res.body?.string() ?: "" }
+                                catch (_: java.io.IOException) { "" }
+                            requireCurrent()
+                            throw ApiException(res.code, failDetail(text, res.code))
+                        }
+                        val src = res.body?.source() ?: needHistory()
+                        var idValue: String? = null
+                        var dataLine: String? = null
+                        var readFailed = false
+                        while (true) {
+                            val line = try { src.readUtf8Line() }
+                            catch (_: java.io.IOException) {
+                                readFailed = true
+                                null
+                            }
+                            if (line == null) break
+                            if (line.isEmpty()) {
+                                requireIdentity()
+                                emitFrame(this, dataLine, idValue, st, onRun)
+                                idValue = null; dataLine = null
+                                if (st.terminal) break
+                                continue
+                            }
+                            if (line.startsWith("id:")) idValue = line.substring(3).trim()
+                            else if (line.startsWith("data:")) dataLine = line.substring(5).trim()
+                        }
+                        if (!st.terminal && !readFailed) {
+                            requireIdentity()
+                            emitFrame(this, dataLine, idValue, st, onRun)
+                        }
+                    } finally {
+                        res.close()
+                    }
+                    if (!st.terminal) backoff()
+                }
+                normalTerminal.set(st.normalTerminal)
             } finally {
-                res.close()
+                SessionRenew.streamClose(renewal)
+            }
+        }.flowOn(Dispatchers.IO).onCompletion { cause ->
+            // After the downstream collector sees the final frame, not while it
+            // still has buffered frames to consume. Never renew a canceled/stale
+            // stream or follow live credentials into another identity.
+            val renewal = scope.renewal
+            if (cause == null && normalTerminal.get() && renewal != null && scope.current()) {
+                withContext(Dispatchers.IO) {
+                    if (scope.current()) SessionRenew.renewIfDue(renewal)
+                }
             }
         }
-        // 判据 9 的另一半：流一结束就把计数交还，并且**立刻补一次**被推迟掉的续期
-        // （多半是 no-op：remaining > 7 天直接返回，真到窗口了才多花一个 POST 的时间）。
-    }.onCompletion {
-        SessionRenew.streamClose()
-        withContext(Dispatchers.IO) { SessionRenew.renewIfDue() }
-    }.flowOn(Dispatchers.IO)
+    }
 
     /* 单帧分发：先累加游标与 run_id（停止/续播都认它），再按 data.type 落成 ChatEvent。
        旧事件名 start/content/done/error 原样保留；v0.29.0 新增 thinking/tool_call/
@@ -977,15 +1003,24 @@ object Api {
     private suspend fun emitFrame(col: FlowCollector<ChatEvent>, data: String?,
                                   idValue: String?, st: StreamResumeState,
                                   onRun: ((String) -> Unit)?) {
-        if (idValue != null) st.lastEventId = idValue
-        if (data == null) return
+        if (data == null || st.terminal) return
         val o = runCatching { json.parseToJsonElement(data).jsonObject }.getOrNull() ?: return
-        o["run_id"]?.jsonPrimitive?.contentOrNull?.let { rid ->
-            if (rid.isNotEmpty() && st.runId.isEmpty()) { st.runId = rid; onRun?.invoke(rid) }
+        val reportedRun = (o["run_id"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val identity = StreamResumePolicy.frameIdentity(
+            st.runId, idValue, o.containsKey("run_id"), reportedRun)
+            ?: throw StreamNeedHistoryException("这一轮的运行身份不一致：不用重发原文，请刷新会话取回。")
+        if (st.runId.isEmpty() && identity.runId.isNotEmpty()) {
+            st.runId = identity.runId
+            onRun?.invoke(st.runId)
         }
-        if (st.runId.isEmpty() && st.lastEventId.isNotEmpty()) {
-            st.runId = st.lastEventId.substringBefore(":")
-            if (st.runId.isNotEmpty()) onRun?.invoke(st.runId)
+        val cursor = identity.cursor
+        if (cursor != null) {
+            if (!StreamResumePolicy.isNewerCursor(st.runId, st.lastEventId, cursor)) return
+            st.lastEventId = cursor
+        } else if (st.lastEventId.isNotEmpty()) {
+            // A cursor-bearing server's unsequenced frame cannot safely be replayed.
+            // Continue displaying it, but recover from history if the connection fails.
+            st.resumable = false
         }
         val str: (String) -> String = { k -> o[k]?.jsonPrimitive?.contentOrNull.orEmpty() }
         // 新增臂专用的全量读法：值不是字符串原语就当没有，绝不 jsonPrimitive 抛异常。
@@ -1020,14 +1055,19 @@ object Api {
                 col.emit(ChatEvent.Search(sOf(o, "id"), sOf(o, "query"), hits,
                     sOf(o, "source")))
             }
-            "cancelled" -> col.emit(ChatEvent.Cancelled(str("full_text"), str("message_id"),
-                str("message")))
+            "cancelled" -> {
+                st.cancelledSeen = true
+                col.emit(ChatEvent.Cancelled(str("full_text"), str("message_id"), str("message")))
+            }
             "cannot_resume" -> {
                 st.resumable = false
                 col.emit(ChatEvent.CannotResume(str("message")))
             }
             "done" -> {
                 st.terminal = true
+                val status = str("status")
+                st.normalTerminal = !st.cancelledSeen && !st.errorSeen && st.resumable &&
+                    (status.isEmpty() || status == "completed")
                 val resumable = o["resumable"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull()
                     ?: true
                 // trace：服务端裁过的权威步序（落盘回放同一份形状），原样收进 JsonObject。
@@ -1043,6 +1083,7 @@ object Api {
                     str("status"), str("stopped_reason"), resumable, steps, usage))
             }
             "error" -> {
+                st.errorSeen = true
                 st.terminal = true
                 col.emit(ChatEvent.Failed(str("message").ifEmpty { "模型返回错误" }))
             }

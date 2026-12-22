@@ -49,8 +49,9 @@ internal class RenewalCoordinator(
     }
 
     private var state: State? = null
-    // Keep the existing process-wide stream deferral until stream leases migrate.
-    private var streams = 0
+    // Each active collector owns its originating identity's renewal deferral.
+    // Closing an old stream never closes a newer identity's lease.
+    private val streams = mutableMapOf<RenewalIdentity, Int>()
 
     private fun stateFor(scope: RenewalScope): State? {
         if (!store.current(scope)) return null
@@ -64,14 +65,22 @@ internal class RenewalCoordinator(
         if (value >= 0) stateFor(scope)?.remainingSeconds = value
     }
 
-    @Synchronized fun streamOpen() { streams++ }
-    @Synchronized fun streamClose() { if (streams > 0) streams-- }
+    @Synchronized fun streamOpen(scope: RenewalScope): Boolean {
+        if (!store.current(scope)) return false
+        streams[scope.identity] = (streams[scope.identity] ?: 0) + 1
+        return true
+    }
+
+    @Synchronized fun streamClose(scope: RenewalScope) {
+        val remaining = (streams[scope.identity] ?: 0) - 1
+        if (remaining > 0) streams[scope.identity] = remaining else streams.remove(scope.identity)
+    }
 
     private fun cooled(last: Long?, time: Long) = last == null || time - last >= COOLDOWN_MS
 
     private fun shouldRenew(s: State, time: Long): Boolean =
         s.remainingSeconds >= 0 && s.remainingSeconds <= THRESHOLD_SECONDS &&
-            streams == 0 && !s.busy && cooled(s.lastRenewAt, time)
+            (streams[s.identity] ?: 0) == 0 && !s.busy && cooled(s.lastRenewAt, time)
 
     fun renewIfDue(scope: RenewalScope) {
         val claim = synchronized(this) {
