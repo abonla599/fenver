@@ -42,11 +42,12 @@ internal fun TaskCenterPage(onRequireAuth: (String) -> Unit) {
         Text("请先登录，再查看任务。")
         return
     }
-    key(owner) { TaskCenterContent(owner, onRequireAuth) }
+    val server = Prefs.baseUrl
+    key(owner, server) { TaskCenterContent(owner, server, onRequireAuth) }
 }
 
 @Composable
-private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
+private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
@@ -70,7 +71,7 @@ private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
     var creating by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
 
-    fun current() = Prefs.currentEntry()?.userId == owner
+    fun current() = Prefs.currentEntry()?.userId == owner && Prefs.baseUrl == server
     fun report(e: Exception) {
         if (!current()) return
         if (e is ApiException && e.status == 401) {
@@ -147,7 +148,7 @@ private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
         error = ""
         scope.launch {
             try {
-                val id = TaskCenter.acceptedId(Api.startTask(target, requestId, provider, owner))
+                val id = TaskCenter.acceptedId(Api.startTask(target, requestId, provider, owner, server))
                 if (!current()) return@launch
                 goal = ""
                 requestId = UUID.randomUUID().toString()
@@ -265,16 +266,16 @@ private fun TaskCenterContent(owner: String, onRequireAuth: (String) -> Unit) {
         val task = detail
         if (task != null) key(task.row.id) {
             TaskDetailCard(task, task.row.id in pending,
-                onStop = { submit(task) { Api.stopTask(task.row.id) } },
-                onResume = { submit(task) { Api.resumeTask(task.row.id, task.checkpoint) } },
+                onStop = { submit(task) { Api.stopTask(task.row.id, owner, server) } },
+                onResume = { submit(task) { Api.resumeTask(task.row.id, task.checkpoint, owner, server) } },
                 onDecision = { allow ->
                     if (task.canDecide) submit(task) {
-                        Api.decideTask(task.row.id, task.card.waitingSince, allow)
+                        Api.decideTask(task.row.id, task.card.waitingSince, allow, owner, server)
                     }
                 },
                 onAnswer = { text ->
                     submit(task, answering = true) { Api.answerTask(task.card.goal, task.row.id, text,
-                        task.card.waitingSince, task.row.background) }
+                        task.card.waitingSince, owner, server, task.row.background) }
                 })
         }
     }

@@ -11,6 +11,14 @@ public final class TaskCenter {
 
     public static final int PAGE_SIZE = 20;
 
+    /** A task mutation never adopts an identity, server or token from a different request. */
+    public static boolean sameRequestScope(String owner, String server, String token,
+            String currentOwner, String currentServer, String currentToken) {
+        return owner != null && !owner.isEmpty() && owner.equals(currentOwner)
+                && server != null && !server.isEmpty() && server.equals(currentServer)
+                && token != null && !token.isEmpty() && token.equals(currentToken);
+    }
+
     public static final class Row {
         public final String id, goal, status, label, progress;
         public final boolean running, waiting, interrupted, stopping, background, approval;

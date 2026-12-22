@@ -2323,6 +2323,13 @@ def get_task_status(task_id: str, principal: Principal = CurrentPrincipal):
     if task_center is not None:
         task = task_center.snapshot(task)
     own = task.user_id == principal.user_id
+    cursor = getattr(task, "resume_cursor", None)
+    if not own:
+        # The admin operations view only consumes question; the stored cursor
+        # also carries tool arguments, resume state and arbitrary future keys.
+        # Keep its existing display contract without exposing execution data.
+        question = cursor.get("question") if isinstance(cursor, dict) else None
+        cursor = {"question": question} if isinstance(question, str) else None
     response = {
         "task_id": task.task_id,
         "background": bool(task.request_id),
@@ -2351,7 +2358,7 @@ def get_task_status(task_id: str, principal: Principal = CurrentPrincipal):
         # 各自的状态表）按票面约定本票不动，等下一票接。
         "can_resume": bool(getattr(task, "can_resume", False)),
         "waiting_since": getattr(task, "waiting_since", None),
-        "resume_cursor": getattr(task, "resume_cursor", None),
+        "resume_cursor": cursor,
         # ⭐ 工单 #33（A4 卡片要的判别器）：一条 ended 的任务**为什么**结束 ——
         # failed / cancelled_by_timeout / cancelled_by_user（None = 还没定论，或那一态
         # 本身答得出原因）。以前这件事只有 `error` 里一句中文能说，客户端要为每种措辞

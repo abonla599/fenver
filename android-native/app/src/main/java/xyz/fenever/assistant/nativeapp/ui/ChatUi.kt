@@ -267,6 +267,7 @@ data class ApprovalState(
  * owner 是抓取时的那一个 user_id；任何一枪回来先比它，对不上就整段丢掉。 */
 private data class TaskCardUi(
     val owner: String,
+    val server: String,
     val taskId: String,
     val detailJson: String,
     val draft: String = "",
@@ -676,7 +677,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     suspend fun refreshTaskCard() {
         val version = ++taskReadVersion
         val owner = Prefs.currentEntry()?.userId.orEmpty()
-        fun stale() = version != taskReadVersion || Prefs.currentEntry()?.userId.orEmpty() != owner
+        val server = Prefs.baseUrl
+        fun stale() = version != taskReadVersion || Prefs.currentEntry()?.userId.orEmpty() != owner ||
+                Prefs.baseUrl != server
         if (owner.isEmpty()) { taskCard = null; return }
         val listRaw = try {
             Api.listTasks()
@@ -709,9 +712,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val view = TaskCard.view(detailRaw, false)
         taskCard = if (!view.visible || view.taskId != id || view.owner != owner) null else {
             // 在途标记跟任务走，草稿只跟同一道问题走。
-            val cur = taskCard?.takeIf { it.owner == owner && it.taskId == id }
+            val cur = taskCard?.takeIf { it.owner == owner && it.server == server && it.taskId == id }
             val draft = cur?.takeIf { view.sameQuestion(TaskCard.view(it.detailJson, false)) }?.draft
-            TaskCardUi(owner, id, detailRaw, draft = draft.orEmpty(),
+            TaskCardUi(owner, server, id, detailRaw, draft = draft.orEmpty(),
                 busy = cur?.busy ?: false)
         }
     }
@@ -723,16 +726,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (text.isEmpty()) return
         val view = TaskCard.view(cur.detailJson, false)
         if (!view.canAnswer || view.taskId != cur.taskId || view.owner != cur.owner ||
-            Prefs.currentEntry()?.userId != cur.owner) return
+            (Prefs.currentEntry()?.userId != cur.owner || Prefs.baseUrl != cur.server)) return
         val owner = cur.owner
+        val server = cur.server
+        fun current() = Prefs.currentEntry()?.userId == owner && Prefs.baseUrl == server
         taskCard = cur.copy(busy = true, error = "")
         scope.launch {
             var loggedOut = false
             var cancelled = false
             var failure = ""
             try {
-                if (Prefs.currentEntry()?.userId != owner) return@launch
-                val response = Api.answerTask(view.goal, view.taskId, text, view.waitingSince,
+                if (!current()) return@launch
+                val response = Api.answerTask(view.goal, view.taskId, text, view.waitingSince, owner, server,
                     background = TaskCard.isBackground(cur.detailJson))
                 if (TaskCard.answerRefused(response)) failure = "回答未采用，请查看最新任务状态。"
             } catch (e: CancellationException) {
@@ -740,28 +745,28 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 throw e
             } catch (e: Exception) {
                 // An old account response must never clear the newly selected account.
-                if (Prefs.currentEntry()?.userId != owner) return@launch
+                if (!current()) return@launch
                 if (logoutIf401(e)) {
                     loggedOut = true
                     taskCard = null
-                } else if (Prefs.currentEntry()?.userId.orEmpty() == owner) {
+                } else if (current()) {
                     failure = taskReadError(e)
                 }
             } finally {
-                if (!loggedOut && Prefs.currentEntry()?.userId.orEmpty() == owner) {
+                if (!loggedOut && current()) {
                     val now = taskCard
-                    if (now != null && now.owner == owner && now.taskId == view.taskId) {
+                    if (now != null && now.owner == owner && now.server == server && now.taskId == view.taskId) {
                         // 取消（整壳被换掉）也要把在途标记收回；只有真跑完的那一枪才
                         // 需要再去 GET 一次——取消之后界面已经不归这一次组合管了。
                         taskCard = now.copy(busy = false,
-                            draft = if (cancelled) now.draft else "")
+                            draft = if (cancelled || failure.isNotEmpty()) now.draft else "")
                     }
                     if (!cancelled) {
                         refreshTaskCard()
                         val latest = taskCard
-                        if (failure.isNotEmpty() && latest != null && latest.owner == owner &&
+                        if (failure.isNotEmpty() && latest != null && latest.owner == owner && latest.server == server &&
                             latest.taskId == view.taskId && latest.error.isEmpty() && !latest.busy &&
-                            Prefs.currentEntry()?.userId == owner) {
+                            current()) {
                             taskCard = latest.copy(error = failure)
                         }
                     }

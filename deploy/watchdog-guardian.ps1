@@ -18,37 +18,26 @@ The hole is the window between the disable (step 3) and step 8:
   - 2026-11-27: the v0.40.1 swap hung at Start-Process (no output redirection). The
     guard stayed Disabled and the operator re-enabled it by hand.
 
-A disabled task cannot notice that it is disabled, so the recovery has to live
-OUTSIDE it. This script is the second, tiny task that does one thing:
+A disabled task cannot notice that it is disabled. Until a rehearsed phase-aware
+recovery protocol can prove which package is safe, the guardian is a diagnostic
+monitor: it never enables a disabled watchdog itself. The swap owner still
+restores the old package on its pre-rename failure path, or enables the new
+package after acceptance.
 
-  if the guard is disabled AND no swap is actually in progress -> enable it again.
-
-It never touches the backend package, never starts or stops the service, and never
-writes the guard task when that task is already up.
-
-HOW IT TELLS THE TWO CASES APART
-
-swap-package.ps1 writes data\swap-in-progress.marker right after disabling the guard
-and removes it right after re-enabling. So:
-
-  marker present and fresh   -> a swap is running: stay out, do nothing
-  marker present but STALE   -> legacy recovery heuristic: re-enable
-  marker invalid/unreadable or future-dated -> state unknown: do not touch the guard
-  marker absent              -> an abort left it down (by design for an unverified
-                                package) or someone disabled it by hand: re-enable
-
-Staleness is measured against -StaleMinutes (default 15). A normal swap is 2-5
-minutes, so 15 is comfortably past any healthy run while still short enough that a
-dead swap does not leave production unprotected for long. Age alone does not prove a
-package has been accepted; a stage-aware recovery protocol is still needed for stale or
-absent markers. See docs/guardian-recovery-design.md before claiming P0 acceptance.
+A versioned reservation is created before Disable and retained until verified
+acceptance and enabled read-back. A legacy timestamp, a stale reservation, an
+unreadable marker or an absent marker cannot prove package acceptance. Leave
+the guard untouched and report explicit recovery status. This deliberately
+trades unsafe automatic restoration for manual recovery in an ambiguous state.
+See docs/guardian-recovery-design.md before claiming P0 acceptance.
 
 USAGE
 
   powershell -NoProfile -ExecutionPolicy Bypass -File deploy\watchdog-guardian.ps1
   ...  -DryRun      # report what it would do, change nothing
 
-Exit codes: 0 nothing to do or guard restored; 1 could not restore; 2 could not read.
+Exit codes: 0 guard already enabled or waiting on fresh legacy marker;
+2 state unproven, manual recovery required.
 #>
 param(
     [string] $TaskName = "",
@@ -156,43 +145,5 @@ $markerNote = 'absent'
 if ($null -ne $age) {
     $markerNote = 'stale:' + [math]::Round($age, 1)
 }
-
-if ($DryRun) {
-    Write-Log 'INFO' ('GUARDIAN-RESULT readable=yes guard=down action=would-enable marker=' + $markerNote + ' (dry run, nothing changed)')
-    exit 0
-}
-
-try {
-    Enable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName -ErrorAction Stop | Out-Null
-} catch {
-    Write-Log 'ERROR' ('GUARDIAN-RESULT readable=yes guard=down action=enable-failed marker=' + $markerNote + ' error=' + $_.Exception.Message)
-    exit 1
-}
-
-# A returned Enable call is not evidence the switch moved - read it back, the same rule
-# swap-package.ps1 states at length for this same cmdlet.
-$after = Get-GuardEnabled $task
-if (-not $after.Ok) {
-    Write-Log 'ERROR' ('GUARDIAN-RESULT readable=no guard=down action=unproven marker=' + $markerNote + ' why=' + $after.Why)
-    exit 1
-}
-if (-not $after.Enabled) {
-    Write-Log 'ERROR' ('GUARDIAN-RESULT readable=yes guard=down action=enable-did-not-take marker=' + $markerNote)
-    exit 1
-}
-
-Write-Log 'INFO' ('GUARDIAN-RESULT readable=yes guard=restored action=enabled marker=' + $markerNote + ' - the guard had been left down; it is back up now')
-
-# Clear only a stale marker: a fresh one means a live swap and we never reach here then.
-# Clearing stops the next run from re-reading the same stale value and reporting the
-# same restoration twice.
-if ($null -ne $age) {
-    # [System.IO.File]::Delete, not Remove-Item: swap-package.ps1 is locked to
-    # "Remove-Item may only target env: variables" (the backup package is the rollback
-    # position, and a whitelist is the only shape that cannot be talked around). This
-    # file is outside that lock's file scope, but keeping ONE deletion idiom across the
-    # three scripts means the next reader does not have to work out which is safe where.
-    try { [System.IO.File]::Delete($MarkerPath) } catch { }
-}
-
-exit 0
+Write-Log 'ERROR' ('GUARDIAN-RESULT readable=yes guard=down action=manual-recovery marker=' + $markerNote + ' - package acceptance unproven; guard not touched')
+exit 2

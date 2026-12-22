@@ -637,34 +637,79 @@ object Api {
         return call("/v1/tasks?mine=true&limit=$size&offset=$offset$filter")
     }
 
-    suspend fun startTask(goal: String, requestId: String, providerId: String, owner: String): String =
-        call("/v1/tasks", "POST", obj(listOf(
+    // Task mutations carry the identity and origin of the displayed task into the IO
+    // dispatcher. Never let generic 401 recovery/redirects retry a confirmation under
+    // a different identity, and never retry a possibly accepted write on transport failure.
+    private val taskWriteClient = client.newBuilder()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+
+    private suspend fun taskWrite(path: String, body: String?, owner: String,
+                                  server: String): String {
+        val token = Prefs.tokenFor(owner)
+        fun current() = xyz.fenever.assistant.core.TaskCenter.sameRequestScope(
+            owner, server, token, Prefs.currentEntry()?.userId.orEmpty(),
+            Prefs.baseUrl, Prefs.tokenFor(owner))
+        fun changed(): Nothing = throw ApiException(409, "账号或服务器已变化，请刷新任务状态。")
+        if (!current()) changed()
+        val result = withContext(Dispatchers.IO) {
+            if (!current()) changed()
+            val payload = body?.toRequestBody(JSON_MT) ?: "".toRequestBody(null)
+            // Also block HTTP follow-up replays (for example 503 Retry-After: 0).
+            val oneShot = object : okhttp3.RequestBody() {
+                override fun contentType() = payload.contentType()
+                override fun contentLength() = payload.contentLength()
+                override fun writeTo(sink: okio.BufferedSink) = payload.writeTo(sink)
+                override fun isOneShot() = true
+            }
+            val req = Request.Builder().url(server.trimEnd('/') + path)
+                .header("Authorization", "Bearer " + token)
+                .post(oneShot).build()
+            if (!current()) changed()
+            taskWriteClient.newCall(req).execute().use { response ->
+                val text = response.body?.string().orEmpty()
+                if (!current()) changed()
+                // Refresh via the read path rather than replaying a task mutation.
+                if (response.code == 401) throw ApiException(409, "登录状态已变化，请刷新后确认任务状态。")
+                if (!response.isSuccessful)
+                    throw ApiException(response.code, failDetail(text, response.code))
+                text
+            }
+        }
+        if (!current()) changed()
+        return result
+    }
+
+    suspend fun startTask(goal: String, requestId: String, providerId: String, owner: String,
+                          server: String): String =
+        taskWrite("/v1/tasks", obj(listOf(
             "goal" to s(goal), "request_id" to s(requestId), "expected_user_id" to s(owner),
-            "provider_id" to s(providerId.takeIf { it.isNotBlank() }))))
+            "provider_id" to s(providerId.takeIf { it.isNotBlank() }))), owner, server)
 
-    suspend fun resumeTask(taskId: String, checkpoint: String): String =
-        call("/v1/tasks/" + enc(taskId) + "/resume", "POST",
-            obj(listOf("checkpoint_id" to s(checkpoint))))
+    suspend fun resumeTask(taskId: String, checkpoint: String, owner: String, server: String): String =
+        taskWrite("/v1/tasks/" + enc(taskId) + "/resume",
+            obj(listOf("checkpoint_id" to s(checkpoint))), owner, server)
 
-    suspend fun decideTask(taskId: String, waitingSince: String, allow: Boolean): String =
-        call("/v1/tasks/" + enc(taskId) + "/resume", "POST", obj(listOf(
+    suspend fun decideTask(taskId: String, waitingSince: String, allow: Boolean,
+                           owner: String, server: String): String =
+        taskWrite("/v1/tasks/" + enc(taskId) + "/resume", obj(listOf(
             "approval_decision" to s(if (allow) "allow" else "reject"),
-            "expected_waiting_since" to s(waitingSince))))
+            "expected_waiting_since" to s(waitingSince))), owner, server)
 
-    suspend fun stopTask(taskId: String): String =
-        call("/v1/tasks/" + enc(taskId) + "/cancel", "POST")
+    suspend fun stopTask(taskId: String, owner: String, server: String): String =
+        taskWrite("/v1/tasks/" + enc(taskId) + "/cancel", null, owner, server)
 
     suspend fun getTask(taskId: String): String = call("/v1/tasks/" + enc(taskId))
 
     suspend fun answerTask(goal: String, taskId: String, userAnswer: String,
-                           waitingSince: String, background: Boolean = false): String =
-        if (background) call("/v1/tasks/" + enc(taskId) + "/resume", "POST", obj(listOf(
-            "user_answer" to s(userAnswer), "expected_waiting_since" to s(waitingSince))))
-        else call("/v1/agent/orchestrate", "POST", obj(listOf(
+                           waitingSince: String, owner: String, server: String,
+                           background: Boolean = false): String =
+        if (background) taskWrite("/v1/tasks/" + enc(taskId) + "/resume", obj(listOf(
+            "user_answer" to s(userAnswer), "expected_waiting_since" to s(waitingSince))), owner, server)
+        else taskWrite("/v1/agent/orchestrate", obj(listOf(
             "goal" to JsonPrimitive(goal),
             "task_id" to s(taskId),
             "user_answer" to s(userAnswer),
-            "expected_waiting_since" to s(waitingSince.takeIf { it.isNotBlank() }))))
+            "expected_waiting_since" to s(waitingSince.takeIf { it.isNotBlank() }))), owner, server)
 
     /* 续播内核的一次游标累加（v0.25 安卓 · T2.4/T2.8）。这几个状态跨多次重开存活：
        run_id 给"停止"当目标、lastEventId 给续播当凭据、resumable 一旦被 cannot_resume 置

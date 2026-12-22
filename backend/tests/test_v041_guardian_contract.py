@@ -19,8 +19,8 @@
 ② 判据形状对：它必须按 **action** 认守护（不是按名字）、必须先读回 Settings.Enabled
    再动手、读不到时**不许动**（fail-closed 方向是「判不出就不碰」，不是「判不出就当它
    没开」）；
-③ swap 脚本真的在禁用后写 marker、恢复后删 marker——没有 marker，监护人分不清
-   「换包正在进行」和「换包死了、守护没人管」。
+③ swap 在停用前以独占方式写入未验收标记；仅在验收、启用回读及归属检查后清理。
+   监护人对不明状态只诊断，不自行启用。
 """
 import re
 from pathlib import Path
@@ -69,36 +69,49 @@ def test_enabled_is_read_from_settings_and_unreadable_means_hands_off():
         "读不到时的口径不是「不碰」——把「我不知道」当「它没开」= fail-open"
 
 
-def test_it_reads_back_after_enabling():
-    """Enable 调用返回不是证据，必须回读（swap 脚本对同一个 cmdlet 也这么要求）。"""
-    text = _read(GUARDIAN)
-    assert "enable-did-not-take" in text, "没有回读证明：Enable 返回了就当成功是假的绿"
+def test_guardian_cannot_enable_or_delete_unproven_reservation():
+    """Until phase-aware recovery is rehearsed, the monitor is diagnostic-only."""
+    code = "\n".join(line for line in _read(GUARDIAN).splitlines()
+                     if not line.lstrip().startswith("#"))
+    assert not re.search(r"(?m)^\s*Enable-ScheduledTask\b", code)
+    assert "[System.IO.File]::Delete" not in code
+    assert "action=manual-recovery" in code
 
 
-def test_swap_writes_and_clears_the_in_progress_marker():
-    """没有 marker，监护人分不清「换包在跑」与「换包死了」——会把活着的换包打断。"""
+def test_swap_reserves_exclusively_before_disable():
     text = _read(SWAP)
-    assert "swap-in-progress.marker" in text, "swap 没写进行中标记"
-    # 时间线：禁用 → 写 marker → ... → step 8 重新启用 → 删 marker。
-    # 写晚了（在启用之后）等于危险窗口没有标记；删早了（在启用之前）等于把还在跑的
-    # 换包暴露给监护人。所以两头都判。
-    disable_at = text.index("Disable-ScheduledTask")
-    marker_write = text.index("swap-in-progress.marker")
-    assert marker_write > disable_at, \
-        "marker 写在禁用之前：那时换包还没进危险窗口，监护人无从判断"
-    # 最后一项 marker 引用是那个 Remove-Item（删）；它必须晚于 step 8 的 Enable。
-    marker_clear = text.rindex("swap-in-progress.marker")
-    enable_at = text.index("Enable-ScheduledTask -TaskPath $task.TaskPath")
-    assert marker_clear > enable_at, \
-        "marker 在重新启用之前就被删了：还在跑的换包会被监护人当成死掉的"
+    reserve = text.index("$reservation = [System.IO.File]::Open(")
+    disable = text.index("    Disable-ScheduledTask -TaskPath")
+    assert reserve < disable
+    assert "[System.IO.FileMode]::CreateNew" in text[reserve:disable]
+    assert "pending-v1:" in text[:reserve]
+    assert "$reservation.Flush($true)" in text[reserve:disable]
+    assert "SWAP-MARKER-FAILED before-disable=yes" in text[reserve:disable]
+    assert "throw 'swap reservation could not be established" in text[reserve:disable]
 
 
-def test_a_stale_marker_is_what_licenses_re_enabling():
-    """新鲜 marker = 换包在跑，必须让路；陈旧 marker = 换包死了，才许动手。"""
+def test_marker_clear_requires_owner_check_and_enabled_readback_after_acceptance():
+    text = _read(SWAP)
+    accept = text.rindex("Write-Output ('ACCEPT marker-lines=")
+    readback = text.index("$finalProbe = Get-WatchdogTaskState -TaskToRead $task")
+    clear = text.index("[System.IO.File]::Delete($markerPath)")
+    assert accept < readback < clear
+    gate = text[readback:clear]
+    assert "-not $finalProbe.ReadError" in gate
+    assert "$finalProbe.EnabledSource -eq 'settings-enabled'" in gate
+    assert "-and $finalProbe.Enabled" in gate
+    assert "$ownerOnDisk -cne $markerOwner" in gate
+    assert "SWAP-MARKER-RETAINED reason=enable-unproven" in text[clear:]
+
+
+def test_stale_or_absent_marker_never_licenses_enable():
     text = _read(GUARDIAN)
-    assert "StaleMinutes" in text, "没有陈旧判据：一次挂掉的换包会让守护永久不被恢复"
-    assert "action=wait" in text, "没有「让路」这条分支：新鲜 marker 时也会去抢"
-    assert "action=would-enable" in text or "action=enabled" in text
+    tail = text[text.index("$markerNote = 'absent'"):]
+    assert "stale:" in tail
+    assert "action=manual-recovery" in tail
+    assert "guard not touched" in tail
+    assert "exit 2" in tail
+    assert "Enable-ScheduledTask" not in tail
 
 
 def test_the_register_refuses_without_a_real_guard():

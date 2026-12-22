@@ -1268,20 +1268,31 @@ if ($DryRun) {
 # The ordering locks locate this step by the command text, never by column, so the
 # two statements below are indented like any other try body. PowerShell is not
 # indentation-sensitive, so this behaves identically on 5.1.
+# Reserve the guarded window before touching the scheduled task. CreateNew is
+# one atomic claim: a second swap or unresolved prior failure must not overwrite
+# the first owner's evidence. Even a partial write is an unresolved marker.
+# The reservation means the package is NOT proven safe to protect. No external
+# guardian may infer permission from its age; only the swap owns acceptance.
+$markerPath = Join-Path $ProjectRoot 'data\swap-in-progress.marker'
+$markerOwner = 'pending-v1:' + [Guid]::NewGuid().ToString('N')
+try {
+    $reservation = [System.IO.File]::Open($markerPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    try {
+        $reservationBytes = [System.Text.Encoding]::ASCII.GetBytes($markerOwner)
+        $reservation.Write($reservationBytes, 0, $reservationBytes.Length)
+        $reservation.Flush($true)
+    } finally {
+        $reservation.Dispose()
+    }
+    Write-Output ('SWAP-MARKER reserved owner=' + $markerOwner)
+} catch {
+    Write-Output ('SWAP-MARKER-FAILED before-disable=yes error=' + $_.Exception.Message)
+    throw 'swap reservation could not be established; do not disable, stop or move anything. Inspect any existing marker and package state before clearing it.'
+}
+
 try {
     Disable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName | Out-Null
     $script:watchdogDisabled = $true
-    # 2026-11-27 incident: a swap that HANGS or is KILLED after this point leaves the
-    # guard disabled with no process left to re-enable it (step 8 never runs, and the
-    # abort path deliberately leaves it down for an unverified package). The 11-28 task
-    # book claimed this script never restores the task - that was wrong, step 8 does;
-    # the real hole is this window. The marker below is how the independent guardian
-    # (deploy/watchdog-guardian.ps1) tells "a swap is in progress, stay out" apart from
-    # "a swap died and left the guard down, put it back".
-    try {
-        $markerPath = Join-Path $ProjectRoot 'data\swap-in-progress.marker'
-        Set-Content -LiteralPath $markerPath -Value ([string]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())) -Encoding ASCII
-    } catch { Write-Output ('SWAP-MARKER-WRITE-FAILED error=' + $_.Exception.Message) }
 } catch {
     # Captured before the DISABLE-THREW token is built; the lock in
     # test_swap_package_disable_threw_handler.py pins that order. It is NOT
@@ -1735,16 +1746,6 @@ try {
     # the planned re-enable too - otherwise a restore reached from anywhere later
     # would report re-enabling a task this script had already given back.
     $script:watchdogDisabled = $false
-    # The guard is back up, so the marker must go: a stale one would make a later
-    # guardian run read "swap in progress" and refuse to act.
-    #
-    # Deliberately NOT Remove-Item: this file is locked to "env: variables only"
-    # (test_swap_package_contract_v0291::test_old_package_renamed_never_deleted), because
-    # the backup package is the rollback position and a whitelist is the only shape that
-    # cannot be talked around. That lock is right; it is not widened for a marker file.
-    # [System.IO.File]::Delete is a different API on a different target, so the lock keeps
-    # its absolute guarantee and the marker still gets cleared.
-    try { [System.IO.File]::Delete((Join-Path $ProjectRoot 'data\swap-in-progress.marker')) } catch { }
 } catch {
     Stop-AfterFailure 'enable' ('swap is verified but re-enabling the task failed: ' + $_.Exception.Message)
 }
@@ -1809,6 +1810,22 @@ if ($finalProbe.ReadError) {
     Write-Output ('READFAIL stage=final-enabled-read error=' + $finalProbe.ReadError)
 }
 Write-Output ('ENABLED state=' + $finalProbe.State)
+# Keep the reservation through acceptance AND confirmed re-enable. A returned
+# Enable call is not proof; on an unreadable or false read-back retain the marker
+# and give a diagnostic without pretending that an accepted build needs rollback.
+if (-not $finalProbe.ReadError -and $finalProbe.EnabledSource -eq 'settings-enabled' -and $finalProbe.Enabled) {
+    try {
+        $ownerOnDisk = [System.IO.File]::ReadAllText($markerPath)
+        if ($ownerOnDisk -cne $markerOwner) { throw 'reservation identity changed' }
+        [System.IO.File]::Delete($markerPath)
+        Write-Output 'SWAP-MARKER cleared-after-verified-enable'
+    } catch {
+        Write-Output ('SWAP-MARKER-RETAINED reason=clear-unproven error=' + $_.Exception.Message)
+    }
+} else {
+    Write-Output 'SWAP-MARKER-RETAINED reason=enable-unproven; verify package and task before manual recovery'
+}
+
 
 # Ticket #49: the /health fallback above counts as success, but the missing
 # process view must survive in the one-line-per-token log. Printed only after

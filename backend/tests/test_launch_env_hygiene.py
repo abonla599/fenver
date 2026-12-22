@@ -28,10 +28,10 @@ Start-Process）也必须把"先清代理"打给照抄指引的人——那是�
 - 没有 powershell.exe / cmd.exe 就只跳过机器那几格，文本锁照跑（惯例同上）。
 
 射程声明（按实测，不许超出）：
-- 本锁只认"行首即 Start-Process"的后端拉起语句（$BackendExe / $LiveExe / run_backend），
+- 本锁只认行首的直接/赋值 Start-Process 后端拉起语句（$BackendExe / $LiveExe / run_backend），
   隧道（$TunnelExe / cloudflared）不在 #295 射程；Show-Rollback 里**打印**的那条
   Start-Process 文本不是执行语句，走 rollback-print 单独一格；
-- 注释与整行 `#` 剥掉再扫（bat 的 rem 同）；块注释 `#>` 续行仍是被声明的盲区；
+- 整行 `#` 与行首块注释剥掉再扫（bat 的 rem 同）；复杂内联注释/动态执行仍在射程外；
 - helper 调用被写进变量赋值（`$x = Remove-ProxyEnvForChild`）仍在调用判据里，
   被改写成字符串反射之类就出射程——那种形状先过 PS 语法这关再说。
 
@@ -108,71 +108,70 @@ def _read(p: Path) -> str:
 
 
 def _strip_line_comments(text: str) -> str:
-    r"""剥整行 `#` 注释但**保留行数**（行号尺专用，惯例同 test_swap_package_contract）。"""
-    return re.sub(r"(?m)^[ \t]*#.*$", "", text)
+    """剥整行及行首块注释，保留换行以便沿用行号尺。
+
+    不是完整 PowerShell 解析器：只覆盖本仓整行注释形态，不冒充任意脚本的数据流分析。
+    """
+    code = re.sub(r"(?ms)^[ \t]*<#.*?(?:#>|\Z)",
+                  lambda m: "\n" * m.group(0).count("\n"), text)
+    return re.sub(r"(?m)^[ \t]*#.*$", "", code)
 
 
 def _ps_scrub_def_lines(text: str) -> list:
-    return [i for i, ln in enumerate(text.splitlines())
-            if re.match(r"^\s*function\s+Remove-ProxyEnvForChild\b", ln)]
+    return [i for i, ln in enumerate(_strip_line_comments(text).splitlines())
+            if re.match(r"^\s*function\s+Remove-ProxyEnvForChild\b", ln, re.I)]
 
 
 def _ps_scrub_call_lines(text: str) -> list:
+    """只认真实的直接调用、赋值调用和现有 try/catch 包装；打印文字不算调用。"""
     code = _strip_line_comments(text)
-    out = []
-    for i, ln in enumerate(code.splitlines()):
-        if re.match(r"^\s*function\s+", ln):
-            continue
-        if re.search(r"\bRemove-ProxyEnvForChild\b", ln):
-            out.append(i)
-    return out
+    call = re.compile(
+        r"^\s*(?:(?:\$\w+\s*=\s*)?Remove-ProxyEnvForChild\s*$|"
+        r"try\s*\{\s*Remove-ProxyEnvForChild\s*\}\s*catch\b)", re.I)
+    return [i for i, ln in enumerate(code.splitlines()) if call.match(ln)]
 
 
 def _ps_backend_launch_lines(text: str) -> list:
-    """行首即 `Start-Process` 且指向后端（$BackendExe / $LiveExe / run_backend）的执行语句。
-
-    Write-Output 开头的**打印**语句（Show-Rollback 的指引文本）故意不算——它是给人抄的，
-    不是这条脚本自己执行的；rollback-print 那格另有判据。隧道不在射程。
-    """
+    """识别已支持的后端 Start-Process 直接/赋值调用，不把打印指引当执行。"""
     code = _strip_line_comments(text)
     out = []
     for i, ln in enumerate(code.splitlines()):
-        if not ln.lstrip().startswith("Start-Process"):
+        if not re.match(r"^\s*(?:\$\w+\s*=\s*)?Start-Process\b", ln, re.I):
             continue
-        if not re.search(r"\$BackendExe|\$LiveExe|run_backend", ln):
+        if not re.search(r"\$(?:BackendExe|LiveExe)\b|run_backend", ln, re.I):
             continue
-        if re.search(r"TunnelExe|cloudflared", ln):
+        if re.search(r"TunnelExe|cloudflared", ln, re.I):
             continue
         out.append(i)
     return out
 
 
 def _rollback_printed_launch_line(text: str):
-    """Show-Rollback 打印的启动指引行：带引号回显的**文本形态** `'$LiveExe'` 不会是可执行
-    语句的形状，靠这一点与真正的 Start-Process 区分（:746 时代实测该行不带 ROLLBACK-HOWTO
-    字样，指引编号在上一行）。"""
-    for i, ln in enumerate(text.splitlines()):
-        if re.search(r"Write-Output \(\".*Start-Process -FilePath '\$LiveExe'", ln):
+    """识别实际打印的后端启动指引，注释里的命令文本不算。"""
+    for i, ln in enumerate(_strip_line_comments(text).splitlines()):
+        if re.match(r"""^\s*Write-Output\s+\("\s*Start-Process\s+-FilePath\s+'\$LiveExe'\s""", ln, re.I):
             return i
     return None
 
 
 def _rollback_scrub_instruction_line(text: str):
-    """打印给操作者的"先清环境"命令行（Remove-Item env:…，六枚名字齐）。
+    """打印或部署指南中的真实清理指令必须完整删除这六个环境变量。
 
-    这一行是给人照抄的、脚本自己不执行：漏一枚名字，照抄的人就把那枚带进旧包，
-    所以判据要求代理四枚与 TLS 两枚同时在场（反例见
-    test_rollback_instruction_lock_can_go_red）。名字带右边界，口径与 _TRUST_FILTER
-    一致：`env:NO_PROXYY` / `env:SSL_CERT_FILE_BAK` 是**别的**变量名，清不到真正那枚。
-
-    同一把尺子也量 docs/安装部署指南.md 的手动换包配方（锁在 test_paths.py）：
-    两处都是抄给人看的名单，判据只留一份。
+    仅支持当前仓库的直接 Remove-Item 和 Write-Output 打印两种形状：注释、echo、
+    -WhatIf、错误变量前缀或额外删除目标均不算有效指令。
     """
-    for i, ln in enumerate(text.splitlines()):
-        if re.search(r"Remove-Item\s+env:", ln) \
-                and all(re.search(r"env:" + v + r"(?![A-Za-z0-9_])", ln)
-                        for v in PROXY_VARS + _TRUST_VARS):
-            return i
+    for i, ln in enumerate(_strip_line_comments(text).splitlines()):
+        line = ln.strip()
+        printed = re.fullmatch(r"Write-Output\s+'([^']+)'", line, re.I)
+        if printed:
+            line = printed.group(1).strip()
+        cmd = re.fullmatch(r"Remove-Item\s+(.+?)\s+-ErrorAction\s+SilentlyContinue",
+                           line, re.I)
+        if cmd:
+            names = [n.strip().upper() for n in cmd.group(1).split(",")]
+            expected = ["ENV:" + v for v in PROXY_VARS + _TRUST_VARS]
+            if sorted(names) == sorted(expected):
+                return i
     return None
 
 
@@ -193,7 +192,7 @@ def _derive_scanned():
     wlaunches = _ps_backend_launch_lines(wtext)
     wcalls = _ps_scrub_call_lines(wtext)
     if wlaunches:
-        ok = all(any(c < ln for c in wcalls) for ln in wlaunches)
+        ok = len(wlaunches) == 1 and len(wcalls) == 1 and wcalls[0] < wlaunches[0]
         scanned[(rel_w, "backend-launch")] = "ps-helper" if ok else "ps-helper-MISSING"
 
     stext = _read(SWAP_PS1)
@@ -203,11 +202,12 @@ def _derive_scanned():
     # 结构归位（惯例同 test_swap_package_disable_verify._restart_if）：较早那条必须落在
     # Stop-AfterFailure 的配平体内（restart 旧包），较晚那条在主流程。前提不成立就报
     # shape-broken，绝不猜。
-    sdef = re.search(r"^function\s+Stop-AfterFailure\s*\{", stext, re.M)
+    scode = _strip_line_comments(stext)
+    sdef = re.search(r"^function\s+Stop-AfterFailure\s*\{", scode, re.M)
     body_range = None
     if sdef:
-        lines = stext.splitlines()
-        start = stext.count("\n", 0, sdef.start())
+        lines = scode.splitlines()
+        start = scode.count("\n", 0, sdef.start())
         depth = 0
         for i in range(start, len(lines)):
             depth += lines[i].count("{") - lines[i].count("}")
@@ -467,6 +467,30 @@ def test_ps_helper_regex_targets_exactly_four_proxy_vars():
             assert not re.match(rx, innocent), f"{rx} 误伤了不该动的 {innocent}"
 
 
+def _ps_roster_names(helper: str) -> list:
+    """固定名单只取实际 $roster 数组赋值，不认注释、日志或别的数组。"""
+    code = _strip_line_comments(helper)
+    rows = re.findall(r"(?m)^\s*\$roster\s*=\s*@\(([^)]*)\)", code, re.I)
+    if len(rows) != 1:
+        return []
+    names = [n.strip() for n in rows[0].split(",")]
+    if not all(re.fullmatch(r"'[A-Za-z_][A-Za-z0-9_]*'", name) for name in names):
+        return []
+    return [name[1:-1] for name in names]
+
+
+def _ps_filter_assignments(helper: str) -> list:
+    """只数 $names 实际管道，并保留赋值/追加之别（覆盖会丢掉四枚代理）。"""
+    return re.findall(
+        r"(?mi)^\s*\$names\s*(\+?=)\s*@\(\$roster\s*\|\s*Where-Object\s*"
+        r"\{\s*\$_\s+-match\s+'([^']+)'\s*\}\s*\)\s*$",
+        _strip_line_comments(helper))
+
+
+def _ps_filter_literals(helper: str) -> list:
+    return [pattern for _, pattern in _ps_filter_assignments(helper)]
+
+
 def _ps_trust_problems(helper: str) -> list:
     """helper 的 TLS 名单判据本体：四枚字面量（两名 × 大小写两版）+ 第二条过滤器，
     且那条过滤器必须排在代理过滤器**后面**。
@@ -474,18 +498,23 @@ def _ps_trust_problems(helper: str) -> list:
     抽成纯函数是为了能喂合成 helper 自证有牙：CI 是 ubuntu，四格机器探针在那边 skip，
     文本层这一格就是这条修复在 CI 上唯一的牙。
     """
+    code = _strip_line_comments(helper)
     problems = []
+    roster = _ps_roster_names(code)
     for name in _TRUST_ROSTER:
-        if "'" + name + "'" not in helper:
+        if name not in roster:
             problems.append(f"固定名单缺 {name}")
-    if _TRUST_FILTER not in helper:
+    filters = _ps_filter_literals(code)
+    if _TRUST_FILTER not in filters:
         problems.append(f"缺 TLS 过滤器字面量 {_TRUST_FILTER}")
-    proxy_at = helper.find(_PS_FILTER)
-    trust_at = helper.find(_TRUST_FILTER)
+    proxy_at = filters.index(_PS_FILTER) if _PS_FILTER in filters else -1
+    trust_at = filters.index(_TRUST_FILTER) if _TRUST_FILTER in filters else -1
     if proxy_at == -1:
         problems.append("代理过滤器不在了：它必须留在前面（第一个 -match 字面量是它的形状）")
     elif trust_at != -1 and trust_at < proxy_at:
         problems.append("TLS 过滤器排在代理过滤器前面：第一个 -match 字面量会被读成 TLS 那条")
+    if _ps_filter_assignments(code) != [("=", _PS_FILTER), ("+=", _TRUST_FILTER)]:
+        problems.append("过滤器必须先赋值代理名单，再追加 TLS 名单，不得覆盖或追加额外名单")
     return problems
 
 
@@ -605,14 +634,21 @@ def _bat_roster_problems(block: str) -> list:
     「代理小写四枚 + TLS 两版四枚 + 行数」共九条问题（见 test_bat_roster_lock_can_go_red）。
     """
     problems = []
-    code = re.sub(r"(?mi)^\s*rem\b.*$", "", block)  # 注释里也会写到 `if defined`，只数真语句
+    code = re.sub(r"(?mi)^\s*(?:rem\b|::).*?$", "", block)
+    cleared = []
+    for line in code.splitlines():
+        m = re.fullmatch(
+            r'\s*if defined ([A-Za-z_]+) \(set "_PSCRUB=%_PSCRUB%([A-Za-z_]+)," & set "([A-Za-z_]+)="\)\s*',
+            line)
+        if m and m[1] == m[2] == m[3]:
+            cleared.append(m[1])
     for v in PROXY_VARS + _TRUST_VARS:
-        if not re.search(r'set\s+"' + v + r'="', block):
+        if cleared.count(v) != 1:
             problems.append(f"没清 {v}")
-        if not re.search(r'set\s+"' + v.lower() + r'="', block):
+        if cleared.count(v.lower()) != 1:
             problems.append(f"没清小写那版 {v.lower()}：同名两条会留下一条带进子进程")
     want = 2 * (len(PROXY_VARS) + len(_TRUST_VARS))
-    if code.count("if defined ") != want:
+    if len(re.findall(r"(?mi)^\s*if defined\b", code)) != want:
         problems.append(f"if defined 的行数不是 {want} 行：名单被收窄了（只列一版就会少一半）")
     return problems
 
@@ -864,9 +900,10 @@ def test_ps_helper_uses_fixed_roster_not_env_drive_enumeration():
             f"{path.name} 没有按名字清的兜底动作"
         assert "PROXY-SCRUB-WARN" in helper, \
             f"{path.name} 单枚清理失败会往外抛：防御动作不许中断换包"
-        for name in _FIXED_ROSTER:
-            assert "'" + name + "'" in helper, f"{path.name} 的固定名单缺 {name}"
-        assert _PS_FILTER in helper, (
+        roster = _ps_roster_names(helper)
+        assert sorted(roster) == sorted(_FIXED_ROSTER + _TRUST_ROSTER), (
+            f"{path.name} 的固定名单不再是精确十二枚：{roster}")
+        assert _PS_FILTER in _ps_filter_literals(helper), (
             f"{path.name} 的名单过滤器不是「四个前缀、大小写不敏感」这条：{_PS_FILTER}"
             "——收窄成只认某几个名字，剩下那几枚会被静默漏清")
 
@@ -885,3 +922,59 @@ def test_swap_scrub_calls_are_wrapped_so_they_cannot_abort_start():
     for ln in calls:
         assert re.search(r"\btry\s*\{[^}]*Remove-ProxyEnvForChild[^}]*\}\s*catch", ln), \
             f"调用没有单独兜底：{ln.strip()}"
+
+
+def test_startup_comments_and_prints_cannot_stand_in_for_live_calls():
+    call = "$scrubToken = Remove-ProxyEnvForChild"
+    launch = "Start-Process -FilePath $BackendExe"
+    assert _ps_scrub_call_lines(call) == [0]
+    assert _ps_backend_launch_lines(launch) == [0]
+    assert _ps_backend_launch_lines("$p = start-process -FilePath $BackendExe") == [0]
+    for line in (f"# {call}", f"<#\n{call}\n#>", "Write-Output 'Remove-ProxyEnvForChild'"):
+        assert not _ps_scrub_call_lines(line)
+    assert not _ps_backend_launch_lines(f"<#\n{launch}\n#>")
+    assert not _ps_scrub_def_lines("<#\nfunction Remove-ProxyEnvForChild {\n}\n#>")
+    assert _ps_backend_launch_lines(f"<#\n{launch}\n#>\n{launch}") == [3]
+
+
+def test_startup_roster_and_filters_must_be_live_assignments():
+    helper = _extract_ps_helper(SWAP_PS1)
+    assert not _ps_trust_problems(helper)
+    roster = helper.replace("'ssl_cert_dir'", "'unrelated'")
+    roster += "\n# 'ssl_cert_dir'\n"
+    assert any("ssl_cert_dir" in problem for problem in _ps_trust_problems(roster))
+    fake_filter = helper.replace("$names += @(", "Write-Output 'unused'; $unused = @(")
+    assert any("缺 TLS 过滤器" in problem for problem in _ps_trust_problems(fake_filter))
+    replaced = helper.replace("$names += @(", "$names = @(")
+    assert any("不得覆盖" in problem for problem in _ps_trust_problems(replaced))
+
+
+def test_bat_comments_echo_and_mismatched_conditions_cannot_fake_deletion():
+    text = _read(STACK_BAT)
+    start, end = _bat_block_range(text)
+    block = text[start:end]
+    target = 'if defined ssl_cert_dir (set "_PSCRUB=%_PSCRUB%ssl_cert_dir," & set "ssl_cert_dir=")'
+    assert block.count(target) == 1 and not _bat_roster_problems(block)
+    for mutant in (
+        block.replace(target, 'rem ' + target + '\nif defined ssl_cert_dir echo not-deleted'),
+        block.replace(target, target.replace('if defined ssl_cert_dir', 'if defined not_ssl_cert_dir')),
+        block.replace(target, target.replace('& set "ssl_cert_dir="', '& echo set "ssl_cert_dir="')),
+    ):
+        assert any("ssl_cert_dir" in problem for problem in _bat_roster_problems(mutant))
+
+
+def test_rollback_text_lock_rejects_nonexecuting_or_unrelated_commands():
+    scrub = "Remove-Item " + ", ".join("env:" + v for v in PROXY_VARS + _TRUST_VARS)
+    scrub += " -ErrorAction SilentlyContinue"
+    assert _rollback_scrub_instruction_line(scrub) == 0
+    assert _rollback_scrub_instruction_line("Write-Output '    " + scrub + "'") == 0
+    for mutant in ("# " + scrub, "<#\n" + scrub + "\n#>", "echo " + scrub,
+                   scrub + " -WhatIf", scrub.replace("env:NO_PROXY", "env:NO_PROXY_BAK"),
+                   scrub.replace("env:NO_PROXY", "env:NO_PROXY, C:\\unexpected")):
+        assert _rollback_scrub_instruction_line(mutant) is None
+    source = _read(SWAP_PS1)
+    idx = _rollback_printed_launch_line(source)
+    assert idx is not None
+    line = source.splitlines()[idx]
+    assert _rollback_printed_launch_line("# " + line) is None
+    assert _rollback_printed_launch_line("<#\n" + line + "\n#>") is None

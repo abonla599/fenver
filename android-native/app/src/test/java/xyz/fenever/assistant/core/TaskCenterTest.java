@@ -8,6 +8,15 @@ public class TaskCenterTest {
     private static final String WAITING = OWNER + "\"status\":\"waiting_user\",\"background\":true,"
             + "\"waiting_since\":\"when\",\"can_resume\":true,\"resume_cursor\":{\"question\":\"哪一天？\"}}";
 
+    @Test public void taskMutationScopeRequiresSameOwnerServerAndToken() {
+        assertTrue(TaskCenter.sameRequestScope("a", "https://one", "old", "a", "https://one", "old"));
+        assertFalse(TaskCenter.sameRequestScope("a", "https://one", "old", "b", "https://one", "old"));
+        assertFalse(TaskCenter.sameRequestScope("a", "https://one", "old", "a", "https://two", "old"));
+        assertFalse(TaskCenter.sameRequestScope("a", "https://one", "old", "a", "https://one", "new"));
+        assertFalse(TaskCenter.sameRequestScope("a", "https://one", "", "a", "https://one", ""));
+        assertFalse(TaskCenter.sameRequestScope("", "https://one", "old", "", "https://one", "old"));
+    }
+
     @Test public void ownerOnlyAndSelectionSurvivesReordering() {
         String running = "{\"task_id\":\"task-2\",\"user_id\":\"u\",\"status\":\"running\"}";
         String other = "{\"task_id\":\"other\",\"user_id\":\"v\",\"status\":\"waiting_user\"}";

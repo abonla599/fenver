@@ -1740,7 +1740,9 @@
   function mcpStateTag(state) {
     const key = String(state || "unknown");
     const bad = key === "crashed" || key === "circuit_open" || key === "config_error";
-    return cell("span", MCP_STATE[key] || key, bad ? "tag warn" : "tag");
+    // Unknown states stay readable, even when their name is an Object.prototype key.
+    const label = Object.prototype.hasOwnProperty.call(MCP_STATE, key) ? MCP_STATE[key] : key;
+    return cell("span", label, bad ? "tag warn" : "tag");
   }
 
   function mcpToolsText(s) {

@@ -157,6 +157,53 @@ def test_admin_sees_everything_and_says_whose_it_is(client, enforced, two_users)
                       headers=ADMIN_HEADERS).status_code == 200
 
 
+
+@pytest.mark.parametrize("terminal", [None, ts.TaskStatus.FAILED, ts.TaskStatus.CANCELLED])
+def test_admin_task_cursor_only_displays_question(client, two_users, terminal, isolated_tasks):
+    """The admin operations view may display the question, not private execution state."""
+    ha, _, hb, uid_b = two_users
+    task = ts.Task(goal="乙的任务", subtasks=["查询"], user_id=uid_b)
+    ts.task_store[task.task_id] = task
+    task.set_status(ts.TaskStatus.RUNNING)
+    task.wait_for_user("请选择日期", {
+        "kind": "tool_suspension",
+        "tool_name": "private-tool",
+        "arguments": {"account": "private-account-42"},
+        "resume_state": {"token": "private-resume-token-42"},
+        "future_private_field": {"nested": "private-future-value-42"},
+    })
+    if terminal:
+        task.set_status(terminal)
+    before = task.to_dict()
+    disk_before = isolated_tasks.read_bytes()
+    url = f"/v1/tasks/{task.task_id}"
+    admin = client.get(url, headers=ADMIN_HEADERS)
+    assert admin.status_code == 200
+    assert admin.json()["resume_cursor"] == {"question": "请选择日期"}
+    assert admin.json()["user_id"] == uid_b
+    assert admin.json()["status"] == task.status.value
+    for private in ("private-tool", "private-account-42", "private-resume-token-42",
+                    "private-future-value-42", "arguments", "resume_state"):
+        assert private not in admin.text
+    owner = client.get(url, headers=hb)
+    assert owner.status_code == 200
+    assert owner.json()["resume_cursor"] == before["resume_cursor"]
+    assert client.get(url, headers=ha).status_code == 404
+    assert task.to_dict() == before
+    assert isolated_tasks.read_bytes() == disk_before
+
+
+def test_task_cursor_is_not_projected_for_owner_admin(client, enforced):
+    uid = _whoami(client, ADMIN_HEADERS)
+    task = ts.Task(goal="管理员自己的任务", subtasks=["查询"], user_id=uid)
+    ts.task_store[task.task_id] = task
+    task.set_status(ts.TaskStatus.RUNNING)
+    task.wait_for_user("请选择日期", {"arguments": {"x": "private"}})
+    response = client.get(f"/v1/tasks/{task.task_id}", headers=ADMIN_HEADERS)
+    assert response.status_code == 200
+    assert response.json()["resume_cursor"] == task.resume_cursor
+
+
 def test_orchestrate_under_a_foreign_task_id_does_not_hijack(client, enforced,
                                                              two_users):
     """带别人的 task_id 来编排：既读不到也改不动，落到的是一条自己的新任务。
