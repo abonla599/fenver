@@ -17,7 +17,7 @@ def assert_contract(chat):
     assert "val owner = streamControls.active ?: return" in stop
     assert "val stoppingJob = owner.job" in stop
     assert stop.index("!owner.claimStop()") < stop.index("Api.cancelStreamRun(")
-    assert "queuePaused[queueKeyOf(owner.sessionId)] = true" in stop
+    assert "relayQueue.pause(queueKeyOf(owner.sessionId))" in stop
     assert "val rid = owner.runId" in stop
     assert "Api.cancelStreamRun(rid, owner.scope)" in stop
     assert "if (!hostCurrent() || !streamControls.current(owner) || !owner.scope.identityCurrent() || streamJob !== stoppingJob)" in stop
@@ -42,8 +42,8 @@ def assert_contract(chat):
     assert 'if (confirmed && owner.scope.current()) decision else "unknown"' in approval
     assert "val resolved = state.resolved || state.submitting" in chat
     assert "审批结果未确认，请勿重复提交" in chat
-    forced = chat.split("fun sendQueuedNow(item: QueuedMsg)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert forced.index("if (busy && streamJob != null && forceNext != null)") < forced.index("queues[key] = queues[key].orEmpty().filter")
+    forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
+    assert forced.index("if (busy && streamJob != null && forceNext != null)") < forced.index("relayQueue.take(key, item)")
 
 
 def test_exact_rendered_ticket_and_run_own_one_shot_writes():
@@ -52,7 +52,7 @@ def test_exact_rendered_ticket_and_run_own_one_shot_writes():
         ("streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)", "streamControls.begin(runScope, checkNotNull(streamJob), sessionId, sessionEpoch)"),
         ("Api.cancelStreamRun(rid, owner.scope)", "Api.cancelStreamRun(rid)"),
         ("!owner.claimStop()", "false"),
-        ("queuePaused[queueKeyOf(owner.sessionId)]", "queuePaused[queueKeyOf(sessionId)]"),
+        ("relayQueue.pause(queueKeyOf(owner.sessionId))", "relayQueue.pause(queueKeyOf(sessionId))"),
         ("val cur = approvalAtRender", "val cur = streamApproval"),
         ("owner.isApproval(cur.ticketId) && streamApproval === rendered", "true"),
         ("!owner.scope.current() || !owner.claimApproval(cur.ticketId)", "!owner.scope.current()"),

@@ -172,10 +172,10 @@ def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
-    assert "if (busy) {" in send and "queues[" in send, "忙时发送没入队"
-    assert "queuePaused[" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
+    assert "if (busy) {" in send and "relayQueue.enqueue(" in send, "忙时发送没入队"
+    assert "relayQueue.pause(" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
-    assert "resetQueuesForIdentity" in c or "queues.clear()" in c, "换身份没清队列"
+    assert "resetQueuesForIdentity" in c or "relayQueue.clear()" in c, "换身份没清队列"
 
 
 def test_native_relay_queue_data_shape_and_limits():
@@ -185,8 +185,8 @@ def test_native_relay_queue_data_shape_and_limits():
     for f in ("val id: String", "val text: String",
               "val attachments: List<AttItem>", "val k: Int"):
         assert f in decl, f"QueuedMsg 缺字段：{f}"
-    assert "private const val QUEUE_MAX_ITEMS = 20" in c
-    assert "private const val QUEUE_MAX_CHARS = 20_000" in c
+    assert "items.size >= 20" in _c("ui/RelayQueueBuckets.kt")
+    assert "items.sumOf(chars) + chars(item) > 20_000" in _c("ui/RelayQueueBuckets.kt")
     assert 'private const val QUEUE_DRAFT_KEY = "__draft__"' in c
     qk = c[c.index("private fun queueKeyOf("):]
     assert "sid.ifEmpty { QUEUE_DRAFT_KEY }" in qk[:120], "草稿哨兵没接进 queueKeyOf"
@@ -201,11 +201,11 @@ def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
     busy_branch = _block(send, "if (busy) {")
-    assert "QUEUE_MAX_ITEMS" in busy_branch and "接力队列已满" in busy_branch, \
+    assert "relayQueue.enqueue(" in busy_branch and "接力队列已满" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
-    assert 'queues[' in busy_branch and "QueuedMsg(" in busy_branch
+    assert 'relayQueue.enqueue(' in busy_branch and "QueuedMsg(" in busy_branch
     st = _block(c, "fun stopNow() {")
-    assert "queuePaused[queueKeyOf(owner.sessionId)] = true" in st, "停止没暂停本会话队列"
+    assert "relayQueue.pause(queueKeyOf(owner.sessionId))" in st, "停止没暂停本会话队列"
     # streamInto 末尾经 afterStreamEnd 触发接力；normal 必须排除停止/失败/取回
     assert "var afterStreamEnd: (String, Int, Boolean, Boolean) -> Unit" in c
     assert c.index("var afterStreamEnd") < c.index("fun streamInto("), \
@@ -229,7 +229,7 @@ def test_native_relay_relay_and_force_next():
     # 立即插话：对不上号的那一条要回队首并暂停，不能丢
     assert "ForceNext(" in c
     assert "queueKeyOf(fn.sid)" in c
-    assert "listOf(fn.item) +" in c, "回队不是 unshift 形状：这条会排到最后或丢掉"
+    assert "relayQueue.retain(fk, fn.item)" in c and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
     # 插话前已存在的旧 forceNext 覆盖语义：先占位后停流
     fn_at = c.index("forceNext = ForceNext(")
     stop_at = c.index("stopNow()", fn_at)
@@ -253,7 +253,7 @@ def test_native_relay_draft_echo_and_strip_ui():
 
 def test_native_relay_identity_and_ring_remember():
     c = _c("ui/ChatUi.kt")
-    assert "val queues = remember(identityId) { mutableStateMapOf<String, List<QueuedMsg>>() }" in c
+    assert "remember(navigationStore) { RelayQueueViewModel.obtain(navigationStore) }" in c
     assert "fun resetQueuesForIdentity()" in c
     le = _block(c, "LaunchedEffect(identityId)")
     assert "resetQueuesForIdentity()" in le
@@ -261,7 +261,7 @@ def test_native_relay_identity_and_ring_remember():
     assert "val ringInfo = remember(messages, input.text" in c
     assert "queuedK" in c and "待发 +" in c
     ring_body = _block(c, "fun contextRingInfo(")
-    assert "queues[" not in ring_body, "queuedK 混进了环读数公式：usedK/pct 不许动"
+    assert "relayQueue.items(" not in ring_body, "queuedK 混进了环读数公式：usedK/pct 不许动"
 
 
 def test_settings_page_gives_up_the_budget_slider_to_the_model_card():
@@ -576,7 +576,7 @@ def test_c1_force_next_send_requires_current_session_coordinates():
         assert needle in ae, f"插话放行的对号支路缺条件：{needle}"
     # 对不上当前坐标时必须仍走回队支路：放回**原会话**队列头并暂停
     assert "queueKeyOf(fn.sid)" in ae
-    assert "listOf(fn.item) + rest" in ae, "回队支路不再 unshift 原会话队列"
+    assert "relayQueue.retain(fk, fn.item)" in ae and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队支路不再 unshift 原会话队列"
 
 
 def test_i1_ring_remember_keys_use_values_not_sizes():

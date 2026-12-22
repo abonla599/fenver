@@ -50,10 +50,10 @@ def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue(
     failed = nav.split("catch (e: Exception)", 1)[1].split("if (detail.sessionId", 1)[0]
     assert "historyAwaitingLoad = null" not in failed
     assert "input =" not in reopen and "pending =" not in reopen
-    queue = UI.split("fun sendQueuedNow(item: QueuedMsg)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert queue.index("if (!allowHistoryWrite())") < queue.index("queues[key] = queues[key].orEmpty().filter")
+    queue = UI.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
+    assert queue.index("if (!allowHistoryWrite())") < queue.index("relayQueue.take(key, item)")
     relay = UI.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
-    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("queues[key] = fresh.drop(1)")
+    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("relayQueue.takeHead(key, item)")
     forced = UI.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
     assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked()" in forced
-    assert "listOf(fn.item) + rest" in forced
+    assert "relayQueue.retain(fk, fn.item)" in forced

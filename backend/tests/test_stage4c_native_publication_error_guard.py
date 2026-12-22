@@ -33,8 +33,8 @@ def assert_guard(chat, slot, state):
     relay = chat.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
     assert relay.index("if (!hostCurrent()) return") < relay.index("val key = queueKeyOf(sidAtSend)")
     assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("delay(300)")
-    assert relay.index("delay(300)") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch") < relay.index("val fresh = queues[key].orEmpty()")
-    assert relay.index("val fresh = queues[key].orEmpty()") < relay.index("queues[key] = fresh.drop(1)")
+    assert relay.index("delay(300)") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch") < relay.index("val fresh = relayQueue.items(key)")
+    assert relay.index("val fresh = relayQueue.items(key)") < relay.index("relayQueue.takeHead(key, item)")
 
 
 def test_actual_producer_can_save_assistant_before_done_then_error():

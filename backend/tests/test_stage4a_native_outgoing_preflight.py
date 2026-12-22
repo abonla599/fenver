@@ -28,8 +28,8 @@ def assert_preflight_contract(chat, state):
     assert "replyDraftScope === replyScope" in accepted and "awaitingReplySync = true" in accepted
     assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
     assert "if (!accepted) {" in send and "retainUnsentQueue()" in send
-    assert "queues[originalQueueKey] = listOf(item) + rest" in send
-    assert "rest.none { it.id == item.id }" in send and "queuePaused[originalQueueKey] = true" in send
+    assert "relayQueue.retain(originalQueueKey, item)" in send
+    assert "relayQueue.retain(originalQueueKey, item)" in send
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
     assert stream.index("navigation.capture()") < stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())")
     assert stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())") < stream.index("busy = true")
@@ -61,7 +61,7 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("outgoingPreflight.bindCreatedSession(previous, turnScope(), created)", "previous"),
         ("input === draftAtClick && intent.text == draftAtClick.text.trim()", "true"),
         ("pending.filterNot { it.id in sentAttachmentIds }", "emptyList()"),
-        ("queues[originalQueueKey] = listOf(item) + rest", "queues[queueKeyOf(sessionId)] = listOf(item) + rest"),
+        ("relayQueue.retain(originalQueueKey, item)", "relayQueue.retain(queueKeyOf(sessionId), item)"),
         ("outgoingPreflight.handoffPreparation(preparation, turnScope())", "true"),
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
         ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),

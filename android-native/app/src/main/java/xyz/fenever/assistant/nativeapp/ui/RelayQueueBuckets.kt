@@ -1,0 +1,46 @@
+package xyz.fenever.assistant.nativeapp.ui
+
+/** One mounted queue owner; immutable list values allow independent Compose
+ * bucket observation. No durable storage, transport or implicit dispatch. */
+internal class RelayQueueBuckets<T>(
+    private val queues: MutableMap<String, List<T>>,
+    private val paused: MutableMap<String, Boolean>,
+    private val id: (T) -> String,
+    private val chars: (T) -> Int,
+) {
+    fun items(key: String): List<T> = queues[key].orEmpty()
+    fun isPaused(key: String): Boolean = paused[key] == true
+    fun pause(key: String) { paused[key] = true }
+    fun resume(key: String) { paused[key] = false }
+    fun enqueue(key: String, item: T): Boolean {
+        val items = items(key)
+        if (items.size >= 20 || items.sumOf(chars) + chars(item) > 20_000) return false
+        queues[key] = items + item
+        return true
+    }
+    fun retain(key: String, item: T) {
+        val rest = items(key)
+        if (rest.none { id(it) == id(item) }) queues[key] = listOf(item) + rest
+        pause(key)
+    }
+    fun takeHead(key: String, expected: T): Boolean {
+        val items = items(key)
+        if (items.firstOrNull() != expected) return false
+        queues[key] = items.drop(1)
+        return true
+    }
+    fun take(key: String, expected: T): Boolean {
+        val items = items(key)
+        if (expected !in items) return false
+        queues[key] = items.filter { id(it) != id(expected) }
+        return true
+    }
+    fun edit(key: String, itemId: String, update: (T) -> T) {
+        queues[key] = items(key).map { if (id(it) == itemId) update(it) else it }
+    }
+    fun delete(key: String, itemId: String) {
+        val rest = items(key).filter { id(it) != itemId }
+        if (rest.isEmpty()) queues.remove(key) else queues[key] = rest
+    }
+    fun clear() { queues.clear(); paused.clear() }
+}

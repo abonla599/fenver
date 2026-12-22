@@ -221,9 +221,8 @@ data class QueuedMsg(val id: String, val text: String,
 /** 插话请求：「就现在发这一条」连同出发时的会话坐标——流收尾时对不上号就把它
  *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
 data class ForceNext(val sid: String, val epoch: Int, val item: QueuedMsg)
+private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
 
-private const val QUEUE_MAX_ITEMS = 20
-private const val QUEUE_MAX_CHARS = 20_000
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
 private const val QUEUE_DRAFT_KEY = "__draft__"
 private fun queueKeyOf(sid: String): String = sid.ifEmpty { QUEUE_DRAFT_KEY }
@@ -563,18 +562,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 流正常收尾后自动接力。全部住在 remember(identityId)——换账号绝不把上一个
      * 人的待发替他发出去；列表值用不可变 List，写回 map 才看得见变化。
      * 内存态、不落盘：跨进程死亡就清空，这是本版口径（网页端同为内存）。 */
-    val queues = remember(identityId) { mutableStateMapOf<String, List<QueuedMsg>>() }
-    val queuePaused = remember(identityId) { mutableStateMapOf<String, Boolean>() }
+    val relayQueueVm = remember(navigationStore) { RelayQueueViewModel.obtain(navigationStore) }
+    val relayQueue = relayQueueVm.queue
     // 接力发送中的那条：防重入的第二道闸（delay 醒来后 sendNow 之前的短窗）
     var sendingQueueId by remember(identityId) { mutableStateOf<String?>(null) }
     // 「立即插话」的待发射：随出发时的会话/请求号，收尾时核对坐标再放行
     var forceNext by remember(identityId) { mutableStateOf<ForceNext?>(null) }
-    var queueNowConfirm by remember(identityId) { mutableStateOf<QueuedMsg?>(null) }
+    var queueNowConfirm by remember(navigationStore) { mutableStateOf<QueueConfirmation?>(null) }
     // 退后台整条接力链停下：不在用户看不见的地方替他往外发消息
     var foreground by remember { mutableStateOf(true) }
 
     fun resetQueuesForIdentity() {
-        queues.clear(); queuePaused.clear(); sendingQueueId = null; forceNext = null
+        relayQueue.clear(); sendingQueueId = null; forceNext = null
     }
     // 首次组合时各表本来就是空，这一枪是 no-op；换身份立刻全清。
     LaunchedEffect(identityId) { resetQueuesForIdentity() }
@@ -585,7 +584,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 Lifecycle.Event.ON_START -> foreground = true
                 Lifecycle.Event.ON_STOP -> {
                     foreground = false
-                    queuePaused[queueKeyOf(sessionId)] = true
+                    relayQueue.pause(queueKeyOf(sessionId))
                 }
                 else -> Unit
             }
@@ -1723,7 +1722,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
             if (needHistory && mine()) {
                 metadataRefreshBlocked = true
-                queuePaused[queueKeyOf(sidAtSend)] = true
+                relayQueue.pause(queueKeyOf(sidAtSend))
                 setStatus("这一轮结果未确认，请重新打开会话查看，不用重发。", true)
             }
             // persistCurrent + loadSessions：标题可能因首条消息被服务端改掉（顶栏要跟着新）
@@ -1783,7 +1782,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     normal = false; verifiedTerminal = false
                     if (mine()) {
                         metadataRefreshBlocked = true
-                        queuePaused[queueKeyOf(sidAtSend)] = true
+                        relayQueue.pause(queueKeyOf(sidAtSend))
                         setStatus("会话同步未确认，请重新打开会话查看。", true)
                     }
                 } finally {
@@ -1810,7 +1809,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!hostCurrent() || !owner.scope.identityCurrent() || streamJob !== stoppingJob ||
             !owner.claimStop()) return
         // Stop belongs to the original run, even if the drawer switched sessions.
-        queuePaused[queueKeyOf(owner.sessionId)] = true
+        relayQueue.pause(queueKeyOf(owner.sessionId))
         val rid = owner.runId
         if (rid != null && owner.scope.current()) {
             scope.launch {
@@ -1874,9 +1873,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         fun retainUnsentQueue() {
             val item = queuedItem ?: return
             if (!sameRequest()) return
-            val rest = queues[originalQueueKey].orEmpty()
-            if (rest.none { it.id == item.id }) queues[originalQueueKey] = listOf(item) + rest
-            queuePaused[originalQueueKey] = true
+            relayQueue.retain(originalQueueKey, item)
             if (sendingQueueId == item.id) sendingQueueId = null
         }
         if (!sameRequest() || !allowHistoryWrite()) {
@@ -1927,15 +1924,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // An already-claimed queue item must stay in its original bucket.
             if (queuedItem != null) { retainUnsentQueue(); return }
             val key = queueKeyOf(sessionId)
-            val items = queues[key].orEmpty()
-            if (items.size >= QUEUE_MAX_ITEMS ||
-                items.sumOf { it.text.length } + t.length > QUEUE_MAX_CHARS) {
+            val k = Math.round(Api.estimateTokens(t) / 1000.0).toInt().coerceAtLeast(1)
+            if (!relayQueue.enqueue(key,
+                QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k))) {
                 setStatus("接力队列已满，先发掉一条或清空", true)
                 return
             }
-            val k = Math.round(Api.estimateTokens(t) / 1000.0).toInt().coerceAtLeast(1)
-            queues[key] = items +
-                QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k)
             pending = emptyList()
             input = TextFieldValue("")
             setStatus("已加入接力队列")
@@ -2039,15 +2033,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!hostCurrent()) return
         val relayIdentity = Prefs.requestIdentity()
         val key = queueKeyOf(sidAtSend)
-        val items = queues[key].orEmpty()
+        val items = relayQueue.items(key)
         val sameSession = epochAtSend == sessionEpoch && sidAtSend == sessionId
         if (sameSession && !allowHistoryWrite()) {
-            queuePaused[key] = true
+            relayQueue.pause(key)
             return
         }
-        if (!canRelay(normal, sameSession, foreground, queuePaused[key] == true,
+        if (!canRelay(normal, sameSession, foreground, relayQueue.isPaused(key),
                 busy || outgoingPreflight.busy, items.isNotEmpty())) {
-            if (!normal || !sameSession) queuePaused[key] = true
+            if (!normal || !sameSession) relayQueue.pause(key)
             return
         }
         scope.launch {
@@ -2055,18 +2049,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // ——用户可能又发了一条/切了会话/退到后台/按了暂停，所以醒来后全量重验。
             delay(300)
             if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch
-            val fresh = queues[key].orEmpty()
+            val fresh = relayQueue.items(key)
             if (epochAtSend == sessionEpoch && sidAtSend == sessionId && !allowHistoryWrite()) {
-                queuePaused[key] = true
+                relayQueue.pause(key)
                 return@launch
             }
             if (!canRelay(true, epochAtSend == sessionEpoch && sidAtSend == sessionId,
-                    foreground, queuePaused[key] == true, busy || outgoingPreflight.busy, fresh.isNotEmpty()) ||
+                    foreground, relayQueue.isPaused(key), busy || outgoingPreflight.busy, fresh.isNotEmpty()) ||
                 sendingQueueId != null) return@launch
             val item = fresh.first()
             if (relayImageBlocked(item.attachments,
                     currentProvider()?.supports_vision == true)) {
-                queuePaused[key] = true
+                relayQueue.pause(key)
                 setStatus("队首这条带图片，当前模型不支持视觉：换视觉模型或移除附件后点「继续」", true)
                 return@launch
             }
@@ -2076,15 +2070,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // ensureSession() 走「已在清单」支路立即返回 true，不跌进新建会话的挂起路径。
             if (currentProvider() != null && sessionId.isNotEmpty() &&
                 sessions.any { it.session_id == sessionId }) {
+                if (!relayQueue.takeHead(key, item)) return@launch
                 sendingQueueId = item.id
-                queues[key] = fresh.drop(1)
                 // Queue payload goes directly to sendNow, never overwrites composer attachments.
                 // 发完就地清闸是假清：sendNow 的 launch 还没跑起来、busy 还没置真时，
                 // 第二道闸已经敞开，下一个 300ms 协程能穿闸重发。清除统一挪到
                 // afterStreamEnd 入口（每轮收尾只清一次，对本轮和接力轮都成立）。
                 sendNow(item.text, reply = null, queuedItem = item)
             } else {
-                queuePaused[key] = true
+                relayQueue.pause(key)
             }
         }
     }
@@ -2092,24 +2086,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* 立即插话（队列条上那条确认后走这里）：先过闸再离队——点一下就把消息弄丢不可接受，
      * 闸不过一律回队首 + 暂停 + 说明原因。忙时的发法是先立 forceNext 靶子再停止：
      * stopNow 的停是暂停与取消，不是发送信号，那条消息要等这一轮按旧坐标收尾后放行。 */
-    fun sendQueuedNow(item: QueuedMsg) {
+    fun sendQueuedNow(confirmation: QueueConfirmation) {
+        if (confirmation.identity != Prefs.requestIdentity() ||
+            !navigation.current(confirmation.ticket, ::identityCurrent)) return
+        val item = confirmation.item
         val key = queueKeyOf(sessionId)
+        if (item !in relayQueue.items(key)) return
         if (outgoingPreflight.busy) {
             setStatus("正在准备发送，这条仍保留在队列")
             return
         }
         if (!allowHistoryWrite()) {
-            val rest = queues[key].orEmpty()
-            if (rest.none { it.id == item.id }) queues[key] = listOf(item) + rest
-            queuePaused[key] = true
+            relayQueue.retain(key, item)
             return
         }
         val blocked = relayImageBlocked(item.attachments,
             currentProvider()?.supports_vision == true)
         if (blocked || currentProvider() == null || sessionId.isEmpty()) {
-            val rest = queues[key].orEmpty()
-            if (rest.none { it.id == item.id }) queues[key] = listOf(item) + rest
-            queuePaused[key] = true
+            relayQueue.retain(key, item)
             setStatus(if (blocked)
                 "这条带图片，当前模型不支持视觉：换视觉模型或移除附件后再插话"
             else
@@ -2120,10 +2114,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             setStatus("已有一条插话等待当前回复结束，这条仍保留在队列")
             return
         }
-        queues[key] = queues[key].orEmpty().filter { it.id != item.id }
+        if (!relayQueue.take(key, item)) return
         if (busy && streamJob != null) {
             forceNext = ForceNext(sessionId, sessionEpoch, item)
-            queuePaused[key] = true
+            relayQueue.pause(key)
             stopNow()
         } else {
             sendNow(item.text, reply = null, queuedItem = item)
@@ -2144,16 +2138,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 真判据是后两个——当前屏幕仍是原会话。终帧前切了会话，A 的插话
                 // 绝不能替 B 按下发送；对不上就落回下面的回队支路。
                 forceNext = null
-                queuePaused[queueKeyOf(fn.sid)] = true   // 插话吃掉这一轮，剩余等「继续」
+                relayQueue.pause(queueKeyOf(fn.sid))   // 插话吃掉这一轮，剩余等「继续」
                 sendNow(fn.item.text, reply = null, queuedItem = fn.item)
             } else {
                 // 插话那轮半途切了会话/换了身份：放回**原会话**队列头并暂停，
                 // 绝不发给中途换上的别的会话；宁可重复也不丢。
                 val fk = queueKeyOf(fn.sid)
-                val rest = queues[fk].orEmpty()
-                if (rest.none { it.id == fn.item.id }) queues[fk] = listOf(fn.item) + rest
+                relayQueue.retain(fk, fn.item)
                 forceNext = null
-                queuePaused[fk] = true
                 if (fn.sid == sessionId && fn.epoch == sessionEpoch && historyWritesBlocked())
                     historyWriteStatus()
                 else setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
@@ -2346,7 +2338,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     // 录音只接管输入区域；上方既有空态仍绘制，手势/推荐写入闸单独判断。
     val homeContentReady = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
-        !historyWritesBlocked() && taskView?.visible != true && queues[queueKeyOf(sessionId)].isNullOrEmpty()
+        !historyWritesBlocked() && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val homeInputReady = !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null
     val renderHome = homeContentReady && (voice.listening || homeInputReady)
     val showHome = homeContentReady && homeInputReady && !voice.listening
@@ -2363,7 +2355,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val showTurnFollowUps = finalAssistant != null && finalUser != null &&
         !sessionLoading && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
         !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
-        !voice.listening && taskView?.visible != true && queues[queueKeyOf(sessionId)].isNullOrEmpty()
+        !voice.listening && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val currentTurnAllowed by rememberUpdatedState(showTurnFollowUps)
     val localTurnPrompts = remember(identityId, homeServer, sessionEpoch, finalAssistant?.localId, finalUser?.localId) {
         if (finalAssistant != null && finalUser != null)
@@ -2442,12 +2434,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val ringUsage = lastUsageByKey["$sessionId:$ringProviderId"]
     val ringClientK = lastClientKByKey["$sessionId:$ringProviderId"]
     val ringDrop = contextDropBySession[sessionId] ?: 0
-    val ringQueue = queues[queueKeyOf(sessionId)]
+    val ringQueue = relayQueue.items(queueKeyOf(sessionId))
     val ringInfo = remember(messages, input.text, ringTick, sessionId, sessionEpoch,
         providers, ringProviderId, ringBudget, ringPersona, ringUsage, ringClientK,
         ringDrop, ringQueue) { contextRingInfo() }
     // 队列的「待发」只在账本里做附注：usedK/pct 是实发口径，还没发出去的不许混进去。
-    val queuedK = queues[queueKeyOf(sessionId)]?.sumOf { it.k } ?: 0
+    val queuedK = relayQueue.items(queueKeyOf(sessionId)).sumOf { it.k }
     ModalNavigationDrawer(
         drawerState = drawerState,
         // 第 14 轮（用户真机：按住语音向右滑，整页被抽屉手势拖开、录音卡跟着错位，
@@ -2874,34 +2866,40 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 接力队列条（网页 .queue-strip 对位）：只有待发才挂；暂停态写在
                     // 头行按钮上——排队的人要看得见「为什么还没发」和出口在哪。
                     val qKey = queueKeyOf(sessionId)
-                    val queueItems = queues[qKey].orEmpty()
+                    val queueTicket = navigation.capture()
+                    val queueIdentity = Prefs.requestIdentity()
+                    fun queueCurrent() = queueIdentity == Prefs.requestIdentity() &&
+                        navigation.current(queueTicket, ::identityCurrent)
+                    val queueItems = relayQueue.items(qKey)
                     if (queueItems.isNotEmpty())
                         QueueStrip(
                             items = queueItems,
-                            paused = queuePaused[qKey] == true,
+                            paused = relayQueue.isPaused(qKey),
                             onTogglePause = {
-                                if (queuePaused[qKey] == true) {
-                                    queuePaused[qKey] = false
+                                if (queueCurrent() && relayQueue.isPaused(qKey)) {
+                                    relayQueue.resume(qKey)
                                     // 空闲时立刻接力（内部还有 300ms 全量重验）；
                                     // 忙时只解除暂停，等这一轮正常收尾自己接上。
                                     if (!busy) maybeRelay(sessionId, sessionEpoch, normal = true)
-                                } else {
-                                    queuePaused[qKey] = true
+                                } else if (queueCurrent()) {
+                                    relayQueue.pause(qKey)
                                 }
                             },
                             onEdit = { id, text ->
-                                if (text.isEmpty()) {
+                                if (!queueCurrent()) Unit
+                                else if (text.isEmpty()) {
                                     setStatus("改成空的了——想发就补几个字，不想发就删除这条", true)
                                 } else {
-                                    queues[qKey] = queues[qKey].orEmpty()
-                                        .map { if (it.id == id) it.copy(text = text) else it }
+                                    relayQueue.edit(qKey, id) { it.copy(text = text) }
                                 }
                             },
                             onDelete = { id ->
-                                val rest = queues[qKey].orEmpty().filter { it.id != id }
-                                if (rest.isEmpty()) queues.remove(qKey) else queues[qKey] = rest
+                                if (queueCurrent()) relayQueue.delete(qKey, id)
                             },
-                            onShowNow = { item -> queueNowConfirm = item },
+                            onShowNow = { item ->
+                                if (queueCurrent() && item in relayQueue.items(qKey))
+                                    queueNowConfirm = QueueConfirmation(queueIdentity, queueTicket, item)
+                            },
                         )
                     if (showTurnFollowUps) {
                         FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,
@@ -3145,7 +3143,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             // 「立即插话」确认弹层：忙时这一枪的代价是停掉正在生成的回答，必须说破
             // 并让用户点一次确认；空闲时就是「别排队，现在发」。
-            queueNowConfirm?.let { item ->
+            queueNowConfirm?.let { confirmation ->
+                val item = confirmation.item
                 Dialog(onDismissRequest = { queueNowConfirm = null }) {
                     Surface(shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surface,
@@ -3169,7 +3168,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     filled = false)
                                 ActionPill("确认插话", onClick = {
                                     queueNowConfirm = null
-                                    sendQueuedNow(item)
+                                    sendQueuedNow(confirmation)
                                 })
                             }
                         }

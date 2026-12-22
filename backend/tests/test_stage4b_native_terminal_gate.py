@@ -17,7 +17,7 @@ def assert_terminal_gate(chat):
     assert "needHistory = true" in cancelled
     assert "stopped = true" not in cancelled and "已停止生成" not in cancelled
     unknown = stream.split("if (needHistory && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
-    assert "metadataRefreshBlocked = true" in unknown and "queuePaused[queueKeyOf(sidAtSend)] = true" in unknown
+    assert "metadataRefreshBlocked = true" in unknown and "relayQueue.pause(queueKeyOf(sidAtSend))" in unknown
     assert "pullFromHistory(" not in stream and "lastAssistant" not in stream
     assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
     assert "normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory" in stream
@@ -28,7 +28,7 @@ def assert_terminal_gate(chat):
     assert stream.count("busy = false") == 1
     forced = chat.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
     assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked() && verifiedTerminal" in forced
-    assert "listOf(fn.item) + rest" in forced
+    assert "relayQueue.retain(fk, fn.item)" in forced
     stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
     assert "val owner = streamControls.active ?: return" in stop
     assert "val stoppingJob = owner.job" in stop

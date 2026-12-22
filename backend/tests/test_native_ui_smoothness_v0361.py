@@ -280,7 +280,7 @@ def test_unknown_result_never_guesses_latest_assistant_or_persists_history():
     stream = _block(c, "fun streamInto(")
     unknown = _block(stream, "if (needHistory && mine())")
     assert "metadataRefreshBlocked = true" in unknown
-    assert "queuePaused[queueKeyOf(sidAtSend)] = true" in unknown
+    assert "relayQueue.pause(queueKeyOf(sidAtSend))" in unknown
     assert "messages =" not in unknown
     assert "Api." not in unknown
     reopen = _block(c, "fun openSession(id: String)")

@@ -39,7 +39,7 @@ def test_followups_only_for_canonical_completed_turn():
     for predicate in ("!sessionLoading", "!busy", "!streamVisible", "!awaitingReplySync",
                       "!historyWritesBlocked()", "!keyboardUp", "input.text.isEmpty()",
                       "pending.isEmpty()", "replyDraft == null", "!voice.listening",
-                      "taskView?.visible != true", "queues[queueKeyOf(sessionId)].isNullOrEmpty()"):
+                      "taskView?.visible != true", "relayQueue.items(queueKeyOf(sessionId)).isEmpty()"):
         assert predicate in gate
 
 
