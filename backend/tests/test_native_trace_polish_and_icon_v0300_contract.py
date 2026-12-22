@@ -212,17 +212,50 @@ def test_live_step_reports_elapsed_time_measured_on_the_client():
         "落定的历史消息也挂上实时条：老消息在原地自己数秒"
 
 
+def _has_pre_frame_thinking(src: str) -> bool:
+    """收窄到真实流式气泡的正文容器，而不是注释或别处的调用。
+
+    TracePanel 独立处理非空 trace；正文容器里第一条语句必须同时判空 trace 与正文。
+    不把两种状态重新并成 else，也不允许只判其中一格。
+    """
+    bubble = _body(_strip_kotlin_comments(src), "private fun StreamingBubble")
+    response = _body(bubble, "WorkspaceResponse")
+    return bool(re.match(
+        r"\{\s*if\s*\(\s*trace\.isEmpty\(\)\s*&&\s*text\.isEmpty\(\)\s*\)"
+        r"\s*TraceThinkingNow\(\)(?=\s*\n)", response)
+        and len(re.findall(r"\bTraceThinkingNow\(\)", bubble)) == 1
+        and re.search(r"if\s*\(\s*trace\.isNotEmpty\(\)\s*\)\s*TracePanel\(", bubble))
+
+
 def test_panel_is_there_before_the_first_frame_lands():
     """还在想、一个字都没发的那几十秒也要有东西——原来 trace 为空整块面板不挂。
 
     这正是用户"复杂任务我看不出它想到哪一步"里最难的那一段：什么都还没有的时候。
     """
     src = _text(CHAT)
-    bubble = _body(src, "private fun StreamingBubble")
-    assert re.search(r"else if \(text\.isEmpty\(\)\) TraceThinkingNow\(\)", bubble), \
+    assert _has_pre_frame_thinking(src), \
         "空 trace 且正文还没开始时空着：用户只剩一条光标"
     assert 'TracePanel(m.trace, m.traceExpanded, null' in src, \
         "历史气泡传了非空的 liveLabel：落定的回答下面会永远挂着一条进行中的状态条"
+
+
+def test_pre_frame_thinking_guard_rejects_missing_or_wrong_conditions():
+    """在真源码上变异：少判任一格、改成或、注释掉或移出正文容器均不许绿。"""
+    src = _text(CHAT)
+    guard = "if (trace.isEmpty() && text.isEmpty()) TraceThinkingNow()"
+    assert src.count(guard) == 1 and _has_pre_frame_thinking(src)
+    for replacement in ("", "if (text.isEmpty()) TraceThinkingNow()",
+                        "if (trace.isEmpty()) TraceThinkingNow()",
+                        "if (trace.isEmpty() || text.isEmpty()) TraceThinkingNow()",
+                        "// " + guard):
+        mutated = src.replace(guard, replacement)
+        assert mutated != src and not _has_pre_frame_thinking(mutated), replacement
+    moved = src.replace("WorkspaceResponse {\n            " + guard,
+                        guard + "\n        WorkspaceResponse {")
+    assert moved != src and not _has_pre_frame_thinking(moved)
+    panel_guard = "if (trace.isNotEmpty())\n            TracePanel("
+    assert src.count(panel_guard) == 1
+    assert not _has_pre_frame_thinking(src.replace(panel_guard, "TracePanel("))
 
 
 def test_omitted_and_panel_names_survive_the_redesign():
