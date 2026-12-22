@@ -1,8 +1,6 @@
 package xyz.fenever.assistant.nativeapp.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -12,9 +10,11 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -22,8 +22,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -38,9 +36,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,16 +104,20 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
 
     val screenW = LocalConfiguration.current.screenWidthDp.dp
     val drawerW = minOf(screenW * 0.86f, 320.dp)
+    val scheme = MaterialTheme.colorScheme
+    val drawerShape = RoundedCornerShape(topEnd = 24.dp, bottomEnd = 24.dp)
 
     FenverSurface(
-        modifier = Modifier.width(drawerW).fillMaxSize(),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(0.dp),
+        modifier = Modifier.width(drawerW).fillMaxHeight().shadow(8.dp, drawerShape, clip = false),
+        color = neutralComponentSurface(scheme.surface),
+        border = null,
+        shape = drawerShape,
         contentPadding = PaddingValues(0.dp),
     ) {
-        Column(Modifier.fillMaxSize()) {
-            Row(Modifier.fillMaxWidth().heightIn(min = 72.dp)
+        // 底部账户不参加滚动，短屏/IME 起时也不会被固定导航行顶出视口。
+        // 现有非 edge-to-edge 系统已让位时，两项 insets 都为 0，不再人为加底垫。
+        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+            Row(Modifier.fillMaxWidth().heightIn(min = 64.dp)
                 .padding(start = 18.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 xyz.fenever.assistant.nativeapp.theme.AiBrandMark(32)
@@ -121,62 +126,53 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 Spacer(Modifier.weight(1f))
                 FenverTopBarAction(onClose) {
                     FenverIcon(FenverIcon.Close,
-                        MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(18.dp))
+                        scheme.onSurfaceVariant, Modifier.size(18.dp)
+                            .semantics { contentDescription = "关闭侧栏" })
                 }
             }
 
-            FenverSurface(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
-                color = MaterialTheme.colorScheme.primary,
-                border = null,
-                shape = RoundedCornerShape(14.dp),
-                onClick = onNewChat,
-            ) {
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    FenverIcon(FenverIcon.Plus, MaterialTheme.colorScheme.onPrimary, Modifier.size(20.dp))
-                    Text("新对话", style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onPrimary)
-                }
-            }
-            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
-                DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
-                DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
-            }
-
-            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))) {
-                BasicTextField(search, { search = it }, singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    textStyle = TextStyle(fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    decorationBox = { inner ->
-                        Box(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                            if (search.isEmpty()) Text("搜索会话", fontSize = 14.sp,
-                                color = xyz.fenever.assistant.nativeapp.theme.text3Color())
-                            inner()
+            LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = true),
+                contentPadding = PaddingValues(bottom = 4.dp)) {
+                item(key = "drawer-navigation") {
+                    Column {
+                        FenverSurface(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                            color = scheme.primary,
+                            border = null,
+                            shape = RoundedCornerShape(16.dp),
+                            onClick = onNewChat,
+                        ) {
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                FenverIcon(FenverIcon.Plus, scheme.onPrimary, Modifier.size(20.dp))
+                                Text("新对话", style = MaterialTheme.typography.titleMedium,
+                                    color = scheme.onPrimary)
+                            }
                         }
-                    },
-                    modifier = Modifier.fillMaxWidth())
-            }
-
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("会话", style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurface)
-                Box(Modifier.weight(1f).height(1.dp)
-                    .background(MaterialTheme.colorScheme.outline))
-            }
-
-            LazyColumn(Modifier.fillMaxWidth().weight(1f),
-                contentPadding = PaddingValues(bottom = 8.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
+                            DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
+                            DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
+                        }
+                    }
+                }
+                item(key = "drawer-search") {
+                    FenverTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = "搜索会话",
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        imeAction = ImeAction.Search,
+                    )
+                }
+                item(key = "drawer-heading") {
+                    Text("会话", style = MaterialTheme.typography.labelLarge,
+                        color = scheme.onSurfaceVariant,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp))
+                }
                 // Compose 在组合退出时用这条取消文案结束抽屉的协程；它已经在 catch 里
                 // 按 CancellationException 重新抛出。这里再挡一层：任何路径把这条无害的
                 // 取消消息写进 error 时都不该长成给用户看的红字。
@@ -195,10 +191,10 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 }
                 groupedList.forEach { (label, list) ->
                     item {
-                        Text(label, fontSize = 12.sp,
-                            color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
+                        Text(label, style = MaterialTheme.typography.labelMedium,
+                            color = scheme.onSurfaceVariant,
                             modifier = Modifier.fillMaxWidth()
-                                .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 2.dp))
+                                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp))
                     }
                     items(list, key = { it.session_id }) { s ->
                         SessionDrawerRow(s, active = s.session_id == currentId,
@@ -208,32 +204,29 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 }
             }
 
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-                Spacer(Modifier.height(8.dp))
-                Box(Modifier.fillMaxWidth().height(1.dp)
-                    .background(MaterialTheme.colorScheme.outline))
-                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable(onClick = { onSettings(); onClose() }),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(Modifier.size(28.dp)
-                        .background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                        contentAlignment = Alignment.Center) {
-                        Text(Prefs.username.take(1).ifBlank { "·" },
-                            fontSize = 13.sp, color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold)
-                    }
-                    Text(Prefs.username.ifBlank { "未登录" }, fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f))
-                    Text("设置", fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    FenverIcon(FenverIcon.Settings,
-                        xyz.fenever.assistant.nativeapp.theme.text3Color(), Modifier.size(18.dp))
+            // 独立的底部账号入口只留一张无边线的柔和表面；整个区域仍可打开设置。
+            Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
+                .heightIn(min = 56.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(neutralComponentSurface(scheme.surfaceVariant))
+                .clickable(role = Role.Button, onClick = { onSettings(); onClose() })
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(36.dp)
+                    .background(scheme.primaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    Text(Prefs.username.take(1).ifBlank { "·" },
+                        fontSize = 15.sp, color = scheme.onPrimaryContainer,
+                        fontWeight = FontWeight.SemiBold)
                 }
-                Spacer(Modifier.height(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(Prefs.username.ifBlank { "未登录" }, style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("设置", style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant)
+                }
+                FenverIcon(FenverIcon.Settings, scheme.onSurfaceVariant, Modifier.size(20.dp))
             }
         }
     }
@@ -268,8 +261,8 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
 private fun DrawerNav(ico: FenverIcon, label: String, onClick: () -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
         .clip(RoundedCornerShape(12.dp))
-        .clickable(onClick = onClick)
-        .padding(horizontal = 12.dp),
+        .clickable(role = Role.Button, onClick = onClick)
+        .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
@@ -284,28 +277,24 @@ private fun DrawerNav(ico: FenverIcon, label: String, onClick: () -> Unit) {
 private fun SessionDrawerRow(s: xyz.fenever.assistant.nativeapp.SessionSummary,
                              active: Boolean, onOpen: () -> Unit, onDelete: () -> Unit) {
     val title = s.title.ifBlank { "新对话" }
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp).heightIn(min = 48.dp)
-        .clip(RoundedCornerShape(12.dp))
-        .then(if (active) Modifier.background(MaterialTheme.colorScheme.primaryContainer)
-            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-        else Modifier)
-        .combinedClickable(onClick = onOpen, onLongClick = onDelete)
-        .padding(start = 12.dp, end = 8.dp),
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).heightIn(min = 48.dp)
+        .clip(RoundedCornerShape(14.dp))
+        .then(if (active) Modifier.background(neutralComponentSurface(scheme.surfaceVariant)) else Modifier)
+        .semantics { selected = active }
+        .combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onDelete)
+        .padding(start = 12.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        if (active) {
-            Box(Modifier.width(2.dp).height(24.dp)
-                .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(999.dp)))
-            Spacer(Modifier.width(10.dp))
-        }
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-            fontSize = 15.sp,
-            color = MaterialTheme.colorScheme.onSurface,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+            color = scheme.onSurface,
             modifier = Modifier.weight(1f).padding(vertical = 12.dp))
         if (active) {
-            Box(Modifier.size(44.dp).clip(CircleShape)
-                .clickable(onClick = onDelete), contentAlignment = Alignment.Center) {
-                FenverIcon(FenverIcon.Close,
-                    MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(14.dp))
+            Box(Modifier.size(48.dp).clip(CircleShape)
+                .clickable(role = Role.Button, onClick = onDelete)
+                .semantics { contentDescription = "删除会话" }, contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Close, scheme.onSurfaceVariant, Modifier.size(16.dp))
             }
         }
     }
