@@ -2,6 +2,7 @@ package xyz.fenever.assistant.nativeapp.export
 
 import okhttp3.OkHttpClient
 import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
@@ -13,6 +14,21 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import org.junit.Assert.*
 import org.junit.Test
+
+/** A canceled TCP connection sends no HTTP request. Any partial line remains an error. */
+private fun line(input: BufferedInputStream, allowCleanEof: Boolean = false): String? {
+    val bytes = ByteArrayOutputStream()
+    while (true) {
+        val b = input.read()
+        if (b == -1) {
+            if (allowCleanEof && bytes.size() == 0) return null
+            throw IllegalStateException("truncated request")
+        }
+        if (b == 10) return bytes.toString("ISO-8859-1").trimEnd('\r')
+        bytes.write(b)
+        require(bytes.size() < 16384)
+    }
+}
 
 /** Real OkHttp behavior over disposable loopback sockets, no Android runtime or live server. */
 class TicketRedeemTransportTest {
@@ -32,10 +48,10 @@ class TicketRedeemTransportTest {
                     listener.accept().use { socket ->
                         socket.soTimeout = 2000
                         val input = BufferedInputStream(socket.getInputStream())
-                        val line = line(input)
+                        val line = line(input, allowCleanEof = true) ?: return@use
                         val headers = linkedMapOf<String, String>()
                         while (true) {
-                            val header = line(input)
+                            val header = checkNotNull(line(input))
                             if (header.isEmpty()) break
                             val colon = header.indexOf(':')
                             require(colon > 0)
@@ -55,17 +71,6 @@ class TicketRedeemTransportTest {
                 if (!listener.isClosed) failure.set(e)
             } catch (e: Throwable) {
                 failure.set(e)
-            }
-        }
-
-        private fun line(input: BufferedInputStream): String {
-            val bytes = ByteArrayOutputStream()
-            while (true) {
-                val b = input.read()
-                if (b == -1) throw IllegalStateException("truncated request")
-                if (b == 10) return bytes.toString("ISO-8859-1").trimEnd('\r')
-                bytes.write(b)
-                require(bytes.size() < 16384)
             }
         }
 
@@ -114,6 +119,18 @@ class TicketRedeemTransportTest {
             catch (_: java.io.IOException) {}
             assertEquals(1, server.received.size)
         }
+    }
+
+    @Test fun parserOnlyAllowsEofBeforeAnyStartLineBytes() {
+        fun input(text: String) = BufferedInputStream(ByteArrayInputStream(text.toByteArray()))
+        assertNull(line(input(""), allowCleanEof = true))
+        assertThrows(IllegalStateException::class.java) {
+            line(input("GET /partial"), allowCleanEof = true)
+        }
+        assertThrows(IllegalStateException::class.java) { line(input("")) }
+        assertThrows(IllegalStateException::class.java) { line(input("Host: local")) }
+        assertEquals("GET / HTTP/1.1", line(input("GET / HTTP/1.1\r\n"), allowCleanEof = true))
+        assertEquals("", line(input("\r\n")))
     }
 
     @Test fun staleAndMalformedPathRejectBeforeNetwork() {
