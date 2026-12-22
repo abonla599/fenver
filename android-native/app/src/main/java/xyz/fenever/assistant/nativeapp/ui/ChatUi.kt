@@ -25,7 +25,6 @@ import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -2162,8 +2161,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var homeDragging by remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
         mutableStateOf(false)
     }
-    var homeDragStart by remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
-        mutableStateOf(0f)
+    val homeDragIntent = remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
+        HomeDeckDragIntent()
     }
     val quickPrompts = remember(identityId, homeServer, sessionId, homeEpoch) {
         val now = java.util.Calendar.getInstance()
@@ -2238,12 +2237,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     LaunchedEffect(renderHome, homeExpanded, homeDragging, homeEpoch, homeServer) {
         if (!renderHome || homeDragging) return@LaunchedEffect
         val target = if (homeExpanded) 1f else 0f
+        val start = homeProgress.floatValue
         if (animScaleOff) homeProgress.floatValue = target
-        else animate(initialValue = homeProgress.floatValue, targetValue = target,
-            animationSpec = spring(dampingRatio = 0.90f, stiffness = 530f)) { value, _ ->
-            homeProgress.floatValue = value.coerceIn(0f, 1f)
+        else if (start != target) animate(initialValue = start, targetValue = target,
+            animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target),
+                easing = CubicBezierEasing(0.20f, 0f, 0.20f, 1f))) { value, _ ->
+            // A newly claimed gesture wins immediately, even before effect cancellation.
+            if (!homeDragging) homeProgress.floatValue = value.coerceIn(0f, 1f)
         }
-        homeProgress.floatValue = target
+        if (!homeDragging) homeProgress.floatValue = target
     }
     fun homeStillCurrent() = currentHomeAllowed && homeEpoch == sessionEpoch &&
         identityId == Prefs.currentEntry()?.userId.orEmpty() && homeServer == Prefs.baseUrl &&
@@ -2629,7 +2631,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 },
                                 onDragStart = {
                                     if (card.sid == sessionId && homeStillCurrent()) {
-                                        homeDragStart = homeProgress.floatValue
+                                        homeDragIntent.start(homeExpanded)
                                         homeDragging = true
                                     }
                                 },
@@ -2639,13 +2641,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     // start/end and the actual suggestion action.
                                     if (card.sid == sessionId && homeEpoch == sessionEpoch &&
                                         currentHomeAllowed && homeDragging &&
-                                        identityId == Prefs.currentId && homeServer == Prefs.baseUrl)
+                                        identityId == Prefs.currentId && homeServer == Prefs.baseUrl) {
+                                        homeDragIntent.record(delta, range)
                                         homeProgress.floatValue = homeDeckDragProgress(homeProgress.floatValue, delta, range)
+                                    }
                                 },
                                 onDragEnd = { velocity, threshold ->
                                     if (card.sid == sessionId && homeStillCurrent() && homeDragging) {
-                                        homeExpanded = homeDeckSettleExpanded(homeProgress.floatValue, velocity,
-                                            homeDragStart, threshold)
+                                        homeExpanded = homeDeckSettleExpanded(homeDragIntent, velocity, threshold)
                                         homeDragging = false
                                     }
                                 },
@@ -3092,8 +3095,8 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
     val latestDrag by rememberUpdatedState(onDrag)
     val latestEnd by rememberUpdatedState(onDragEnd)
     val latestCancel by rememberUpdatedState(onDragCancel)
-    val dragRange = with(LocalDensity.current) { 180.dp.toPx() }
-    val flingThreshold = with(LocalDensity.current) { 850.dp.toPx() }
+    val dragRange = with(LocalDensity.current) { 100.dp.toPx() }
+    val flingThreshold = with(LocalDensity.current) { 500.dp.toPx() }
     val scroll = rememberScrollState()
     // One observer owns the entire viewport in both directions. The expanded list keeps
     // scrolling until it reaches its top; the following downward movement belongs to the deck.

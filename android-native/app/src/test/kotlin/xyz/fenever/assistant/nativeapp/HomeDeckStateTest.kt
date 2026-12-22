@@ -17,11 +17,13 @@ class HomeDeckStateTest {
         assertNull(homeDeckClaimDelta(true, false, true, 280f, -5f, 8f))
         val delta = homeDeckClaimDelta(true, false, true, 290f, 10f, 8f)!!
         assertEquals(10f, delta, 0.001f)
-        val progress = homeDeckDragProgress(1f, delta, 180f)
-        assertEquals(1f - 10f/180f, progress, 0.001f)
-        assertTrue(homeDeckSettleExpanded(progress, 0f, 1f, 850f))
-        assertFalse(homeDeckSettleExpanded(homeDeckDragProgress(progress, 90f, 180f), 0f, 1f, 850f))
-        assertEquals(1f, homeDeckDragProgress(progress, -10f, 180f), 0.001f)
+        val progress = homeDeckDragProgress(1f, delta, 100f)
+        assertEquals(0.9f, progress, 0.001f)
+        val intent = HomeDeckDragIntent().apply { start(true); record(delta, 100f) }
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.record(11f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, 0f, 500f))
+        assertEquals(1f, homeDeckDragProgress(progress, -10f, 100f), 0.001f)
     }
 
     @Test fun initialSwipeClaimsOnlyDeckDirectionAfterSlop() {
@@ -32,13 +34,57 @@ class HomeDeckStateTest {
         assertEquals(-22f, homeDeckClaimDelta(false, false, false, -30f, -30f, 8f)!!, 0.001f)
     }
 
-    @Test fun settleUsesDistanceAndDeliberateFling() {
-        assertFalse(homeDeckSettleExpanded(0.34f, 0f, 0f, 850f))
-        assertTrue(homeDeckSettleExpanded(0.60f, 0f, 0f, 850f))
-        assertTrue(homeDeckSettleExpanded(0.25f, -900f, 0f, 850f))
-        assertFalse(homeDeckSettleExpanded(0.75f, 900f, 1f, 850f))
-        assertFalse(homeDeckSettleExpanded(0.02f, -1000f, 0f, 850f))
-        assertTrue(homeDeckSettleExpanded(0.98f, 1000f, 1f, 850f))
+    @Test fun shortSlowSwipeCommitsInEitherDirection() {
+        val intent = HomeDeckDragIntent()
+        intent.start(false)
+        intent.record(-19f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.record(-1f, 100f)
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.start(true)
+        intent.record(20f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, 0f, 500f))
+    }
+
+    @Test fun fastSmallFlickNeedsRealTravelAndCorrectDirection() {
+        val intent = HomeDeckDragIntent()
+        intent.start(false)
+        intent.record(-5f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, -900f, 500f))
+        intent.record(-2f, 100f)
+        assertTrue(homeDeckSettleExpanded(intent, -600f, 500f))
+        assertFalse(homeDeckSettleExpanded(intent, 600f, 500f))
+        intent.start(true)
+        intent.record(7f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, 600f, 500f))
+        assertTrue(homeDeckSettleExpanded(intent, -600f, 500f))
+    }
+
+    @Test fun meaningfulReverseWithdrawsAndFreshGestureStartsClean() {
+        val intent = HomeDeckDragIntent()
+        intent.start(false)
+        intent.record(-45f, 100f)
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.record(22f, 100f)
+        assertFalse(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.record(-18f, 100f)
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+        intent.start(true)
+        assertEquals(0f, intent.travel, 0.001f)
+        assertEquals(0f, intent.peak, 0.001f)
+        intent.record(45f, 100f)
+        intent.record(-22f, 100f)
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+    }
+
+    @Test fun intentIsIndependentOfInterruptedProgressAndHasBoundedDuration() {
+        val intent = HomeDeckDragIntent().apply { start(false); record(-20f, 100f) }
+        assertEquals(1f, homeDeckDragProgress(0.98f, -20f, 100f), 0.001f)
+        assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
+        assertEquals(120, homeDeckSettleDurationMs(1f, 1f))
+        assertEquals(260, homeDeckSettleDurationMs(0f, 1f))
+        assertEquals(190, homeDeckSettleDurationMs(0.5f, 0f))
+        assertTrue(homeDeckSettleDurationMs(0.9f, 1f) < homeDeckSettleDurationMs(0.4f, 1f))
     }
     @Test fun curatedStartersAreStableDistinctAndRotate() {
         assertTrue(HOME_QUICK_PROMPT_GROUPS.flatten().distinct().size >= 24)

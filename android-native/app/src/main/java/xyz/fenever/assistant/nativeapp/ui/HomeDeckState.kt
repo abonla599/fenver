@@ -20,12 +20,45 @@ internal fun homeDeckClaimDelta(expanded: Boolean, listAwayFromTop: Boolean,
     return delta.takeIf { if (expanded) it > 0f else it < 0f }
 }
 
-/** A deliberate flick can settle early; small movement always settles to the closest endpoint. */
-internal fun homeDeckSettleExpanded(progress: Float, velocityY: Float, startProgress: Float,
-                                    velocityThreshold: Float): Boolean =
-    if (abs(progress - startProgress) >= 0.08f && abs(velocityY) >= velocityThreshold)
-        velocityY < 0f
-    else progress >= 0.5f
+/** Travel beyond system touch slop is normalized by the 100dp deck range.
+ * This keeps slow and fast short swipes independent of where an interrupted animation began. */
+internal class HomeDeckDragIntent {
+    var wasExpanded = false
+        private set
+    var travel = 0f
+        private set
+    var peak = 0f
+        private set
+
+    fun start(expanded: Boolean) {
+        wasExpanded = expanded
+        travel = 0f
+        peak = 0f
+    }
+
+    fun record(deltaPx: Float, rangePx: Float) {
+        if (rangePx <= 0f) return
+        val directed = if (wasExpanded) deltaPx else -deltaPx
+        travel = (travel + directed / rangePx).coerceIn(-1f, 1f)
+        peak = maxOf(peak, travel)
+    }
+}
+
+/** A deliberate short swipe commits; tiny/withdrawn movement restores the original target.
+ * A quick flick needs less travel, but not just a noisy velocity sample. */
+internal fun homeDeckSettleExpanded(intent: HomeDeckDragIntent, velocityY: Float,
+                                    velocityThreshold: Float): Boolean {
+    val travel = intent.travel
+    val directedVelocity = if (intent.wasExpanded) velocityY else -velocityY
+    val withdrew = intent.peak - travel >= 0.20f && travel < 0.50f
+    val accepted = !withdrew && (travel >= 0.20f ||
+        (travel >= 0.06f && directedVelocity >= velocityThreshold))
+    return if (accepted) !intent.wasExpanded else intent.wasExpanded
+}
+
+/** Finish from the actual release position, not a fixed full-duration animation. */
+internal fun homeDeckSettleDurationMs(start: Float, target: Float): Int =
+    (120f + 140f * abs(target - start).coerceIn(0f, 1f)).toInt()
 
 /** Curated new-chat starters: no recent titles, transcript, location, account or model reads. */
 internal enum class HomeStarterKind { CREATIVE, LIFE, EXPLORE, LEARN }

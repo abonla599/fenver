@@ -106,7 +106,7 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert 'Text("填入输入框"' in hero
     assert "homeProgress.floatValue = homeDeckDragProgress" in UI
     assert "homeExpanded = homeDeckSettleExpanded" in UI
-    assert "animationSpec = spring(" in UI
+    assert "animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target)" in UI
     assert "if (animScaleOff) homeProgress.floatValue = target" in UI
     assert "if (!renderHome || homeDragging) return@LaunchedEffect" in UI
 
@@ -213,3 +213,38 @@ def test_light_home_frame_keeps_identity_boundaries_and_stable_tree():
         assert before in UI
         with pytest.raises(AssertionError):
             assert_light_home_frame_contract(UI.replace(before, after, 1))
+
+
+def assert_short_home_swipe_contract(source):
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "100.dp.toPx()" in hero and "500.dp.toPx()" in hero
+    settle = source.split("LaunchedEffect(renderHome, homeExpanded, homeDragging, homeEpoch, homeServer)", 1)[1].split("fun homeStillCurrent()", 1)[0]
+    assert "if (!renderHome || homeDragging) return@LaunchedEffect" in settle
+    assert "if (animScaleOff) homeProgress.floatValue = target" in settle
+    assert "else if (start != target) animate(initialValue = start, targetValue = target" in settle
+    assert "tween(durationMillis = homeDeckSettleDurationMs(start, target)" in settle
+    assert "CubicBezierEasing(0.20f, 0f, 0.20f, 1f)" in settle and "spring(" not in settle
+    assert "if (!homeDragging) homeProgress.floatValue = value.coerceIn(0f, 1f)" in settle
+    area = source.split("EmptyHero(homeExpanded,", 1)[1].split("// ---------- .composer", 1)[0]
+    assert "homeDragIntent.start(homeExpanded)" in area
+    assert "homeDragIntent.record(delta, range)" in area
+    assert "homeExpanded = homeDeckSettleExpanded(homeDragIntent, velocity, threshold)" in area
+    cancel = area.split("onDragCancel = {", 1)[1].split("onSuggestion", 1)[0]
+    assert "homeDragging = false" in cancel and "homeExpanded =" not in cancel
+    assert "if (claimed) latestCancel()" in hero
+
+
+def test_short_swipe_monotonic_settle_and_cancellation_contract():
+    assert_short_home_swipe_contract(UI)
+    for before, after in (
+        ("100.dp.toPx()", "180.dp.toPx()"),
+        ("500.dp.toPx()", "850.dp.toPx()"),
+        ("if (!homeDragging) homeProgress.floatValue = value.coerceIn", "homeProgress.floatValue = value.coerceIn"),
+        ("homeDragIntent.record(delta, range)", "Unit"),
+        ("homeDragIntent.start(homeExpanded)", "Unit"),
+        ("CubicBezierEasing(0.20f, 0f, 0.20f, 1f)", "CubicBezierEasing(0.20f, -1f, 0.20f, 2f)"),
+    ):
+        prefix, hero = UI.split("internal fun EmptyHero(", 1)
+        broken = prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1) if "dp.toPx" in before else UI.replace(before, after, 1)
+        with pytest.raises(AssertionError):
+            assert_short_home_swipe_contract(broken)
