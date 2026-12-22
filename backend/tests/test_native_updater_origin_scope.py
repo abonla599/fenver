@@ -15,6 +15,7 @@ def test_update_manifest_and_apk_same_captured_origin_without_redirect():
     assert "if (asking !== attempt) return@post" in UP
     assert "scopedDecision?.takeIf { it.identity == Prefs.requestIdentity() }" in UP
     assert "requestInfo(identity, now, null)" in UP
+    assert "internal fun attemptDownload(app: Context, identity: RenewalIdentity" in UP
 
 
 def test_download_cancellation_before_connect_and_during_read_and_before_install():

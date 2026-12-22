@@ -116,7 +116,7 @@ object Updater {
         requestInfo(identity, now, null)
     }
 
-    fun attemptDownload(app: Context, identity: RenewalIdentity, onDone: (String?) -> Unit) {
+    internal fun attemptDownload(app: Context, identity: RenewalIdentity, onDone: (String?) -> Unit) {
         if (preview) { onDone("本机是独立预览版，不安装正式更新"); return }
         if (Prefs.requestIdentity() != identity) return
         alignScope(identity)
