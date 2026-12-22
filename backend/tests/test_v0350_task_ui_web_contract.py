@@ -76,7 +76,8 @@ TASK_FACE_FUNCS = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "tas
 # 三条用例一起炸在 harness 的 assert out["ok"]）。Task 5 漏了 resetQueuesForIdentity、
 # Task 9 漏了 renderQueueStrip，两次都是这个形状。
 IDENTITY_SLICE_FUNCS = ("taskBelongsToMe", "paintTaskInfo", "watchTasks", "renderTaskList",
-                        "setTaskError", "resetViewForIdentity",
+                        "setTaskError", "resetViewForIdentity", "resetMessageScope",
+                        "closeMessageMenu", "clearReplyDraft",
                         "resetQueuesForIdentity", "renderQueueStrip", "queueFor", "queueKey")
 
 
@@ -201,7 +202,9 @@ var __created = [];
 function __node(tag) {
   const n = {
     tag: tag || "div", className: "", type: "", textContent: "", _html: "",
-    _kids: {}, _children: [], _imgs: [],
+    _kids: {}, _children: [], _imgs: [], attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return this.attrs[k] || null; },
     classList: {
       _s: new Set(),
       toggle(c, on) { if (on) this._s.add(c); else this._s.delete(c); },
@@ -908,7 +911,9 @@ def _identity_source() -> str:
     派生锁能拿同一份清单核对。
     """
     app = _app_source()
-    return _with_dom(_task_module_source() + "\n" + "\n".join(
+    message_decls = "\n".join(re.search(rf"^let {name} = [^;]+;", app, re.M).group(0)
+                              for name in ("openMessageMenu", "replyDraft", "messageViewEpoch"))
+    return _with_dom(message_decls + "\n" + _task_module_source() + "\n" + "\n".join(
         _js_function(app, n) for n in IDENTITY_SLICE_FUNCS))
 
 
@@ -978,12 +983,23 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
       const pane = __el("paneTasks");
       paintTaskCard(pane, taskCardView(state.taskDetail, { busy: true }));
       const before = pane.querySelector(".msg-task").classList.contains("busy");
+      replyDraft = {ref:"old-ref", excerpt: SC.secret};
+      __el("replyDraftText").textContent = SC.secret;
+      const trigger = __el("oldMenuTrigger"), tools = __el("oldMenuTools");
+      trigger.setAttribute("aria-expanded", "true");
+      openMessageMenu = {trigger, tools};
+      messageViewEpoch = 14;
       resetViewForIdentity();
       const card = pane.querySelector(".msg-task");
       const seen = [];
       __created.forEach((n) => { seen.push(String(n.textContent || ""), String(n.value || "")); });
       return {
         before,
+        reply_cleared: replyDraft === null && __el("replyDraftText").textContent === ""
+                      && __el("replyDraft").classList.contains("hidden"),
+        menu_closed: openMessageMenu === null && trigger.getAttribute("aria-expanded") === "false"
+                      && tools.classList.contains("hidden"),
+        message_epoch: messageViewEpoch,
         input: __el("taskAnswerInput").value,
         input_disabled: __el("taskAnswerInput").disabled,
         err: __el("taskError").textContent,
@@ -998,6 +1014,7 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
     """
     out = _run_node(_identity_source(), driver, {"secret": "554433", "err": "慢一点再说"})
     assert out["before"] is True, "现场没铺成 busy 卡，这条锁等于没跑"
+    assert out["reply_cleared"] and out["menu_closed"] and out["message_epoch"] == 15, out
     assert out["input"] == "" and out["input_disabled"] is False, out
     assert out["err"] == "" and out["err_hidden"] is True, out
     assert out["answering"] is False and out["epoch"] == 8, out

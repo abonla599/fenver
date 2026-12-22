@@ -762,7 +762,7 @@ def test_no_probe_check_can_hang_forever():
     body = code[code.index("async function callStream"):code.index("async function runAll")]
     # 真正的坑在这里：上一版在 `if (!res.ok)` 分支里先 stopArm() 再 await res.text()，
     # 于是六项里唯一读错误响应体的第 4 项，卡在了唯一一个没有看门狗的 await 上。
-    assert "await withDeadline(res.text())" in body, "错误响应体的读取没有过期限——第 4 项就是这么卡死的"
+    assert "res.text()" not in body, "供应商错误正文不得读取，以防回显 Authorization；不读取也避免了原来的卡死点"
     assert "await withDeadline(reader.read())" in body, "流式读取没有过期限"
     assert "await withDeadline(fetch(" in body, "第一个 fetch 没有过期限"
     assert "stopArm" not in body, "撤表机制又回来了：撤掉的那一刻正是最容易卡住的那一刻"

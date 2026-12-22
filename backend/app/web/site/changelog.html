@@ -15,7 +15,7 @@
 
 <nav class="topbar" aria-label="页面导航">
   <a class="brand-link" href="/"><span class="brand">Fenver</span></a>
-  <p class="issue">ARCHIVE / RELEASE NOTES</p>
+  <p class="issue">版本记录</p>
   <button class="menubtn" id="menuBtn" type="button" aria-expanded="false" aria-controls="navlinks">目录</button>
   <ul class="navlinks" id="navlinks">
     <li><a href="/"><span>00</span>回到首页</a></li>
@@ -24,7 +24,7 @@
 </nav>
 
 <header class="archive-hero">
-  <p class="hero-kicker"><span>ARCHIVE</span><span>RELEASE NOTES</span><span>SERVER + ANDROID</span></p>
+  <p class="hero-kicker"><span>服务端与安卓版</span></p>
   <h1>更新日志</h1>
   <p class="lede">每次发版写的那份说明，原样搬到这里。服务端和安卓分开列。</p>
   <p class="cta">
@@ -34,9 +34,17 @@
 
 <main id="log" class="archive-main">
   <aside class="archive-rail">
-    <p class="label">INDEX / RELEASES</p>
+    <p class="label">查找版本</p>
     <p class="note" id="logHint" role="status">正在载入更新日志…</p>
     <p class="note" id="installableLine" role="status"></p>
+    <div class="archive-controls" id="logControls" hidden>
+      <label for="logSearch">按版本号或内容搜索</label>
+      <input id="logSearch" type="search" placeholder="例如：记忆、0.36" autocomplete="off">
+      <label for="logKind">版本类型</label>
+      <select id="logKind"><option value="all">全部</option><option value="android">可安装版本</option><option value="server">仅服务端</option></select>
+      <button class="btn" id="logClear" type="button">清除筛选</button>
+      <p class="note" id="logMatches" role="status"></p>
+    </div>
   </aside>
   <div id="logList" class="release-list"></div>
 </main>
@@ -51,6 +59,9 @@
   <p class="note" id="copyHint" role="status"></p>
 </footer>
 
+<button class="totop" type="button" id="topBtn" aria-label="回到顶部" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19.4V5.6M7.9 9.7l4.1-4.1 4.1 4.1"/></svg>
+</button>
 <script src="/site/site.js" defer></script>
 <script>
 /* 更新日志的数据源是同目录下那份 changelog.json（由 tools/gen_changelog.py 从
@@ -90,6 +101,7 @@
     var article = document.createElement("article");
     article.className = "release";
     article.id = "v" + rel.version;
+    article.dataset.kind = rel.server_only ? "server" : "android";
 
     var h2 = document.createElement("h2");
     h2.textContent = rel.title || ("v" + rel.version);
@@ -129,7 +141,7 @@
     var installable = releases.filter(function (rel) { return !rel.server_only; });
     var serverOnly = releases.filter(function (rel) { return !!rel.server_only; });
 
-    hint.textContent = "共 " + releases.length + " 个版本，最新的在最上面。";
+    hint.textContent = "共 " + releases.length + " 个版本，分组内按新到旧排列。";
 
     var line = document.getElementById("installableLine");
     if (line) {
@@ -145,9 +157,11 @@
     if (serverOnly.length) {
       var group = document.createElement("h2");
       group.textContent = "仅服务端修正（无安装包）";
+      group.id = "serverGroup";
       list.appendChild(group);
       var why = document.createElement("p");
       why.className = "note";
+      why.id = "serverNote";
       /* 走 inline() 而不是直接 textContent：那句里的 **不代表** 想让用户看见的是
          着重，textContent 会把星号原样印出来——那是标记漏在了渲染之外。 */
       why.appendChild(inline("下面这些版本只换这台服务器上的东西：内容一条不删，但"
@@ -155,6 +169,42 @@
       list.appendChild(why);
       serverOnly.forEach(function (rel) { list.appendChild(articleFor(rel)); });
     }
+
+    var controls = document.getElementById("logControls");
+    var query = document.getElementById("logSearch");
+    var kind = document.getElementById("logKind");
+    var matches = document.getElementById("logMatches");
+    var entries = [].slice.call(list.querySelectorAll("article"));
+    function filter() {
+      var needle = query.value.trim().toLowerCase();
+      var type = kind.value;
+      var count = 0;
+      var serverCount = 0;
+      entries.forEach(function (article) {
+        var show = (type === "all" || article.dataset.kind === type) &&
+          (!needle || (article.id + " " + article.textContent).toLowerCase().indexOf(needle) !== -1);
+        article.hidden = !show;
+        if (show) {
+          count++;
+          if (article.dataset.kind === "server") serverCount++;
+        }
+      });
+      ["serverGroup", "serverNote"].forEach(function (id) {
+        var item = document.getElementById(id);
+        if (item) item.hidden = !serverCount;
+      });
+      matches.textContent = count ? "显示 " + count + " / " + entries.length + " 个版本" : "没有符合条件的版本，试试其他关键词。";
+    }
+    query.addEventListener("input", filter);
+    kind.addEventListener("change", filter);
+    document.getElementById("logClear").addEventListener("click", function () {
+      query.value = "";
+      kind.value = "all";
+      filter();
+      query.focus();
+    });
+    filter();
+    controls.hidden = false;
 
     /* 深链：清单里那一格 changelog 锚点（形如 #v 加版本号）落到对应那一段 */
     var id = decodeURIComponent((location.hash || "").replace(/^#/, ""));

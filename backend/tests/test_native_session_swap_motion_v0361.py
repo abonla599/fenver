@@ -104,7 +104,7 @@ def test_leaving_card_interactions_are_all_live_gated():
     """退场那张卡是只读海报：快照的 index 拿不动全局列表，流式气泡/任务卡也不许画上旧卡。"""
     c = _chat()
     body = _block(c, "val live = card.sid == sessionId")
-    assert body.count("if (!live) return@launch") >= 3, \
+    assert "if (!live || awaitingReplySync || !currentRow()) return@launch" in body and body.count("if (!editableRow()") >= 2 and "fun currentRow(): Boolean = live &&" in body, \
         "保存/删除/重生成的落地不再被 live 闸门拦住（旧卡一点就按快照 index 动全局）"
     # v0.39 性能 A 包：挂载条件吃派生量 streamVisible（组合期不读正文），
     # streamText 的字符串读取挪进 item 体内交给 StreamingBubble。

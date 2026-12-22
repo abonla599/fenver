@@ -14,7 +14,8 @@ def test_task_mutations_use_scoped_transport_without_automatic_replay():
     assert "taskWriteTransport.exchange(path, body, server, token, ::current)" in section
     assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in transport
     assert "override fun isOneShot() = true" in transport
-    assert ".post(oneShot)" in transport
+    assert '.method(method, if (method == "GET") null else oneShot)' in transport
+    assert 'exchangeMethod(path, body, server, token, "POST", current)' in transport
     assert "Prefs.tokenFor(owner)" in section
     assert "TaskCenter.sameRequestScope(" in section
     assert "Request.Builder().url(server.trimEnd('/') + path)" in transport

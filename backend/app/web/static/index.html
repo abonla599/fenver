@@ -189,6 +189,7 @@
             <button type="button" id="queueClearBtn">清空</button></div>
           <div id="queueList"></div>
         </div>
+        <div class="reply-draft hidden" id="replyDraft"><span id="replyDraftText"></span><button type="button" id="replyCancel" aria-label="取消引用">×</button></div>
         <form class="input-card" id="chatForm">
           <textarea id="input" rows="1" placeholder="发消息，Shift + Enter 换行" autocomplete="off"></textarea>
           <div class="input-foot">
@@ -772,12 +773,16 @@
         </div>
       </div>
       <div class="msg-atts"></div>
-      <div class="msg-tools">
+      <button class="msg-menu-toggle hidden" type="button" aria-label="消息操作" aria-expanded="false">···</button>
+      <div class="msg-tools hidden" role="group" aria-label="消息操作">
+        <div class="msg-reactions hidden" aria-label="表情回应" role="group"></div>
+        <button data-act="reply" class="hidden" type="button">回复</button>
+        <button data-act="select" type="button">选择文本</button>
         <button data-act="copy">复制</button>
         <button data-act="edit">编辑</button>
         <button data-act="regen">重新生成</button>
-        <button data-act="good" title="有帮助">👍</button>
-        <button data-act="bad" title="没帮助">👎</button>
+        <button data-act="good" title="有帮助">有帮助</button>
+        <button data-act="bad" title="没帮助">没帮助</button>
         <button data-act="del">删除</button>
       </div>
     </article>

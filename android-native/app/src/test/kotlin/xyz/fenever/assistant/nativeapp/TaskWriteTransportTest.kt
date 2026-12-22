@@ -157,4 +157,40 @@ class TaskWriteTransportTest {
             assertEquals("Bearer fixture-a", server.received.single().headers["authorization"])
         }
     }
+    @Test fun reactionPutUsesExplicitNullWithoutRetryOrRedirect() {
+        val path = "/v1/sessions/s-a/messages/m-a/reaction"
+        for ((status, headers) in listOf(
+            "200 OK" to "",
+            "307 Temporary Redirect" to "Location: /other\r\n",
+            "503 Service Unavailable" to "Retry-After: 0\r\n",
+            "401 Unauthorized" to ""
+        )) {
+            Loopback({ response(status, headers) }).use { server ->
+                val result = transport.exchangeMethod(path, "{\"emoji\":null}", server.origin,
+                    "fixture-a", "PUT") { true }
+                assertEquals(status.substringBefore(' ').toInt(), result.code)
+                val request = server.received.single()
+                assertEquals("PUT $path HTTP/1.1", request.line)
+                assertEquals("Bearer fixture-a", request.headers["authorization"])
+                assertEquals("{\"emoji\":null}", request.body)
+            }
+        }
+    }
+
+    @Test fun messageMetadataGetHasNoBodyAndRejectsStaleScope() {
+        val current = AtomicBoolean(true)
+        Loopback({
+            current.set(false)
+            response("200 OK")
+        }).use { server ->
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                transport.exchangeMethod("/v1/sessions/s-a", null, server.origin,
+                    "fixture-a", "GET") { current.get() }
+            }
+            val request = server.received.single()
+            assertEquals("GET /v1/sessions/s-a HTTP/1.1", request.line)
+            assertEquals("", request.body)
+        }
+    }
+
 }

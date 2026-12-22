@@ -62,3 +62,33 @@ def test_paper_composition_is_landing_only_and_preserves_shared_dark_theme():
     assert 'gradient' not in CSS.lower()
     assert 'prefers-color-scheme' not in CSS
     assert 'name="color-scheme" content="dark"' in PAGE
+
+
+def _contrast(one, other):
+    def luminance(color):
+        srgb = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+                  for c in srgb]
+        return sum(c * weight for c, weight in zip(linear, (.2126, .7152, .0722)))
+    values = sorted((luminance(one), luminance(other)))
+    return (values[1] + .05) / (values[0] + .05)
+
+
+def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
+    colors = dict(re.findall(r'(--[\w-]+):\s*(#[0-9a-f]{6});', CSS))
+    def ratio(a, b):
+        return _contrast(colors[a], colors[b])
+    # Large surface transitions should be subtle rather than light slabs.
+    for a, b in (('--bg', '--field-surface'), ('--field-surface', '--field-notes')):
+        assert ratio(a, b) < 1.6
+    # WCAG AA 4.5:1 for all normal-size text on the editorial surfaces.
+    for surface in ('--field-surface', '--field-notes'):
+        for text in ('--field-ink', '--field-soft', '--field-accent'):
+            assert ratio(surface, text) >= 4.5
+    assert ratio('--field-hover', '--field-ink') >= 4.5
+    for fill in ('--field-button', '--field-button-hover'):
+        assert ratio(fill, '--field-button-ink') >= 4.5
+        assert ratio(fill, '--field-surface') >= 3
+    # Secondary CTA boundaries and keyboard focus indicators.
+    for surface in ('--field-surface', '--field-hover'):
+        assert ratio(surface, '--field-accent') >= 3

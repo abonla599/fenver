@@ -26,6 +26,7 @@ GET /v1/sessions
 GET /v1/sessions/{session_id}
 DELETE /v1/sessions/{session_id}
 PUT /v1/sessions/{session_id}/messages
+PUT /v1/sessions/{session_id}/messages/{message_ref}/reaction
 POST /v1/sessions/{session_id}/export-ticket
 GET /v1/schedule
 PUT /v1/schedule

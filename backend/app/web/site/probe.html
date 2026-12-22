@@ -23,28 +23,30 @@
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 18px 16px 56px; background: #0b0f16; color: #e6edf6;
+  body { margin: 0; padding: 18px 16px 56px; background: #2b3d34; color: #e2e1d6;
          font: 15px/1.65 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; }
+  body { max-width: 840px; margin: 0 auto; }
+  :focus-visible { outline: 2px solid #bdcfbc; outline-offset: 3px; }
   h1 { font-size: 19px; margin: 0 0 4px; }
-  .sub { color: #8b98ab; font-size: 13px; margin-bottom: 18px; }
-  .card { background: #121826; border: 1px solid #1f2a3d; border-radius: 12px;
+  .sub { color: #c9cdc1; font-size: 13px; margin-bottom: 18px; }
+  .card { background: #3f4b43; border: 1px solid #718276; border-radius: 12px;
           padding: 14px; margin-bottom: 14px; }
-  label { display: block; font-size: 12.5px; color: #8b98ab; margin: 10px 0 4px; }
-  input { width: 100%; padding: 12px; font-size: 15px; color: #e6edf6;
-          background: #0b0f16; border: 1px solid #26334a; border-radius: 9px; }
-  select { width: 100%; padding: 12px; font-size: 15px; color: #e6edf6;
-           background: #0b0f16; border: 1px solid #26334a; border-radius: 9px; }
+  label { display: block; font-size: 12.5px; color: #c9cdc1; margin: 10px 0 4px; }
+  input { width: 100%; padding: 12px; font-size: 15px; color: #e2e1d6;
+          background: #2b3d34; border: 1px solid #718276; border-radius: 9px; }
+  select { width: 100%; padding: 12px; font-size: 15px; color: #e2e1d6;
+           background: #2b3d34; border: 1px solid #718276; border-radius: 9px; }
   button { width: 100%; min-height: 46px; margin-top: 12px; font-size: 15px; font-weight: 600;
-           color: #fff; background: #2f6feb; border: 0; border-radius: 10px; cursor: pointer; }
-  button.ghost { background: #1b2534; border: 1px solid #2b3852; }
+           color: #23372d; background: #b6c8b7; border: 0; border-radius: 10px; cursor: pointer; }
+  button.ghost { color: #e2e1d6; background: #46554b; border: 1px solid #bdcfbc; }
   button:disabled { opacity: .45; }
   .row { display: flex; gap: 10px; }
   .row button { margin-top: 10px; }
-  .t { padding: 9px 0; border-bottom: 1px solid #1c2739; font-size: 14px; }
+  .t { padding: 9px 0; border-bottom: 1px solid #718276; font-size: 14px; }
   .t:last-child { border-bottom: 0; }
-  .ok { color: #3fb950; } .no { color: #f85149; } .wait { color: #8b98ab; }
-  .n { color: #8b98ab; font-size: 12.5px; }
-  pre { white-space: pre-wrap; word-break: break-all; background: #0b0f16; border-radius: 9px;
+  .ok { color: #bdcfbc; } .no { color: #ffb0aa; } .wait { color: #c9cdc1; }
+  .n { color: #c9cdc1; font-size: 12.5px; }
+  pre { white-space: pre-wrap; word-break: break-all; background: #2b3d34; border-radius: 9px;
         padding: 12px; font-size: 12.5px; line-height: 1.55; margin: 12px 0 0; }
   .hint { font-size: 13px; color: #d3a95c; }
 </style>
@@ -55,26 +57,26 @@
   请在<strong>手机</strong>上打开 <code>https://ai.fenever.xyz/site/probe.html</code> 跑一遍。</div>
 
 <div class="card">
-  <label>Base URL</label>
+  <label for="base">Base URL</label>
   <input id="base" value="https://api.deepseek.com" autocomplete="off" spellcheck="false">
-  <label>模型名</label>
+  <label for="model">模型名</label>
   <input id="model" value="deepseek-flash" autocomplete="off" spellcheck="false">
-  <label>API Key（只留在这台手机的内存里，本页不存盘）</label>
+  <label for="key">API Key（只留在这台手机的内存里，本页不存盘）</label>
   <input id="key" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
-  <button id="run">跑全部六项</button>
+  <button id="run">跑前五项（第 6 项需手动）</button>
   <button id="one" class="ghost">只跑第 6 项：我要手动断网</button>
 </div>
 
 <div class="card">
   <div class="n">第 7 项单独跑（v0.32 W2 搜索源直连）：它只朝博查/Tavily 的源站发这一发，照样不给本站服务器发任何请求。</div>
-  <label>搜索源</label>
+  <label for="sdsource">搜索源</label>
   <select id="sdsource" aria-label="选择直连的搜索源">
     <option value="bocha">博查</option>
     <option value="tavily">Tavily</option>
   </select>
-  <label>搜索 API Key（和第 1 卡那把一样：只活在这台手机的内存里，刷新即无）</label>
+  <label for="sdkey">搜索 API Key（和第 1 卡那把一样：只活在这台手机的内存里，刷新即无）</label>
   <input id="sdkey" type="password" placeholder="sk-…" autocomplete="off" spellcheck="false">
-  <label>搜索词</label>
+  <label for="sdq">搜索词</label>
   <input id="sdq" value="Fenever" autocomplete="off" spellcheck="false">
   <button id="sdrun" class="ghost">跑第 7 项：搜索源直连</button>
 </div>
@@ -86,7 +88,7 @@
 </div>
 
 <div class="card">
-  <div class="n">下面这份报告可以直接复制粘贴。它不含你的 key 的任何片段。</div>
+  <div class="n">下面这份报告只展示状态及常用数值字段，不摘录供应商错误正文。</div>
   <div class="row"><button id="copy" class="ghost">复制报告</button></div>
   <pre id="report">—</pre>
 </div>
@@ -153,6 +155,23 @@ function running(k) {
   put(k, false, "正在跑…（最多等 20 秒，超时会写进报告）");
 }
 
+// Never include arbitrary upstream strings in the copyable diagnostic report.
+function safeError(e) {
+  if (e && Number.isInteger(e.status)) return "HTTP " + e.status;
+  if (e && e.timeout) return "请求超时";
+  if (e && e.name === "AbortError") return "请求已取消";
+  return "请求失败（连接、响应格式或 CORS）";
+}
+function safeUsage(u) {
+  if (!u || typeof u !== "object") return null;
+  const out = {};
+  ["prompt_tokens", "completion_tokens", "total_tokens", "input_tokens", "output_tokens",
+   "prompt_cache_hit_tokens", "prompt_cache_miss_tokens", "cached_tokens",
+   "reasoning_tokens"].forEach((name) => {
+    if (typeof u[name] === "number" && Number.isFinite(u[name])) out[name] = u[name];
+  });
+  return out;
+}
 function put(k, ok, line, detail) {
   const c = CHECKS.find((x) => x[0] === k);
   state.rows = state.rows.filter((x) => x.k !== k);
@@ -174,9 +193,8 @@ function body(model, messages, extra) {
 //
 // 为什么不是"上一个定时器 + ctrl.abort()"就够了：上一版就是这么写的，结果他手机上
 // 第 4 项还是永远停在"正在跑"。原因是 `if (!res.ok)` 分支里先 stopArm() 再去
-// await res.text()——看门狗在唯一会卡住的那一步之前被自己撤了。第 4 项是六项里
-// 唯一要读【错误响应体】的，而 X5 那类 WebView 在 401 的 body 上会停住；abort 也
-// 救不了，因为定时器已经不在了。
+// await res.text()——看门狗在唯一会卡住的那一步之前被自己撤了。第 4 项曾读取错误响应体，而 X5 那类 WebView 在 401 的 body 上会停住。
+// 现在错误分支完全不读正文，既避免等待，也防止回显凭据进入报告。
 //
 // 所以判据换成"每个 await 各自受一个期限约束"：期限挂在 Promise 上，不依赖
 // abort 是否真的能打断这个内核的请求。
@@ -198,20 +216,20 @@ async function callStream(label, extra, opts) {
   const started = performance.now();
   let firstByte = null, deltas = 0, chars = 0, usage = null, finish = "";
   let aborted = false;
-  if (opts && opts.stopAfter) setTimeout(() => { aborted = true; ctrl.abort(); }, opts.stopAfter);
+  const stopTimer = opts && opts.stopAfter ? setTimeout(() => { aborted = true; ctrl.abort(); }, opts.stopAfter) : null;
   try {
     const res = await withDeadline(fetch(endpoint(), {
       method: "POST",
-      headers: { "content-type": "application/json", authorization: "Bearer " + $("key").value.trim() },
+      headers: { "content-type": "application/json", authorization: "Bearer " + ((opts && opts.badKey) ? "invalid-probe-fixture" : $("key").value.trim()) },
+      credentials: "omit",
       body: JSON.stringify(body($("model").value.trim(),
         [{ role: "user", content: (opts && opts.prompt) || "说一句话证明你活着。" }],
         Object.assign({ stream: true }, extra || {}))),
       signal: ctrl.signal,
     }));
     if (!res.ok) {
-      // 错误体也要过期限：这一行以前是 stopArm() 之后裸 await，就是上面说的那个坑。
-      const t = await withDeadline(res.text()).catch(() => "");
-      throw Object.assign(new Error("HTTP " + res.status), { status: res.status, text: t.slice(0, 220) });
+      // 不读取供应商错误正文：可能回显 Authorization，报告不能泄露 key。
+      throw Object.assign(new Error("HTTP " + res.status), { status: res.status });
     }
     const reader = res.body.getReader();
     const dec = new TextDecoder();
@@ -233,17 +251,24 @@ async function callStream(label, extra, opts) {
         // 那样这个循环会永远等在 reader.read() 上——成功路径也会卡，不只错 key 这一项。
         if (payload === "[DONE]") { broke_on_done = true; break; }
         let j; try { j = JSON.parse(payload); } catch (e) { continue; }
-        if (j.usage) usage = j.usage;
+        if (j.usage) usage = safeUsage(j.usage);
         const d = (j.choices && j.choices[0] && j.choices[0].delta) || null;
         if (d && (d.content || d.reasoning_content)) {
           deltas++; chars += ((d.content || "") + (d.reasoning_content || "")).length;
         }
-        if (j.choices && j.choices[0] && j.choices[0].finish_reason) finish = j.choices[0].finish_reason;
+        if (j.choices && j.choices[0] && j.choices[0].finish_reason) {
+          const value = j.choices[0].finish_reason;
+          finish = ["stop", "length", "tool_calls", "content_filter", "function_call"].includes(value) ? value : "其他";
+        }
       }
       if (broke_on_done) break;
     }
     return { firstByte, deltas, chars, usage, finish, aborted, ms: performance.now() - started };
+  } catch (e) {
+    if (aborted && e.name === "AbortError") return { firstByte, deltas, chars, usage, finish, aborted, ms: performance.now() - started };
+    throw e;
   } finally {
+    if (stopTimer !== null) clearTimeout(stopTimer);
     // 无论走到哪一步，都把请求真正放掉：期限只保证"这一项会落地"，
     // 不保证连接被关——手机上一条挂着的长连接会一直吃流量。
     try { ctrl.abort(); } catch (_) {}
@@ -268,50 +293,52 @@ async function runAll() {
     put("1", r.deltas > 0, `首字 ${Math.round(r.firstByte)}ms，增量 ${r.deltas} 块 / ${r.chars} 字，` +
         `共 ${Math.round(r.ms)}ms，finish=${r.finish || "无"}`,
         r.deltas ? "" : "连上了但一个增量都没拿到——流式解析或供应商行为要查");
-  } catch (e) { put("1", false, e.message, e.text || ""); }
+  } catch (e) { put("1", false, safeError(e)); }
 
   running("2");
   // 2 usage 回传
   try {
-    const r = await callStream(null, { include_usage: true });
+    const r = await callStream(null, { stream_options: { include_usage: true } });
     const u = r.usage;
     put("2", !!u, u ? "回传了：" + JSON.stringify(u) : "最后一个块里没有 usage 字段",
-        u ? "字段名以这份 JSON 为准，账本照它写" : "那账本只能走非流式的 usage，或本地估算——两者要分清");
-  } catch (e) { put("2", false, e.message, e.text || ""); }
+        u ? "只展示常用数值字段；其他字段需要在供应商文档确认" : "那账本只能走非流式的 usage，或本地估算——两者要分清");
+  } catch (e) { put("2", false, safeError(e)); }
 
   running("3");
-  // 3 非流式
+  // 3 非流式：网络和响应 JSON 均有期限，错误正文不进报告。
+  const nonstreamCtrl = new AbortController();
   try {
     const t0 = performance.now();
-    const res = await fetch(endpoint(), {
+    const res = await withDeadline(fetch(endpoint(), {
       method: "POST",
+      credentials: "omit",
+      signal: nonstreamCtrl.signal,
       headers: { "content-type": "application/json", authorization: "Bearer " + $("key").value.trim() },
       body: JSON.stringify(body($("model").value.trim(), [{ role: "user", content: "一个字：好" }])),
-    });
-    if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { text: (await res.text()).slice(0, 220) });
-    const j = await res.json();
-    put("3", true, `${Math.round(performance.now() - t0)}ms，usage=${JSON.stringify(j.usage || "无")}`);
-  } catch (e) { put("3", false, e.message, e.text || ""); }
+    }));
+    if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { status: res.status });
+    const j = await withDeadline(res.json());
+    put("3", true, `${Math.round(performance.now() - t0)}ms，usage=${JSON.stringify(safeUsage(j.usage) || "无")}`);
+  } catch (e) { put("3", false, safeError(e)); }
+  finally { nonstreamCtrl.abort(); }
 
   running("4");
-  // 4 错 key
+  // 4 独立的无效测试凭据；绝不修改或变形输入框中的真实 key。
   try {
-    const good = $("key").value;
-    $("key").value = good.slice(0, -1) + (good.slice(-1) === "x" ? "y" : "x");
-    await callStream();
-    $("key").value = good;
+    await callStream(null, null, { badKey: true });
     put("4", false, "错的 key 居然成功了？那这条供应商不接受鉴权，得查");
   } catch (e) {
-    $("key").value = good;
-    put("4", /401|403/.test(String(e.status)), `状态码 ${e.status}，文案：${(e.text || "").slice(0, 120)}`);
+    put("4", e.status === 401 || e.status === 403, safeError(e));
   }
 
   running("5");
   // 5 中途取消（前端主动 abort，模拟"切后台/关页面"）
   try {
     const r = await callStream(null, null, { stopAfter: 2500, prompt: "从 1 数到 500，每个数字一行。" });
-    put("5", r.deltas > 0, `2.5s 时主动中断：已收 ${r.deltas} 块 / ${r.chars} 字，aborted=${r.aborted}`);
-  } catch (e) { put("5", false, e.message, e.text || ""); }
+    put("5", r.deltas > 0 && r.aborted, r.aborted
+      ? `2.5s 时主动中断：已收 ${r.deltas} 块 / ${r.chars} 字`
+      : "回答在 2.5 秒前结束，未测到中途取消");
+  } catch (e) { put("5", false, safeError(e)); }
 
   } finally {
     // 收尾写在 finally 里：以前它是函数最后一行，任何一项在 try 外面抛了，
@@ -326,16 +353,18 @@ async function runOffline() {
   $("run").disabled = $("one").disabled = true;
   state.at = new Date().toLocaleString("zh-CN", { hour12: false });
   try {
+    if (!$("key").value.trim()) { put("6", false, "key 没填，请先填写"); return; }
     put("6", false, "正在跑——现在请开飞行模式，看它多久、以什么方式失败");
     render();
     const r = await callStream(null, null, { prompt: "从 1 数到 500，每个数字一行。" });
     put("6", false, `断网后它还是跑完了（说明没测到）：${r.deltas} 块`,
         "请确认你确实在生成过程中断开了网络，而不是在结束后");
   } catch (e) {
-    put("6", true, `断网如期失败：${e.name || ""} ${e.message}`,
-        "错误名决定界面该显示什么文案，别省略");
+    put("6", !e.status, `请求失败：${safeError(e)}`,
+        "请确认失败是否发生在实际断网之后；认证错误不算断网测试成功。");
+  } finally {
+    $("run").disabled = $("one").disabled = false;
   }
-  $("run").disabled = $("one").disabled = false;
 }
 
 async function runSearchDirect() {
@@ -360,7 +389,7 @@ async function runSearchDirect() {
       }));
       // 和设置页同一个纪律：错误分支不读响应体——上游可能把请求头原样打印回来，
       // 而这一页的报告是设计成整段贴到公开处的，一个 key 片段都不能搭顺风车。
-      if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { http: true });
+      if (!res.ok) throw Object.assign(new Error("HTTP " + res.status), { status: res.status });
       const j = await withDeadline(res.json());
       const hits = ep.rows(j).filter((x) => x &&
         ep.titles.some((t) => String(x[t] || "").trim()) &&
@@ -372,7 +401,7 @@ async function runSearchDirect() {
     } catch (e) {
       const unreachable = e.name === "AbortError" || /Failed to fetch|Load failed/.test(e.message);
       put("7", false,
-          `${ep.label}：` + (e.timeout || !unreachable ? e.message
+          `${ep.label}：` + (e.timeout || !unreachable ? safeError(e)
                                                        : "请求没能到源站（离线，或被 CORS 拦下）"),
           unreachable ? "CORS 通不通的结论就记在这一行：换个网络（比如关代理）再跑一发对照。" : "");
     } finally {

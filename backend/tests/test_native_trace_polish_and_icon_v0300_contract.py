@@ -115,9 +115,9 @@ def test_sending_a_question_stashes_the_keyboard():
     这 ROM 上 show 动画会吞掉紧随的一次 hide()，单发压不住。
     """
     src = _text(CHAT)
-    send = _body(src, "fun sendNow(text: String)")
+    send = _body(src, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft)")
     assert "stashIme()" in send, "发送路径不再收键盘了：用户每次都要多点一下键盘的收起"
-    assert send.index("stashIme()") < send.index("streamInto()"), \
+    assert send.index("stashIme()") < send.index("streamInto(reply?.message_ref, replyScope)"), \
         "收键盘排在 streamInto() 之后：流一开就重组，键盘压不干净，得在起流之前"
 
 
@@ -129,7 +129,7 @@ def test_ime_kit_is_declared_before_send_now():
     """
     src = _text(CHAT)
     kit = src.index("fun stashIme()")
-    send = src.index("fun sendNow(text: String)")
+    send = src.index("fun sendNow(text: String, reply: ReplyTarget? = replyDraft)")
     assert kit < send, "stashIme 又跑到 sendNow 后面了：局部函数前向引用，assembleDebug 当场红"
     assert src.index("val imeStash = remember { Handler(Looper.getMainLooper()) }") < send
     assert "imeStash.removeCallbacksAndMessages(null)" in src, "离开组合时清不掉排队中的补刀"

@@ -171,7 +171,7 @@ def test_native_ring_and_panel_compose():
 def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
-    send = _block(c, "fun sendNow(text: String) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
     assert "if (busy) {" in send and "queues[" in send, "忙时发送没入队"
     assert "queuePaused[" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
@@ -199,7 +199,7 @@ def test_native_relay_queue_data_shape_and_limits():
 
 def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
     busy_branch = _block(send, "if (busy) {")
     assert "QUEUE_MAX_ITEMS" in busy_branch and "接力队列已满" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
@@ -210,7 +210,7 @@ def test_native_relay_queue_enqueue_stop_and_normal_gates():
     assert "var afterStreamEnd: (String, Int, Boolean) -> Unit" in c
     assert c.index("var afterStreamEnd") < c.index("fun streamInto("), \
         "局部变量不能前向引用：afterStreamEnd 必须声明在 streamInto 之前"
-    rs = _block(c, "fun streamInto() {")
+    rs = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
     assert "afterStreamEnd(sidAtSend, epochAtSend, normal)" in rs
     n_at = rs.index("val normal =")
     n_line = rs[n_at:rs.index("\n", n_at)]
@@ -238,7 +238,7 @@ def test_native_relay_relay_and_force_next():
 
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
     assert "val echo = t == input.text.trim()" in send, "没判正文是否就是输入框内容"
     assert 'if (echo) input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"
@@ -595,7 +595,7 @@ def test_i1_ring_remember_keys_use_values_not_sizes():
 
 def test_m2_relay_gate_cleared_only_at_stream_end():
     """M-2：sendingQueueId 第二道闸的清除从 sendNow 后挪到每轮收尾入口。
-    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text) 之后
+    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text, reply = null) 之后
     → tail 断言红；删掉同步段的 sessions.any → 第二条断言红。"""
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
@@ -605,7 +605,7 @@ def test_m2_relay_gate_cleared_only_at_stream_end():
     # 不在「闸已清、busy 未置真」的窗口里挂起
     assert "sessions.any { it.session_id == sessionId }" in mr, \
         "同步段没确保证 ensureSession 直回：可能走进新建会话的挂起路径"
-    tail = mr[mr.index("sendNow(item.text)"):]
+    tail = mr[mr.index("sendNow(item.text, reply = null)"):]
     assert "sendingQueueId = null" not in tail, \
         "清闸挪回 sendNow 之后：busy 置真前的窗口又敞开了"
 
@@ -1079,7 +1079,7 @@ def test_native_body_omits_the_key_rather_than_sending_null_or_empty():
     for shape in ('put("thinking_level"', '"thinking_level" to JsonPrimitive',
                   "thinkingLevel?.let { JsonPrimitive", '"thinking_level" to JsonNull'):
         assert shape not in api, f"请求体里出现了无条件/空值形状：{shape}"
-    assert "JsonNull" not in api, "用 JsonNull 占位＝发了一个 null 格而不是省略"
+    assert "JsonNull" not in api[api.index("fun chatPayload("):api.index("suspend fun chat(payload")], "用 JsonNull 占位＝发了一个 null 格而不是省略"
     rs = _block(chat, "fun streamInto(")
     assert "thinkingLevelForSend(currentProvider())" in rs, \
         "发送点没现读这条记录再问闸（用了缓存副本或干脆没问）"
@@ -1087,7 +1087,7 @@ def test_native_body_omits_the_key_rather_than_sending_null_or_empty():
     # 「只有一个出处」这句要**全树**数才成立：调用点搬到别的 .kt 里，`chat.count(...)` 数不到它；
     # 而且整串钉住之后，尾巴上再补一层"空值回补"也当场红（复审 M1 今天能带着空串绿）。
     corpus = _native_kt_corpus()
-    slots = [(rel, " ".join(_split_top_level_args(inner)[-1].split()))
+    slots = [(rel, " ".join(_split_top_level_args(inner)[-2].split()))
              for rel, text in corpus.items()
              for inner in _call_inner_args(text, "Api.chatPayload(")]
     assert len(slots) == 1, \

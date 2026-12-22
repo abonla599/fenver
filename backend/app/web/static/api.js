@@ -341,12 +341,13 @@ const API = (() => {
     // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
     const taskWrite = method === "POST" && (path === "/v1/tasks"
       || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
+    const scopedWrite = taskWrite || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
     let res;
     try {
       res = await fetch(path, {
         method,
         signal,
-        ...(taskWrite ? { redirect: "error" } : {}),
+        ...(scopedWrite ? { redirect: "error" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
@@ -356,7 +357,7 @@ const API = (() => {
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) { NetMinder.note(e); throw e; }
-    if (res.status === 428 && !taskWrite) {
+    if (res.status === 428 && !scopedWrite) {
       if (reauthTried) throw await parseError(res);
       const pw = await askAdminReauth();
       if (!pw) throw new Error("已取消二次验证");
@@ -376,7 +377,7 @@ const API = (() => {
       }
       return request(path, { method, body, signal }, healed, true);
     }
-    if (res.status === 401 && !taskWrite && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
+    if (res.status === 401 && !scopedWrite && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
       /* 绝对上限到点的那一次 401：先试阶梯第三层，成了就把原来这一枪原样重打一次。
        * `healed` 是递归闸门——重打那一枪再 401 就照老路抛给 needsAuth 落登录页，
        * 一次失败最多两发请求，绝不在这条缝里循环。 */
@@ -436,8 +437,16 @@ const API = (() => {
     let lastEventId = "";       // "<run_id>:<seq>"，续播时放进 Last-Event-ID
     let resumable = true;       // 收到 cannot_resume 置 false：这一轮续不上了
     let attempt = 0;            // 已经续播过几次
+    const scopedQuote = deps.scopedQuote === true;
+    const scopeCurrent = () => !scopedQuote || (typeof deps.scopeCurrent === "function" && deps.scopeCurrent());
+    const quoteCursor = () => !!runId && lastEventId.startsWith(runId + ":")
+      && /^\d+$/.test(lastEventId.slice(runId.length + 1));
+    const scopeError = () => Object.assign(new Error("会话已切换，这条引用回复不会重发"), {
+      kind: "need-history", needHistory: true, retryable: false,
+    });
 
     for (;;) {
+      if (!scopeCurrent()) throw scopeError();
       let buf = "";
       let res;
       try {
@@ -446,7 +455,8 @@ const API = (() => {
         // open 抛出 = 这一枪根本没到服务端（断网 / DNS / 连不上）。
         // 从没握手成功 = 还没开这一轮，退避后重开一次同一条流端点是安全的；
         // 已经拿到过 run_id = 服务端正在跑这一轮，只能带游标续播，不能重发生成。
-        if (attempt < maxAttempts) {
+        if (!scopeCurrent()) throw scopeError();
+        if (attempt < maxAttempts && (!scopedQuote || quoteCursor())) {
           attempt += 1;
           if (runId && onStatus) onStatus(resumeStatus);
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt - 1));
@@ -459,11 +469,12 @@ const API = (() => {
         throw err;
       }
 
+      if (!scopeCurrent()) throw scopeError();
       if (!res.ok || !res.body) {
         // 410 是明确的"续不上，别重发，去会话里取"；其它非 2xx 是这一轮请求本身的问题。
         // 两种都不回头重发生成；有 run_id 且没到上限的意外状态，当作断线退避后重试。
         const status = res.status;
-        if (status !== 410 && runId && resumable && attempt < maxAttempts) {
+        if (status !== 410 && runId && resumable && attempt < maxAttempts && (!scopedQuote || quoteCursor())) {
           attempt += 1;
           if (onStatus) onStatus(resumeStatus);
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt - 1));
@@ -484,6 +495,7 @@ const API = (() => {
       readLoop:
       for (;;) {
         const { value, done } = await reader.read();
+        if (!scopeCurrent()) { await reader.cancel().catch(() => {}); throw scopeError(); }
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         let idx;
@@ -545,7 +557,7 @@ const API = (() => {
 
       // 连接关闭却没有终帧 = 断线。拿不到 run_id、或服务端已说续不上，就没有可续播的东西：
       // 转取历史，绝不重发生成。否则带游标退避重开续播，试到上限同样转取历史。
-      if (!runId || !resumable) {
+      if (!runId || !resumable || (scopedQuote && !quoteCursor())) {
         const err = new Error("这一轮接不上了：不用重发原文，结果会写进会话历史，刷新会话取回");
         err.kind = "need-history";
         err.needHistory = true;
@@ -576,6 +588,7 @@ const API = (() => {
    * 且 opts.onEvent 也算同一条缝（与 onStatus/onRun 那一组同风格），界面两种挂法都行。
    */
   async function streamChat(opts, onChunk, onEvent) {
+    const scopedQuote = typeof opts.replyTo === "string" && !!opts.replyTo;
     const open = async (lastEventId) => {
       const headers = { "Content-Type": "application/json", ...authHeaders(), ...csrfHeaders("POST") };
       if (lastEventId) headers["Last-Event-ID"] = lastEventId;   // 续播凭据：<run_id>:<seq>
@@ -589,6 +602,7 @@ const API = (() => {
       // 那是两件事。所以这里不写 `opts.thinkingLevel` 直接进对象字面量的形状——
       // 那种写法会把 undefined / null / 空串 / 0 一路发出去，而这一格的键从今天起
       // 在源码里只有一个赋值出处，判据在 test_v0391_web_cockpit_ui.py。
+      if (typeof opts.replyTo === "string" && opts.replyTo) body.reply_to = opts.replyTo;
       if (typeof opts.thinkingLevel === "string" && opts.thinkingLevel !== "") {
         body.thinking_level = opts.thinkingLevel;
       }
@@ -597,6 +611,7 @@ const API = (() => {
         res = await fetch("/v1/chat/stream", {
           method: "POST",
           signal: opts.signal,
+          ...(scopedQuote ? { redirect: "error" } : {}),
           credentials: "same-origin",
           headers,
           body: JSON.stringify(body),
@@ -615,6 +630,7 @@ const API = (() => {
     try {
       out = await runResilientStream({
         open, onChunk, onEvent: onEvent || (opts && opts.onEvent),
+        scopedQuote, scopeCurrent: opts.scopeCurrent,
         onStatus: opts.onStatus, onRun: opts.onRun, onUnknown: opts.onUnknown,
         sleep: defaultSleep, maxAttempts: STREAM_RESUME_MAX_ATTEMPTS,
         resumeStatus: STREAM_RESUME_STATUS,
@@ -749,6 +765,9 @@ const API = (() => {
     createSession: (model) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST" }),
     listSessions: () => request("/v1/sessions"),
     getSession: (id) => request("/v1/sessions/" + encodeURIComponent(id)),
+    setMessageReaction: (sid, ref, emoji) => request(
+      `/v1/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(ref)}/reaction`,
+      { method: "PUT", body: { emoji } }),
     deleteSession: (id) => request("/v1/sessions/" + encodeURIComponent(id), { method: "DELETE" }),
     /* 导出：换一张一次性下载票据。壳里的 WebView 收不到 blob 下载、也不会给下载
        请求带 Authorization，所以文件必须由服务端给一个真实的 https 链接。 */

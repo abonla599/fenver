@@ -12,6 +12,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -53,6 +54,14 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
 @Serializable data class ChatMessageDto(val role: String, val content: String)
 @Serializable data class AttachmentDto(val id: String = "", val name: String = "",
                                        val kind: String = "", val size: Long = 0)
+@Serializable data class ReplyTarget(val message_ref: String = "", val role: String = "", val excerpt: String = "")
+@Serializable data class MessageReaction(val message_ref: String = "", val reaction: String? = null)
+internal val MESSAGE_REACTIONS = listOf("❤️", "👍", "👎", "‼️", "😂", "✅")
+internal class MessageScope(val owner: String, val server: String, val token: String) {
+    fun current() = xyz.fenever.assistant.core.TaskCenter.sameRequestScope(
+        owner, server, token, Prefs.currentEntry()?.userId.orEmpty(),
+        Prefs.baseUrl, Prefs.tokenFor(owner))
+}
 @Serializable data class StoredMessage(val role: String, val content: String,
                                        val message_id: String? = null,
                                        val model: String? = null,
@@ -61,7 +70,9 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
                                        // 原样收进 JsonObject 最省也最不丢字段；界面层再翻译成
                                        // UI 模型。json 开了 ignoreUnknownKeys（见 Api.json），
                                        // 服务端将来给步加键，老包也只是看不懂而不是解崩。
-                                       val trace: List<JsonObject>? = null)
+                                       val trace: List<JsonObject>? = null,
+                                       val message_ref: String? = null, val reaction: String? = null,
+                                       val reply_to: ReplyTarget? = null)
 @Serializable data class SessionDetail(val session_id: String = "", val title: String = "新对话",
                                        val created_at: String = "", val model: String = "",
                                        val messages: List<StoredMessage> = emptyList())
@@ -368,13 +379,43 @@ object Api {
             else "?model=" + java.net.URLEncoder.encode(model, "UTF-8")), "POST")
     suspend fun getSession(id: String): SessionDetail =
         callJson("/v1/sessions/" + enc(id))
+    internal fun messageScope(owner: String, server: String): MessageScope =
+        MessageScope(owner, server, Prefs.tokenFor(owner))
+
+    private suspend fun messageRequest(path: String, body: String?, method: String,
+                                       scope: MessageScope): String {
+        val response = try {
+            withContext(Dispatchers.IO) {
+                taskWriteTransport.exchangeMethod(path, body, scope.server, scope.token, method, scope::current)
+            }
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+        }
+        if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+        if (response.code !in 200..299)
+            throw ApiException(response.code, failDetail(response.text, response.code))
+        return response.text
+    }
+
+    internal suspend fun getMessageMetadata(id: String, scope: MessageScope): SessionDetail =
+        json.decodeFromString(messageRequest("/v1/sessions/" + enc(id), null, "GET", scope))
+
+    internal suspend fun reactToMessage(id: String, ref: String, emoji: String?,
+                                        scope: MessageScope): MessageReaction {
+        require(ref.isNotBlank() && (emoji == null || emoji in MESSAGE_REACTIONS))
+        val body = buildJsonObject { put("emoji", emoji?.let { JsonPrimitive(it) } ?: JsonNull) }.toString()
+        return json.decodeFromString(messageRequest(
+            "/v1/sessions/" + enc(id) + "/messages/" + enc(ref) + "/reaction", body, "PUT", scope))
+    }
+
     suspend fun deleteSession(id: String) { call("/v1/sessions/" + enc(id), "DELETE") }
-    suspend fun replaceMessages(id: String, messages: List<StoredMessage>) {
+    internal suspend fun replaceMessages(id: String, messages: List<StoredMessage>, scope: MessageScope? = null) {
         val arr = JsonArray(messages.map { m ->
             buildJsonObject {
                 put("role", JsonPrimitive(m.role))
                 put("content", JsonPrimitive(m.content))
                 m.message_id?.let { put("message_id", JsonPrimitive(it)) }
+                m.message_ref?.let { put("message_ref", JsonPrimitive(it)) }
                 m.model?.let { put("model", JsonPrimitive(it)) }
                 // 整份历史回写是 PUT 全量替换：这一句不带 trace，服务端落好的过程留痕
                 // 就在每一次保存之后被抹平（v0.29.0 落盘回放的命门）。空数组不发——
@@ -382,8 +423,10 @@ object Api {
                 m.trace?.let { if (it.isNotEmpty()) put("trace", JsonArray(it)) }
             }
         })
-        call("/v1/sessions/" + enc(id) + "/messages", "PUT",
-            buildJsonObject { put("messages", arr) }.toString())
+        val path = "/v1/sessions/" + enc(id) + "/messages"
+        val body = buildJsonObject { put("messages", arr) }.toString()
+        if (scope == null) call(path, "PUT", body)
+        else messageRequest(path, body, "PUT", scope)
     }
     /* 导出：换一张一次性下载票据。T2.4 起原生不再把票据交给外部浏览器——
        签回的 path 过 ExportName.isTicketPath 门后直接进 DownloadManager 兑换
@@ -557,7 +600,7 @@ object Api {
        providerId 传 null 时整个键省略（服务端用它自己的默认）。 */
     fun chatPayload(providerId: String?, model: String?, messages: List<ChatMessageDto>,
                     attachments: List<String>, sessionId: String?,
-                    thinkingLevel: String? = null): String {
+                    thinkingLevel: String? = null, replyTo: String? = null): String {
         val msgs = JsonArray(messages.map { m ->
             buildJsonObject {
                 put("role", JsonPrimitive(m.role))
@@ -574,6 +617,7 @@ object Api {
             // 但值是空的"当两件事。调用方负责把"没什么要发的"传成 null（见 ChatUi 那唯一
             // 的发送点），这一格不许在这里有缺省值。
             "thinking_level" to thinkingLevel?.let { s(it) },
+            "reply_to" to s(replyTo),
         ))
     }
 
@@ -712,7 +756,25 @@ object Api {
        所以续播凭据由这里手动塞进头里（协议上这是 SSE 的合法用法）。
        body 每次照发（与网页 api.js 的 open 逐字同语义）：路由是 POST-only，Builder 不挂
        方法就是 GET——v0.25.0 壳在这里漏过一次 .post()，线上整轮 405。 */
-    private fun openStream(payload: String, lastEventId: String?): okhttp3.Response {
+    private val scopedStreamClient = client.newBuilder()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+
+    private fun openStream(payload: String, lastEventId: String?, messageScope: MessageScope? = null): okhttp3.Response {
+        if (messageScope != null) {
+            if (!messageScope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+            val bytes = payload.toRequestBody(JSON_MT)
+            val oneShot = object : okhttp3.RequestBody() {
+                override fun contentType() = bytes.contentType()
+                override fun contentLength() = bytes.contentLength()
+                override fun writeTo(sink: okio.BufferedSink) = bytes.writeTo(sink)
+                override fun isOneShot() = true
+            }
+            val req = Request.Builder().url(messageScope.server.trimEnd('/') + "/v1/chat/stream")
+                .header("Authorization", "Bearer " + messageScope.token).post(oneShot)
+                .apply { if (lastEventId != null) header("Last-Event-ID", lastEventId) }.build()
+            if (!messageScope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+            return scopedStreamClient.newCall(req).execute()
+        }
         val rb = request("/v1/chat/stream").post(payload.toRequestBody(JSON_MT)).apply {
             if (lastEventId != null) header("Last-Event-ID", lastEventId)
         }
@@ -731,9 +793,10 @@ object Api {
          历史取回已落库的最终答案——那一轮的钱要么已花、要么被服务端的轮次边界钱闸停在边界，
          结果都在 sessions 里，重发只会再付一次、再落一条一样的助手消息。
        - 断线重连那一句话人话走 onStatus；run_id 一旦取到交 onRun（界面存起来给"停止"用）。 */
-    fun streamChat(payload: String,
+    internal fun streamChat(payload: String,
                    onStatus: ((String) -> Unit)? = null,
-                   onRun: ((String) -> Unit)? = null): Flow<ChatEvent> = flow {
+                   onRun: ((String) -> Unit)? = null,
+                   messageScope: MessageScope? = null): Flow<ChatEvent> = flow {
         val st = StreamResumeState()
         /* 判据 9 的原生落点：这一轮流在跑的时候续期一律不动手（见 SessionRenew）。
            计数在 onCompletion 里减——正常收尾、异常、上层取消（"停止"）三条路都算
@@ -743,10 +806,11 @@ object Api {
         resumeLoop@ while (!st.terminal) {
             // open 抛出 = 这一枪根本没到服务端（断网 / DNS / 连不上）。
             val res = try {
-                openStream(payload, st.lastEventId.ifEmpty { null })
+                openStream(payload, st.lastEventId.ifEmpty { null }, messageScope)
             } catch (ce: CancellationException) {
                 throw ce           // 上层取消（"停止"的本地兜底）不能被当断线吞掉
             } catch (e: Exception) {
+                if (messageScope != null && (!messageScope.current() || st.runId.isEmpty())) throw e
                 null
             }
             if (res == null) {
@@ -770,7 +834,7 @@ object Api {
                 }
                 if (!res.isSuccessful) {
                     // 有 run_id、还能续、且没到上限的意外状态，当作断线退避后带游标重试。
-                    if (st.runId.isNotEmpty() && st.resumable &&
+                    if ((messageScope == null || res.code != 401) && st.runId.isNotEmpty() && st.resumable &&
                         attempt < STREAM_RESUME_MAX_ATTEMPTS) {
                         attempt += 1
                         onStatus?.invoke(STREAM_RESUME_STATUS)

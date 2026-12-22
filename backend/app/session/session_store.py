@@ -10,6 +10,8 @@ import json
 import os
 import threading
 import uuid
+from collections import Counter
+from copy import deepcopy
 from datetime import datetime
 
 from app.core import stream_events as se
@@ -17,6 +19,10 @@ from app.core.atomic_write import write_json_atomic
 from app.core.limits import MAX_SESSION_MESSAGES
 from app.core.owner_backfill import backfill_owner
 from app.core.paths import data_root
+
+
+REACTION_EMOJI = frozenset(("❤️", "👍", "👎", "‼️", "😂", "✅"))
+REPLY_EXCERPT_CHARS = 500
 
 
 class SessionLimitError(ValueError):
@@ -64,6 +70,31 @@ class SessionStore:
         if isinstance(data, dict):
             self._sessions = data
         self._backfill_owner()
+        # Legacy messages have no action identity. Derive stable refs for
+        # unchanged legacy snapshots, without a startup rewrite; the next
+        # successful mutation persists them.
+        for sid, session in self._sessions.items():
+            if not isinstance(session, dict):
+                continue
+            used = set()
+            for index, message in enumerate(session.get("messages") or []):
+                if (not isinstance(message, dict)
+                        or message.get("role") not in ("user", "assistant")
+                        or not isinstance(message.get("content"), str)):
+                    continue
+                ref = message.get("message_ref")
+                if not isinstance(ref, str) or not ref or ref in used:
+                    name = json.dumps([sid, index, message["role"], message["content"],
+                                       message.get("message_id")], ensure_ascii=False, sort_keys=True)
+                    ref = str(uuid.uuid5(uuid.NAMESPACE_URL, "fenver-message-ref:" + name))
+                    if ref in used:
+                        ref = self._new_ref()
+                    message["message_ref"] = ref
+                used.add(ref)
+
+    @staticmethod
+    def _new_ref():
+        return str(uuid.uuid4())
 
     def _backfill_owner(self):
         """把身份层之前建的会话认给本机管理员：它们确实都是他一个人聊出来的。
@@ -156,7 +187,10 @@ class SessionStore:
         uploads 那边早就是这个形状（`store.public(record)`）。
         """
         out = cls._summary("", record)
-        out["messages"] = record.get("messages", [])
+        out["messages"] = [
+            {**m, "reaction": m.get("reaction")} if isinstance(m, dict) else m
+            for m in record.get("messages", [])
+        ]
         return out
 
     def list_summaries(self, owner: str) -> list:
@@ -177,10 +211,14 @@ class SessionStore:
 
     def add_message(self, session_id: str, owner: str, role: str, content: str,
                     message_id: str = None, memory_ids: list = None,
-                    trace: list = None) -> bool:
+                    trace: list = None, *, reply_to: dict = None) -> bool:
         entry = self._entry(role, content, message_id, memory_ids, trace)
         if entry is None:
             return False
+        if role in ("user", "assistant"):
+            entry["message_ref"] = self._new_ref()
+        if role == "user" and reply_to is not None:
+            entry["reply_to"] = deepcopy(reply_to)
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
@@ -190,6 +228,57 @@ class SessionStore:
                 session["title"] = entry["content"][:20]
             self._flush()
             return True
+
+    @staticmethod
+    def _find_ref(session, message_ref):
+        matches = [m for m in session.get("messages", [])
+                   if isinstance(m, dict) and m.get("message_ref") == message_ref
+                   and m.get("role") in ("user", "assistant")
+                   and isinstance(m.get("content"), str)]
+        return matches[0] if len(matches) == 1 else None
+
+    def resolve_reply(self, session_id: str, owner: str, message_ref: str):
+        """Resolve an immutable, bounded quote in the caller's own conversation."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not session or session.get("owner") != owner:
+                return None
+            entry = self._find_ref(session, message_ref)
+            if entry is None:
+                return None
+            content = entry["content"]
+            excerpt = content[:REPLY_EXCERPT_CHARS]
+            if len(content) > REPLY_EXCERPT_CHARS:
+                excerpt += "…"
+            return {"message_ref": message_ref, "role": entry["role"], "excerpt": excerpt}
+
+    def set_reaction(self, session_id: str, owner: str, message_ref: str, emoji):
+        """Set or clear the caller's own single reaction; never model feedback."""
+        if emoji is not None and emoji not in REACTION_EMOJI:
+            raise ValueError("不支持的表情")
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not session or session.get("owner") != owner:
+                return None
+            entry = self._find_ref(session, message_ref)
+            if entry is None:
+                return None
+            previous = entry.get("reaction")
+            if previous != emoji:
+                had_value = "reaction" in entry
+                if emoji is None:
+                    entry.pop("reaction", None)
+                else:
+                    entry["reaction"] = emoji
+                try:
+                    self._flush()
+                except Exception:
+                    if had_value:
+                        entry["reaction"] = previous
+                    else:
+                        entry.pop("reaction", None)
+                    raise
+            return {"message_ref": message_ref, "reaction": emoji}
 
     def find_message(self, message_id: str, owner: str):
         """按 message_id 反查，返回 {"session_id", "message"}；不属于你就当作没有。"""
@@ -224,14 +313,93 @@ class SessionStore:
         if len(messages or []) > MAX_SESSION_MESSAGES:
             raise SessionLimitError(
                 f"messages 最多 {MAX_SESSION_MESSAGES} 条，现在 {len(messages)} 条")
-        cleaned = self._clean(messages)
+        cleaned = []
+        hints = []
+        for item in messages or []:
+            if not isinstance(item, dict):
+                continue
+            entry = self._entry(item.get("role"), item.get("content"),
+                                item.get("message_id"), item.get("memory_ids"),
+                                item.get("trace"))
+            if entry is not None:
+                cleaned.append(entry)
+                hint = item.get("message_ref")
+                hints.append(hint if isinstance(hint, str) and hint else None)
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
                 return False
+            previous = session["messages"]
+            had_title = "title" in session
+            previous_title = session.get("title")
+            self._merge_message_state(previous, cleaned, hints)
             session["messages"] = cleaned
             first_user = next((m for m in cleaned if m["role"] == "user"), None)
             if first_user:
                 session["title"] = first_user["content"][:20]
-            self._flush()
+            try:
+                self._flush()
+            except Exception:
+                session["messages"] = previous
+                if had_title:
+                    session["title"] = previous_title
+                else:
+                    session.pop("title", None)
+                raise
             return True
+
+    @staticmethod
+    def _message_identity(message):
+        return (message.get("role"), message.get("content"), message.get("message_id"))
+
+    @classmethod
+    def _merge_message_state(cls, old, new, hints):
+        """Whole-history writes cannot author server action metadata.
+
+        Explicit refs match only unedited records and cannot be reused twice.
+        Old clients without refs can preserve a uniquely matching unchanged
+        record (including a just-sent user message); ambiguous duplicates are
+        never guessed. Resolve explicit matches before legacy fallback.
+        """
+        old_by_ref = {}
+        for message in old:
+            if isinstance(message, dict) and isinstance(message.get("message_ref"), str):
+                old_by_ref.setdefault(message["message_ref"], []).append(message)
+        matches = {}
+        claimed = set()
+        hint_counts = Counter(h for h in hints if h is not None)
+        for index, hint in enumerate(hints):
+            candidates = old_by_ref.get(hint, [])
+            if (hint is not None and hint_counts[hint] == 1 and len(candidates) == 1
+                    and cls._message_identity(candidates[0]) == cls._message_identity(new[index])):
+                matches[index] = candidates[0]
+                claimed.add(hint)
+        old_by_identity = {}
+        for message in old:
+            if not isinstance(message, dict):
+                continue
+            ref = message.get("message_ref")
+            ident = cls._message_identity(message)
+            # A stale/duplicate explicit ref must not be recovered through
+            # another ref-less row merely because its content happened to match.
+            if (ref not in claimed and ref not in hint_counts and isinstance(ref, str)
+                    and all(v is None or isinstance(v, str) for v in ident)):
+                old_by_identity.setdefault(ident, []).append(message)
+        unmatched = Counter(cls._message_identity(m) for i, m in enumerate(new)
+                            if i not in matches)
+        for i, message in enumerate(new):
+            if hints[i] is not None:
+                continue
+            ident = cls._message_identity(message)
+            candidates = old_by_identity.get(ident, [])
+            if unmatched[ident] == 1 and len(candidates) == 1:
+                matches[i] = candidates[0]
+        for i, message in enumerate(new):
+            if message["role"] not in ("user", "assistant"):
+                continue
+            prior = matches.get(i)
+            message["message_ref"] = prior["message_ref"] if prior else cls._new_ref()
+            if prior:
+                for key in ("reaction", "reply_to"):
+                    if key in prior:
+                        message[key] = deepcopy(prior[key])

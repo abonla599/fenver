@@ -36,6 +36,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -74,6 +75,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -181,6 +183,9 @@ import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
+import xyz.fenever.assistant.nativeapp.ReplyTarget
+import xyz.fenever.assistant.nativeapp.MessageScope
+import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
 import xyz.fenever.assistant.nativeapp.StreamNeedHistoryException
 import xyz.fenever.assistant.nativeapp.Usage
 import xyz.fenever.assistant.core.TaskCard
@@ -357,7 +362,9 @@ data class UiMsg(val role: String, val content: String,
                  val transient: Boolean = false,
                  val trace: List<TraceItem> = emptyList(),
                  val traceExpanded: Boolean = false,
-                 val localId: Long = nextLocalMsgSeq())
+                 val localId: Long = nextLocalMsgSeq(),
+                 val messageRef: String? = null, val reaction: String? = null,
+                 val replyTo: ReplyTarget? = null)
 
 /* ---------------- v0.39.x 驾驶舱 Task 6：环与账本的读数快照 ----------------
  * 单位在字段名里写死：*Tokens 一律是 estimateTokens 的 token 原值，*K 一律是
@@ -488,6 +495,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // TextFieldValue 而不是 String：程序改文案（点建议标语、发送后清空）时
     // String 版 BasicTextField 会把光标弹回句首，用户接着打字很别扭。
     var input by remember { mutableStateOf(TextFieldValue("")) }
+    var replyDraft by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<ReplyTarget?>(null) }
+    var replyDraftScope by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<MessageScope?>(null) }
+    var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
+    val reactionsPending = remember(identityId, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
     // 同一份快照也给模型清单：顶栏模型芯片与设置页首帧都不再空一拍。
     var providers by remember { mutableStateOf(bootSnapshot.models) }
     var serverDefault by remember { mutableStateOf(bootSnapshot.serverDefault) }
@@ -936,19 +947,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // 回包一次性替换；再点别的会话会把这一枪的号作废，慢包整包丢弃。
         messages = emptyList()
         sessionLoading = true
+        val ownerAtLoad = identityId
+        val serverAtLoad = Prefs.baseUrl
         scope.launch {
             runCatching { Api.getSession(id) }.onSuccess { d ->
-                if (epoch != sessionEpoch) return@onSuccess   // 已不是当前会话的请求：丢
+                if (epoch != sessionEpoch || Prefs.currentEntry()?.userId.orEmpty() != ownerAtLoad || Prefs.baseUrl != serverAtLoad) return@onSuccess   // 已不是当前会话的请求：丢
                 messages = d.messages.map { m ->
                     UiMsg(m.role, m.content, m.message_id, m.model,
                         attachments = (m.attachments ?: emptyList())
                             .map { AttItem(it.id, it.name, it.kind, it.size) },
                         // 落盘回放：重开一条会话也看得见过程（服务端那份 trace 就是为这一句留的）
-                        trace = traceFromStored(m.trace))
+                        trace = traceFromStored(m.trace), messageRef = m.message_ref, reaction = m.reaction, replyTo = m.reply_to)
                 }
                 sessionLoading = false
             }.onFailure {
-                if (epoch == sessionEpoch) {
+                if (epoch == sessionEpoch && Prefs.currentEntry()?.userId.orEmpty() == ownerAtLoad &&
+                    Prefs.baseUrl == serverAtLoad) {
                     sessionLoading = false
                     if (!logoutIf401(it)) setStatus(it.message ?: "", true)
                 }
@@ -1110,14 +1124,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // ---------- 持久化与出站（app.js replaceMessages / outbound 的原生对位） ----------
     /** 返回是否落到了服务端。true 也涵盖"本地草稿会话根本没 id"——那没什么可落。 */
-    suspend fun persist(list: List<UiMsg>): Boolean {
+    suspend fun persist(list: List<UiMsg>, messageScope: MessageScope? = null): Boolean {
         if (sessionId.isEmpty()) return true
         return try {
             // trace 必须随行回写：整份历史是 PUT 全量替换，这一句不带 trace，
             // 每一次保存都会把服务端落好的过程留痕抹平（v0.29.0 落盘回放）。
             Api.replaceMessages(sessionId, list.filter { !it.transient }
                 .map { StoredMessage(it.role, it.content, it.messageId, it.model,
-                    trace = traceToJson(it.trace)) })
+                    trace = traceToJson(it.trace), message_ref = it.messageRef) }, messageScope)
             NetMinder.noteSuccess()
             true
         } catch (e: Exception) {
@@ -1140,6 +1154,43 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 else -> { setStatus("同步到服务端失败：" + e.message, true); false }
             }
         }
+    }
+
+    // Only adopt server refs if the complete persisted history matches the local snapshot.
+    // A concurrent edit/other device append must not attach a different message's ref.
+    suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null): Boolean {
+        val sid = sessionId
+        val epoch = sessionEpoch
+        val requestScope = canonicalReplyScope ?: Api.messageScope(identityId, Prefs.baseUrl)
+        val snapshot = messages.filter { !it.transient }
+        if (sid.isBlank()) return false
+        val detail = runCatching { Api.getMessageMetadata(sid, requestScope) }.getOrNull() ?: return false
+        if (!requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
+            detail.session_id != sid) return false
+        // A quoted turn is already persisted by the server, including attachment text.
+        // Take canonical history directly rather than replacing it with the local approximation.
+        if (canonicalReplyScope != null) {
+            messages = detail.messages.map { m ->
+                UiMsg(m.role, m.content, m.message_id, m.model,
+                    attachments = (m.attachments ?: emptyList()).map { AttItem(it.id, it.name, it.kind, it.size) },
+                    trace = traceFromStored(m.trace), messageRef = m.message_ref,
+                    reaction = m.reaction, replyTo = m.reply_to)
+            }
+            awaitingReplySync = false
+            return true
+        }
+        if (messages.filter { !it.transient } != snapshot || detail.messages.size != snapshot.size) return false
+        if (detail.messages.zip(snapshot).any { (remote, local) ->
+                remote.role != local.role || remote.content != local.content ||
+                    remote.message_id != local.messageId
+            }) return false
+        val metadata = snapshot.zip(detail.messages).associate { (local, remote) -> local.localId to remote }
+        messages = messages.map { local ->
+            metadata[local.localId]?.let { remote ->
+                local.copy(messageRef = remote.message_ref, reaction = remote.reaction, replyTo = remote.reply_to)
+            } ?: local
+        }
+        return true
     }
 
     /* 轻量整理与发送的同一份切片：先按本会话的 drop 从最早处切掉，再滤空/瞬时条。
@@ -1296,7 +1347,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* 接力触发槽：Kotlin 局部函数不能前向引用，streamInto 够不到后面才定义的
      * maybeRelay/sendNow——先声明空槽，sendNow/maybeRelay 全部就位后再接线。 */
     var afterStreamEnd: (String, Int, Boolean) -> Unit = { _, _, _ -> }
-    fun streamInto() {
+    fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {
         if (busy) return
         streamJob = scope.launch {
             // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
@@ -1308,7 +1359,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 经 openSession 取回——这是"先不落错会话"下的可接受最小行为。
             val epochAtSend = sessionEpoch
             val sidAtSend = sessionId
-            fun mine() = epochAtSend == sessionEpoch && sidAtSend == sessionId
+            fun mine() = epochAtSend == sessionEpoch && sidAtSend == sessionId && (replyScope?.current() != false)
             busy = true; stopRequested = false
             currentRunId = null
             streamText = ""
@@ -1364,7 +1415,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 记录，两次读数中间没有挂起点，不会分叉）。空串在这里转成 null——
                 // Api.chatPayload 的 obj() 跳过 null 键，于是"不发"是整格省略而不是发个空值。
                 val payload = Api.chatPayload(pid, pid, outboundMsgs(pid.orEmpty()), atts, sessionId,
-                    thinkingLevelForSend(currentProvider()).takeIf { it.isNotEmpty() })
+                    thinkingLevelForSend(currentProvider()).takeIf { it.isNotEmpty() }, replyTo = replyRef)
                 // v0.39 性能 A 包：content 帧不再逐条写 streamText——只进 acc；屏上由
                 // 这条 40ms 的 ticker 发布最新快照（无变化不写，省一次整页重组）。
                 // mine() 为假立刻停笔：A 的孤儿流不许把字画到 B 的卡上——守卫比"照发"
@@ -1384,6 +1435,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // run_id 不设守卫是刻意的：它是「停止」要打的那一枪的靶子，不是
                     // 画面/持久化落点。认下最新 run_id，用户切了会话按停止也够得着
                     // 真在跑的那条服务端 run，计费语义不变。
+                    messageScope = replyScope,
                     onRun = { currentRunId = it }    // 记住 run_id：停止打 cancel、续播也认它
                 ).collect { ev ->
                     // 流式期间切了会话：这一帧整包丢弃，屏上/list/状态行一概不碰；
@@ -1554,18 +1606,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 不守卫就会把 A 的这一轮 PUT 进 B——更狠的变体是 B 还在加载中、列表为空，
                 // 一发空 persist 把 B 的服务端历史整平。会话清单刷新取的是
                 // 服务端真值、与这一轮内容无关，不设守卫照落。
-                if (mine()) persist(messages)
+                if (mine()) {
+                    // A quoted turn is server-persisted. Never use the legacy whole-history
+                    // PUT after a quote (even if a response failed): it could erase metadata.
+                    if (replyRef != null) {
+                        if (!refreshMessageMetadata(replyScope) && mine())
+                            setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+                    } else if (persist(messages)) refreshMessageMetadata()
+                }
                 runCatching { sessions = Api.listSessions() }
                 // 任务卡读的是「当前身份在等哪一条」：身份级状态、不是这一轮的消息落点，无需守卫。
                 // 取消态下它自己会再抛 CancellationException——必须 runCatching 接住并留在
                 // NonCancellable 块内：裸调一抛，后面的 afterStreamEnd 就被截掉，
                 // forceNext 插话隐身（用户点了「立即插话」却什么都没有）。
                 if (sawSuspend) runCatching { refreshTaskCard() }
-                if (mine() && !failed && !stopped) setStatus("")
+                if (mine() && !failed && !stopped && !awaitingReplySync) setStatus("")
                 // 收尾同一 job 内触发接力。normal 只认「真的好好说完了」：停止/失败/
                 // 断线取回/服务端 cancelled、cannot_resume 全算异常——异常时不该在用户
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
-                val normal = !failed && !stopped && !needHistory && !stopRequested &&
+                val normal = !failed && !stopped && !needHistory && !stopRequested && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume"
                 afterStreamEnd(sidAtSend, epochAtSend, normal)
             }
@@ -1622,7 +1681,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
      * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
-    fun sendNow(text: String) {
+    fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {
+        if (awaitingReplySync) {
+            setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+            return
+        }
+        val replyScope = if (reply != null) replyDraftScope else null
+        val replyEpoch = sessionEpoch
+        val replySid = sessionId
+        if (reply != null && (busy || streamVisible)) {
+            setStatus("请等当前回复结束后再发送这条引用回复", true)
+            return
+        }
+        fun validReply() = reply == null || (replyScope?.current() == true &&
+            replyEpoch == sessionEpoch && replySid == sessionId &&
+            messages.any { it.messageRef == reply.message_ref && !it.transient })
+        if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return }
         if (busy) {
             // 任务执行中点发送不再吞掉（网页 enqueueQueueItem 同语义）：正文+附件
             // 进当前会话队列，输入框与附件条一起清——用户按的就是"把它发出去"。
@@ -1662,6 +1736,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return@launch
             }
             if (!ensureSession()) return@launch
+            if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return@launch }
             val atts = pending.toList()
             pending = emptyList()
             messages = messages + UiMsg("user", t, attachments = atts)
@@ -1673,7 +1748,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 用现成的 stashIme（clearFocus + 连发压 IME），不另起一套——单发 hide()
             // 在这 ROM 上会被 show 动画吞掉（第 8/9 轮真机判例）。
             stashIme()
-            streamInto()
+            if (reply != null) {
+                awaitingReplySync = true
+                if (replyDraft == reply) { replyDraft = null; replyDraftScope = null }
+            }
+            streamInto(reply?.message_ref, replyScope)
         }
     }
 
@@ -1716,7 +1795,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 发完就地清闸是假清：sendNow 的 launch 还没跑起来、busy 还没置真时，
                 // 第二道闸已经敞开，下一个 300ms 协程能穿闸重发。清除统一挪到
                 // afterStreamEnd 入口（每轮收尾只清一次，对本轮和接力轮都成立）。
-                sendNow(item.text)
+                sendNow(item.text, reply = null)
             } else {
                 queuePaused[key] = true
             }
@@ -1747,7 +1826,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             stopNow()
         } else {
             pending = item.attachments
-            sendNow(item.text)
+            sendNow(item.text, reply = null)
         }
     }
 
@@ -1767,7 +1846,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 forceNext = null
                 queuePaused[queueKeyOf(fn.sid)] = true   // 插话吃掉这一轮，剩余等「继续」
                 pending = fn.item.attachments
-                sendNow(fn.item.text)
+                sendNow(fn.item.text, reply = null)
             } else {
                 // 插话那轮半途切了会话/换了身份：放回**原会话**队列头并暂停，
                 // 绝不发给中途换上的别的会话；宁可重复也不丢。
@@ -2131,21 +2210,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 }
                             }
                             itemsIndexed(card.msgs, key = { _, m -> m.messageId ?: "local-${m.localId}" }, contentType = { _, m -> m.role }) { index, m ->
+                                val actionEpoch = sessionEpoch
+                                val actionServer = Prefs.baseUrl
+                                fun currentRow(): Boolean = live && actionEpoch == sessionEpoch &&
+                                    card.sid == sessionId && Prefs.currentEntry()?.userId.orEmpty() == identityId &&
+                                    Prefs.baseUrl == actionServer &&
+                                    messages.getOrNull(index)?.localId == m.localId
+                                fun editableRow(): Boolean = currentRow() && m.role == "user" &&
+                                    !m.transient && !busy && !streamVisible && !awaitingReplySync
                                 MessageRow(
                                     m = m,
+                                    active = live && !m.transient,
                                     isLastAssistant = m.role == "assistant" &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
-                                    editing = live && editingIndex == index,
-                                    streaming = live && (busy || streamVisible),
+                                    editing = live && m.role == "user" && editingIndex == index,
+                                    streaming = live && (busy || streamVisible || awaitingReplySync),
                                     seedDraft = if (live) editingDraft else null,
                                     copyTip = if (live) copyTip?.takeIf { it.first == index }?.second else null,
-                                    onStartEdit = { if (live) { editingDraft = null; editingIndex = index } },
-                                    onCancelEdit = { if (live) { editingIndex = null; editingDraft = null } },
+                                    onStartEdit = { if (editableRow()) { editingDraft = null; editingIndex = index } },
+                                    onCancelEdit = { if (currentRow() && m.role == "user") { editingIndex = null; editingDraft = null } },
                                     onSaveEdit = { text ->
                                         scope.launch {
                                             // 旧卡退场中：index 是快照的 index，拿它动全局
                                             // messages 会删错行——点不动才对。
-                                            if (!live) return@launch
+                                            if (!editableRow() || editingIndex != index) return@launch
                                             // v0.36.1 发版前审查批：persist 是挂起点，保存
                                             // 在途时用户完全可能切了会话——回包之后的每一处
                                             // 落地（编辑态回填、消息列表、起重流）都必须还是
@@ -2154,9 +2242,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             val sidAtAction = sessionId
                                             fun stillHere() =
                                                 epochAtAction == sessionEpoch &&
-                                                    sidAtAction == sessionId
+                                                    sidAtAction == sessionId && currentRow()
                                             val next = messages.take(index).toMutableList()
-                                            next.add(messages[index].copy(content = text))
+                                            next.add(messages[index].copy(content = text, messageRef = null, reaction = null, replyTo = null))
                                             // T2.2 AC-3：先落服务端，失败就退回编辑态且草稿原样保留
                                             // （网页同判据：commit 里 await 抛错就不 renderMessages，
                                             // 编辑框和字都还在，按下一次「保存」即重试）。
@@ -2175,26 +2263,73 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             if (next[index].role == "user") streamInto()
                                         }
                                     },
+                                    reactionPending = m.messageRef?.let { reactionsPending[it] == true } ?: false,
+                                    onReply = {
+                                        if (currentRow() && !busy && !streamVisible && !awaitingReplySync && !m.transient &&
+                                            messages[index].messageRef == m.messageRef) {
+                                            val ref = m.messageRef
+                                            if (!ref.isNullOrBlank()) {
+                                                replyDraft = ReplyTarget(ref, m.role, m.content.take(180))
+                                                replyDraftScope = Api.messageScope(identityId, actionServer)
+                                                setVoiceMode(false)
+                                            }
+                                        }
+                                    },
+                                    onReaction = { emoji ->
+                                        val ref = m.messageRef
+                                        if (currentRow() && !ref.isNullOrBlank() && messages[index].messageRef == ref && reactionsPending[ref] != true) {
+                                            val requestScope = Api.messageScope(identityId, actionServer)
+                                            val desired = emoji.takeUnless { it == messages[index].reaction }
+                                            reactionsPending[ref] = true
+                                            scope.launch {
+                                                try {
+                                                    val result = Api.reactToMessage(card.sid, ref, desired, requestScope)
+                                                    if (currentRow() && requestScope.current() &&
+                                                        result.message_ref == ref &&
+                                                        (result.reaction == null || result.reaction in MESSAGE_REACTIONS)) {
+                                                        messages = messages.map {
+                                                            if (it.localId == m.localId && it.messageRef == ref)
+                                                                it.copy(reaction = result.reaction) else it
+                                                        }
+                                                    }
+                                                } catch (ce: CancellationException) {
+                                                    throw ce
+                                                } catch (e: Exception) {
+                                                    if (currentRow() && requestScope.current()) {
+                                                        setStatus("表情回应未确认，请刷新会话后再试", true)
+                                                        if (e is ApiException && (e.status == 404 || e.status == 409)) {
+                                                            messages = messages.map {
+                                                                if (it.localId == m.localId) it.copy(messageRef = null) else it
+                                                            }
+                                                            if (replyDraft?.message_ref == ref) replyDraft = null
+                                                        }
+                                                    }
+                                                } finally {
+                                                    reactionsPending.remove(ref)
+                                                }
+                                            }
+                                        }
+                                    },
                                     onCopy = { ok ->
                                         if (live) copyTip = index to (if (ok) "已复制" else "失败")
                                     },
                                     onDelete = {
                                         scope.launch {
-                                            if (!live) return@launch
+                                            if (!editableRow()) return@launch
                                             // 同 onSaveEdit：persist 挂起期间切了会话，
                                             // 回包后不许把 A 的删行结果落成 B 的列表。
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val next = messages.filterIndexed { i, _ -> i != index }
-                                            persist(next)
+                                            if (!persist(next)) return@launch
                                             if (epochAtAction != sessionEpoch ||
-                                                sidAtAction != sessionId) return@launch
+                                                sidAtAction != sessionId || !currentRow()) return@launch
                                             messages = next
                                         }
                                     },
                                     onRegen = {
                                         scope.launch {
-                                            if (!live) return@launch
+                                            if (!live || awaitingReplySync || !currentRow()) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val keep = messages.take(index)
@@ -2207,7 +2342,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             streamInto()
                                         }
                                     },
-                                    onFeedback = { if (live) sendFeedback(index, it) },
+                                    onFeedback = { if (currentRow() && m.role == "assistant") sendFeedback(index, it) },
                                     onToggleTrace = {
                                         // 人点过就尊重人的选择（落定时的"自动折叠"只没被碰过的面板）
                                         if (live) messages = messages.mapIndexed { i, x ->
@@ -2273,6 +2408,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .onSizeChanged { composerPx = it.height }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
+                    replyDraft?.let { target ->
+                        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
+                            RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                                Text(if (target.role == "user") "回复你自己" else "回复助手",
+                                    color = MaterialTheme.colorScheme.primary, fontSize = 12.sp)
+                                Text(target.excerpt, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                    color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
+                            }
+                            ToolBtn("取消") { replyDraft = null; replyDraftScope = null }
+                        }
+                    }
                     if (pending.isNotEmpty())
                         AttRow(pending) { a -> pending = pending.filter { it.id != a.id } }
                     if (messages.isEmpty() && !busy && !streamVisible && !keyboardUp) {
@@ -3909,13 +4057,14 @@ private fun SuggestionPill(text: String, modifier: Modifier = Modifier, onClick:
  * 工具行手机上常显（style.css @media：.msg-tools{opacity:1}）；
  * 「重新生成」只在最后一条助手消息上出现，👍/👎 只属于助手 —— 与 messageNode 的两条
  * classList.toggle 同规则。 */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
-private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
+private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
                        copyTip: String?,
                        onStartEdit: () -> Unit, onCancelEdit: () -> Unit,
                        onSaveEdit: (String) -> Unit,
+                       reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
                        onCopy: (Boolean) -> Unit, onDelete: () -> Unit,
                        onRegen: () -> Unit, onFeedback: (Int) -> Unit,
                        onToggleTrace: () -> Unit, onOpenUrl: (String) -> Unit) {
@@ -3923,10 +4072,24 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
     val scheme = MaterialTheme.colorScheme
     val clipboard = LocalClipboardManager.current
     var draft by remember(editing) { mutableStateOf(seedDraft ?: m.content) }
+    var menuOpen by remember(m.localId, active) { mutableStateOf(false) }
+    var selectionOpen by remember(m.localId, active) { mutableStateOf(false) }
+    fun copyText() {
+        val ok = runCatching { clipboard.setText(AnnotatedString(m.content)); true }.getOrDefault(false)
+        onCopy(ok)
+    }
+    val messageGesture = if (active && !editing) Modifier.combinedClickable(
+        onClick = { menuOpen = true }, onLongClick = { menuOpen = true },
+        onClickLabel = "消息操作", onLongClickLabel = "消息操作") else Modifier
     Column(Modifier.fillMaxWidth(),
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
         ConversationRoleLabel(if (mine) "我" else "助手" + (m.model?.let { " · $it" } ?: ""), mine)
+        m.replyTo?.let { quoted ->
+            Text((if (quoted.role == "user") "回复你自己：" else "回复助手：") + quoted.excerpt,
+                color = scheme.onSurfaceVariant, fontSize = 12.sp, maxLines = 3,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 12.dp))
+        }
         if (editing) {
             // .edit-box：accent 描边、圆角 10、surface 底；Enter 保存 / Esc 取消
             // 第 15 轮：编辑框同款工具条（和聊天输入框一个病、一个药）；
@@ -3960,7 +4123,7 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
             // 用户留言保留纸签式卡片，助手正文直接进入阅读区；两者都用既有主题色。
             if (mine) {
                 FenverCard(
-                    modifier = Modifier.widthIn(max = 320.dp),
+                    modifier = Modifier.widthIn(max = 320.dp).then(messageGesture),
                     color = scheme.surfaceVariant,
                     shape = RoundedCornerShape(24.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -3974,7 +4137,9 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
                     // 点标题行展开。只有助手消息带得到 trace。
                     if (m.trace.isNotEmpty())
                         TracePanel(m.trace, m.traceExpanded, null, onToggleTrace, onOpenUrl)
-                    RichText(m.content, scheme.onSurface)
+                    Box(Modifier.fillMaxWidth().then(messageGesture)) {
+                        RichText(m.content, scheme.onSurface)
+                    }
                 }
             }
         }
@@ -3990,15 +4155,16 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
         FlowRow(Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            ToolBtn(copyTip ?: "复制") {
-                val ok = runCatching {
-                    clipboard.setText(AnnotatedString(m.content)); true
-                }.getOrDefault(false)
-                onCopy(ok)
+            if (active) ToolBtn("更多") { menuOpen = true }
+            m.reaction?.takeIf { it in MESSAGE_REACTIONS }?.let { emoji ->
+                ToolBtn(emoji, on = true, enabled = active && !reactionPending && !m.messageRef.isNullOrBlank()) {
+                    onReaction(emoji)
+                }
             }
-            if (editing) ToolBtn("保存", enabled = !streaming) {
+            ToolBtn(copyTip ?: "复制") { copyText() }
+            if (mine && editing) ToolBtn("保存", enabled = !streaming && active) {
                 val t = draft.trim(); if (t.isNotEmpty()) onSaveEdit(t) else onCancelEdit()
-            } else ToolBtn("编辑", enabled = !streaming) { onStartEdit() }
+            } else if (mine) ToolBtn("编辑", enabled = !streaming && active) { onStartEdit() }
             // R1 边界条款：流式进行中禁止编辑类提交（置灰不隐藏）——网页没有这道闸，
             // 是 PRD R1-AC 明确要求原生补上的唯一有意偏差，核对记录见 T2.3 文档。
             if (!mine && isLastAssistant) ToolBtn("重新生成", enabled = !streaming) { onRegen() }
@@ -4006,7 +4172,72 @@ private fun MessageRow(m: UiMsg, isLastAssistant: Boolean, editing: Boolean,
                 ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1) { onFeedback(1) }
                 ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1) { onFeedback(-1) }
             }
-            ToolBtn("删除") { onDelete() }
+            if (mine) ToolBtn("删除", enabled = !streaming && active) { onDelete() }
+        }
+    }
+    if (active && menuOpen && !editing) {
+        MessageActionsDialog(m, streaming, reactionPending,
+            onReply = { menuOpen = false; onReply() },
+            onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
+            onClose = { menuOpen = false },
+            onSelect = { menuOpen = false; selectionOpen = true },
+            onCopy = { menuOpen = false; copyText() },
+            onEdit = { menuOpen = false; onStartEdit() },
+            onDelete = { menuOpen = false; onDelete() })
+    }
+    if (active && selectionOpen && !editing) {
+        Dialog(onDismissRequest = { selectionOpen = false }) {
+            Surface(shape = RoundedCornerShape(20.dp), color = scheme.surface) {
+                Column(Modifier.fillMaxWidth().padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("选择文本", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                    SelectionContainer {
+                        Column(Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
+                            if (mine) Text(m.content, color = scheme.onSurface)
+                            else RichText(m.content, scheme.onSurface)
+                        }
+                    }
+                    ToolBtn("完成") { selectionOpen = false }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
+                                 onReply: () -> Unit, onReaction: (String) -> Unit,
+                                 onClose: () -> Unit, onSelect: () -> Unit,
+                                 onCopy: () -> Unit, onEdit: () -> Unit,
+                                 onDelete: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Dialog(onDismissRequest = onClose) {
+        Surface(shape = RoundedCornerShape(24.dp), color = scheme.surface,
+            border = BorderStroke(1.dp, scheme.outline)) {
+            Column(Modifier.fillMaxWidth().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("消息操作", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+                val supported = !m.messageRef.isNullOrBlank()
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    MESSAGE_REACTIONS.forEach { emoji ->
+                        ToolBtn(emoji, on = m.reaction == emoji,
+                            enabled = supported && !reactionPending) { onReaction(emoji) }
+                    }
+                }
+                if (!supported) Text("此消息暂不支持引用回复和表情回应，请刷新会话或更新服务端。",
+                    style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ToolBtn("回复", enabled = supported && !streaming, onClick = onReply)
+                    ToolBtn("复制", onClick = onCopy)
+                    ToolBtn("选择文本", enabled = m.content.isNotEmpty(), onClick = onSelect)
+                    if (m.role == "user") {
+                        ToolBtn("编辑", enabled = !streaming, onClick = onEdit)
+                        ToolBtn("删除", enabled = !streaming, onClick = onDelete)
+                    }
+                }
+                ToolBtn("取消", onClick = onClose)
+            }
         }
     }
 }

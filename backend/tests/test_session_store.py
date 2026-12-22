@@ -105,7 +105,9 @@ def test_public_projection_matches_the_list_and_hides_owner(tmp_path):
     assert "owner" not in detail, "归属是存储内部字段，不是对客户端的承诺"
     summary = store.list_summaries(OWNER)[0]
     assert set(detail) - set(summary) == {"messages"}, f"两份白名单漂移了：{sorted(detail)}"
+    refs = [message["message_ref"] for message in detail["messages"]]
+    assert len(set(refs)) == len(refs) and all(refs)
     assert detail["messages"] == [
-        {"role": "user", "content": "你好"},
+        {"role": "user", "content": "你好", "message_ref": refs[0], "reaction": None},
         {"role": "assistant", "content": "在的", "message_id": "m-1",
-         "memory_ids": ["mem-1"]}], "投影只筛字段，不许改内容"
+         "memory_ids": ["mem-1"], "message_ref": refs[1], "reaction": None}], "既有正文和反馈归属不许改变"

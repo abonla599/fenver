@@ -3761,7 +3761,8 @@ async function drive() {
   catch (e) { threw = String((e && e.message) || e); thrownStatus = (e && e.status) || null; }
   flow.push("settle");
   return { flow: flow, statuses: statuses, peak: peak, threw: threw,
-    thrownStatus: thrownStatus, messages: state.messages.length, pointer: pref.sessionId };
+    thrownStatus: thrownStatus, messages: state.messages.length, pointer: pref.sessionId,
+    metadata: state.messages.map(({message_ref,reaction,reply_to})=>({message_ref,reaction,reply_to})) };
 }
 `;
 
@@ -3808,8 +3809,9 @@ def _run_boot_js(scenario: dict) -> dict:
     if not node:
         pytest.skip("这台机器上没有 node，跑不了这段 JS")
     js = _js()
-    snippet = "\n".join(_fn_text(js, n) for n in
-                        ("hydrateImageUrls", "restore", "loadServerData"))
+    emoji_decl = re.search(r"^const MESSAGE_REACTIONS = [^;]+;", js, re.M).group(0)
+    snippet = emoji_decl + "\n" + "\n".join(_fn_text(js, n) for n in
+                        ("hydrateImageUrls", "messageMeta", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")
     (d / "harness.cjs").write_text(_BOOT_JS_HARNESS, encoding="utf-8")
@@ -3839,7 +3841,14 @@ def test_the_three_boot_reads_go_out_at_the_same_time():
     """
     out = _run_boot_js({"sessionId": "s-1", "modelsMs": 40, "sessionsMs": 30,
                         "historyMs": 20,
-                        "messages": [{"role": "user"}, {"role": "assistant"}]})
+                        "messages": [{"role": "user", "message_ref": "opaque-u", "reaction": "❤️",
+                                      "reply_to": {"message_ref": "opaque-old", "role": "assistant", "excerpt": "你好😁"}},
+                                     {"role": "assistant", "message_ref": "opaque-a", "reaction": "invalid"}]})
+    assert out["metadata"] == [
+        {"message_ref": "opaque-u", "reaction": "❤️",
+         "reply_to": {"message_ref": "opaque-old", "role": "assistant", "excerpt": "你好😁"}},
+        {"message_ref": "opaque-a", "reaction": None, "reply_to": None},
+    ], out
     assert out["threw"] is None, out
     assert out["flow"][1:4] == ["start:models", "start:sessions", "start:getSession"], \
         f"三路不是同时发出去的：{out['flow']}"
@@ -3864,6 +3873,7 @@ def test_an_existing_pointer_skips_creating_a_session():
                          "historyMs": 10, "messages": [{"role": "user"}]})
     assert "call:ensureSession" not in kept["flow"], kept["flow"]
     assert kept["messages"] == 1 and kept["pointer"] == "s-1", kept
+    assert kept["metadata"] == [{"message_ref": None, "reaction": None, "reply_to": None}], kept
 
 
 def test_a_failed_boot_read_waits_for_the_others_before_it_reports():

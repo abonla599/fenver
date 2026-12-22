@@ -179,9 +179,9 @@ def test_open_session_carries_a_request_epoch():
     assert "var sessionEpoch by remember { mutableIntStateOf(0) }" in c, \
         "切会话的请求序号没了：慢回包又会落进新会话的屏幕"
     body = _block(c, "fun openSession(id: String) {")
-    assert "if (epoch != sessionEpoch) return@onSuccess" in body, \
+    assert "if (epoch != sessionEpoch || Prefs.currentEntry()?.userId.orEmpty() != ownerAtLoad || Prefs.baseUrl != serverAtLoad) return@onSuccess" in body, \
         "getSession 回包不再对号：竞态守卫失效"
-    assert "if (epoch == sessionEpoch) {" in body, "失败分支没有对号守卫"
+    assert "if (epoch == sessionEpoch && Prefs.currentEntry()?.userId.orEmpty() == ownerAtLoad &&" in body, "失败分支没有对号守卫"
     assert "sessionLoading = true" in body, "切会话没有进入加载态"
 
 
@@ -274,7 +274,7 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
     （不守卫会把 A 的一轮 PUT 进 B，或在 B 加载中空列表时把 B 的历史整平）；
     ⑨ 终局清状态行也先对号。"""
     c = _chat()
-    body = _block(c, "fun streamInto() {")
+    body = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
     assert "val epochAtSend = sessionEpoch" in body, \
         "发流前没扣请求号：流式落地无从判断自己是不是当前会话的那一枪"
     assert "val sidAtSend = sessionId" in body, \
@@ -291,9 +291,9 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
         "终局/本地取消/异常三支消息落点不再逐支对号（只锁一处不满足本批判据）"
     assert "if (needHistory && mine()) pullFromHistory()" in body, \
         "取回历史没先对号：会拿着 B 的会话 id 去「取回 A 的这一轮」"
-    assert "if (mine()) persist(messages)" in body, \
+    assert "else if (persist(messages)) refreshMessageMetadata()" in body, \
         "persist 落点没有 epoch+sid 比对：孤儿流会把屏上活列表（可能是 B 的）PUT 错会话"
-    assert "if (mine() && !failed && !stopped) setStatus(\"\")" in body, \
+    assert "if (mine() && !failed && !stopped && !awaitingReplySync) setStatus(\"\")" in body, \
         "终局清状态行不再对号：A 的收尾会抹掉 B 自己的状态提示"
     # 比对点总量：定义 1 + 帧闸/onStatus/终局/取消/异常/取回/persist/清状态行 8 处调用
     assert body.count("mine()") >= 9, \
@@ -311,7 +311,7 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
     assert body.count("val sidAtAction = sessionId") >= 3, \
         "保存/删除/重生成不再逐支在动作发起时扣会话 id"
     # 删除与重生成的截断落地、保存的成功与失败回填——比对必须先于落地
-    assert body.count("sidAtAction != sessionId) return@launch") >= 2, \
+    assert body.count("sidAtAction != sessionId) return@launch") >= 1 and "sidAtAction != sessionId || !currentRow()) return@launch" in body, \
         "删除/重生成的 persist 挂起后没有对号就写回列表/起重流"
     assert body.count("stillHere()") >= 3, \
         "编辑保存的回填与落地分支不再走 epoch+sid 比对"

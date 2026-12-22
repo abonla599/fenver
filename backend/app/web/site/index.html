@@ -4,8 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
-<title>Fenver：记得住、能办事的 AI 智能助手</title>
-<meta name="description" content="Fenver 是开源、可自部署的个人 AI 智能助手。让对话、偏好、资料与日程积成持续使用的个人工作台，按需选择模型。">
+<title>Fenver：开源的个人 AI 智能助手</title>
+<meta name="description" content="Fenver 是开源、可自部署的个人 AI 智能助手，可以聊天、查询资料、切换模型、保存记忆和记录日程。">
 <meta name="theme-color" content="#2b3d34">
 <link rel="stylesheet" href="/site/site.css">
 </head>
@@ -19,7 +19,7 @@
     <svg class="brand-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.6 4.98H16.4a3.6 3.6 0 0 1 3.6 3.6V12.56a3.6 3.6 0 0 1-3.6 3.6h-1.56L4.76 19.3l3.99-3.14H7.6a3.6 3.6 0 0 1-3.6-3.6V8.58a3.6 3.6 0 0 1 3.6-3.6Z"/><circle class="brand-mint" cx="7.3" cy="10.57" r=".87"/><circle class="brand-mint" cx="10.79" cy="10.57" r="1.21"/><path class="brand-trace" d="M12.23 10.57h2.21"/><path class="brand-mint" d="M16.35 8.14l.53 1.9 1.9.53-1.9.53-.53 1.9-.53-1.9-1.9-.53 1.9-.53Z"/></svg>
     <span class="brand">Fenver</span>
   </a>
-  <p class="issue">PERSONAL WORKSPACE</p>
+  <p class="issue">开源个人助手</p>
   <button class="menubtn" id="menuBtn" type="button" aria-expanded="false" aria-controls="navlinks">菜单</button>
   <ul class="navlinks" id="navlinks">
     <li><a href="#can-do">能力</a></li>
@@ -33,10 +33,10 @@
 
 <header class="hero">
   <div class="hero-inner">
-    <div class="hero-masthead"><span class="hero-kicker"><span class="status-dot"></span>开源 · 可自部署</span><span class="hero-edition">个人智能工作台 / FENVER</span></div>
-    <h1 class="hero-title">把每一次对话，<br>积成你的工作台。</h1>
-    <p class="hero-sub">资料不必反复交代，思路不必每次从零开始。</p>
-    <p class="lede">Fenver 把聊天、记忆、日程与多种模型放在一个账号里。今天想明白一点，下一次谈起来就少走一段弯路。</p>
+    <div class="hero-masthead"><span class="hero-kicker"><span class="status-dot"></span>开源 · 可自部署</span><span class="hero-edition">WEB / ANDROID</span></div>
+    <h1 class="hero-title">Fenver<br>开源个人 AI 助手</h1>
+    <p class="hero-sub">面向学习与工作，支持网页和安卓端。</p>
+    <p class="lede">支持对话、资料查询、模型切换、长期记忆与日程管理。后台任务接续和跨端恢复仍在开发。</p>
     <p class="cta">
       <a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a>
       <a class="btn" href="/site/android.apk" download>安卓版 <span aria-hidden="true">↓</span></a>
@@ -48,112 +48,112 @@
     </ul>
   </div>
   <aside class="work-journal" aria-label="日常工作场景示意">
-    <p class="journal-top"><span>FIELD NOTES</span><span>01 / 工作手记</span></p>
-    <h2>把一个想法，<br>变成下一步。</h2>
+    <p class="journal-top"><span>使用示例</span><span>01 / 日常用法</span></p>
+    <h2>日常使用示例</h2>
     <dl class="journal-entries">
-      <div><dt><span>01</span> 了解你的偏好</dt><dd>“先讲结论，再给出处和细节。”</dd><dd class="journal-note">长期记忆 / 随时查看与删除</dd></div>
-      <div><dt><span>02</span> 把资料理清</dt><dd>读文档、查公开网页，把来源留给你判断。</dd><dd class="journal-note">研究 / 来源与模型能力有据可查</dd></div>
-      <div><dt><span>03</span> 留下下一步</dt><dd>将今天的要点写成日程，让下次工作有起点。</dd><dd class="journal-note">日程 / 账号里的连续记录</dd></div>
+      <div><dt><span>01</span> 记录偏好</dt><dd>“以后回答我时，先说结论，再说原因。”</dd><dd class="journal-note">可以在设置里查看或删除。</dd></div>
+      <div><dt><span>02</span> 查询资料</dt><dd>“帮我读一下这个文档，再找些相关资料。”</dd><dd class="journal-note">网页搜索会附上来源。</dd></div>
+      <div><dt><span>03</span> 记录日程</dt><dd>“帮我记一下，周五要交报告。”</dd><dd class="journal-note">日程可以保存在账号里。</dd></div>
     </dl>
     <p class="journal-footer">这是日常使用场景示意，并非实时任务或正式功能界面。</p>
   </aside>
-  <p class="hero-endnote"><span>记忆是积累，模型是选择，决定还是你的。</span><a href="#can-do">继续探索 ↓</a></p>
+  <p class="hero-endnote"><span>当前进度与功能变更参见更新日志。</span><a href="#can-do">查看已有功能 ↓</a></p>
 </header>
 
 <main>
   <section id="can-do">
     <header class="section-head">
-      <p class="section-no">01 / CAPABILITIES</p>
-      <h2>工作台里有什么</h2>
-      <p>把重复的交代交给记忆，把需要核实的事交给工具。六项已有能力，按需使用。</p>
+      <p class="section-no">01 / 已有功能</p>
+      <h2>主要功能</h2>
+      <p>以下功能已提供，具体模型和额度由管理员配置。</p>
     </header>
     <ul class="feature-grid">
       <li class="feature feature-lead">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16M8 4v6M16 14v6"/></svg></span>
         <span class="feature-no">01</span>
         <h3>多模型切换</h3>
-        <p>模型在设置里换，每个还剩多少额度也在那儿看。默认用哪个，由管理员配好。</p>
+        <p>可以在设置里换模型，也能看各模型剩余的额度。默认模型由管理员配置。</p>
         <div class="model-pills" aria-hidden="true"><span>快速</span><span>深度</span><span>视觉</span></div>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M8 7h8M8 11h1M12 11h1M16 11h.01M8 15h1M12 15h1M16 15h.01M8 18h1M12 18h1M16 18h.01"/></svg></span>
         <span class="feature-no">02</span>
         <h3>会算数</h3>
-        <p>复杂算式交给计算器算，不让模型心算。</p>
+        <p>使用计算器处理复杂算式，而不是依赖模型心算。</p>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6V3Z"/><path d="M14 3v5h4M9 12h6M9 16h6"/></svg></span>
         <span class="feature-no">03</span>
-        <h3>读文件</h3>
-        <p>PDF、Word、纯文本、代码文件都能读。图片要看当前模型有没有视觉能力，没有的话它会直接说读不了。</p>
+        <h3>文件阅读</h3>
+        <p>支持读取 PDF、Word、纯文本和代码文件。图片读取取决于当前模型是否支持视觉能力。</p>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4a7 7 0 0 0-7 7c0 2 1 3.5 2.5 4.7L7 20h10l-.5-4.3A7 7 0 0 0 12 4Z"/><path d="M9 11h6M10 14h4"/></svg></span>
         <span class="feature-no">04</span>
         <h3>长期记忆</h3>
-        <p>你说过的偏好会存下来，下次聊到相关的事自动带上。存了哪些，在设置里能看也能删。</p>
+        <p>可保存偏好，并在相关对话中使用已保存的记忆。支持查看和删除记忆条目。</p>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5M8 10.5h5M10.5 8v5"/></svg></span>
         <span class="feature-no">05</span>
-        <h3>能查实时信息</h3>
-        <p>需要新信息时先搜网页再回答，答案后面附来源。查不到就说查不到。</p>
+        <h3>网页搜索</h3>
+        <p>通过网页搜索能查实时信息，回答附上来源；查不到时会明确说明。</p>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2"/><path d="M3 20c0-4 2-6 6-6s6 2 6 6M15 14c3 0 5 2 5 5"/></svg></span>
         <span class="feature-no">06</span>
-        <h3>多人各用各的</h3>
-        <p>每个人的会话、文件和记忆各自独立，互相看不见。</p>
+        <h3>独立账号</h3>
+        <p>会话、文件和记忆按账号隔离，其他普通注册用户看不到。</p>
       </li>
     </ul>
   </section>
 
   <section id="different" class="reveal">
     <header class="section-head">
-      <p class="section-no">02 / WHAT'S DIFFERENT</p>
-      <h2>一件事，可以不止聊一次。</h2>
-      <p>研究、学习、项目筹备往往持续数周。Fenver 想做的是一个能承接上下文的个人空间，而非每次清空的问答框。</p>
+      <p class="section-no">02 / 日常工作</p>
+      <h2>连续使用与任务管理</h2>
+      <p>对于持续时间较长的学习、研究或项目，Fenver 支持在同一账号中保存会话、记忆和日程。</p>
     </header>
     <ul class="diff-list">
       <li>
         <span class="diff-no">01</span>
-        <h3>记得住，也攒得下</h3>
-        <p>偏好、习惯、正在跟进的事，说过一次就留下。日程和对话用的是同一份记忆，不用在两个 App 之间搬运。</p>
-        <span class="diff-vs">偏好由你补充，留存的记忆也由你查看、删除。</span>
+        <h3>记忆与日程</h3>
+        <p>已保存的偏好可用于后续相关对话，日程也在同一账号中管理。</p>
+        <span class="diff-vs">你可以自己补充、查看或删除记忆。</span>
       </li>
       <li>
         <span class="diff-no">02</span>
-        <h3>从对话走向任务</h3>
-        <p>任务执行从目标到步骤，遇到需要你提供信息或确认的地方，就应把决定留给你。</p>
+        <h3>任务中心（开发中）</h3>
+        <p>计划支持需要多个步骤或持续执行的任务，并在需要补充信息或确认操作时请求用户确认。</p>
         <span class="diff-vs">任务中心的后台接续与跨端恢复正在开发和验收，实际可用能力以在线版本与更新日志为准。</span>
       </li>
       <li>
         <span class="diff-no">03</span>
-        <h3>换模型不换脑子</h3>
-        <p>今天用这家，明天换那家，记忆、会话、日程都留在原地。</p>
-        <span class="diff-vs">模型的选择和额度在设置里；换模型不意味着丢弃账号里的资料。</span>
+        <h3>模型切换与账号数据</h3>
+        <p>可在设置中切换模型，原有会话、记忆和日程仍保存在账号中。</p>
+        <span class="diff-vs">可选模型取决于管理员的配置。</span>
       </li>
     </ul>
   </section>
 
   <section id="shell-only" class="reveal">
     <header class="section-head">
-      <p class="section-no">03 / ON ANDROID</p>
-      <h2>把工作台装进口袋。</h2>
-      <p>安卓版比网页多三样：到点提醒、系统分享、桌面小组件。装的时候会问要不要给「精准闹钟」权限，不给也能用，只是提醒可能晚几分钟。</p>
+      <p class="section-no">03 / 手机端</p>
+      <h2>安卓版</h2>
+      <p>安卓版提供网页之外的本地提醒、系统分享和桌面小组件。未授予精准闹钟权限时仍可使用，但提醒可能延迟。</p>
       <a class="btn primary" href="/site/android.apk" download>下载安卓版 <span aria-hidden="true">↓</span></a>
     </header>
     <ul class="mobile-list">
-      <li><span class="mobile-no">01</span><div><h3>到点提醒</h3><p>在设置里定个时间，到点手机弹通知。提醒只存在手机里，不传到服务器。</p></div></li>
-      <li><span class="mobile-no">02</span><div><h3>直接分享</h3><p>在相册或文件里点分享，选 Fenver，文件就作为附件发过去。看不看得懂内容，取决于当前模型有没有视觉能力。</p></div></li>
-      <li><span class="mobile-no">03</span><div><h3>桌面小组件</h3><p>放桌面上看今天的提醒，点一下就能新建对话，或者发张图问它。识图要模型支持视觉。</p></div></li>
+      <li><span class="mobile-no">01</span><div><h3>本地提醒</h3><p>可在设置中指定提醒时间，由手机发送通知。提醒数据保存在本机，不上传服务器。</p></div></li>
+      <li><span class="mobile-no">02</span><div><h3>系统分享</h3><p>支持从相册或文件管理器分享附件至 Fenver。读取图片取决于当前模型是否支持视觉能力。</p></div></li>
+      <li><span class="mobile-no">03</span><div><h3>桌面小组件</h3><p>支持查看当日提醒、快速新建对话和发送图像。识图需当前模型支持视觉能力。</p></div></li>
     </ul>
   </section>
 
   <section id="shots" class="reveal">
     <header class="section-head">
-      <p class="section-no">04 / REAL SCREENS</p>
-      <h2>看看实际使用的样子。</h2>
+      <p class="section-no">04 / 界面</p>
+      <h2>界面预览</h2>
       <p>过往公开版本界面实拍，实际样式以当前在线版或安装包为准。</p>
     </header>
 
@@ -161,58 +161,58 @@
       <figure class="shot">
         <p class="shot-tag">对话</p>
         <div class="shot-frame"><img src="/site/img/chat.jpg" alt="对话页实拍：Fenver 回答账号隔离与记忆入口" width="780" height="1688" fetchpriority="high"></div>
-        <figcaption><strong>聊完还记得</strong><span>对话、记忆、当前模型都在同一屏。</span></figcaption>
+        <figcaption><strong>聊天</strong><span>对话、记忆、当前模型都在同一屏。</span></figcaption>
       </figure>
       <figure class="shot">
         <p class="shot-tag">注册</p>
         <div class="shot-frame"><img src="/site/img/register.jpg" alt="注册页实拍：Fenver 品牌与当前图标，三道固定找回题" width="780" height="1688" loading="lazy"></div>
-        <figcaption><strong>注册不麻烦</strong><span>用户名密码自己设，找回问题自己填。</span></figcaption>
+        <figcaption><strong>注册</strong><span>用户名密码自己设，找回问题自己填。</span></figcaption>
       </figure>
       <figure class="shot">
         <p class="shot-tag">记忆</p>
         <div class="shot-frame"><img src="/site/img/memory.jpg" alt="长期记忆页实拍：三条演示记忆，可逐条删除" width="780" height="1688" loading="lazy"></div>
-        <figcaption><strong>它记住了什么</strong><span>存下的偏好都列在这里，可以逐条删。</span></figcaption>
+        <figcaption><strong>记忆</strong><span>存下的偏好都列在这里，可以逐条删。</span></figcaption>
       </figure>
       <figure class="shot">
         <p class="shot-tag">设置</p>
         <div class="shot-frame"><img src="/site/img/settings.jpg" alt="设置页实拍：账户、模型、搜索与对话入口" width="780" height="1688" loading="lazy"></div>
-        <figcaption><strong>设置都在一处</strong><span>模型、搜索、账号都在这儿。</span></figcaption>
+        <figcaption><strong>设置</strong><span>模型、搜索、账号都在这儿。</span></figcaption>
       </figure>
     </div>
   </section>
 
   <section id="start" class="reveal">
     <header class="section-head">
-      <p class="section-no">05 / GET STARTED</p>
-      <h2>从今天的一件小事开始。</h2>
-      <p>打开网页，注册一个账号，就能用。不必先改变自己的全部工作习惯。</p>
+      <p class="section-no">05 / 开始使用</p>
+      <h2>开始使用</h2>
+      <p>在线版可以直接注册，不需要自己配模型的 API 密钥。</p>
     </header>
     <ol class="steps" role="list">
       <li><span class="step-no">01</span><strong>打开 Fenver</strong><p>访问 <a href="https://ai.fenever.xyz/app/">ai.fenever.xyz/app/</a>，安卓版可直接跳转。</p></li>
-      <li><span class="step-no">02</span><strong>注册账号</strong><p>起个用户名，设个密码，再填几个只有你知道答案的问题——忘了密码靠它找回。</p></li>
-      <li><span class="step-no">03</span><strong>开始用</strong><p>换台设备登同一个账号，聊天记录和记忆都还在。</p></li>
+      <li><span class="step-no">02</span><strong>注册账号</strong><p>设置用户名和密码，并填写用于密码找回的安全问题。</p></li>
+      <li><span class="step-no">03</span><strong>登录使用</strong><p>在其他设备登录同一账号，可访问已保存的聊天记录和记忆。</p></li>
     </ol>
-    <p class="note">要是提示没有可用模型，那是管理员还没配，跟你账号没关系。</p>
+    <p class="note">如提示没有可用模型，请等待管理员完成模型配置。</p>
   </section>
 
   <section id="not-now">
     <header class="section-head">
-      <p class="section-no">06 / LIMITS</p>
-      <h2>边界说明</h2>
-      <p>以下能力暂未提供；不把开发中的计划写成已经上线的功能。</p>
+      <p class="section-no">06 / 还没做完的功能</p>
+      <h2>当前使用限制</h2>
+      <p>以下能力在当前在线版尚未提供。</p>
     </header>
     <ul class="boundary-list">
-      <li><span aria-hidden="true">×</span><div><h3>代码执行（沙箱）</h3><p>功能写好了，但要在服务器上装 Docker 才跑得起来，现在没装。</p></div></li>
-      <li><span aria-hidden="true">×</span><div><h3>扫描版 PDF</h3><p>整页是扫描图的 PDF 读不了，得先过 OCR，这一步还没接。有文字层的 PDF 直接读。</p></div></li>
-      <li><span aria-hidden="true">×</span><div><h3>离线使用</h3><p>不行。界面和数据都在服务器上，断网就打不开。</p></div></li>
+      <li><span aria-hidden="true">×</span><div><h3>代码执行（沙箱）</h3><p>代码执行功能依赖 Docker 运行环境，当前在线服务器尚未配置。</p></div></li>
+      <li><span aria-hidden="true">×</span><div><h3>扫描版 PDF</h3><p>目前仅支持读取有文本层的 PDF，扫描版 PDF 所需的 OCR 尚未接入。</p></div></li>
+      <li><span aria-hidden="true">×</span><div><h3>离线使用</h3><p>当前客户端依赖服务器连接，不支持离线使用。</p></div></li>
     </ul>
   </section>
 
   <section id="open-source">
     <header class="section-head">
-      <p class="section-no">07 / OPEN SOURCE</p>
+      <p class="section-no">07 / 开源</p>
       <h2>源码</h2>
-      <p>后端、网页版、安卓外壳都在仓库里，Apache-2.0。在线这份直接能用；也可以装在自己机器上，什么时候更新由你说。</p>
+      <p>后端、网页版与 Android 客户端均采用 Apache-2.0 开源协议。支持在线使用，也可自行部署与更新。</p>
     </header>
     <div class="source-grid">
       <div class="terminal" role="group" aria-label="自建命令">
@@ -226,12 +226,12 @@ cd fenver
       </div>
       <div class="source-copy">
         <span class="source-badge">Apache-2.0</span>
-        <h3>自己部署，保留选择权</h3>
-        <p>仓库 <span class="plain-url">github.com/abonla599/fenver</span> 里的 docs/INSTALL.md 写了 venv 和 Docker 两条路。开源版默认关闭自助注册：装的人就是管理员，账号由他自己建。</p>
-        <h3>数据如何流转</h3>
+        <h3>自己部署</h3>
+        <p>仓库 <span class="plain-url">github.com/abonla599/fenver</span> 中的 docs/INSTALL.md 提供 venv 与 Docker 部署方式。开源版默认关闭自助注册，由管理员创建账号。</p>
+        <h3>数据存在哪里</h3>
         <p>自部署时运行数据保存在自己的服务器，但外部模型、嵌入及搜索服务仍会接收相关请求。管理员可见反馈和任务信息，普通注册用户的数据按账号隔离。详细范围见下方常见问题。</p>
         <h3>直接用在线版</h3>
-        <p>不用动任何代码。更新通道已经指向新仓库，老用户照常收更新，不需要重装。</p>
+        <p>在线版无需自行部署。原有客户端可通过现有更新通道接收新版本，无需重装。</p>
         <p class="source-actions"><a class="btn primary" href="/changelog">查看更新日志 <span aria-hidden="true">↗</span></a><a class="btn" href="/site/android.apk" download>下载安卓版</a></p>
       </div>
     </div>
@@ -239,9 +239,9 @@ cd fenver
 
   <section id="faq" class="reveal">
     <header class="section-head">
-      <p class="section-no">08 / FAQ</p>
+      <p class="section-no">08 / 常见问题</p>
       <h2>常见问题</h2>
-      <p>常被问到的六个问题。</p>
+      <p>注册、换设备、隐私和使用限制。</p>
     </header>
     <div class="faq-list">
       <details><summary><span>01</span>要自己配 API 密钥吗？</summary><p>不用。模型由管理员配好，你什么都不用填。</p></details>
@@ -256,9 +256,9 @@ cd fenver
 
 <footer>
   <div class="footer-cta">
-    <p class="label">GET STARTED</p>
-    <h2>下一次，接着来。</h2>
-    <p>从在线版的第一个对话开始。不需要密钥，也不用装任何东西。</p>
+    <p class="label">在线版</p>
+    <h2>使用 Fenver</h2>
+    <p>在线版支持账号注册，无需安装客户端或配置 API 密钥。</p>
     <p class="cta"><a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a><a class="btn" href="/site/android.apk" download>安卓版 <span aria-hidden="true">↓</span></a></p>
   </div>
   <div class="footer-top">

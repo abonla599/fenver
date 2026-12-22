@@ -1,0 +1,257 @@
+"""Web message gestures/metadata: actual JS state transitions with an isolated Node fixture."""
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+STATIC = Path(__file__).resolve().parents[1] / "app/web/static"
+
+
+def _run(tmp_path, code):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    path = tmp_path / "fixture.js"
+    path.write_text(code, encoding="utf-8")
+    subprocess.run([node, str(path)], check=True, timeout=10, capture_output=True, text=True)
+
+
+def test_message_metadata_requires_exact_canonical_history_and_scope(tmp_path):
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    functions = app[app.index("const MESSAGE_REACTIONS ="):app.index("function closeMessageMenu(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+const pref={sessionId:'s',userId:'a'};
+const m={role:'user',content:'嘿嘿😁'};
+const state={messages:[m],streaming:false};
+let remote=[{role:'user',content:'嘿嘿😁',message_ref:'opaque',reaction:'❤️'}];
+const API={getSession:async()=>({messages:remote})};
+""" + functions + """
+(async()=>{
+ let scope=messageScope();
+ await refreshMessageMeta(scope,state.messages);
+ assert.equal(m.message_ref,'opaque');
+ assert.equal(m.reaction,'❤️');
+ remote=[{role:'user',content:'other',message_ref:'wrong'}];
+ await refreshMessageMeta(scope,state.messages);
+ assert.equal(m.message_ref,null);
+ remote=[{role:'user',content:m.content,message_ref:'old'}];
+ let release;
+ API.getSession=()=>new Promise(r=>release=r);
+ const waiting=refreshMessageMeta(scope,state.messages);
+ messageViewEpoch++;
+ release({messages:remote});
+ await waiting;
+ assert.equal(m.message_ref,null);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_reaction_transport_refuses_auth_replay_and_redirect(tmp_path):
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    request = api[api.index("  async function request("):api.index("  /* 断线不重跑整轮")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+let calls=[];
+const statusList=[401,428,200];
+const NetMinder={note(){},ok(){}};
+const authHeaders=()=>({}),csrfHeaders=()=>({});
+const parseError=async r=>Object.assign(Error('failed'),{status:r.status});
+const sessionTick=()=>{},noteSessionExpiry=()=>{};
+const fetch=async(path,options)=>{
+ calls.push([path,options]); const status=statusList.shift();
+ return {ok:status===200,status,json:async()=>({message_ref:'r',reaction:null})};
+};
+""" + request + """
+(async()=>{
+ const path='/v1/sessions/s/messages/r/reaction';
+ await assert.rejects(request(path,{method:'PUT',body:{emoji:'❤️'}}), e=>e.status===401);
+ await assert.rejects(request(path,{method:'PUT',body:{emoji:'❤️'}}), e=>e.status===428);
+ assert.equal(calls.length,2); // no reauth or replay
+ assert.equal(calls[0][1].redirect,'error');
+ const result=await request(path,{method:'PUT',body:{emoji:null}});
+ assert.equal(result.reaction,null);
+ assert.deepEqual(JSON.parse(calls[2][1].body),{emoji:null});
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_assistant_edit_delete_guard_and_quote_contract():
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    assert '''tools.querySelector('[data-act="edit"]').remove()''' in app
+    assert '''tools.querySelector('[data-act="del"]').remove()''' in app
+    assert '''(act === "edit" || act === "del") && m.role !== "user"''' in app
+    assert '''replyTo: lastUser.reply_to?.message_ref''' in app
+    assert '''body.reply_to = opts.replyTo''' in api
+    assert '''"❤️","👍","👎","‼️","😂","✅"''' in app
+
+
+def test_quoted_stream_reconnect_is_cursor_only_and_owner_scoped(tmp_path):
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    stream = api[api.index("  async function runResilientStream("):api.index("  /* 图片预览")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+const bytes = s=>new TextEncoder().encode(s);
+const frame=(id,evt)=>(id ? 'id: '+id+'\\n' : '')+'data: '+JSON.stringify(evt)+'\\n\\n';
+const response=s=>new Response(bytes(s));
+const start=frame('run:1',{type:'start',run_id:'run'});
+const done=frame('run:2',{type:'done',status:'completed'});
+const noCursor=frame(null,{type:'start',run_id:'run'});
+const NetMinder={note(){},ok(){}}, authHeaders=()=>({}), csrfHeaders=()=>({});
+const noteSessionExpiry=()=>{}, sessionTick=()=>{}, SESSION={streams:0};
+const defaultSleep=async()=>{}, STREAM_RESUME_MAX_ATTEMPTS=3, STREAM_RESUME_STATUS='resume';
+""" + stream + """
+(async()=>{
+ const calls=[];
+ const good={scopedQuote:true,scopeCurrent:()=>true,sleep:async()=>{},maxAttempts:3};
+ await assert.rejects(runResilientStream({...good,open:async cursor=>{
+   calls.push(cursor); throw Error('unknown send outcome');
+ }}), e=>e.needHistory&&e.retryable===false);
+ assert.deepEqual(calls.splice(0),[null]);
+ await assert.rejects(runResilientStream({...good,open:async cursor=>{
+   calls.push(cursor); return response(noCursor);
+ }}), e=>e.needHistory);
+ assert.deepEqual(calls.splice(0),[null]);
+ let current=true;
+ await assert.rejects(runResilientStream({...good,scopeCurrent:()=>current,
+   sleep:async()=>{current=false;},open:async cursor=>{
+   calls.push(cursor); return response(start);
+ }}), e=>e.needHistory);
+ assert.deepEqual(calls.splice(0),[null]);
+ const ok=await runResilientStream({...good,open:async cursor=>{
+   calls.push(cursor);return response(cursor?done:start);
+ }});
+ assert.equal(ok.done.status,'completed');
+ assert.deepEqual(calls.splice(0),[null,'run:1']);
+ // Ordinary chat retains its existing initial retry behaviour.
+ await runResilientStream({sleep:async()=>{},open:async cursor=>{
+   calls.push(cursor);if(calls.length===1)throw Error('disconnected');return response(done);
+ }});
+ assert.deepEqual(calls.splice(0),[null,null]);
+ // Actual streamChat adapter uses redirect:error and preserves cursor header.
+ const transport=[];
+ global.fetch=async (path,opts)=>{
+   transport.push([path,opts]);return response(transport.length===1?start:done);
+ };
+ await streamChat({replyTo:'ref',scopeCurrent:()=>true,sessionId:'s',messages:[{role:'user',content:'text'}]},()=>{});
+ assert.equal(transport.length,2);
+ assert.equal(transport[0][1].redirect,'error');
+ assert.equal(transport[1][1].redirect,'error');
+ assert.equal(transport[1][1].headers['Last-Event-ID'],'run:1');
+ assert.equal(JSON.parse(transport[0][1].body).reply_to,'ref');
+ assert.equal(SESSION.streams,0);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_duplicate_message_refs_are_not_reassigned_on_refresh(tmp_path):
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    functions = app[app.index("const MESSAGE_REACTIONS ="):app.index("function closeMessageMenu(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+const pref={sessionId:'s',userId:'a'};
+const state={messages:[{role:'user',content:'same',message_ref:'a'},
+                       {role:'user',content:'same',message_ref:'b'}]};
+const API={getSession:async()=>({messages:[
+ {role:'user',content:'same',message_ref:'b',reaction:'❤️'},
+ {role:'user',content:'same',message_ref:'a',reaction:'✅'}
+]})};
+""" + functions + """
+(async()=>{
+ await refreshMessageMeta(messageScope(),state.messages);
+ assert.deepEqual(state.messages.map(m=>m.message_ref),[null,null]);
+ assert.equal(hasUnsafeHistory(),true);
+ await refreshMessageMeta(messageScope(),state.messages);
+ assert.deepEqual(state.messages.map(m=>m.message_ref),[null,null]);
+ assert.equal(hasUnsafeHistory(),true);
+ // A transient read failure on legacy history must not introduce a permanent guard.
+ state.messages=[{role:'user',content:'legacy'}];
+ API.getSession=async()=>{throw Error('offline')};
+ await refreshMessageMeta(messageScope(),state.messages);
+ assert.equal(hasUnsafeHistory(),false);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_quoted_preview_remains_unconfirmed_until_owned_get_matches_ref(tmp_path):
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    functions = app[app.index("const MESSAGE_REACTIONS ="):app.index("function closeMessageMenu(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+const pref={sessionId:'s',userId:'a'};
+const m={role:'user',content:'reply',reply_to:{message_ref:'target',role:'assistant',excerpt:'preview'},reply_pending:true};
+const state={messages:[m]};
+const remote={role:'user',content:'reply',message_ref:'record'};
+const API={getSession:async()=>({messages:[remote]})};
+""" + functions + """
+(async()=>{
+ await refreshMessageMeta(messageScope(),state.messages);
+ assert.equal(m.reply_pending,true);
+ assert.equal(m.reply_to.excerpt,'preview');
+ remote.reply_to={message_ref:'target',role:'assistant',excerpt:'server authoritative'};
+ await refreshMessageMeta(messageScope(),state.messages);
+ assert.equal(m.reply_pending,false);
+ assert.equal(m.reply_to.excerpt,'server authoritative');
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_full_history_put_preserves_distinct_refs_without_sending_metadata(tmp_path):
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    helpers = app[app.index("function hasUnconfirmedReply("):app.index("function messageMeta(")]
+    put = app[app.index("async function replaceMessages("):app.index("/* ---------------- 发送与流式")]
+    send = app[app.index("async function send(text)"):app.index("/* 触屏那一侧")]
+    tools = app[app.index("async function onTool("):app.index("async function streamInto(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+const pref={sessionId:'s',userId:'owner'};
+const first={role:'user',content:'same',message_ref:'a',reaction:'❤️'};
+const second={role:'user',content:'same',message_ref:'b',reply_to:{message_ref:'a',excerpt:'old'}};
+const old={role:'assistant',content:'legacy',message_id:'id'};
+const state={messages:[first,second,old],pending:[],streaming:false};
+const calls=[],statuses=[];
+const setStatus=(text,error)=>statuses.push([text,error]);
+const API={replaceMessages:async(sid,payload)=>calls.push({sid,payload})};
+const needsAuth=()=>false;
+const messageScope=()=>({sid:pref.sessionId});
+const sameMessageScope=()=>true;
+""" + helpers + put + send + tools + """
+(async()=>{
+ assert.equal(await replaceMessages(state.messages),true);
+ assert.deepEqual(calls[0].payload,[
+   {role:'user',content:'same',message_ref:'a'},
+   {role:'user',content:'same',message_ref:'b'},
+   {role:'assistant',content:'legacy',message_id:'id'}
+ ]);
+ const edited=editedUserMessage(second,'new');
+ assert.equal(edited.message_ref,null);
+ assert.equal(edited.reaction,null);
+ assert.equal(edited.reply_to,null);
+ assert.equal(edited.reply_pending,false);
+ assert.equal(second.message_ref,'b');
+ await replaceMessages([first,edited]);
+ assert.deepEqual(calls[1].payload,[{role:'user',content:'same',message_ref:'a'},{role:'user',content:'new'}]);
+ // Unconfirmed quote cannot be removed through a subset PUT, queued send or old action callback.
+ second.reply_pending=true;
+ assert.equal(await replaceMessages([first]),false);
+ assert.equal(await send('typed text'),false);
+ const btn={isConnected:true};
+ await onTool('del',0,btn,first,{sid:'s'});
+ await onTool('edit',0,btn,first,{sid:'s'});
+ await onTool('regen',2,btn,old,{sid:'s'});
+ await regenerate(2);
+ await editMessage(0,btn);
+ assert.equal(calls.length,2);
+ assert.equal(state.messages.length,3);
+ second.reply_pending=false; second.ref_unverified=true;
+ assert.equal(await replaceMessages([first]),false);
+ assert.equal(await send('typed text'),false);
+ assert.equal(calls.length,2);
+ assert.ok(statuses.some(s=>s[0].includes('尚未确认')));
+ // A canonical reload clears unresolved state; normal operations are again possible.
+ state.messages=[first,old];
+ assert.equal(await replaceMessages(state.messages),true);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")

@@ -98,7 +98,7 @@ class ChatPipeline:
         return "" if content is None else str(content)
 
     def process(self, model: str, messages: List[Dict], provider_id: str = None,
-                thinking_index: int = None) -> Dict[str, Any]:
+                thinking_index: int = None, user_input_override: str = None) -> Dict[str, Any]:
         """
         主处理流程：
         1. 从 messages 提取用户最新输入
@@ -113,6 +113,8 @@ class ChatPipeline:
             if msg.get("role") == "user":
                 user_input = self.text_of(msg.get("content"))
                 break
+        if user_input_override is not None:
+            user_input = user_input_override
         if not user_input:
             return {"reply": "请提供输入内容", "message_id": None}
 

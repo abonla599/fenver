@@ -21,7 +21,11 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
 
     fun exchange(path: String, body: String?, server: String, token: String,
-                 current: () -> Boolean): Result {
+                 current: () -> Boolean): Result =
+        exchangeMethod(path, body, server, token, "POST", current)
+
+    fun exchangeMethod(path: String, body: String?, server: String, token: String,
+                       method: String, current: () -> Boolean): Result {
         fun ensureCurrent() {
             if (!current()) throw TaskWriteScopeChanged()
         }
@@ -36,7 +40,7 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
         }
         val req = Request.Builder().url(server.trimEnd('/') + path)
             .header("Authorization", "Bearer " + token)
-            .post(oneShot).build()
+            .method(method, if (method == "GET") null else oneShot).build()
         ensureCurrent()
         return client.newCall(req).execute().use { response ->
             val text = response.body?.string().orEmpty()

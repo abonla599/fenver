@@ -2599,7 +2599,7 @@ function sessionItem(s) {
     ev.stopPropagation();
     if (!confirm("删除这个会话？")) return;
     await API.deleteSession(s.session_id);
-    if (pref.sessionId === s.session_id) { pref.sessionId = ""; state.messages = []; renderMessages(); }
+    if (pref.sessionId === s.session_id) { resetMessageScope(); pref.sessionId = ""; state.messages = []; renderMessages(); }
     await loadSessions();
     closeSidebar();
   };
@@ -2618,10 +2618,14 @@ async function ensureSession() {
 }
 
 async function switchSession(id) {
+  resetMessageScope();
   pref.sessionId = id;
+  const scope = messageScope();
   const full = await API.getSession(id);
+  if (!sameMessageScope(scope)) return;
   state.messages = (full.messages || []).map((m) => ({
     role: m.role, content: m.content, message_id: m.message_id, attachments: m.attachments,
+    ...messageMeta(m),
     // trace 只进界面不进模型：outbound() 那份历史由 truncateWithin 重新包成
     // {role,content}，而 replaceMessages 回写整份历史时必须带上它（v0.29.0 落盘回放）
     trace: m.trace,
@@ -2635,6 +2639,7 @@ async function switchSession(id) {
 }
 
 async function newChat() {
+  resetMessageScope();
   pref.sessionId = "";
   state.messages = [];
   clearPending();
@@ -2653,6 +2658,7 @@ function syncTopTitle() {
 }
 
 function renderMessages() {
+  closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
   host.innerHTML = "";
@@ -3668,6 +3674,170 @@ function changeTaskPage(offset) {
   loadTasks();
 }
 
+// 消息工具只打开一条。绑定原消息对象而非只记数组下标，避免切会话后旧节点操作新消息。
+const MESSAGE_REACTIONS = ["❤️","👍","👎","‼️","😂","✅"];
+const REACTION_NAMES = ["喜欢","赞同","不赞同","强调","好笑","完成"];
+let openMessageMenu = null;
+let replyDraft = null;
+const pendingReactions = new Set();
+let messageViewEpoch = 0;
+function clearReplyDraft() {
+  replyDraft = null;
+  $("replyDraft").classList.add("hidden");
+  $("replyDraftText").textContent = "";
+}
+function resetMessageScope() {
+  messageViewEpoch += 1;
+  closeMessageMenu();
+  clearReplyDraft();
+}
+function messageScope() {
+  return { epoch: messageViewEpoch, sid: pref.sessionId, owner: pref.userId };
+}
+function sameMessageScope(scope) {
+  return scope.epoch === messageViewEpoch && scope.sid === pref.sessionId && scope.owner === pref.userId;
+}
+function hasUnconfirmedReply(list = state.messages) {
+  return list.some(m => m.reply_pending === true);
+}
+function hasUnsafeHistory(list = state.messages) {
+  return hasUnconfirmedReply(list) || list.some(m => m.ref_unverified === true);
+}
+function requireConfirmedHistory() {
+  if (!hasUnsafeHistory()) return true;
+  setStatus(hasUnconfirmedReply() ? "上一条引用尚未确认，请重新打开会话后再继续"
+    : "消息历史尚未核对，请重新打开会话后再继续", true);
+  return false;
+}
+function editedUserMessage(m, content) {
+  return { ...m, content, message_ref: null, message_id: null, reaction: null,
+    reply_to: null, reply_pending: false };
+}
+function messageMeta(m) {
+  return { message_ref: typeof m.message_ref === "string" && m.message_ref ? m.message_ref : null,
+    reaction: MESSAGE_REACTIONS.includes(m.reaction) ? m.reaction : null,
+    reply_pending: false, ref_unverified: false,
+    reply_to: m.reply_to && typeof m.reply_to.message_ref === "string" && typeof m.reply_to.excerpt === "string"
+      ? { message_ref: m.reply_to.message_ref, role: m.reply_to.role, excerpt: m.reply_to.excerpt } : null };
+}
+function quoteMessage(m, node) {
+  if (!m.message_ref || state.streaming || m.transient) return;
+  replyDraft = { ...messageScope(), ref: m.message_ref, role: m.role, excerpt: (node?.querySelector(".msg-body")?.textContent || m.content).trim().slice(0,180) };
+  $("replyDraftText").textContent = "回复 " + (m.role === "user" ? "我" : "助手") + "：" + replyDraft.excerpt;
+  $("replyDraft").classList.remove("hidden");
+  closeMessageMenu();
+  $("input").focus();
+}
+function paintReaction(node, m) {
+  const badge = node.querySelector(".msg-reaction-badge");
+  badge.textContent = m.reaction || "";
+  badge.classList.toggle("hidden", !m.reaction);
+  node.querySelectorAll("[data-emoji]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.emoji === m.reaction)));
+}
+async function reactToMessage(m, index, node, emoji, renderedScope) {
+  if (!sameMessageScope(renderedScope) || !node.isConnected || state.messages[index] !== m || state.streaming || !m.message_ref || !MESSAGE_REACTIONS.includes(emoji)) return;
+  const scope = messageScope(), ref = m.message_ref;
+  const key = JSON.stringify([scope.epoch,scope.sid,scope.owner,ref]);
+  if (pendingReactions.has(key)) return;
+  pendingReactions.add(key);
+  try {
+    const desired = m.reaction === emoji ? null : emoji;
+    const result = await API.setMessageReaction(scope.sid, ref, desired);
+    if (!sameMessageScope(scope) || state.messages[index] !== m || !node.isConnected) return;
+    if (!result || result.message_ref !== ref || !(result.reaction === null || MESSAGE_REACTIONS.includes(result.reaction))) throw Error("表情回执无效");
+    m.reaction = result.reaction;
+    paintReaction(node,m);
+    closeMessageMenu();
+  } catch (e) {
+    if (!sameMessageScope(scope) || state.messages[index] !== m || !node.isConnected) return;
+    if (e.status === 404 || e.status === 409) { m.message_ref = null; m.ref_unverified = true; closeMessageMenu(); renderMessages(); }
+    setStatus("表情未确认，刷新会话后再试", true);
+  } finally { pendingReactions.delete(key); }
+}
+async function refreshMessageMeta(scope, snapshot) {
+  if (!sameMessageScope(scope) || !scope.sid || snapshot !== state.messages) return;
+  try {
+    const full = await API.getSession(scope.sid);
+    if (!sameMessageScope(scope) || snapshot !== state.messages) return;
+    const local = snapshot.filter(m => !m.transient), remote = full.messages || [];
+    // 只认权威 GET；长度、角色、正文、已有稳定 ID 必须完全一致，绝不拿错位下标猜引用。
+    if (local.length !== remote.length || local.some((m,i) => m.role !== remote[i].role || m.content !== remote[i].content
+        || (m.message_id && m.message_id !== remote[i].message_id)
+        || (m.message_ref && m.message_ref !== remote[i].message_ref))) {
+      // 新条目因附件文本等原因读不齐，并不抹掉此前已经确认且仍然吻合的引用。
+      // 只要权威 GET 与已知的标识/元数据矛盾，就禁止后续全量写入，直到重新打开历史。
+      local.forEach((m,i) => {
+        const r = remote[i];
+        if (m.message_ref && r && m.message_ref === r.message_ref && m.role === r.role && m.content === r.content) return;
+        if (m.message_ref || m.reaction || m.reply_to) m.ref_unverified = true;
+        m.message_ref = null;
+      });
+      return;
+    }
+    // 没有稳定标识的相同消息不猜绑定关系：留着正文，需要重开历史再操作。
+    const unmatched = new Map();
+    local.filter(m => !m.message_ref && !m.message_id).forEach(m => {
+      const key = JSON.stringify([m.role,m.content]);
+      unmatched.set(key,(unmatched.get(key)||0)+1);
+    });
+    local.forEach((m,i) => {
+      if (!m.message_ref && !m.message_id && unmatched.get(JSON.stringify([m.role,m.content])) > 1) return;
+      const canonical = messageMeta(remote[i]);
+      if (m.reply_pending && canonical.reply_to?.message_ref !== m.reply_to?.message_ref) {
+        canonical.reply_to = m.reply_to; canonical.reply_pending = true;
+      }
+      Object.assign(m,canonical);
+    });
+  } catch (_) { /* 老服务/断网：不新造引用。 */ }
+}
+function closeMessageMenu(restoreFocus = false) {
+  const open = openMessageMenu;
+  if (!open) return false;
+  openMessageMenu = null;
+  open.tools.classList.add("hidden");
+  open.trigger.setAttribute("aria-expanded", "false");
+  if (restoreFocus && open.trigger.isConnected) open.trigger.focus();
+  return true;
+}
+
+function bindMessageMenu(node, m, index, trigger, tools) {
+  const scope = messageScope();
+  const current = () => sameMessageScope(scope) && node.isConnected && state.messages[index] === m && !state.streaming && !m.transient;
+  const selected = () => !!window.getSelection()?.toString();
+  const interactive = (el) => el.closest("a,button,input,textarea,select,pre,code,summary,[contenteditable]");
+  const open = (focus = false) => {
+    if (!current()) return;
+    if (openMessageMenu?.node === node) return;
+    closeMessageMenu();
+    openMessageMenu = { node, trigger, tools };
+    tools.classList.remove("hidden");
+    trigger.setAttribute("aria-expanded", "true");
+    if (focus) tools.querySelector("button:not(.hidden)")?.focus();
+  };
+  trigger.onclick = (e) => {
+    if (openMessageMenu?.node === node) closeMessageMenu();
+    else open(e.detail === 0);
+  };
+  // 右键与键盘 ContextMenu/Shift+F10。选中的原文、链接和代码保留浏览器自己的菜单。
+  node.addEventListener("contextmenu", (e) => {
+    if (!current() || selected() || interactive(e.target)) return;
+    e.preventDefault(); open(e.detail === 0);
+  });
+  // 不夺走滚动/文本选择：手指移动、取消、抬起或原文选中都取消计时。
+  let timer = 0, origin = null;
+  const cancel = () => { clearTimeout(timer); timer = 0; origin = null; };
+  node.addEventListener("pointerdown", (e) => {
+    cancel();
+    if (e.pointerType !== "touch" || !e.isPrimary || !current() || interactive(e.target) || selected()) return;
+    origin = { x: e.clientX, y: e.clientY, id: e.pointerId };
+    timer = setTimeout(() => { if (!selected()) open(); cancel(); }, 550);
+  });
+  node.addEventListener("pointermove", (e) => {
+    if (origin && (e.pointerId !== origin.id || Math.hypot(e.clientX-origin.x,e.clientY-origin.y)>10)) cancel();
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(type => node.addEventListener(type, cancel));
+}
+
 function messageNode(m, index) {
   const node = $("msgTpl").content.firstElementChild.cloneNode(true);
   node.classList.add(m.role === "user" ? "user" : "assistant");
@@ -3710,14 +3880,40 @@ function messageNode(m, index) {
   if (!m.attachments) atts.remove();
 
   const tools = node.querySelector(".msg-tools");
+  const trigger = node.querySelector(".msg-menu-toggle");
+  const complete = !state.streaming && !m.transient && (m.role === "user" || !!m.content);
+  trigger.classList.toggle("hidden", !complete);
+  if (m.role !== "user") {
+    tools.querySelector('[data-act="edit"]').remove();
+    tools.querySelector('[data-act="del"]').remove();
+  }
+  bindMessageMenu(node, m, index, trigger, tools);
+  const scopeAtRender = messageScope();
+  const reactions = tools.querySelector(".msg-reactions");
+  const capable = !!m.message_ref && complete;
+  reactions.classList.toggle("hidden", !capable);
+  tools.querySelector('[data-act="reply"]').classList.toggle("hidden", !capable);
+  if (capable) MESSAGE_REACTIONS.forEach((emoji,i) => {
+    const b = document.createElement("button"); b.type = "button"; b.dataset.emoji = emoji;
+    b.textContent = emoji; b.setAttribute("aria-label", REACTION_NAMES[i]);
+    b.onclick = () => reactToMessage(m,index,node,emoji,scopeAtRender);
+    reactions.appendChild(b);
+  });
+  const badge = document.createElement("span"); badge.className = "msg-reaction-badge hidden";
+  node.insertBefore(badge, trigger); paintReaction(node,m);
+  if (m.reply_to && m.reply_to.excerpt) {
+    const quote = document.createElement("div"); quote.className = "msg-quote";
+    quote.textContent = (m.reply_pending ? "引用待确认 · " : "回复 ") + (m.reply_to.role === "user" ? "我" : "助手") + "：" + m.reply_to.excerpt;
+    node.insertBefore(quote,body);
+  }
   tools.querySelector('[data-act="regen"]').classList.toggle("hidden",
     m.role === "user" || index !== state.messages.length - 1);
   tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant");
   tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant");
   if (m.feedback === 1) tools.querySelector('[data-act="good"]').classList.add("on");
   if (m.feedback === -1) tools.querySelector('[data-act="bad"]').classList.add("on");
-  tools.querySelectorAll("button").forEach((btn) => {
-    btn.onclick = () => onTool(btn.dataset.act, index, btn);
+  tools.querySelectorAll("button[data-act]").forEach((btn) => {
+    btn.onclick = () => onTool(btn.dataset.act, index, btn, m, scopeAtRender);
   });
 
   node.dataset.index = String(index);
@@ -3730,16 +3926,31 @@ function scrollBottom() {
 }
 
 /* ---------------- 消息操作 ---------------- */
-async function onTool(act, index, btn) {
+async function onTool(act, index, btn, expected, scope) {
   const m = state.messages[index];
-  if (!m) return;
-  if (act === "copy") {
+  if (!m || (scope && !sameMessageScope(scope)) || (expected && expected !== m) || !btn.isConnected || state.streaming || m.transient) return;
+  if ((act === "edit" || act === "del") && m.role !== "user") return;
+  if (act === "regen" && (m.role !== "assistant" || index !== state.messages.length - 1)) return;
+  if (["edit","del","regen","reply"].includes(act) && !requireConfirmedHistory()) return;
+  if (act === "reply") { quoteMessage(m, btn.closest(".msg")); }
+  else if (act === "select") {
+    const body = btn.closest(".msg")?.querySelector(".msg-body");
+    const selected = window.getSelection();
+    if (!body || !selected) return;
+    closeMessageMenu();
+    const range = document.createRange(); range.selectNodeContents(body);
+    selected.removeAllRanges(); selected.addRange(range);
+  }
+  else if (act === "copy") {
     try { await navigator.clipboard.writeText(m.content); btn.textContent = "已复制"; }
     catch (_) { btn.textContent = "失败"; }
     setTimeout(() => { btn.textContent = "复制"; }, 1500);
   } else if (act === "del") {
-    await replaceMessages(state.messages.filter((_, i) => i !== index));
+    const scope = messageScope();
+    if (!await replaceMessages(state.messages.filter((_, i) => i !== index))) return;
+    if (!sameMessageScope(scope) || state.messages[index] !== m) return;
     state.messages.splice(index, 1);
+    if (replyDraft && replyDraft.ref === m.message_ref) clearReplyDraft();
     renderMessages();
   } else if (act === "regen") {
     await regenerate(index);
@@ -3751,6 +3962,9 @@ async function onTool(act, index, btn) {
 }
 
 async function editMessage(index, btn) {
+  const expected = state.messages[index];
+  if (!expected || expected.role !== "user" || state.streaming || !requireConfirmedHistory()) return;
+  const sid = pref.sessionId, owner = pref.userId;
   const node = $("messages").querySelector(`.msg[data-index="${index}"]`);
   if (!node) return;
   const body = node.querySelector(".msg-body");
@@ -3763,15 +3977,22 @@ async function editMessage(index, btn) {
   box.focus();
 
   const commit = async (save) => {
+    if (state.messages[index] !== expected || pref.sessionId !== sid || pref.userId !== owner || state.streaming) return;
     if (!save) { renderMessages(); return; }
     const text = box.value.trim();
-    if (!text) { renderMessages(); return; }
+    if (!text || text === expected.content) { renderMessages(); return; }
+    if (!requireConfirmedHistory()) return;
+    const scope = messageScope();
     const next = state.messages.slice(0, index);
-    next.push({ ...state.messages[index], content: text });
-    await replaceMessages(next);
+    next.push(editedUserMessage(expected,text));
+    if (!await replaceMessages(next)) return;
+    if (!sameMessageScope(scope) || state.messages[index] !== expected || pref.sessionId !== sid || pref.userId !== owner) return;
+    clearReplyDraft();
     state.messages = next;
+    await refreshMessageMeta(scope,next);
+    if (!sameMessageScope(scope) || state.messages !== next) return;
     renderMessages();
-    if (next[index].role === "user") await streamInto();
+    if (next[index].role === "user" && requireConfirmedHistory()) await streamInto();
   };
 
   box.onkeydown = (e) => {
@@ -3783,8 +4004,10 @@ async function editMessage(index, btn) {
 }
 
 async function regenerate(index) {
-  const keep = state.messages.slice(0, index);
-  await replaceMessages(keep);
+  if (!requireConfirmedHistory()) return;
+  const scope = messageScope(), snapshot = state.messages;
+  const keep = snapshot.slice(0, index);
+  if (!await replaceMessages(keep) || !sameMessageScope(scope) || snapshot !== state.messages) return;
   state.messages = keep;
   renderMessages();
   await streamInto();
@@ -3838,12 +4061,15 @@ async function streamInto() {
 }
 
 async function replaceMessages(list) {
-  if (!pref.sessionId) return;
+  if (!pref.sessionId || !requireConfirmedHistory()) return false;
+  if (hasUnsafeHistory(list)) { setStatus("消息历史尚未核对，请重新打开会话",true); return false; }
   const payload = list
     .filter((m) => !m.transient)
-    .map(({ role, content, message_id, memory_ids, model, trace }) => {
+    .map(({ role, content, message_id, memory_ids, model, trace, message_ref }) => {
       const out = { role, content };
       if (message_id) out.message_id = message_id;
+      // 只交权威 GET 带回的引用作为既有行匹配提示；反应和引用内容由服务端保管。
+      if (typeof message_ref === "string" && message_ref) out.message_ref = message_ref;
       if (memory_ids) out.memory_ids = memory_ids;
       if (model) out.model = model;
       // 整份历史回写是 PUT 全量替换：这一句不带 trace，服务端落好的过程留痕就在
@@ -3854,8 +4080,10 @@ async function replaceMessages(list) {
     });
   try {
     await API.replaceMessages(pref.sessionId, payload);
+    return true;
   } catch (e) {
     if (!needsAuth(e)) setStatus("同步到服务端失败：" + e.message, true);
+    return false;
   }
 }
 
@@ -3867,7 +4095,12 @@ async function replaceMessages(list) {
 async function send(text) {
   text = (text || "").trim();
   if (!text && !state.pending.length) return false;
+  if (!requireConfirmedHistory()) return false;
 
+  if (replyDraft && !sameMessageScope(replyDraft)) clearReplyDraft();
+  const draftAtSend = replyDraft;
+  if (draftAtSend && state.pending.length) { setStatus("引用回复暂不支持同时发送附件，请移除附件或取消引用",true); return false; }
+  if (state.streaming && replyDraft) { setStatus("当前正在生成，请稍后发送引用回复", true); return false; }
   if (state.streaming) {
     // 忙时不抢当前这一轮流：落进接力队列，等它正常结束后由 maybeRelay 自动发。
     const item = { id: `q_${Date.now()}_${Math.random().toString(16).slice(2)}`,
@@ -3898,9 +4131,16 @@ async function send(text) {
 
   try { await ensureSession(); }
   catch (e) { if (!needsAuth(e)) setStatus("会话创建失败：" + e.message, true); return false; }
+  if (!requireConfirmedHistory()) return false;
 
   const atts = state.pending.map((a) => ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: a.url }));
-  state.messages.push({ role: "user", content: text, attachments: atts });
+  if (draftAtSend && (replyDraft !== draftAtSend || !sameMessageScope(draftAtSend))) return false;
+  const draft = draftAtSend;
+  const reply = draft && sameMessageScope(draft) && state.messages.some(m => m.message_ref === draft.ref)
+    ? { message_ref: draft.ref, role: draft.role, excerpt: draft.excerpt } : null;
+  if (draft && !reply) { clearReplyDraft(); setStatus("引用已失效，请重新选择",true); return false; }
+  state.messages.push({ role: "user", content: text, attachments: atts, reply_to: reply, reply_pending: !!reply });
+  clearReplyDraft();
   clearPending();
   renderMessages();
   await streamInto();
@@ -3996,6 +4236,7 @@ async function runStream(holder) {
   // done.usage 回来时只写给出发时那个会话（下面 pref.sessionId === sidAtSend 那道闸）——
   // 流还在途人就切了会话/换了模型的话，把 A 轮的用量记到 B 头上，校准就成系统性偏差。
   const sidAtSend = pref.sessionId;
+  const scopeAtSend = messageScope();
   const clientKAtSend = clientContextK().known;
   const providerAtSend = (currentProvider() || {}).id || null;
   let failed = false;
@@ -4008,6 +4249,8 @@ async function runStream(holder) {
     const done = await API.streamChat(
       { model: providerId, provider: providerId, messages: sent, attachments,
         sessionId: pref.sessionId, signal: state.controller.signal,
+        replyTo: lastUser.reply_to?.message_ref,
+        scopeCurrent: () => sameMessageScope(scopeAtSend),
         // Task 13A：发不发这一格由那一个判据决定，取值用**这一轮真正会用的那条记录**
         // （budgetProviderId 的同一口径），拿到 "" 时 api.js 整格省略。清单在这里现读，
         // 不留"这条记录有几个档"的副本（§5.3）——今天两条现网记录都是 unverified，
@@ -4115,17 +4358,23 @@ async function runStream(holder) {
     $("sendBtn").classList.remove("hidden");
   }
 
-  await persistCurrent();
+  if (sameMessageScope(scopeAtSend)) {
+    // 服务端凭引用 ref 落的记录是权威版本。引用轮绝不再全量 PUT 覆盖它；失败/断线
+    // 也不把客户端预览当作真实已保存的引用。单独 GET 核验后才开下一次消息动作。
+    if (!lastUser.reply_to?.message_ref) await persistCurrent();
+    await refreshMessageMeta(scopeAtSend, state.messages);
+  }
   renderMessages();
   await loadSessions().catch(() => {});
-  if (!failed && !aborted) setStatus("");
+  if (hasUnsafeHistory()) requireConfirmedHistory();
+  else if (!failed && !aborted) setStatus("");
   updateSendEnabled();
   // 手机上这一句会把刚收起来的键盘又顶出来（用户诉求就是"发完直接看输出"）；
   // 桌面留着焦点，下一句直接打字才对。判据与 stashKeyboardAfterSend 同一把尺子。
   if (!isTouchPrimary()) $("input").focus();
   // 接力闸读的结局（Task 5）：只有"这一轮从流里正常答完"才算 normal——
   // 停止、模型/请求报错、cannot_resume 与断线取回都不放行自动发送。
-  return { normal: !failed && !aborted && !resumed };
+  return { normal: !failed && !aborted && !resumed && !hasUnsafeHistory() };
 }
 
 async function persistCurrent() {
@@ -5014,6 +5263,7 @@ function onShellEvent(evt) {
  *  漏一项就是"界面写着 B、屏幕上画着 A 的对话"——用户据此判断「账号之间记忆共享」，
  *  哪怕服务端从来没共享过。所以这些项列在一处，而不是散在切换路径里各清各的。 */
 function resetViewForIdentity() {
+  resetMessageScope();
   state.messages = [];
   state.sessions = [];
   state.pending = [];
@@ -5906,12 +6156,16 @@ function bind() {
   };
   $("exportBtn").onclick = exportCurrent;
 
+  $("replyCancel").onclick = clearReplyDraft;
   $("chatForm").onsubmit = (e) => {
     e.preventDefault();
     const el = $("input");
     const text = el.value;
+    if (!requireConfirmedHistory()) return;
+    if (replyDraft && state.streaming) { setStatus("当前正在生成，请稍后发送引用回复",true); return; }
+    const draftBeforeSubmit = replyDraft, submitScope = messageScope();
     el.value = ""; autosize(el);
-    send(text);
+    send(text).then(ok => { if (!ok && draftBeforeSubmit && sameMessageScope(submitScope) && !el.value) { el.value=text; autosize(el); updateSendEnabled(); } });
   };
   $("stopBtn").onclick = stop;
   // 接力队列头部两键（Task 5）：暂停/继续是同一个键位翻转文案（renderQueueStrip 管），
@@ -6131,8 +6385,12 @@ function bind() {
   /* Esc 与手机的返回键是同一个动作：退掉最上面一层。写成两段（各自判断该关哪个）就是
      两份真相——相机已经改成"关掉那一层时停轨"之后，这里漏掉一层不会报错，只会让
      指示灯一直亮着。顺序、让位、多步回退全在 layers.js 那一处算。 */
+  document.addEventListener("pointerdown", (e) => {
+    if (openMessageMenu && !openMessageMenu.node.contains(e.target)) closeMessageMenu();
+  });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (closeMessageMenu(true)) { e.preventDefault(); return; }
     Layers.closeTop();
   });
 }
@@ -6189,6 +6447,7 @@ async function restore() {
     const full = await API.getSession(pref.sessionId);
     state.messages = (full.messages || []).map((m) => ({
       role: m.role, content: m.content, message_id: m.message_id, attachments: m.attachments,
+      ...messageMeta(m),
       trace: m.trace,   // 重开网页版也看得见上一轮的过程（见 openSession 同一处注释）
     }));
     await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
