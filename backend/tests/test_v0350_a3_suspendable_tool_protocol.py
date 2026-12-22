@@ -633,7 +633,11 @@ def test_parked_suspension_survives_a_restart_and_the_answer_resumes_it_from_ste
     `ts.restore()` 就是本仓认定"重启过一次进程"的做法（A1/A2 同款）。
     """
     orch, _ = _orchestrator_with(monkeypatch)
-    task = _running_task()
+    # Reproduce the CI collision deterministically: metadata really contains 8888.
+    with monkeypatch.context() as patch:
+        patch.setattr(ts.uuid, "uuid4",
+                      lambda: uuid.UUID("627d90a9-7eed-4e2a-8888-913e02ad2044"))
+        task = _running_task()
     first = orch.run(goal="点一杯咖啡", task_id=task.task_id, user_id="u-1")
     assert first["status"] == "waiting_user"
 
@@ -643,17 +647,22 @@ def test_parked_suspension_survives_a_restart_and_the_answer_resumes_it_from_ste
     assert back.status is ts.TaskStatus.WAITING_USER and back.can_resume is True
     assert back.interrupted_by_restart is False, "等人不等于被重启打断"
 
+    # The whole JSON includes random UUIDs/timestamps: use a distinctive fake answer,
+    # not a digit substring that can occur in unrelated metadata.
+    answer = "a3-resume-private-answer-sentinel"
     res = orch.run(goal="点一杯咖啡", task_id=task.task_id, user_id="u-1",
-                   user_answer="8888")
+                   user_answer=answer)
     assert res["status"] == "completed", res
     assert fake_tools["spent"] == ["step1-3"], f"续跑重付了前三步：{fake_tools['spent']}"
     # 续跑时递进工具的那一包，必须就是重启前落盘的断点 + 用户刚给的答案
     resumed = [c for c in fake_tools["calls"] if c[2] is not None]
-    assert len(resumed) == 1 and resumed[0][2]["answer"] == "8888"
+    assert len(resumed) == 1 and resumed[0][2]["answer"] == answer
     assert resumed[0][2]["state"]["step"] == 3
     # 答案本身不落盘（里面可能是验证码），落盘的只有断点
     on_disk = json.loads(isolated_tasks.read_text(encoding="utf-8"))
-    assert "8888" not in json.dumps(on_disk, ensure_ascii=False)
+    serialized = json.dumps(on_disk, ensure_ascii=False)
+    assert "8888" in serialized, "collision regression fixture was not persisted"
+    assert answer not in serialized
 
 
 def test_resuming_without_an_answer_touches_nothing_and_asks_again(
@@ -1046,12 +1055,16 @@ def test_two_concurrent_answers_for_one_parked_task_pay_steps_1_to_3_only_once(
     tid = parked["task_id"]
     assert gate["spent"] == ["step1-3"], f"停点之前本该只有这一笔：{gate['spent']}"
 
+    # Distinct fake answers cannot appear by accident in UUID/timestamp metadata.
+    winning_answer = "a3-race-winning-private-answer-sentinel"
+    losing_answer = "a3-race-losing-private-answer-sentinel"
+
     async def scenario():
         async with _async_client() as c:
-            first = asyncio.ensure_future(_answer(c, ha, tid, "8888"))
+            first = asyncio.ensure_future(_answer(c, ha, tid, winning_answer))
             won = await _await_event(gate["inside_breakpoint"])
             assert won, "前提没成立：第一条答案没走到工具断点，整条用例就是空测"
-            second = asyncio.ensure_future(_answer(c, ha, tid, "1234"))
+            second = asyncio.ensure_future(_answer(c, ha, tid, losing_answer))
             try:
                 r2 = await second
             finally:
@@ -1068,6 +1081,7 @@ def test_two_concurrent_answers_for_one_parked_task_pay_steps_1_to_3_only_once(
         f"前三步被重复付费：{gate['spent']}——两条答案里有一条把整条子任务从第 1 步重跑了")
     assert len(gate["resumed"]) == 1, (
         f"同一个断点被接了 {len(gate['resumed'])} 次，只有一枚答案该接到它")
+    assert gate["resumed"][0]["answer"] == winning_answer
     assert gate["llm"].count("task") == 2, (
         f"子任务模型调用数不对（应为停点 1 + 赢家 1）：{gate['llm']}")
 
@@ -1095,8 +1109,8 @@ def test_two_concurrent_answers_for_one_parked_task_pay_steps_1_to_3_only_once(
     assert gate["spent"] == ["step1-3"], "补问那一次又花了一笔钱"
     # 答案不落盘（与 A3 既有的那条同一判据）：两条答案里输的那一枚连过手都不该留下值
     on_disk = json.loads(isolated_tasks.read_text(encoding="utf-8"))
-    assert "8888" not in json.dumps(on_disk, ensure_ascii=False)
-    assert "1234" not in json.dumps(on_disk, ensure_ascii=False)
+    assert winning_answer not in json.dumps(on_disk, ensure_ascii=False)
+    assert losing_answer not in json.dumps(on_disk, ensure_ascii=False)
 
 
 def test_two_answers_that_both_read_waiting_user_leave_exactly_one_owner(

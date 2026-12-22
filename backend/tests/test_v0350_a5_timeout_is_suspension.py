@@ -450,7 +450,9 @@ def test_an_expired_park_becomes_cancelled_with_a_voided_cursor_and_pays_nothing
     clock.advance(_WINDOW + 1)          # 3601 秒 > 3600 秒窗口
     assert ts.is_waiting_timed_out(ts.get_task(tid)) is True, "前提没成立：没判成超时"
 
-    body = _answer(client, headers, tid, "8888")
+    # Scan the entire saved record without mistaking UUID/timestamp digits for an answer.
+    answer = "a5-expired-private-answer-sentinel"
+    body = _answer(client, headers, tid, answer)
     assert body["status"] == "cancelled", body
     assert body["accepted"] is False and body["reason"] == "waiting_timeout", body
     assert body["can_resume"] is False, body
@@ -471,7 +473,7 @@ def test_an_expired_park_becomes_cancelled_with_a_voided_cursor_and_pays_nothing
     on_disk = json.loads(isolated_tasks.read_text(encoding="utf-8"))["tasks"][tid]
     assert on_disk["status"] == "cancelled" and on_disk["resume_cursor"] is None
     assert on_disk["can_resume"] is False and on_disk["cancelled"] is True
-    assert "8888" not in json.dumps(on_disk, ensure_ascii=False), "答案不许落盘"
+    assert answer not in json.dumps(on_disk, ensure_ascii=False), "答案不许落盘"
 
     # 钱：作废这一跳没跑任何东西；**之后**再砸答案也不许把它点着跑一遍
     assert ledger["spent"] == [("step1-3", _GOAL_A)], ledger["spent"]
