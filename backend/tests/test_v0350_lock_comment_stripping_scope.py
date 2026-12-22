@@ -94,7 +94,8 @@ _CONTROLS = (
 
 # 手抄的两份账，与判据各算各的，才分得出"面变窄了"与"命中变了"两种病。
 _WORKFLOWS_SCANNED_BY_THE_BAN = ("build-native-apk.yml", "gitleaks.yml",
-                                 "release-apk.yml", "tests.yml")
+                                 "release-apk.yml", "tests.yml",
+                                 "windows-guardian-rehearsal.yml")
 # 应当命中 `WF_TOKEN` 的文件——今天为空表：那份教学命令只在 YAML 注释里，而注释在 `safe_load`
 # 那一层就不存在。哪天它真被抄回 `run:` 或被抄进 `with:` 的可执行字段，这里必须跟着变，
 # 而 v0331 那把禁当场红。
