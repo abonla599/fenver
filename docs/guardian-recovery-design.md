@@ -38,3 +38,24 @@ Run against a disposable Windows environment (Windows PowerShell 5.1) and fake p
 7. Dry-run performs no scheduled-task writes or filesystem writes, and backup/data hashes remain unchanged after rehearsal.
 
 The existing `deploy/rehearse-watchdog-restore.ps1` exercises only pre-rename disable/restore using stubs. It is not proof of restart, post-rename recovery, or three unattended service releases. Keep P0 open until those independent criteria in `docs/任务书.md` are evidenced.
+
+## Reproduce the phase rehearsal
+
+Use a fresh/disposable checkout; do not execute the full swap or registration scripts as acceptance tests. With the project's test dependencies installed and Windows PowerShell 5.1 (Windows) or `pwsh` (Linux/macOS) installed:
+
+```
+python -m pytest backend/tests/test_v041_guardian_phase_rehearsal.py backend/tests/test_v041_guardian_unknown_marker.py backend/tests/test_v041_guardian_contract.py -q -rs
+```
+
+The phase test extracts the actual reservation, failure/rollback, watchdog read/restore, positive build/marker acceptance and marker-clear regions from the checked-out swap script, never its full main flow. Each case supplies a newly created pytest directory with a required fixture sentinel, mock old/new executable identities and build/marker files, backup and snapshot fixtures, and a scheduler/process/HTTP stub. Start-Process validates the fixture exe identity and records an event instead of launching anything; the HTTP stub reads the fixture app.js file. The mock scheduler never accesses a real task. Old/new package and snapshot digests are checked before and after each case.
+
+Rehearsal cases:
+
+- Before rename, with simulated original process running or stopped: owner restoration is observed; any mock restart is of the original package only; reservation remains for operator review.
+- After rename, wrong served build, missing forward marker, or retiring marker still present during rollback: manual rollback recipe and retained reservation are observed; no mock enable occurs. The actual guardian diagnostic runs in a separate process against that same retained marker with a fake disabled task and dry-run; no marker or package change is permitted.
+- Accepted forward and rollback package: correct build and marker tokens precede enabled read-back and reservation removal.
+- Silent enable failure, thrown/missing read-back, or changed reservation identity: marker remains, diagnostic is emitted; no package or snapshot is overwritten.
+
+The existing unknown-marker suite independently exercises exclusive creation and missing/legacy/corrupt marker rejection. A missing PowerShell executable produces explicit skips, **not** a behavior-test pass. The source-contract test still runs in that environment.
+
+This is region-level behavioral evidence, not a real Scheduler/NTFS/Windows deployment, actual process restart, live HTTP acceptance, crash interleaving, or watchdog recovery proof. It cannot prove the three unattended releases or close P0. Record the actual test command, checked-out SHA, PowerShell version, pass/skip counts and any failures alongside later Windows rehearsal results. The remaining acceptance matrix above still requires separate, isolated machine evidence; never run fault injection against production.

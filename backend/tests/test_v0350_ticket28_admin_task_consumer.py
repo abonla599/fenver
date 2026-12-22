@@ -52,7 +52,7 @@ from tests.test_web_pwa import _strip_html_comments, _strip_js_comments  # noqa:
 
 # 任务面这一组函数：静态锁与 node 行为锁都用这一份清单。
 TASK_FACE_FUNCS = ("cell", "fmtTime", "taskStatusText", "taskRow", "fillTaskQuestion",
-                   "loadTasks", "taskDetailView", "paintTaskDetail")
+                   "loadTasks", "taskDetailView", "paintTaskDetail", "showTaskDetail")
 
 
 @pytest.fixture(autouse=True)
@@ -175,6 +175,9 @@ var __els = {};
 function __el(id) { if (!__els[id]) __els[id] = __node("div"); return __els[id]; }
 var $ = (id) => __el(id);
 var nameById = { "u-28": "甲" };
+var authed = true, dataGeneration = 0, taskLoadGeneration = 0, taskDetailGeneration = 0;
+var __sheetOpens = 0;
+function openSheet() { __sheetOpens += 1; }
 var req = async () => { throw new Error("req 没被这条用例替换"); };
 function btn(iconName, label, cls, fn) {
   const b = __node("button");
@@ -243,6 +246,90 @@ def test_a_waiting_row_says_so_when_the_question_cannot_be_read():
                    "user_id": "u-28"}})
     assert "问题没读到" in out["text"] and "详情接口 500" in out["text"], out["text"]
     assert "问题读取中" not in out["text"], "占位一直没被换掉：这一行永远读不出问题"
+
+
+def test_admin_task_writes_dont_retry_and_old_401_cannot_gate_new_session():
+    source = _js_function(_text(ADMIN_JS), "req")
+    out = _run_node(r"""
+      var dataGeneration = 0;
+      var calls = [], gates = 0, prompts = 0;
+      const UNSAFE = new Set(["POST", "DELETE"]);
+      function showGate() { gates++; }
+      async function askAdminPassword() { prompts++; return "password"; }
+      var fetch;
+    """ + source, r"""
+      const writes = [
+        ["/v1/tasks/a%2Fb/cancel", {method:"POST"}],
+        ["/v1/tasks/a%2Fb", {method:"DELETE"}],
+        ["/v1/agent/orchestrate", {method:"POST", body:{goal:"x"}}],
+      ];
+      const results = [];
+      for (const status of [428, "network"]) {
+        for (const [path, opts] of writes) {
+          calls = [];
+          fetch = async (url, init) => {
+            calls.push([url, init.method, init.redirect]);
+            if (status === "network") throw new Error("transport failure");
+            return {status, ok:false, json:async()=>({detail:"refused"})};
+          };
+          let failure = null;
+          try { await req(path, opts); }
+          catch (e) { failure = [e.status || null, e.retryable === true]; }
+          results.push([status, calls, failure]);
+        }
+      }
+      let respond;
+      fetch = () => new Promise(r => { respond = r; });
+      const oldRead = req("/v1/tasks/a");
+      dataGeneration++;
+      respond({status:401, ok:false, json:async()=>({})});
+      let stale = false;
+      try { await oldRead; } catch (e) { stale = e.stale === true; }
+      return {results, stale, gates, prompts};
+    """)
+    assert out["stale"] and out["gates"] == out["prompts"] == 0
+    for status, calls, failure in out["results"]:
+        assert len(calls) == 1 and calls[0][2] == "error"
+        assert failure == ([428, False] if status == 428 else [None, False])
+
+
+def test_old_admin_task_reads_and_confirmations_do_not_survive_identity_change():
+    """Old list/detail data and a previously displayed confirmation cannot cross the login gate."""
+    out = _run_node(_FAKE_DOM + _task_surface_source(), r"""
+      const gate = () => { let resolve; const p = new Promise(r => { resolve = r; });
+        return {p, resolve}; };
+      const task = {task_id: "old", status: "completed", goal: "old secret", user_id: "u-28"};
+      const detail = {...task, final_answer: "old detail"};
+      const pendingList = gate();
+      req = async () => pendingList.p;
+      const old = loadTasks();
+      await Promise.resolve();
+      dataGeneration++;
+      __el("taskList").textContent = "";
+      pendingList.resolve({tasks: [task]});
+      await old;
+      const listText = __text(__el("taskList"));
+      const pendingDetail = gate();
+      req = async () => pendingDetail.p;
+      const open = showTaskDetail(task);
+      dataGeneration++;
+      pendingDetail.resolve(detail);
+      await open;
+      const confirm = gate();
+      ask = () => confirm.p;
+      const calls = [];
+      req = async (path, opts) => { calls.push([path, opts]); return {}; };
+      const row = taskRow(task);
+      const cancel = row.children[2].children[1];
+      const action = cancel.__fn({currentTarget: cancel});
+      dataGeneration++;
+      confirm.resolve(true);
+      await action;
+      return { listText, detail: __text(__el("detailText")), opens: __sheetOpens, calls };
+    """)
+    assert "old secret" not in out["listText"]
+    assert "old detail" not in out["detail"] and out["opens"] == 0
+    assert out["calls"] == []
 
 
 # ==========================================================================

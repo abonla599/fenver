@@ -1,0 +1,160 @@
+package xyz.fenever.assistant.nativeapp
+
+import okhttp3.OkHttpClient
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.Closeable
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.SocketException
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+import org.junit.Assert.*
+import org.junit.Test
+
+/** Real OkHttp behavior over disposable loopback sockets, no Android runtime or live server. */
+class TaskWriteTransportTest {
+    private val transport = TaskWriteTransport(OkHttpClient.Builder()
+        .connectTimeout(2, TimeUnit.SECONDS).readTimeout(2, TimeUnit.SECONDS).build())
+
+    private data class Received(val line: String, val headers: Map<String, String>, val body: String)
+
+    private class Loopback(private val reply: (Received) -> String) : Closeable {
+        private val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val origin = "http://127.0.0.1:${listener.localPort}"
+        val received = CopyOnWriteArrayList<Received>()
+        private val failure = AtomicReference<Throwable?>()
+        private val worker = thread(isDaemon = true, name = "task-write-test-server") {
+            try {
+                while (!listener.isClosed) {
+                    listener.accept().use { socket ->
+                        socket.soTimeout = 2000
+                        val input = BufferedInputStream(socket.getInputStream())
+                        val line = line(input)
+                        val headers = linkedMapOf<String, String>()
+                        while (true) {
+                            val header = line(input)
+                            if (header.isEmpty()) break
+                            val colon = header.indexOf(':')
+                            require(colon > 0)
+                            headers[header.substring(0, colon).lowercase()] =
+                                header.substring(colon + 1).trim()
+                        }
+                        val payload = input.readNBytes(headers["content-length"]?.toInt() ?: 0)
+                        val request = Received(line, headers, payload.toString(Charsets.UTF_8))
+                        received.add(request)
+                        socket.getOutputStream().apply {
+                            write(reply(request).toByteArray(Charsets.UTF_8))
+                            flush()
+                        }
+                    }
+                }
+            } catch (e: SocketException) {
+                if (!listener.isClosed) failure.set(e)
+            } catch (e: Throwable) {
+                failure.set(e)
+            }
+        }
+
+        private fun line(input: BufferedInputStream): String {
+            val bytes = ByteArrayOutputStream()
+            while (true) {
+                val b = input.read()
+                if (b == -1) throw IllegalStateException("truncated request")
+                if (b == 10) return bytes.toString("ISO-8859-1").trimEnd('\r')
+                bytes.write(b)
+                require(bytes.size() < 16384)
+            }
+        }
+
+        override fun close() {
+            listener.close()
+            worker.join(3000)
+            check(!worker.isAlive) { "loopback test server did not stop" }
+            failure.get()?.let { throw AssertionError("loopback test server failed", it) }
+        }
+    }
+
+    private fun response(status: String, headers: String = "", body: String = "{}"): String =
+        "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n" +
+                headers + "\r\n" + body
+
+    @Test fun acceptedMutationUsesCapturedTargetCredentialAndPayload() {
+        Loopback({ response("200 OK", body = "{\"accepted\":true}") }).use { server ->
+            val path = "/v1/tasks/task-a/resume"
+            val payload = "{\"approval_decision\":\"allow\"}"
+            val result = transport.exchange(path, payload, server.origin, "fixture-a") { true }
+            assertEquals(200, result.code)
+            assertEquals("{\"accepted\":true}", result.text)
+            assertEquals(1, server.received.size)
+            val request = server.received.single()
+            assertEquals("POST $path HTTP/1.1", request.line)
+            assertEquals("Bearer fixture-a", request.headers["authorization"])
+            assertEquals(payload, request.body)
+        }
+    }
+
+    @Test fun redirectAndServerRetryHintDoNotReplayMutation() {
+        for ((status, headers) in listOf(
+            "307 Temporary Redirect" to "Location: /different-target\r\n",
+            "503 Service Unavailable" to "Retry-After: 0\r\n"
+        )) {
+            Loopback({ response(status, headers) }).use { server ->
+                val result = transport.exchange("/original", "{}", server.origin, "fixture-a") { true }
+                assertEquals(status.substringBefore(' ').toInt(), result.code)
+                assertEquals(1, server.received.size)
+                assertEquals("POST /original HTTP/1.1", server.received.single().line)
+            }
+        }
+    }
+
+    @Test fun unauthorizedIsReturnedWithoutAutomaticReauthOrRetry() {
+        Loopback({ response("401 Unauthorized") }).use { server ->
+            val result = transport.exchange("/v1/tasks", "{}", server.origin, "fixture-a") { true }
+            assertEquals(401, result.code)
+            assertEquals(1, server.received.size)
+        }
+    }
+
+    @Test fun lostResponseIsNotRetriedAfterServerReceivedWrite() {
+        Loopback({ "" }).use { server ->
+            assertThrows(java.io.IOException::class.java) {
+                transport.exchange("/v1/tasks/task-a/cancel", null, server.origin, "fixture-a") { true }
+            }
+            assertEquals(1, server.received.size)
+            assertEquals("POST /v1/tasks/task-a/cancel HTTP/1.1", server.received.single().line)
+            assertEquals("", server.received.single().body)
+        }
+    }
+
+    @Test fun identityChangeBeforeSendFailsClosed() {
+        Loopback({ response("200 OK") }).use { server ->
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                transport.exchange("/v1/tasks", "{}", server.origin, "fixture-a") { false }
+            }
+            assertTrue(server.received.isEmpty())
+            var checks = 0
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                transport.exchange("/v1/tasks", "{}", server.origin, "fixture-a") { ++checks == 1 }
+            }
+            assertTrue(server.received.isEmpty())
+        }
+    }
+
+    @Test fun identityChangeWhileWaitingDiscardsResponseWithoutRepeatingWrite() {
+        val stillCurrent = AtomicBoolean(true)
+        Loopback({
+            stillCurrent.set(false)
+            response("200 OK", body = "{\"accepted\":true}")
+        }).use { server ->
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                transport.exchange("/v1/tasks", "{}", server.origin, "fixture-a") { stillCurrent.get() }
+            }
+            assertEquals(1, server.received.size)
+            assertEquals("Bearer fixture-a", server.received.single().headers["authorization"])
+        }
+    }
+}

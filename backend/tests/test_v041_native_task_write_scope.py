@@ -8,16 +8,20 @@ NATIVE = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/jav
 
 def test_task_mutations_use_scoped_transport_without_automatic_replay():
     api = (NATIVE / "Api.kt").read_text(encoding="utf-8")
-    section = api.split("private val taskWriteClient = ", 1)[1].split("/* 续播内核", 1)[0]
-    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in section
-    assert "override fun isOneShot() = true" in section
-    assert ".post(oneShot)" in section
+    section = api.split("private val taskWriteTransport = ", 1)[1].split("/* 续播内核", 1)[0]
+    transport = (NATIVE / "TaskWriteTransport.kt").read_text(encoding="utf-8")
+    assert "TaskWriteTransport(client)" in section
+    assert "taskWriteTransport.exchange(path, body, server, token, ::current)" in section
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in transport
+    assert "override fun isOneShot() = true" in transport
+    assert ".post(oneShot)" in transport
     assert "Prefs.tokenFor(owner)" in section
     assert "TaskCenter.sameRequestScope(" in section
-    assert "Request.Builder().url(server.trimEnd('/') + path)" in section
-    assert '.header("Authorization", "Bearer " + token)' in section
+    assert "Request.Builder().url(server.trimEnd('/') + path)" in transport
+    assert '.header("Authorization", "Bearer " + token)' in transport
     assert "if (!current()) changed()" in section
     assert "SessionRenew.reauthOnce()" not in section
+    assert "SessionRenew" not in transport
     assert "response.code == 401" in section
     for name in ("startTask", "resumeTask", "decideTask", "stopTask", "answerTask"):
         method = section.split(f"suspend fun {name}(", 1)[1].split("suspend fun ", 1)[0]

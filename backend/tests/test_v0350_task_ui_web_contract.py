@@ -1090,6 +1090,43 @@ def test_background_calls_use_the_authenticated_api_and_conditional_resume():
     ]
 
 
+def test_task_writes_never_reauthenticate_replay_or_follow_redirects():
+    """A stale Cookie received after the write is sent must not trigger replay under a new account."""
+    out = _run_node(_api_source(), r"""
+      const writes = [
+        () => API.startTask("new", "key", "p", "u1"),
+        () => API.resumeTask("a/b", {checkpoint_id:"attempt"}),
+        () => API.resumeTask("a/b", {expected_waiting_since:"when", approval_decision:"allow"}),
+        () => API.resumeTask("a/b", {expected_waiting_since:"when", user_answer:"secret"}),
+        () => API.stopTask("a/b"),
+        () => API.answerTask("goal", "a/b", "secret", "when"),
+      ];
+      const all = [];
+      for (const status of [401, 428, 503, "redirect"]) {
+        for (const write of writes) {
+          const calls = [];
+          globalThis.fetch = async (path, init) => {
+            calls.push([path, init.redirect || null, init.method || "GET"]);
+            if (status === "redirect") throw new TypeError("redirect");
+            return {ok: false, status, headers: {get:()=>null}, json: async()=>({detail:"unaccepted"})};
+          };
+          let failure = null;
+          try { await write(); } catch (e) { failure = status === "redirect"
+            ? "redirect" : (e.status || "unexpected"); }
+          all.push([status, calls, failure]);
+        }
+      }
+      return all;
+    """)
+    assert len(out) == 24
+    for status, calls, failure in out:
+        assert failure == status and len(calls) == 1, (status, calls)
+        assert calls[0][1:] == ["error", "POST"], (status, calls)
+        assert calls[0][0].startswith(("/v1/tasks", "/v1/agent/orchestrate"))
+    # Ordinary authenticated GET stays on the existing session-healing path (tested in
+    # test_v0340_web_device_vault.py); do not globally disable healing for these paths.
+
+
 def test_background_submit_keeps_its_key_on_connection_loss_and_ignores_double_click():
     out = _run_tasks(r"""
       let seq = 0;

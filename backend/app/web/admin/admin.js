@@ -205,6 +205,19 @@
 
   async function req(path, opts, retried) {
     const method = (opts && opts.method) || "GET";
+    const taskWrite = (method === "POST" && (path === "/v1/agent/orchestrate"
+      || /^\/v1\/tasks\/[^/]+\/cancel$/.test(path)))
+      || (method === "DELETE" && /^\/v1\/tasks\/[^/]+$/.test(path));
+    const taskScope = taskWrite || (method === "GET"
+      && (path === "/v1/tasks" || /^\/v1\/tasks\/[^/]+$/.test(path)));
+    const generation = dataGeneration;
+    const checkTaskScope = () => {
+      if (taskScope && generation !== dataGeneration) {
+        const err = new Error("任务页面身份已变化");
+        err.stale = true;
+        throw err;
+      }
+    };
     const headers = { "Content-Type": "application/json" };
     // 会话凭据是 httpOnly Cookie；不安全方法必须声明 CSRF 头。
     if (UNSAFE.has(method)) headers["X-CSRF"] = "1";
@@ -212,18 +225,22 @@
     try {
       res = await fetch(path, {
         method,
+        ...(taskWrite ? { redirect: "error" } : {}),
         credentials: "same-origin",
         headers,
         body: opts && opts.body ? JSON.stringify(opts.body) : undefined,
       });
     } catch (e) {
+      checkTaskScope();
       const err = new Error("网络错误：连不上后端");
-      err.retryable = true;
+      // A transport failure is ambiguous for task writes. Never offer a replay button.
+      err.retryable = !taskWrite;
       throw err;
     }
     let data = null;
     try { data = await res.json(); } catch (e) { /* 空响应体 */ }
-    if (res.status === 428) {
+    checkTaskScope();
+    if (res.status === 428 && !taskWrite) {
       // H-1：高危写操作要一次二次验证；票只活 5 分钟，换到 Cookie 后重试一次。
       if (retried) throw new Error("二次验证仍未通过，请重新登录后再试");
       const pw = await askAdminPassword();
@@ -259,7 +276,7 @@
     if (el) el.disabled = true;
     try { await fn(); }
     catch (e) {
-      if (e.message !== "401") {
+      if (e.message !== "401" && !e.stale) {
         const retry = e.retryable ? () => busy(el, fn) : null;
         flash(e.message, true, retry);
       }
@@ -2230,14 +2247,21 @@
     return TASK_STATUS[key] || key || "—";
   }
 
+  let taskLoadGeneration = 0;
+  let taskDetailGeneration = 0;
   async function loadTasks() {
+    const generation = dataGeneration;
+    const read = ++taskLoadGeneration;
+    const current = () => authed && generation === dataGeneration && read === taskLoadGeneration;
     const box = $("taskList");
     box.textContent = "";
     box.appendChild(cell("p", "读取中…", "pane-note"));
     try { await ensureUsers(); }
     catch (e) { if (e.message === "401") throw e; }
+    if (!current()) return false;
     try {
       const data = await req("/v1/tasks");
+      if (!current()) return false;
       const tasks = data.tasks || [];
       box.textContent = "";
       if (!tasks.length) {
@@ -2250,32 +2274,38 @@
         const row = taskRow(t);
         box.appendChild(row);
         if (t.status === "waiting_user" && row._question) {
-          fills.push(fillTaskQuestion(t.task_id, row._question));
+          fills.push(fillTaskQuestion(t.task_id, row._question, current));
         }
       });
       await Promise.all(fills);
-      return true;
+      return current();
     } catch (e) {
+      if (!current()) return false;
       if (e.message === "401") throw e;
       paintRetry(box, "任务读取失败：" + e.message, loadTasks);
       return false;
     }
   }
 
-  async function fillTaskQuestion(taskId, holder) {
+  async function fillTaskQuestion(taskId, holder, current) {
+    if (!current()) return;
     try {
       const d = await req("/v1/tasks/" + encodeURIComponent(taskId));
+      if (!current()) return;
       const cursor = (d && d.resume_cursor) || {};
       const question = String(cursor.question || "").trim();
       holder.textContent = question ? "问题：" + question : "服务端没给问题原文";
       holder.classList.toggle("warn", !question);
     } catch (e) {
+      if (!current()) return;
       holder.textContent = "问题没读到：" + (e && e.message ? e.message : "未知原因");
       holder.classList.add("warn");
     }
   }
 
   function taskRow(t) {
+    const generation = dataGeneration;
+    const current = () => authed && generation === dataGeneration;
     const row = cell("div", undefined, "task");
     const meta = cell("div", undefined, "tm");
     meta.appendChild(cell("b", t.goal));
@@ -2296,15 +2326,16 @@
 
     const ops = cell("div", undefined, "ops");
     ops.appendChild(btn("eye", "详情", "btn btn-small btn-ghost",
-      (e) => busy(e.currentTarget, () => showTaskDetail(t))));
+      (e) => busy(e.currentTarget, () => current() && showTaskDetail(t))));
     ops.appendChild(btn("stop", "取消", "btn btn-small btn-ghost",
       (e) => busy(e.currentTarget, async () => {
         const yes = await ask("取消任务「" + (t.goal || t.task_id) + "」？",
           "只是打个取消标记：当前那个子任务会跑完，然后停下来。已经在跑的上游调用退不回钱。",
           "取消任务", "stop", true);
-        if (!yes) return;
+        if (!yes || !current()) return;
         const r = await req("/v1/tasks/" + encodeURIComponent(t.task_id) + "/cancel",
           { method: "POST" });
+        if (!current()) return;
         flash(r.message || "已标记取消");
         await loadTasks();
       })));
@@ -2314,8 +2345,9 @@
           "删的是这一条任务记录：中间结果、子任务、最终答案一起消失，并且当场写回 data/tasks.json，"
           + "重启也不会回来。挂起中的任务，断点也一并没了——先确认没有人在等它回答。",
           "移出", "trash", true);
-        if (!yes) return;
+        if (!yes || !current()) return;
         await req("/v1/tasks/" + encodeURIComponent(t.task_id), { method: "DELETE" });
+        if (!current()) return;
         flash("已移出");
         await loadTasks();
       })));
@@ -2400,7 +2432,10 @@
   }
 
   async function showTaskDetail(t) {
+    const generation = dataGeneration;
+    const read = ++taskDetailGeneration;
     const d = await req("/v1/tasks/" + encodeURIComponent(t.task_id));
+    if (!authed || generation !== dataGeneration || read !== taskDetailGeneration) return;
     $("detailTitle").textContent = "任务 " + (d.task_id || t.task_id);
     paintTaskDetail(taskDetailView(d));
     openSheet($("detail"), $("btnCloseDetail"));
@@ -2600,6 +2635,9 @@
     Object.keys(runtimeLoading).forEach((key) => { delete runtimeLoading[key]; });
     setFeedbackBadge(0);
     $("revealText").textContent = "";
+    $("taskList").textContent = "";
+    $("detailTitle").textContent = "";
+    $("detailText").textContent = "";
   }
 
   async function boot() {

@@ -337,11 +337,16 @@ const API = (() => {
 
   async function request(path, { method = "GET", body, signal } = {}, healed = false,
                          reauthTried = false) {
+    // A displayed task is bound to the account which saw the request. Do not replay a
+    // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
+    const taskWrite = method === "POST" && (path === "/v1/tasks"
+      || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
     let res;
     try {
       res = await fetch(path, {
         method,
         signal,
+        ...(taskWrite ? { redirect: "error" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
@@ -351,7 +356,7 @@ const API = (() => {
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) { NetMinder.note(e); throw e; }
-    if (res.status === 428) {
+    if (res.status === 428 && !taskWrite) {
       if (reauthTried) throw await parseError(res);
       const pw = await askAdminReauth();
       if (!pw) throw new Error("已取消二次验证");
@@ -371,7 +376,7 @@ const API = (() => {
       }
       return request(path, { method, body, signal }, healed, true);
     }
-    if (res.status === 401 && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
+    if (res.status === 401 && !taskWrite && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
       /* 绝对上限到点的那一次 401：先试阶梯第三层，成了就把原来这一枪原样重打一次。
        * `healed` 是递归闸门——重打那一枪再 401 就照老路抛给 needsAuth 落登录页，
        * 一次失败最多两发请求，绝不在这条缝里循环。 */

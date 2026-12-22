@@ -497,3 +497,67 @@ def test_limit_offset_and_status_use_the_same_owner_snapshot(client, owner, enfo
     assert page("status=running")["total"] == 20 and page("status=interrupted")["total"] == 1
     assert client.post("/v1/tasks", json={"goal": "匿名", "request_id": str(uuid.uuid4())}).status_code == 401
     assert client.post(f"/v1/tasks/{task.task_id}/resume", json={}).status_code == 401
+
+
+def test_new_default_applies_to_new_tasks_not_saved_checkpoints(client, owner, monkeypatch, charges):
+    """Switch defaults by adding a provider; resume must keep its original ID.
+
+    Provider IDs are stable references, not model-version snapshots. Editing an in-use
+    provider record in place still needs a separate policy/compatibility check.
+    """
+    from fastapi import HTTPException
+
+    default = {'id': 'provider-a'}
+    available = {'provider-a', 'provider-b'}
+    calls = []
+    fail_once = {'yes': True}
+
+    def resolve(_principal, requested=None):
+        selected = requested or default['id']
+        if selected not in available:
+            raise HTTPException(400, '原模型不可用')
+        return {'id': selected}
+
+    def plan(_goal, **kw):
+        calls.append(('plan', kw['provider_id']))
+        return ['处理']
+
+    def step(_step, **kw):
+        calls.append(('step', kw['provider_id']))
+        if fail_once['yes']:
+            fail_once['yes'] = False
+            raise RuntimeError('临时计算失败')
+        return '结果'
+
+    def summarize(**kw):
+        calls.append(('summary', kw['provider_id']))
+        return '完成'
+
+    monkeypatch.setattr(main, '_resolve_agent_provider', resolve)
+    monkeypatch.setattr(main.orchestrator.planner, 'plan', plan)
+    monkeypatch.setattr(main.orchestrator.executor, 'execute_task', step)
+    monkeypatch.setattr('app.agents.orchestrator.get_llm_response', summarize)
+    first = create(client, owner)
+    task_center.pool.shutdown()
+    ts.restore()
+    failed = read(client, owner, first)
+    assert failed['checkpoint_id'] and failed['status'] == 'failed'
+    default['id'] = 'provider-b'
+    available.remove('provider-a')
+    before = list(calls)
+    resume = f'/v1/tasks/{first}/resume'
+    body = {'checkpoint_id': failed['checkpoint_id']}
+    assert client.post(resume, headers=owner, json=body).status_code == 400
+    assert calls == before and len(charges) == 1
+    assert read(client, owner, first)['checkpoint_id'] == failed['checkpoint_id']
+    available.add('provider-a')
+    assert client.post(resume, headers=owner, json=body).status_code == 202
+    task_center.pool.shutdown()
+    assert read(client, owner, first)['status'] == 'completed'
+    second = create(client, owner)
+    task_center.pool.shutdown()
+    assert read(client, owner, second)['status'] == 'completed'
+    assert calls == [('plan', 'provider-a'), ('step', 'provider-a'),
+                     ('step', 'provider-a'), ('summary', 'provider-a'),
+                     ('plan', 'provider-b'), ('step', 'provider-b'), ('summary', 'provider-b')]
+    assert len(charges) == 3
