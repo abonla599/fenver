@@ -242,7 +242,9 @@ def test_neither_end_sends_a_user_id():
     assert len(calls) == 2, f"原生这一页的日程调用点应是 GET/PUT 各一处，实际 {calls}"
     for c in calls:
         assert "userId" not in c, f"请求里带了身份字段：{c}"
-    assert kt.count("userId") == 1, "本地那份 userId 只许出现在换人重置草稿那一行"
+    assert "userId" not in kt and kt.count("Prefs.requestIdentity()") == 1
+    assert "ScheduleScopeKey(it.owner, it.server, it.generation)" in kt
+    assert "{ day -> Api.getSchedule(day)" in kt and "{ day, payload -> Api.putSchedule(day, toDto(payload))" in kt
 
 
 def test_put_payload_carries_only_text_at_done():
@@ -269,13 +271,17 @@ def test_today_anchor_is_the_servers_day_on_both_ends():
     assert re.search(r"if \(!day\) sched\.today = data\.day;", load), \
         "网页的锚点必须只在不传 day 那一次被服务端改写（R3-AC-3）"
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert "if (target.isNullOrEmpty()) SchedState.today = data.day" in kt, \
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    apply_read = _kt_fn(drafts, "fun applyRead(")
+    assert "today = if (ticket.target.isNullOrEmpty()) data.day else s.today" in apply_read, \
         "原生同理：只有那次不带 day 的 GET 能定锚点"
+    assert "draft.applyRead(ticket, currentScheduleScope(), data)" in kt
+    assert "scheduleRepository.read(ticket, ::current)" in kt
     # 反向锁：两端都不许从设备时钟取"今天"。
     assert "new Date()" not in load, "网页 loadSchedule 里不许现取设备日期"
     sched_ui = _code(_native("nativeapp/ui/ScheduleUi.kt"))
     for banned in ("System.currentTimeMillis", "Calendar.getInstance", "Date("):
-        assert banned not in sched_ui, f"原生 ScheduleUi 里出现了 {banned}：今天必须由服务端说话"
+        assert banned not in sched_ui + drafts, f"原生日程里出现了 {banned}：今天必须由服务端说话"
 
 
 def test_server_detail_is_shown_verbatim_and_empty_state_is_suppressed():
@@ -289,9 +295,12 @@ def test_server_detail_is_shown_verbatim_and_empty_state_is_suppressed():
     assert 'add.classList.toggle("hidden", hasErr' in render, "同上：添加行也收起"
 
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert "SchedState.error = e.message" in kt, "原生同理：detail 原文直出"
-    at_err = kt.index("if (SchedState.error.isNotEmpty()) {")
-    at_empty = kt.index("} else if (SchedState.items.isEmpty()) {")
+    fetch = _kt_fn(kt, "fun fetch(")
+    assert 'else e.message ?: ""' in fetch and "draft.failRead(ticket, currentScheduleScope(), detail)" in fetch
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    assert "write(read().copy(error = detail))" in _kt_fn(drafts, "fun failRead(")
+    at_err = kt.index("if (snapshot.error.isNotEmpty()) {")
+    at_empty = kt.index("} else if (snapshot.items.isEmpty()) {")
     assert at_err < at_empty, "原生的分支顺序错了：空态排在错误之前就会把 400 说成『这天没有安排』"
 
 
@@ -303,9 +312,15 @@ def test_save_button_is_the_only_write_point_and_stays_disabled_when_clean():
     assert 'class="btn-save" id="schedSaveBtn" disabled' in html, "初始 HTML 就必须是禁用态"
     assert "putSchedule" in js
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert "val enabled = dirty && !saving" in kt, "原生同一判据"
-    assert "onSave = { save() }" in kt, "原生的写回点也只有保存这一颗"
-    assert "Api.putSchedule" in kt
+    assert "val enabled = dirty && !saving && canSave" in kt, "原生同一判据，加载或无日期也不能写"
+    assert "canSave = !snapshot.loading && day.isNotEmpty()" in kt
+    assert "onSave = { save(day, structure) }" in kt, "原生的写回点也只有保存这一颗"
+    assert kt.count("Api.putSchedule(") == 1
+    save = _kt_fn(kt, "fun save(")
+    assert "draft.beginSave(host, currentScheduleScope(), day, structure)" in save
+    assert "scheduleRepository.save(ticket, ::current)" in save and kt.count("scheduleRepository.save(") == 1
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    assert "s.loading || s.saving || s.day.isEmpty() || !s.dirty" in _kt_fn(drafts, "fun beginSave(")
 
 
 def test_both_ends_keep_the_draft_on_failure_and_clear_it_on_success():
@@ -321,12 +336,22 @@ def test_both_ends_keep_the_draft_on_failure_and_clear_it_on_success():
         "保存失败要留下 dirty（改了能直接再存），不许顺手把人写的清掉"
 
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    save = _kt_fn(kt, "fun save()")
-    assert save.count("SchedState.pristine = snapshotOf(") == 1, "原生同理：基准只许换一次"
-    assert save.index("SchedState.pristine = snapshotOf(") > save.index("Api.putSchedule")
-    assert "SchedState.error = e.message" in save
-    # load 拆成 load（守卫）+ fetch（取数）后，换基准这件事归 fetch 管。
-    assert _kt_fn(kt, "fun fetch(").count("SchedState.pristine = snapshotOf(") == 1
+    save = _kt_fn(kt, "fun save(")
+    assert save.index("draft.applySave(ticket, currentScheduleScope(), data)") > save.index("scheduleRepository.save(ticket, ::current)")
+    assert 'else e.message ?: ""' in save and "draft.failSave(ticket, currentScheduleScope(), detail)" in save
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    begin = _kt_fn(drafts, "fun beginSave(")
+    assert "pristine" not in begin, "点击保存不能提前定基准"
+    apply = _kt_fn(drafts, "fun applySave(")
+    assert apply.count("pristine = pristine") == 1
+    assert "val pristine = snapshotOf(serverItems)" in apply, "基准只来自确认过的服务端内容"
+    assert "val replace = s.revision == ticket.revision" in apply
+    assert "val items = if (replace) serverItems else s.items" in apply, "保存中后续编辑不能覆盖"
+    fail = _kt_fn(drafts, "fun failSave(")
+    assert "write(read().copy(error = detail))" in fail and "items =" not in fail and "pristine =" not in fail
+    fetch = _kt_fn(kt, "fun fetch(")
+    assert fetch.index("draft.applyRead(ticket, currentScheduleScope(), data)") > fetch.index("scheduleRepository.read(ticket, ::current)")
+    assert _kt_fn(drafts, "fun applyRead(").count("pristine = snapshotOf(") == 1
 
 
 def test_calendar_is_disabled_while_loading_on_both_ends():
@@ -335,7 +360,9 @@ def test_calendar_is_disabled_while_loading_on_both_ends():
     css = _css()
     assert ".calbar.busy" in css, "禁用态要有样式，不然只是改了个 class 名"
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert "enabled = !SchedState.loading" in kt
+    assert "enabled = !snapshot.loading && !snapshot.saving" in kt
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    assert "s.loading || s.saving" in _kt_fn(drafts, "fun navigate(")
 
 
 def test_save_flushes_the_open_edit_row_on_both_ends():
@@ -350,8 +377,11 @@ def test_save_flushes_the_open_edit_row_on_both_ends():
     assert re.search(r"sched\.items\.filter\(\(it\) => it\.text\.trim\(\)\)", body), \
         "网页保存前必须滤掉空文本行，别再让一行空文本 400 掉整天"
     kt = _sched_ui_kt()
-    assert "val payload = SchedState.items.filter { it.text.isNotBlank() }" in kt, \
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    assert "val payload = s.items.filter { it.text.isNotBlank() }" in _kt_fn(drafts, "fun beginSave("), \
         "原生保存前必须滤掉空文本行"
+    assert "ScheduleSaveTicket(host, s.day, s.revision, payload)" in drafts
+    assert "rows[index] = rows[index].copy(text = t, at = a)" in kt
     assert "onValueChange = { text = it; onLive(it, at) }" in kt, \
         "原生编辑行必须每敲一个字就实时写回草稿——保存不许赌『失焦提交先于点击』的时序"
 
@@ -371,12 +401,12 @@ def test_loading_keeps_the_list_visible_on_both_ends():
     assert "#schedItems.busy" in css, "busy 要有样式（置灰 + 禁点），不然只是改了个 class 名"
     assert "#schedEmpty.busy" in css, "空态在途也要有同款置灰样式"
     kt = _sched_ui_kt()
-    assert "val busy = SchedState.loading" in kt
+    assert "val busy = snapshot.loading" in kt
     assert "alpha(if (busy) 0.55f else 1f)" in kt, "原生同理：在途时旧清单半透明留着"
     assert "interactive = !busy" in kt, "在途时行上的勾/删/改一律禁点"
-    assert "SchedState.loading && SchedState.items.isEmpty() && SchedState.day.isEmpty()" in kt, \
+    assert "snapshot.items.isEmpty() && snapshot.day.isEmpty()" in kt, \
         "原生留白只许发生在首屏（day 还没锚上）；换天在途要留空态"
-    assert "alpha(if (SchedState.loading) 0.55f else 1f)" in kt, "原生空态在途同理置灰"
+    assert "alpha(if (snapshot.loading) 0.55f else 1f)" in kt, "原生空态在途同理置灰"
 
 
 def test_time_is_picked_not_typed_on_both_ends():
@@ -410,7 +440,8 @@ def test_days_before_today_cannot_be_picked_on_both_ends():
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
     calcell = _kt_fn(kt, "private fun CalCell(")
     assert "ScheduleBoard.isBefore(iso, today)" in calcell, "原生格子没算'过去'这一格"
-    assert "enabled && !past && !sel" in calcell, "原生过去日仍可点：与网页不同判据"
+    assert "enabled && !past && (!sel || retrySelected)" in calcell, "原生过去日仍可点"
+    assert "retrySelected = snapshot.error.isNotEmpty()" in kt, "当前日仅错误恢复时可重新选择"
 
 
 def test_month_and_year_navigation_is_clamped_to_today_on_both_ends():
@@ -697,7 +728,7 @@ def test_jvm_table_of_literals_is_the_same_table_and_is_executed():
                  "ScheduleBoard.cellLabel(", "ScheduleBoard.WEEK_HEAD"):
         assert call in src, f"JVM 用例没调用 {call}：这一条算式只在网页那侧跑过"
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert kt.count("ScheduleBoard.monthCells(SchedState.viewYear, SchedState.viewMonth)") == 1, \
+    assert kt.count("ScheduleBoard.monthCells(state.viewYear, state.viewMonth)") == 1, \
         "原生月历格子必须只有 monthCells 这一个入口（第二条就是算式分家）"
 
 
@@ -731,8 +762,14 @@ def test_unsaved_changes_are_asked_before_leaving_on_web():
     # 原生同理：Compose 里没有 confirm，口径是"改动不静默丢弃"——页面销毁即草稿丢弃，
     # 但同一会话内切天/切页都走 load() 的草稿优先分支，不许把人写的盖掉。
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
-    assert "snapshotOf(SchedState.items) != SchedState.pristine" in _kt_fn(kt, "fun load("), \
-        "原生缺草稿优先判据：切回来会覆盖未保存内容"
+    assert "draft.navigate(host, currentScheduleScope(), target)" in _kt_fn(kt, "fun load(")
+    drafts = _code(_native("nativeapp/ui/ScheduleDrafts.kt"))
+    assert "val dirty: Boolean get() = snapshotOf(items) != pristine" in drafts
+    nav = _kt_fn(drafts, "fun navigate(")
+    assert "if (s.day.isNotEmpty() && s.dirty)" in nav
+    assert "target.isNullOrEmpty() || target == s.day" in nav and "return ScheduleNavigation.Keep" in nav
+    assert "ScheduleNavigation.Confirm(ScheduleSwitchTicket(host, s.day, target, s.revision))" in nav
+    assert "if (ticket.revision != s.revision) return navigate(host, currentScope, ticket.target)" in drafts
     assert "schedSnapshot() !== sched.pristine" in _js_fn(_js(), "loadSchedule"), \
         "网页同理：这一页的草稿必须挡住一次新的 GET"
     for handler in ('$("closeSettings").onclick', '$("setBack").onclick', '$("settings").onclick'):

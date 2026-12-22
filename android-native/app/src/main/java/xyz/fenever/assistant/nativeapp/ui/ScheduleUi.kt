@@ -29,6 +29,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +63,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -85,209 +88,190 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
  *  · 进场动效：网页 CSS nth-child delay 逐行 stagger，这里用 LaunchedEffect + delay 做同一件事。
  */
 
-/** 一条事项：与 GET/PUT 的 items 同形（id 只在服务端那份里有意义，这里不持有）。 */
-private data class SchedItem(val text: String, val at: String, val done: Boolean)
-
-/**
- * 页面状态住在文件级对象里，不住 remember 里 —— 与网页那份 `const sched = {…}` 同构：
- * 离开这一页再回来（设置 → 别的页 → 设置 → 日程）草稿必须还在，而 remember 会随
- * 组合销毁。代价是它是进程内单例：换账号时由 MainActivity 整壳重建（reenterRequested）
- * 清掉，与网页换人时 reload 同一语义。
- */
-private object SchedState {
-    var owner by mutableStateOf("")           // 草稿属于谁（换人时必须整份清掉）
-    var today by mutableStateOf("")           // 服务端今天（那次不传 day 的 GET 回到的 day）
-    var day by mutableStateOf("")             // 当前看的那一天
-    var items by mutableStateOf(listOf<SchedItem>())   // 本地草稿
-    var pristine by mutableStateOf("")        // 与服务端一致那一份的指纹 = dirty 判据
-    var days by mutableStateOf(listOf<String>())       // 有安排的那些天 → 日期点
-    var loading by mutableStateOf(false)
-    var saving by mutableStateOf(false)
-    var error by mutableStateOf("")           // 服务端 detail 原文；非空即错误态
-    var editing by mutableStateOf(-1)         // 原地编辑的行号，-1 = 没有
-    var isNew by mutableStateOf(false)        // 正在编辑这行是本次新加的（取消时要收掉）
-    var savedTick by mutableStateOf(0)        // 「已保存」淡入淡出的一次性发令枪
-    var viewYear by mutableStateOf(0)         // 月历看的是哪一年 / 哪一月（0 = 还没锚上）
-    var viewMonth by mutableStateOf(0)        // 月从 0 起，与 Calendar.MONTH 同口径
-    var askDay by mutableStateOf<String?>(null)   // 待确认的那个日子：非空即弹「换天会丢草稿」
-    // v0.36.1：谁已经播过这一次进场。重进这一页时 remember 会重置，若还按 index×40ms
-    // 逐行淡入，看惯了清单的人每次都要等一场"重新长出来"——进场动效只属于
-    // 该身份第一次拿到数据那一刻，重进直接显示。普通 var：它不参与判"渲染什么"，
-    // 只当"要不要动画"的一次性门牌，不需要为它重组。
-    var animatedOwner = ""
-
-    fun reset() {
-        today = ""; day = ""; items = emptyList(); pristine = ""; days = emptyList()
-        loading = false; saving = false; error = ""; editing = -1; isNew = false
-        viewYear = 0; viewMonth = 0; askDay = null
-    }
+/** Same authenticated scope may retain an unsaved draft across page re-entry. */
+private class ScheduleScreenState(val scope: ScheduleScopeKey) {
+    var snapshot by mutableStateOf(ScheduleDraftSnapshot())
+        private set
+    val draft = ScheduleDraftController(scope, { snapshot }, { snapshot = it })
+    var editing by mutableStateOf(-1)
+    var isNew by mutableStateOf(false)
+    var viewYear by mutableStateOf(0)
+    var viewMonth by mutableStateOf(0)
+    var askDay by mutableStateOf<ScheduleSwitchTicket?>(null)
+    // One entrance animation per retained scope, not per composition.
+    var animated = false
 }
+
+internal fun currentScheduleScope(): ScheduleScopeKey? =
+    Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let {
+        ScheduleScopeKey(it.owner, it.server, it.generation)
+    }
+
+private val scheduleScreens = ScheduleScopeSlot(::ScheduleScreenState)
+internal fun cachedScheduleValue(scope: ScheduleScopeKey?): String =
+    scheduleScreens.peek(scope)?.snapshot?.label.orEmpty()
 
 /** 换一天看之前的那句确认：与网页 loadSchedule 里同一串字（原生没有 window.confirm）。 */
 private const val SWITCH_DAY_ASK = "有未保存的修改：换到别的日子就不会保存它们。确定切换？"
 
-/** 长度前缀式指纹：比 JSON 少一个依赖，也比它难撞（文本里出现分隔符也不会算错 dirty）。 */
-private fun snapshotOf(items: List<SchedItem>): String {
-    val sb = StringBuilder()
-    for (it in items) {
-        sb.append(it.text.length).append(':').append(it.text)
-            .append(it.at.length).append(':').append(it.at)
-            .append(if (it.done) '1' else '0')
-    }
-    return sb.toString()
-}
-
 private fun toDto(items: List<SchedItem>): List<ScheduleItemDto> =
     items.map { ScheduleItemDto(text = it.text, at = it.at, done = it.done) }
+private val scheduleRepository = ScheduleDraftRepository(
+    { day -> Api.getSchedule(day).let { d ->
+        ScheduleReadData(d.day, d.items.map { SchedItem(it.text, it.at, it.done) }, d.days)
+    } },
+    { day, payload -> Api.putSchedule(day, toDto(payload)).let { d ->
+        ScheduleSaveData(d.day, d.items.map { SchedItem(it.text, it.at, it.done) }, d.count)
+    } },
+)
 
-/**
- * 日程页主体。`onValChanged` 回给一级列表「N 天有安排」那格（对照网页 #scheduleVal）。
- */
+/** Select the credential-free scoped draft before any UI is rendered, not after an effect. */
 @Composable
 fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> Unit,
                  onValChanged: (String) -> Unit) {
+    val identity = currentScheduleScope()
+    val state = scheduleScreens.adopt(identity)
+    if (state == null) {
+        Text("还没有登录：登录后可查看日程", color = MaterialTheme.colorScheme.error)
+        return
+    }
+    key(state.scope) { ScheduleContent(state, onNote, onRequireAuth, onValChanged) }
+}
+
+@Composable
+private fun ScheduleContent(state: ScheduleScreenState, onNote: (String, Boolean) -> Unit,
+                            onRequireAuth: (String) -> Unit, onValChanged: (String) -> Unit) {
     val scope = rememberCoroutineScope()
-    // fetch 在前、load 在后：Kotlin 的局部函数没有"先声明后使用"的豁免，
-    // load 要调 fetch，声明顺序反了就是 unresolved reference（CI 红过一次，别再红第二次）。
-    fun fetch(target: String?) {
+    val host = remember(state) { ScheduleHost(state.scope) }
+    val draft = state.draft
+    DisposableEffect(host) {
+        draft.mount(host)
+        state.askDay = null
+        onDispose {
+            if (draft.mounted(host, currentScheduleScope())) state.askDay = null
+            draft.unmount(host)
+        }
+    }
+    fun mounted() = draft.mounted(host, currentScheduleScope())
+    fun reportValue() {
+        if (mounted()) onValChanged(state.snapshot.label)
+    }
+
+    // A started read already captured its target day and draft revision.
+    fun fetch(ticket: ScheduleReadTicket) {
+        state.editing = -1; state.isNew = false; state.askDay = null
         scope.launch {
-            SchedState.loading = true; SchedState.error = ""; SchedState.editing = -1
-            SchedState.isNew = false
+            fun current() = draft.readCurrent(ticket, currentScheduleScope())
             try {
-                val data = Api.getSchedule(target)
-                // 只有"没指定哪天"那一次才允许改写锚点：点了别的日子不能把今天挪走。
-                if (target.isNullOrEmpty()) SchedState.today = data.day
-                SchedState.day = data.day
-                // 月历跟着看的那一天走：跨月进来也要落在那一年那一个月上。
-                val month = ScheduleBoard.monthOf(data.day)
-                if (month != null) { SchedState.viewYear = month[0]; SchedState.viewMonth = month[1] }
-                SchedState.items = data.items.map { SchedItem(it.text, it.at, it.done) }
-                SchedState.days = data.days
-                SchedState.pristine = snapshotOf(SchedState.items)
+                val data = scheduleRepository.read(ticket, ::current) ?: return@launch
+                if (draft.applyRead(ticket, currentScheduleScope(), data)) {
+                    val month = ScheduleBoard.monthOf(data.day)
+                    if (month != null) { state.viewYear = month[0]; state.viewMonth = month[1] }
+                }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                if (e is ApiException && e.status == 401) {
-                    onNote("还没有登录：登录后可查看日程", true)
-                    onRequireAuth("login")
-                    SchedState.items = emptyList()
-                } else {
-                    SchedState.error = e.message ?: ""    // 服务端 detail 原文，不加自己的解释
-                    SchedState.items = emptyList()
-                    if (!target.isNullOrEmpty()) SchedState.day = target
+                val unauthorized = e is ApiException && e.status == 401
+                val detail = if (unauthorized) "还没有登录：登录后可查看日程" else e.message ?: ""
+                if (draft.failRead(ticket, currentScheduleScope(), detail) && unauthorized) {
+                    onNote(detail, true); onRequireAuth("login")
                 }
             } finally {
-                SchedState.loading = false
-                onValChanged(if (SchedState.today.isEmpty()) ""
-                    else "${SchedState.days.size} 天有安排")
+                if (draft.finishRead(ticket, currentScheduleScope())) reportValue()
             }
         }
     }
 
-    // 草稿优先：还在同一天、手上有未保存改动，就不要拿服务端那份把人写的盖掉。
-    fun load(target: String?) {
-        if (SchedState.day.isNotEmpty() && (target == null || target == SchedState.day)
-            && snapshotOf(SchedState.items) != SchedState.pristine) return
-        // 换一天看 = 手上这份草稿会被那一天的服务端清单盖掉。网页用 confirm() 问一句
-        //（同步，浏览器把这一屏挡住了），Compose 里没有同步弹窗，只能把它记成一次待确认
-        // 的换天，由下面那颗 AlertDialog 接着问——问的是同一句话，口径不分家。
-        if (target != null && SchedState.day.isNotEmpty() && target != SchedState.day
-            && snapshotOf(SchedState.items) != SchedState.pristine) {
-            SchedState.askDay = target
-            return
+    fun followNavigation(action: ScheduleNavigation) {
+        when (action) {
+            ScheduleNavigation.Keep -> Unit
+            is ScheduleNavigation.Confirm -> state.askDay = action.ticket
+            is ScheduleNavigation.Read -> fetch(action.ticket)
         }
-        fetch(target)
     }
 
-    /** 翻月 / 翻年（delta 以月为单位，±12 就是年）。翻不到今天所在月之前：那个月里一格都点不动。 */
+    fun load(target: String?) {
+        followNavigation(draft.navigate(host, currentScheduleScope(), target))
+    }
+
+    /** 翻月 / 翻年（delta 以月为单位，±12 就是年）。只导航、不写服务端。 */
     fun moveMonth(delta: Int) {
-        val anchor = ScheduleBoard.monthOf(SchedState.today) ?: return
-        val m = ScheduleBoard.shiftMonth(SchedState.viewYear, SchedState.viewMonth, delta)
+        if (!mounted()) return
+        val anchor = ScheduleBoard.monthOf(state.snapshot.today) ?: return
+        val m = ScheduleBoard.shiftMonth(state.viewYear, state.viewMonth, delta)
         if (ScheduleBoard.monthIndex(m[0], m[1])
             < ScheduleBoard.monthIndex(anchor[0], anchor[1])) return
-        SchedState.viewYear = m[0]
-        SchedState.viewMonth = m[1]
+        state.viewYear = m[0]
+        state.viewMonth = m[1]
     }
 
-    fun save() {
-        if (SchedState.saving) return
-        // 空文本行在发出去之前滤掉：编辑行虽然已实时写回，但"刚点添加、一个字没写"的
-        // 空行还留在草稿里——服务端 clean_text 会因一行空文本 400 掉整天保存，错误条
-        // 又按 R3-AC-2 盖掉清单，人刚写的字看起来就"没了"（2026-09-28 评审第 1 条，网页同一口径）。
-        val payload = SchedState.items.filter { it.text.isNotBlank() }
+    fun save(day: String, structure: Long) {
+        // The rendered day/structure must still match; the payload is the current live draft.
+        val ticket = draft.beginSave(host, currentScheduleScope(), day, structure) ?: return
         scope.launch {
-            // 这里绝不提前把 pristine 换成草稿：pristine 只代表"服务端确认过的那一份"。
-            // 提前定住会让失败的这一趟看起来像成功——人以为存上了，其实改动还在手里。
-            SchedState.saving = true
+            fun current() = draft.saveCurrent(ticket, currentScheduleScope())
             try {
-                val data = Api.putSchedule(SchedState.day, toDto(payload))
-                SchedState.items = data.items.map { SchedItem(it.text, it.at, it.done) }
-                if (data.day.isNotEmpty()) SchedState.day = data.day
-                SchedState.error = ""
-                // PUT 的响应没有 days：这一天的有无由 count 说了算，别的天不靠猜。
-                val has = (if (data.count > 0) data.count else SchedState.items.size) > 0
-                SchedState.days = if (has) {
-                    (SchedState.days + SchedState.day).distinct().sorted()
-                } else {
-                    SchedState.days.filter { it != SchedState.day }
+                val data = scheduleRepository.save(ticket, ::current) ?: return@launch
+                val applied = draft.applySave(ticket, currentScheduleScope(), data)
+                if (applied?.replacedDraft == true) {
+                    // A server normalized replacement invalidates old editor callbacks.
+                    state.editing = -1; state.isNew = false
                 }
-                SchedState.pristine = snapshotOf(SchedState.items)
-                SchedState.savedTick++
+            } catch (e: CancellationException) {
+                draft.failSave(ticket, currentScheduleScope(), SCHEDULE_UNKNOWN_SAVE)
+                throw e
             } catch (e: Exception) {
-                if (e is ApiException && e.status == 401) {
-                    onNote("还没有登录：登录后可保存日程", true); onRequireAuth("login")
-                } else {
-                    // 失败保留 dirty：改完可以直接再存一次，不用重写一遍。
-                    SchedState.error = e.message ?: ""
+                val unauthorized = e is ApiException && e.status == 401
+                val detail = if (unauthorized) "还没有登录：登录后可保存日程" else e.message ?: ""
+                if (draft.failSave(ticket, currentScheduleScope(), detail) && unauthorized) {
+                    onNote(detail, true); onRequireAuth("login")
                 }
             } finally {
-                SchedState.saving = false
-                onValChanged(if (SchedState.today.isEmpty()) ""
-                    else "${SchedState.days.size} 天有安排")
+                if (draft.finishSave(ticket, currentScheduleScope())) reportValue()
             }
         }
     }
 
-    LaunchedEffect(Unit) {
-        // 草稿是"谁写的"这件事必须跟着身份走：同一台设备换账号或退出后重登，
-        // 上一个人的未保存清单不该出现在这一页（网页换人走 reload，同一语义）。
-        val who = Prefs.currentEntry()?.userId ?: ""
-        if (SchedState.owner != who) {
-            SchedState.reset()
-            SchedState.owner = who
+    LaunchedEffect(host) {
+        if (mounted()) {
+            if (state.snapshot.day.isEmpty()) load(null)
+            else reportValue()
         }
-        if (SchedState.day.isEmpty()) load(null)
     }
 
-    val dirty = snapshotOf(SchedState.items) != SchedState.pristine
-    val today = SchedState.today
-    val day = SchedState.day
+    val snapshot = state.snapshot
+    val dirty = snapshot.dirty
+    val today = snapshot.today
+    val day = snapshot.day
+    val structure = snapshot.structure
 
-    // v0.36.1：逐行进场只在该身份"第一次拿到清单"那一次播。SchedState 是对象级缓存，
-    // 重进这一页时 items 当场就有——若还让 Staggered 从 remember(false) 起算，
-    // 每进一次都要重看一遍 index×40ms 的淡入，这正是"重进卡顿"的来源。
-    // 首开 28dp 留白（下面 body 的空窗分支）是有意设计，原样保留。
-    val firstReveal = SchedState.animatedOwner != SchedState.owner &&
-        SchedState.items.isNotEmpty()
-    LaunchedEffect(firstReveal) {
-        if (!firstReveal) return@LaunchedEffect
-        // 等所有行都播完（40ms 一档、封顶 200ms，再加一点余量）才摘掉进场门牌；
-        // 同一个人之后任何一次重挂都直接显示。
-        delay((SchedState.items.size * 40).coerceAtMost(200).toLong() + 120)
-        SchedState.animatedOwner = SchedState.owner
+    fun canEdit() = draft.canEdit(host, currentScheduleScope(), day, structure)
+    fun edit(structural: Boolean = false, change: (List<SchedItem>) -> List<SchedItem>): Boolean =
+        draft.edit(host, currentScheduleScope(), day, structure, structural, change)
+    fun canEditRow(index: Int) = canEdit() && index in state.snapshot.items.indices
+
+    val firstReveal = !state.animated && snapshot.items.isNotEmpty()
+    LaunchedEffect(host, firstReveal) {
+        if (!firstReveal || !mounted()) return@LaunchedEffect
+        delay((state.snapshot.items.size * 40).coerceAtMost(200).toLong() + 120)
+        if (mounted()) state.animated = true
     }
 
-    // 换天会丢掉手上这份草稿 —— 与网页 confirm() 问的是同一句话，只是这里得用一颗弹窗。
-    SchedState.askDay?.let { pending ->
+    // 换天确认也绑定原来的日子和草稿版本：答复后有新修改，不静默丢掉。
+    state.askDay?.let { pending ->
         AlertDialog(
-            onDismissRequest = { SchedState.askDay = null },
+            onDismissRequest = { if (mounted()) state.askDay = null },
             text = { Text(SWITCH_DAY_ASK) },
             confirmButton = {
                 TextButton(onClick = {
-                    SchedState.askDay = null
-                    fetch(pending)     // 问过一句了：这一趟直接发 GET，别再弹回来
+                    if (mounted() && state.askDay === pending) {
+                        state.askDay = null
+                        followNavigation(draft.confirm(host, currentScheduleScope(), pending))
+                    }
                 }) { Text("确定切换") }
             },
             dismissButton = {
-                TextButton(onClick = { SchedState.askDay = null }) { Text("留下保存") }
+                TextButton(onClick = { if (mounted()) state.askDay = null }) { Text("留下保存") }
             },
         )
     }
@@ -312,13 +296,13 @@ fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> U
         calendar = {
             val floor = if (today.isEmpty()) -1 else (ScheduleBoard.monthOf(today)
                 ?.let { ScheduleBoard.monthIndex(it[0], it[1]) } ?: -1)
-            val at = ScheduleBoard.monthIndex(SchedState.viewYear, SchedState.viewMonth)
+            val at = ScheduleBoard.monthIndex(state.viewYear, state.viewMonth)
             Row(Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
                 CalNav(FenverIcon.ChevronDoubleLeft, "上一年", floor < 0 || at - 12 < floor) { moveMonth(-12) }
                 CalNav(FenverIcon.ChevronLeft, "上个月", floor < 0 || at <= floor) { moveMonth(-1) }
                 Text(if (floor < 0) "" else ScheduleBoard.monthTitle(
-                    SchedState.viewYear, SchedState.viewMonth),
+                    state.viewYear, state.viewMonth),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     textAlign = TextAlign.Center, modifier = Modifier.weight(1f))
@@ -333,32 +317,33 @@ fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> U
             }
             // 锚点还没回来（或返回了坏日期）时整片格子不渲染 —— 与网页 `if (sched.today)` 同一件事。
             if (floor >= 0) {
-                for (week in ScheduleBoard.monthCells(SchedState.viewYear, SchedState.viewMonth)
+                for (week in ScheduleBoard.monthCells(state.viewYear, state.viewMonth)
                         .toList().chunked(7)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                         for (iso in week) {
                             if (iso.isEmpty()) Spacer(Modifier.weight(1f).height(44.dp))
                             else CalCell(iso = iso, today = today,
-                                has = SchedState.days.contains(iso), sel = iso == day,
-                                enabled = !SchedState.loading,
+                                has = snapshot.days.contains(iso), sel = iso == day,
+                                enabled = !snapshot.loading && !snapshot.saving,
+                                retrySelected = snapshot.error.isNotEmpty(),
                                 modifier = Modifier.weight(1f),
-                                onClick = { if (iso != day) load(iso) })
+                                onClick = { if (iso != day || snapshot.error.isNotEmpty()) load(iso) })
                         }
                     }
                 }
             }
         },
-        error = SchedState.error,
+        error = snapshot.error,
         body = {
-            if (SchedState.error.isNotEmpty()) {
+            if (snapshot.error.isNotEmpty()) {
                 // 错误态与空态严格互斥：有 detail 就只给错误条，清单区整块收起（R3-AC-2）。
-            } else if (SchedState.loading && SchedState.items.isEmpty() && SchedState.day.isEmpty()) {
-                // 只有"首屏在途、连锚点都没有"这一种情况才留白：这一页还没见过任何一天，
+            } else if (snapshot.items.isEmpty() && snapshot.day.isEmpty()) {
+                // 首屏连锚点都没有时才留白，包含 GET 尚未启动的第一帧：还没见过任何一天，
                 // 说什么都算瞎猜。换天不在这里——上一天也是空的时候，藏掉空态就是
                 // 用户看到的"先闪一帧空白"（2026-09-28 真机反馈），所以下面空态在途时置灰留着。
                 Spacer(Modifier.height(28.dp))
-            } else if (SchedState.items.isEmpty()) {
-                Column(Modifier.fillMaxWidth().alpha(if (SchedState.loading) 0.55f else 1f)
+            } else if (snapshot.items.isEmpty()) {
+                Column(Modifier.fillMaxWidth().alpha(if (snapshot.loading) 0.55f else 1f)
                     .padding(horizontal = 16.dp, vertical = 34.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -373,67 +358,77 @@ fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> U
             } else {
                 // 换天在途时清单不再整块消失：旧内容置灰禁点地留着，新数据回来整体替换
                 //（以前这里就是"闪一下"的那一帧空面板；网页 .busy 同一口径）。
-                val busy = SchedState.loading
+                val busy = snapshot.loading
                 Column(Modifier.fillMaxWidth().alpha(if (busy) 0.55f else 1f)) {
                     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp,
                         top = 22.dp, bottom = 8.dp),
                         horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(ScheduleBoard.groupTitle(day, today),
                             style = MaterialTheme.typography.bodySmall, color = text3Color())
-                        Text(ScheduleBoard.countText(SchedState.items.size,
-                            SchedState.items.count { it.done }),
+                        Text(ScheduleBoard.countText(snapshot.items.size,
+                            snapshot.items.count { it.done }),
                             style = MaterialTheme.typography.bodySmall, color = text3Color(),
                             modifier = Modifier.alpha(0.75f))
                     }
-                    SchedState.items.forEachIndexed { index, item ->
+                    snapshot.items.forEachIndexed { index, item ->
                         Staggered(index, animate = firstReveal) {
-                            ItemRow(item = item,
-                                editing = SchedState.editing == index,
-                                interactive = !busy,
-                                onLive = { t, a ->
-                                    // 编辑内容实时写回草稿清单：任何时候按保存，存的都是看到的
-                                    //（保存不再赌"失焦提交先于点击"的时序，2026-09-28 评审第 1 条）。
-                                    SchedState.items = SchedState.items.toMutableList().also {
-                                        it[index] = SchedItem(t, a, item.done)
-                                    }
-                                },
-                                onToggle = {
-                                    SchedState.items = SchedState.items.toMutableList().also {
-                                        it[index] = item.copy(done = !item.done)
-                                    }
-                                },
-                                onStartEdit = {
-                                    SchedState.editing = index; SchedState.isNew = false
-                                },
-                                onDelete = {
-                                    // 不做删除确认：保存才是唯一写回点，整天 PUT 的语义下这一步随时
-                                    // 可以反悔（不保存就走 = 什么都没发生）。
-                                    SchedState.items = SchedState.items.filterIndexed { i, _ -> i != index }
-                                    if (SchedState.editing >= SchedState.items.size) SchedState.editing = -1
-                                },
-                                onCommit = { text, at ->
-                                    // 空文本按"取消"收：服务端 clean_text 会回一句「事项不能是空的」并 400
-                                    // 掉整天，而错误条按 R3-AC-2 会盖掉整张清单——留一行注定存不下去的东西
-                                    // 不如根本没加过。网页 schedRow 的 commit 同一口径。
-                                    if (text.isBlank()) {
-                                        if (SchedState.isNew) {
-                                            SchedState.items = SchedState.items
-                                                .filterIndexed { i, _ -> i != index }
+                            key(day, structure, index) {
+                                ItemRow(item = item,
+                                    editing = state.editing == index,
+                                    interactive = !busy,
+                                    onLive = { t, a ->
+                                        if (canEditRow(index) && state.editing == index) edit {
+                                            it.toMutableList().also { rows ->
+                                                rows[index] = rows[index].copy(text = t, at = a)
+                                            }
                                         }
-                                        SchedState.editing = -1; SchedState.isNew = false
-                                    } else {
-                                        SchedState.items = SchedState.items.toMutableList().also {
-                                            it[index] = SchedItem(text.trim(), at.trim(), item.done)
+                                    },
+                                    onToggle = {
+                                        if (canEditRow(index)) edit {
+                                            it.toMutableList().also { rows ->
+                                                rows[index] = rows[index].copy(done = !rows[index].done)
+                                            }
                                         }
-                                        SchedState.editing = -1; SchedState.isNew = false
-                                    }
-                                },
-                                onCancel = {
-                                    if (SchedState.isNew) {
-                                        SchedState.items = SchedState.items.filterIndexed { i, _ -> i != index }
-                                    }
-                                    SchedState.editing = -1; SchedState.isNew = false
-                                })
+                                    },
+                                    onStartEdit = {
+                                        if (canEditRow(index)) {
+                                            state.editing = index; state.isNew = false
+                                        }
+                                    },
+                                    onDelete = {
+                                        if (canEditRow(index) && edit(structural = true) {
+                                                it.filterIndexed { i, _ -> i != index }
+                                            }) {
+                                            if (state.editing == index) {
+                                                state.editing = -1; state.isNew = false
+                                            } else if (state.editing > index) {
+                                                state.editing--
+                                            }
+                                        }
+                                    },
+                                    onCommit = { text, at ->
+                                        if (canEditRow(index) && state.editing == index) {
+                                            if (text.isBlank()) {
+                                                if (state.isNew) edit(structural = true) {
+                                                    it.filterIndexed { i, _ -> i != index }
+                                                }
+                                            } else edit {
+                                                it.toMutableList().also { rows ->
+                                                    rows[index] = rows[index].copy(text = text.trim(), at = at.trim())
+                                                }
+                                            }
+                                            state.editing = -1; state.isNew = false
+                                        }
+                                    },
+                                    onCancel = {
+                                        if (canEditRow(index) && state.editing == index) {
+                                            if (state.isNew) edit(structural = true) {
+                                                it.filterIndexed { i, _ -> i != index }
+                                            }
+                                            state.editing = -1; state.isNew = false
+                                        }
+                                    })
+                            }
                         }
                     }
                 }
@@ -441,16 +436,16 @@ fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> U
         },
         addLabel = "添加一项",
         onAdd = {
-            if (!SchedState.loading) {
-                SchedState.items = SchedState.items + SchedItem("", "", false)
-                SchedState.editing = SchedState.items.size - 1
-                SchedState.isNew = true
+            if (edit(structural = true) { it + SchedItem("", "", false) }) {
+                state.editing = state.snapshot.items.size - 1
+                state.isNew = true
             }
         },
         dirty = dirty,
-        saving = SchedState.saving,
-        savedTick = SchedState.savedTick,
-        onSave = { save() },
+        saving = snapshot.saving,
+        canSave = !snapshot.loading && day.isNotEmpty(),
+        savedTick = snapshot.savedTick,
+        onSave = { save(day, structure) },
     )
 }
 
@@ -458,7 +453,7 @@ fun SchedulePage(onNote: (String, Boolean) -> Unit, onRequireAuth: (String) -> U
 @Composable
 private fun SchedPanel(head: @Composable () -> Unit, calendar: @Composable () -> Unit,
                        error: String, body: @Composable () -> Unit, addLabel: String,
-                       onAdd: () -> Unit, dirty: Boolean, saving: Boolean,
+                       onAdd: () -> Unit, dirty: Boolean, saving: Boolean, canSave: Boolean,
                        savedTick: Int, onSave: () -> Unit) {
     FenverSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -495,7 +490,7 @@ private fun SchedPanel(head: @Composable () -> Unit, calendar: @Composable () ->
                 Text(addLabel, style = MaterialTheme.typography.bodyMedium,
                     color = text3Color())
             }
-            SchedFoot(dirty = dirty, saving = saving, savedTick = savedTick, onSave = onSave)
+            SchedFoot(dirty = dirty, saving = saving, canSave = canSave, savedTick = savedTick, onSave = onSave)
         }
     }
 }
@@ -518,9 +513,9 @@ private fun CalNav(icon: FenverIcon, label: String, enabled: Boolean, onClick: (
  */
 @Composable
 private fun CalCell(iso: String, today: String, has: Boolean, sel: Boolean,
-                    enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+                    enabled: Boolean, retrySelected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val past = ScheduleBoard.isBefore(iso, today)
-    val clickable = enabled && !past && !sel
+    val clickable = enabled && !past && (!sel || retrySelected)
     val isToday = ScheduleBoard.isToday(iso, today)
     Column(modifier.height(44.dp)
         .clip(RoundedCornerShape(12.dp))
@@ -766,7 +761,7 @@ private fun Staggered(index: Int, animate: Boolean, content: @Composable () -> U
 
 /** .sched-foot：dirty 提示 + 「保存」。与清单区用一条上边线切开，同一张 surface。 */
 @Composable
-private fun SchedFoot(dirty: Boolean, saving: Boolean, savedTick: Int, onSave: () -> Unit) {
+private fun SchedFoot(dirty: Boolean, saving: Boolean, canSave: Boolean, savedTick: Int, onSave: () -> Unit) {
     var savedFlash by remember { mutableStateOf(false) }
     LaunchedEffect(savedTick) {
         if (savedTick > 0) {
@@ -779,7 +774,7 @@ private fun SchedFoot(dirty: Boolean, saving: Boolean, savedTick: Int, onSave: (
         .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween) {
-        if (savedFlash) {
+        if (savedFlash && !dirty) {
             Text("已保存", fontSize = 12.5.sp, letterSpacing = 0.4.sp,
                 color = MaterialTheme.colorScheme.primary)
         } else {
@@ -789,7 +784,7 @@ private fun SchedFoot(dirty: Boolean, saving: Boolean, savedTick: Int, onSave: (
                 fontSize = 12.5.sp, letterSpacing = 0.4.sp,
                 color = if (dirty) MaterialTheme.colorScheme.primary else text3Color())
         }
-        val enabled = dirty && !saving
+        val enabled = dirty && !saving && canSave
         FenverButton(
             text = if (saving) "保存中…" else "保存",
             onClick = onSave,

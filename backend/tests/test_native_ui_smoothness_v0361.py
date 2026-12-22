@@ -1,7 +1,7 @@
 """v0.36.1「首帧卡顿 + 切会话竞态」的源码形状锁。
 
 射程（对应规划员定位并核实过的根因，一条根因至少一把锁）：
-1. SettingsUi：进程级 SettingsCache 按 owner 隔离，记忆独立按 owner/origin/generation；memoryCount/scheduleVal/cacheBytes
+1. SettingsUi：模型 SettingsCache 按 owner 隔离，记忆与日程独立按 owner/origin/generation；memoryCount/scheduleVal/cacheBytes
    用缓存值起算（命中缓存首帧画旧真值，不再走"计算中…"）；models+memory 并行拉；
    记忆页不许「loading=true 且空列表」的白屏首帧；模型服务页重进先画缓存、
    骨架只属于首次，后台刷新失败不清列表但错误照说。
@@ -73,7 +73,7 @@ def test_settings_cache_object_exists_and_is_owner_scoped():
     assert "fun adopt(who: String) {" in s, \
         "SettingsCache 不再按 owner 认领：换身份时上一个人的条数/清单会留给下一个人"
     assert 'SettingsCache.adopt(Prefs.currentEntry()?.userId ?: "")' in s, \
-        "日程与模型进设置页没有先认领当前身份"
+        "模型缓存进设置页没有先认领当前身份"
     # Memory now adopts one credential-free owner+origin+generation cache.
     assert "Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let" in s
     assert "MemoryScopeKey(it.owner, it.server, it.generation)" in s
@@ -89,8 +89,12 @@ def test_first_frame_values_come_from_the_cache_not_empty():
     assert "val cachedMemory = memoryCache.snapshot(memoryScope)" in s
     assert "var memoryCount by remember(memoryScope) { mutableStateOf(cachedMemory.count) }" in s, \
         "记忆条数又用空串或旧作用域起算：重进先闪空值槽"
-    assert "var scheduleVal by remember { mutableStateOf(SettingsCache.scheduleVal) }" in s, \
-        "日程值槽又用空串起算：同上"
+    assert "val scheduleScope = currentScheduleScope()" in s
+    assert "var scheduleVal by remember(scheduleScope) { mutableStateOf(cachedScheduleValue(scheduleScope)) }" in s, \
+        "日程值槽又用空串或不属于当前作用域的缓存起算"
+    assert "scheduleScreens.peek(scope)?.snapshot?.label.orEmpty()" in _schedule()
+    drafts = _code(NATIVE / "ui" / "ScheduleDrafts.kt")
+    assert "if (currentScope != null && currentScope == scope) value else null" in drafts
     assert "var cacheBytes by remember { mutableStateOf(SettingsCache.cacheBytes) }" in s, \
         "缓存大小又用 -1 起算：每次开设置都要看一帧「计算中…）」"
     assert "var cacheBytes by remember { mutableStateOf(-1L) }" not in s, \
@@ -146,7 +150,10 @@ def test_providers_page_renders_cache_first_and_keeps_list_on_failure():
 
 def test_schedule_stagger_replays_only_on_first_reveal():
     s = _schedule()
-    assert 'var animatedOwner = ""' in s, "进场门牌没了：重进日程又要播一遍入场"
+    assert "var animated = false" in s, "进场门牌没了：重进日程又要播一遍入场"
+    assert "val firstReveal = !state.animated && snapshot.items.isNotEmpty()" in s
+    assert "private val scheduleScreens = ScheduleScopeSlot(::ScheduleScreenState)" in s
+    assert "val state = scheduleScreens.adopt(identity)" in s
     assert "Staggered(index, animate = firstReveal)" in s, \
         "清单行没有接 firstReveal：每次重进都从透明起算"
     assert "private fun Staggered(index: Int, animate: Boolean" in s, \
@@ -155,8 +162,8 @@ def test_schedule_stagger_replays_only_on_first_reveal():
         "不播的分支没有直接落在已显示初值上"
     assert "var shown by remember { mutableStateOf(false) }" not in s, \
         "无条件 false 起算的老形状回来了"
-    assert "SchedState.animatedOwner = SchedState.owner" in s, \
-        "播完后没人摘门牌：下一次重进又要播"
+    assert "if (mounted()) state.animated = true" in s, \
+        "播完后当前宿主才摘门牌：下一次重进不再播"
 
 
 def test_schedule_first_open_gap_is_kept():
@@ -343,14 +350,15 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
 
 
 def test_settings_cache_writes_are_owner_checked():
-    """The schedule/providers owner gates remain; memory uses stronger identity + ticket gates."""
+    """Provider owner gate remains; memory and schedule use identity/generation gates."""
     s = _settings()
     obj = _block(s, "private object SettingsCache {")
-    assert "fun setScheduleVal(who: String" in obj
     assert "fun setProviders(who: String" in obj
-    assert obj.count("if (owner == who)") >= 2
-    assert "SettingsCache.setScheduleVal(cacheOwner, it)" in s
+    assert "if (owner == who)" in _block(obj, "fun setProviders(")
     assert "SettingsCache.setProviders(who, shared, mine, myDefault)" in s
+    assert "if (currentScheduleScope() == scheduleScope) scheduleVal = it" in s
+    assert "SettingsCache.setScheduleVal(" not in s and "SettingsCache.scheduleVal" not in s
+    assert "if (mounted()) onValChanged(state.snapshot.label)" in _schedule()
     # Both memory write lanes validate cache scope, observed scope and latest ticket.
     memory = _memory_reads()
     for fn, lane in (("publishCount", "latestCount"), ("publishList", "latestList")):

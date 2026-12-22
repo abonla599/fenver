@@ -140,10 +140,9 @@ internal var reenterRequested = false
  *   字段统一 @Volatile（cacheBytes 是 long，没有它连"理论上的撕裂"都不该赌）。
  * ③ loaded 位——"加载过且为空"和"还没加载"是两回事：0 供应商的人
  *   重进不该再闪一帧"正在读取…"。provListLoaded 按 owner 记录。
- * 长期记忆已移到单独的身份+来源+代际作用域缓存；日程与模型后续独立迁移。 */
+ * 长期记忆与日程已各自迁入身份+来源+代际作用域缓存；模型后续独立迁移。 */
 private object SettingsCache {
     @Volatile var owner = ""                    // 这份缓存属于谁；"" = 还没人写过
-    @Volatile var scheduleVal = ""              // 「N 天有安排」/""
     @Volatile var provShared: List<ProvRow> = emptyList()       // 模型服务页首帧（共享）
     @Volatile var provMine: List<ProvRow> = emptyList()         // 模型服务页首帧（我的）
     @Volatile var provMyDefault: String? = null
@@ -153,14 +152,12 @@ private object SettingsCache {
     fun adopt(who: String) {
         if (owner == who) return
         owner = who
-        scheduleVal = ""
         provShared = emptyList(); provMine = emptyList(); provMyDefault = null
         provListLoaded = false
     }
 
-    // 日程与模型按 owner 隔离的写入经这些闸；调用方在 launch/组合时扣下当时的 who，
+    // 模型按 owner 隔离的写入经这扇闸；调用方在 launch/组合时扣下当时的 who，
     // 落笔时 owner 已经换了人 = 这一笔属于旧身份，直接丢。
-    fun setScheduleVal(who: String, v: String) { if (owner == who) scheduleVal = v }
     fun setProviders(who: String, shared: List<ProvRow>, mine: List<ProvRow>,
                      default: String?) {
         if (owner == who) {
@@ -227,14 +224,14 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     SettingsCache.adopt(Prefs.currentEntry()?.userId ?: "")
     // v0.36.1 审查批：这一次组合对应的属主。凡是要往 SettingsCache 落笔的协程/回调
     // 都扣下它，写前经 setter 比对——换身份后在途刷新的同步尾巴不许写进新人的缓存。
-    val cacheOwner = SettingsCache.owner
     val memoryScope = currentMemoryScope()
     memoryCache.adopt(memoryScope)
     val cachedMemory = memoryCache.snapshot(memoryScope)
     var memoryCount by remember(memoryScope) { mutableStateOf(cachedMemory.count) }
     val countReads = remember(memoryScope) { MemoryReadCycle(memoryScope) }
     DisposableEffect(countReads) { onDispose { countReads.dispose() } }
-    var scheduleVal by remember { mutableStateOf(SettingsCache.scheduleVal) }        // 「N 天有安排」              // 「N 条」/「50+ 条」/""
+    val scheduleScope = currentScheduleScope()
+    var scheduleVal by remember(scheduleScope) { mutableStateOf(cachedScheduleValue(scheduleScope)) }
 
     /* 每页各存一份滚动位置：主列表滑到靠下 → 点进任意子页 → 返回，不再弹回顶部
        （真机反馈：以前返回后得从头重新滑到靠下才能继续操作）。弹层切页时整体不离开
@@ -327,8 +324,9 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 "tasks" -> TaskCenterPage(onRequireAuth)
                 "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
                     onRequireAuth = onRequireAuth,
-                    onValChanged = { scheduleVal = it
-                        if (it.isNotEmpty()) SettingsCache.setScheduleVal(cacheOwner, it) })
+                    onValChanged = {
+                        if (currentScheduleScope() == scheduleScope) scheduleVal = it
+                    })
                 "feedback" -> FeedbackPage(onNote = { t, err -> setStatus(t, err) },
                     onClose = { onOpenPage("") })
                 "reminders" -> RemindersPage(onNote = { t, err -> setStatus(t, err) })
