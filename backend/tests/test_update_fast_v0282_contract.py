@@ -158,18 +158,36 @@ def test_the_warmer_loop_fetches_through_the_single_cache_entry(monkeypatch):
 
 def test_metadata_gets_travel_on_the_fast_lane_with_one_retry():
     api = _code(NATIVE / "Api.kt")
-    assert "private val metaClient = OkHttpClient.Builder()" in api, "元数据快线没了"
-    assert re.search(r"metaClient = OkHttpClient\.Builder\(\)[\s\S]{0,240}?"
-                     r"readTimeout\(15, TimeUnit\.SECONDS\)", api), \
-        "快线读超时不是 15 秒档"
-    assert 'if (req.method == "GET") return@withContext getMeta(req)' in api, \
-        "GET 不再走快线"
-    assert "metaClient.newCall(req)" in api and "for (attempt in 0 until 2)" in api, \
-        "快线的一次重试没了"
-    assert "catch (e: java.io.IOException)" in api, "重试没按'只重网络层失败'收口"
-    # 大超时那条线还得给流式与字节用：两处都在才算各走各的
+    meta_client = api[api.index("private val metaClient = OkHttpClient.Builder()"):
+                      api.index("private fun request(")]
+    assert "connectTimeout(10, TimeUnit.SECONDS)" in meta_client
+    assert "readTimeout(15, TimeUnit.SECONDS)" in meta_client, "快线读超时不是 15 秒档"
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in meta_client
+    call_once = api[api.index("private suspend fun callOnce("):
+                    api.index("private val mutationClient")]
+    assert "Request.Builder().url(origin.trimEnd('/') + path)" in call_once
+    assert 'header("Authorization", "Bearer " + token)' in call_once
+    assert 'if (req.method == "GET") return@withContext getMeta(req, scope, current)' in call_once, \
+        "GET 不再走快线或丢失固定身份"
+    assert call_once.index("if (!current(scope))") < call_once.index("Request.Builder()")
+    get_meta = api[api.index("private fun getMeta("):
+                   api.index("private suspend inline fun <reified T> callJson")]
+    assert "for (attempt in 0 until 2)" in get_meta, "快线的一次重试没了"
+    assert get_meta.index("for (attempt in 0 until 2)") < get_meta.index("if (!current(scope))") < get_meta.index("metaClient.newCall(req)")
+    assert get_meta.count("metaClient.newCall(req)") == 1
+    assert "if (!res.isSuccessful) throw ApiException(" in get_meta
+    assert re.findall(r"catch\s*\(([^)]*)\)", get_meta) == ["e: java.io.IOException"], \
+        "重试没按'只重网络层失败'收口"
+    assert "class ApiException(val status: Int, message: String) : Exception(message)" in api
+    assert "throw last!!" in get_meta
+    # 大超时保留给流式与字节；普通非 GET 从长线派生、禁止自动重发。
     assert "readTimeout(5, TimeUnit.MINUTES)" in api, "流式的 5 分钟档被一起改掉了"
-    assert "client.newCall(rb.build()).execute()" in api, "非 GET 被挪进快线了"
+    assert "client.newCall(rb.build()).execute()" in api
+    assert "mutationClient.newCall(req).execute()" in call_once, "非 GET 被挪进快线了"
+    mutation = api[api.index("private val mutationClient"):api.index("private val ladderClient")]
+    assert "mutationClient = client.newBuilder()" in mutation
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in mutation
+    assert "override fun isOneShot() = true" in call_once
 
 
 def test_a_slow_model_load_says_so_instead_of_bouncing_silently():

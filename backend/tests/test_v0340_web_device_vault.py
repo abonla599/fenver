@@ -476,8 +476,23 @@ def test_both_ladders_share_one_renewal_gate_and_one_cooldown_ruler():
     """Web 的 RENEW_COOLDOWN_SECONDS 与原生 COOLDOWN_MS 必须是同一个数（六小时）。"""
     api = _js("api.js")
     assert "const RENEW_COOLDOWN_SECONDS = 6 * 3600;" in api
-    kt = SESSION_RENEW_KT.read_text(encoding="utf-8")
+    from tests.test_apk_release_discipline import _code
+
+    adapter = _code(SESSION_RENEW_KT)
+    kt = _code(SESSION_RENEW_KT.with_name("RenewalCoordinator.kt"))
     assert "COOLDOWN_MS = 6L * 3600 * 1000" in kt
+    assert "private val coordinator = RenewalCoordinator(" in adapter
+    assert "coordinator.renewIfDue(scope)" in adapter and "coordinator.reauth(scope)" in adapter
+    assert "time - last >= COOLDOWN_MS" in kt
+    assert "!s.busy && cooled(s.lastRenewAt, time)" in kt
+    assert "if (s.busy || !cooled(s.lastReauthAt, time))" in kt
+    renew = kt[kt.index("fun renewIfDue("):kt.index("fun reauth(")]
+    reauth = kt[kt.index("fun reauth("):kt.index("private fun safeExchange(")]
+    for gate in (renew, reauth):
+        assert gate.index("synchronized(this)") < gate.index("s.busy = true")
+        assert gate.index("s.busy = true") < gate.index("safeExchange(scope,")
+    assert "synchronized(this) { claim.busy = false }" in renew
+    assert "synchronized(this) { gate.busy = false }" in reauth
     assert re.search(r"busy:\s*SESSION\.renewing", _fn_window(api, "reauthOnce")), \
         "reauth 没用 renew 那把闸：两条腿可以同时对同一条端点开火"
 
