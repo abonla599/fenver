@@ -11,6 +11,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import xyz.fenever.assistant.core.ExportName
 import xyz.fenever.assistant.core.ExportRedeem
+import xyz.fenever.assistant.core.PrivateExportWriter
 import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import java.io.File
@@ -42,14 +43,7 @@ object ExportTracker {
         return kotlinx.coroutines.withContext(Dispatchers.IO) {
             val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(ctx.filesDir, "downloads").apply { mkdirs() }
-            var target = File(dir, fileName)
-            var n = 2
-            while (target.exists()) {
-                target = File(dir, fileName.removeSuffix(".md") + "-$n.md")
-                n++
-            }
-            target.writeBytes(bytes)
-            target.absolutePath
+            PrivateExportWriter.save(dir, fileName, bytes).absolutePath
         }
     }
 
