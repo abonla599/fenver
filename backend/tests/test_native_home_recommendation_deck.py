@@ -2,7 +2,10 @@
 from pathlib import Path
 import pytest
 
-UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
+DIR = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
+UI = (DIR / "ChatUi.kt").read_text()
+DECK = (DIR / "HomeDeckUi.kt").read_text()
+STATE = (DIR / "HomeDeckState.kt").read_text()
 
 
 def test_home_requires_current_empty_and_unobstructed_chat():
@@ -11,8 +14,11 @@ def test_home_requires_current_empty_and_unobstructed_chat():
                   "!keyboardUp", "input.text.isEmpty()", "pending.isEmpty()", "replyDraft == null",
                   "!voice.listening", "!historyWritesBlocked()", "taskView?.visible != true"):
         assert check in gate
-    assert "remember(identityId, homeServer, sessionId, homeEpoch, renderHome)" in gate
-    assert "rememberUpdatedState(showHome)" in gate
+    assert "key(deckScope)" in DECK
+    assert "HomeDeckScope(identityId, homeServer, card.sid, homeEpoch)" in UI
+    assert "showHome && !modelMenuOpen && settingsPage == null" in gate
+    assert "drawerState.targetValue == DrawerValue.Closed" in gate
+    assert "rememberUpdatedState(homeDeckInteractive)" in gate
     assert "homeEpoch == sessionEpoch" in gate
     assert "identityId == Prefs.currentEntry()?.userId.orEmpty()" in gate
     assert "homeServer == Prefs.baseUrl" in gate
@@ -24,18 +30,18 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     assert 'if (card.loading) item {' in message_area
     assert 'if (live && renderHome && !card.loading) {' in message_area
     assert 'item(key = "home-recommendation-deck")' not in message_area
-    assert 'EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,' in message_area
+    assert 'HomeDeckHost(' in message_area
     assert 'FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,' in composer
     assert 'homeProgress' not in composer
-    assert 'if (card.sid == sessionId) chooseHomeSuggestion(text)' in message_area
-    assert 'BackHandler(enabled = showHome && (homeExpanded || homeDeckVisible)' in UI
-    hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert 'card.sid == sessionId && chooseHomeSuggestion(text)' in message_area
+    assert 'BackHandler(enabled = interactive && (expanded || deckVisible))' in DECK
+    hero = DECK.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
     assert '.verticalScroll(scroll, enabled = expanded && interactive)' in hero
     assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
     assert '.graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }' in hero
-    quick = UI.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
+    quick = DECK.split("private fun HomeStarterRows(", 1)[1]
     assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
     assert "prompts.take(3).forEach" in quick
     assert "heightIn(min = 48.dp)" in quick
@@ -59,14 +65,14 @@ def assert_layer_only_contract(source):
     assert "progress.floatValue.coerceIn(0f, 1f)" in layers
     assert "homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)" in layers
     assert "homeDeckLayerScale(compactScale, p)" in layers
-    quick = source.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
+    quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
     assert "progress.floatValue" not in quick
     assert "graphicsLayer { alpha = (1f - progress.floatValue)" in hero
 
 
 def test_deck_measurement_and_quick_rows_do_not_follow_progress():
-    assert_layer_only_contract(UI)
+    assert_layer_only_contract(DECK)
     # Mutation checks: regress to animated measurement/height or a second natural-height pass.
     for before, after in (
         ("val width = constraints.maxWidth", "val p = progress.floatValue; val width = constraints.maxWidth"),
@@ -75,10 +81,10 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
     ):
         # Restrict width mutation to the actual deck measure block.
         if before.startswith("val width"):
-            idx = UI.index("Layout(modifier = Modifier.fillMaxWidth(), content = {")
-            broken = UI[:idx] + UI[idx:].replace(before, after, 1)
+            idx = DECK.index("Layout(modifier = Modifier.fillMaxWidth(), content = {")
+            broken = DECK[:idx] + DECK[idx:].replace(before, after, 1)
         else:
-            broken = UI.replace(before, after, 1)
+            broken = DECK.replace(before, after, 1)
         try:
             assert_layer_only_contract(broken)
         except AssertionError:
@@ -87,7 +93,7 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
 
 
 def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
-    hero = UI.split("internal fun EmptyHero(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
+    hero = DECK.split("internal fun EmptyHero(", 1)[1]
     assert "awaitEachGesture {" in hero
     assert "if (claimed) latestCancel()" in hero
     assert "latestDrag(stepY, dragRange)" in hero
@@ -104,28 +110,28 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert compact.count("Modifier.matchParentSize()") == 2
     assert "onSuggestion(recommendation.prompt)" in hero
     assert 'Text("填入输入框"' in hero
-    assert "homeProgress.floatValue = homeDeckDragProgress" in UI
-    assert "homeExpanded = homeDeckSettleExpanded" in UI
-    assert "animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target)" in UI
-    assert "if (animScaleOff) homeProgress.floatValue = target" in UI
-    assert "if (!renderHome || homeDragging) return@LaunchedEffect" in UI
+    assert "return homeDeckDragProgress(progress, delta, range)" in STATE
+    assert "expanded = homeDeckSettleExpanded" in STATE
+    assert "animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target)" in DECK
+    assert "if (animScaleOff) progress.floatValue = target" in DECK
+    assert "if (dragging) return@LaunchedEffect" in DECK
 
 
 def test_suggestion_select_only_fills_existing_composer():
     callback = UI.split("fun chooseHomeSuggestion(text: String)", 1)[1].split("}", 1)[0]
-    assert "if (!homeStillCurrent()) return" in callback
-    assert "homeExpanded = false" in callback
+    assert "if (!homeStillCurrent()) return false" in callback
+    assert "motion.setTarget(false)" in DECK.split("onSuggestion = { text ->", 1)[1].split("internal fun EmptyHero", 1)[0]
     assert "input = TextFieldValue(text, selection = TextRange(text.length))" in callback
     assert "inputFocus.requestFocus()" in callback
     assert "sendNow(" not in callback and "streamInto(" not in callback and "Api." not in callback
-    assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in UI
-    assert "now.get(java.util.Calendar.DAY_OF_WEEK)" in UI
-    assert "remember(identityId, homeServer, sessionId, homeEpoch)" in UI
+    assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in DECK
+    assert "now.get(java.util.Calendar.DAY_OF_WEEK)" in DECK
+    assert "key(deckScope)" in DECK and "deckScope.epoch)" in DECK
     pill = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
     assert ".heightIn(min = 48.dp)" in pill
 
 def test_upper_recommendations_distinct_from_four_quick_suggestions():
-    deck = UI.split("private val HOME_RECOMMENDATIONS = listOf(", 1)[1].split("/* v0.28", 1)[0]
+    deck = DECK.split("private val HOME_RECOMMENDATIONS = listOf(", 1)[1].split("/** Visual interaction", 1)[0]
     assert deck.count("HomeRecommendation(") == 3
     for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"):
         assert title in deck
@@ -150,7 +156,7 @@ def assert_full_home_viewport_drag(source):
     assert "if (!expanded && dy > 0f) break" in hero
     assert "homeDeckClaimDelta(expanded, scroll.value > 0,\n                            verticalIntent, dy, stepY, slop)" in hero
     assert "if (firstDelta == null) continue" in hero
-    assert hero.index("if (firstDelta == null) continue") < hero.index("claimed = true")
+    assert hero.index("if (firstDelta == null) continue") < hero.index("if (!latestStart()) break") < hero.index("claimed = true")
     assert "latestDrag(firstDelta, dragRange)" in hero
     assert "val stepY = change.position.y - change.previousPosition.y" in hero
     assert "latestDrag(stepY, dragRange)" in hero
@@ -163,7 +169,7 @@ def assert_full_home_viewport_drag(source):
 
 
 def test_full_viewport_drag_is_directional_and_exclusive():
-    assert_full_home_viewport_drag(UI)
+    assert_full_home_viewport_drag(DECK)
     for before, after in (
         (".then(gesture)", ".then(if (!expanded) gesture else Modifier)"),
         ('testTag("home-deck-handle")', 'testTag("home-deck-handle").then(gesture)'),
@@ -176,75 +182,94 @@ def test_full_viewport_drag_is_directional_and_exclusive():
         ("latestDrag(firstDelta, dragRange)", "latestDrag(dy, dragRange)"),
         ("flingThreshold, expanded, scroll)", "flingThreshold, expanded, scroll, dragging)"),
     ):
-        assert before in UI
+        assert before in DECK
         with pytest.raises(AssertionError):
-            prefix, hero = UI.split("internal fun EmptyHero(", 1)
+            prefix, hero = DECK.split("internal fun EmptyHero(", 1)
             assert_full_home_viewport_drag(prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1))
 
 
-def assert_light_home_frame_contract(source):
-    area = source.split("EmptyHero(homeExpanded,", 1)[1].split("// ---------- .composer", 1)[0]
-    start = area.split("onDragStart = {", 1)[1].split("onDrag = {", 1)[0]
-    delta = area.split("onDrag = {", 1)[1].split("onDragEnd = {", 1)[0]
-    end = area.split("onDragEnd = {", 1)[1].split("onDragCancel = {", 1)[0]
-    assert "homeStillCurrent()" in start and "homeStillCurrent()" in end
-    assert "homeStillCurrent()" not in delta and "Prefs.currentEntry()" not in delta
-    assert "currentHomeAllowed && homeDragging" in delta
-    assert "homeEpoch == sessionEpoch" in delta and "card.sid == sessionId" in delta
-    assert "identityId == Prefs.currentId && homeServer == Prefs.baseUrl" in delta
-    assert "homeProgress.floatValue = homeDeckDragProgress" in delta
+def assert_light_home_frame_contract(chat, source, state):
+    area = chat.split("HomeDeckHost(", 1)[1].split("// ---------- .composer", 1)[0]
+    assert "HomeDeckScope(identityId, homeServer, card.sid, homeEpoch)" in area
+    assert "validateBoundary = { card.sid == sessionId && homeStillCurrent() }" in area
+    assert "card.sid == sessionId && chooseHomeSuggestion(text)" in area
+    gate = chat.split("fun homeStillCurrent()", 1)[1].split("fun chooseHomeSuggestion", 1)[0]
+    assert "currentHomeAllowed" in gate and "homeEpoch == sessionEpoch" in gate
+    assert "identityId == Prefs.currentEntry()?.userId.orEmpty() && homeServer == Prefs.baseUrl" in gate
+    assert not any(old in chat for old in ("homeProgress", "homeDragging", "homeExpanded"))
+    host = source.split("internal fun HomeDeckHost(", 1)[1].split("internal fun EmptyHero(", 1)[0]
+    assert "key(deckScope)" in host
+    assert "val motion = remember { HomeDeckMotion() }" in host
+    assert "val latestInteractive by rememberUpdatedState(interactive)" in host
+    start = host.split("onDragStart = {", 1)[1].split("onDrag = {", 1)[0]
+    delta = host.split("onDrag = {", 1)[1].split("onDragEnd = {", 1)[0]
+    end = host.split("onDragEnd = {", 1)[1].split("onDragCancel = {", 1)[0]
+    assert "motion.begin(latestInteractive && latestValidate())" in start
+    assert "progress.floatValue = motion.move(progress.floatValue, delta, range, latestInteractive)" in delta
+    assert "motion.finish(velocity, threshold, latestInteractive && latestValidate())" in end
+    move = state.split("fun move(progress:", 1)[1].split("fun finish(", 1)[0]
+    assert all(forbidden not in delta + move for forbidden in ("latestValidate()", "Prefs.", "Api.", "publishBoundary()", "homeStillCurrent()"))
+    assert "if (!dragging || !allowed) return progress" in move
+    assert "data class HomeDeckScope(val owner: String, val server: String, val session: String, val epoch: Int)" in state
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert "if (!fullyReady)" not in hero and "if (interactive && !fullyReady" not in hero
     assert "if (interactive && quickHeight >= 48f)" in hero
     assert 'CustomAccessibilityAction("收起推荐")' in hero and "home-deck-close" not in hero
-    quick = source.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
+    quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
 
 
 def test_light_home_frame_keeps_identity_boundaries_and_stable_tree():
-    assert_light_home_frame_contract(UI)
-    for before, after in (
-        ("currentHomeAllowed && homeDragging", "homeStillCurrent() && homeDragging"),
-        ("identityId == Prefs.currentId && homeServer == Prefs.baseUrl", "true"),
-        ("if (interactive && quickHeight >= 48f)", "if (interactive && !fullyReady && quickHeight >= 48f)"),
-        ('CustomAccessibilityAction("收起推荐")', 'CustomAccessibilityAction("其他")'),
-        ("if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}", "Modifier.verticalScroll(scroll, enabled = enabled)"),
+    assert_light_home_frame_contract(UI, DECK, STATE)
+    for source, before, after in (
+        ("chat", "validateBoundary = { card.sid == sessionId && homeStillCurrent() }", "validateBoundary = { true }"),
+        ("deck", "key(deckScope)", "key(Unit)"),
+        ("deck", "motion.move(progress.floatValue, delta, range, latestInteractive)", "motion.move(progress.floatValue, delta, range, latestValidate())"),
+        ("deck", "motion.finish(velocity, threshold, latestInteractive && latestValidate())", "motion.finish(velocity, threshold, true)"),
+        ("state", "if (!dragging || !allowed) return progress", "if (!dragging) return progress"),
+        ("deck", "if (interactive && quickHeight >= 48f)", "if (interactive && !fullyReady && quickHeight >= 48f)"),
+        ("deck", 'CustomAccessibilityAction("收起推荐")', 'CustomAccessibilityAction("其他")'),
+        ("deck", "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}", "Modifier.verticalScroll(scroll, enabled = enabled)"),
     ):
-        assert before in UI
+        original = {"chat": UI, "deck": DECK, "state": STATE}[source]
+        assert before in original
+        c = UI.replace(before, after, 1) if source == "chat" else UI
+        d = DECK.replace(before, after, 1) if source == "deck" else DECK
+        st = STATE.replace(before, after, 1) if source == "state" else STATE
         with pytest.raises(AssertionError):
-            assert_light_home_frame_contract(UI.replace(before, after, 1))
+            assert_light_home_frame_contract(c, d, st)
 
 
-def assert_short_home_swipe_contract(source):
+def assert_short_home_swipe_contract(source, state):
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert "100.dp.toPx()" in hero and "500.dp.toPx()" in hero
-    settle = source.split("LaunchedEffect(renderHome, homeExpanded, homeDragging, homeEpoch, homeServer)", 1)[1].split("fun homeStillCurrent()", 1)[0]
-    assert "if (!renderHome || homeDragging) return@LaunchedEffect" in settle
-    assert "if (animScaleOff) homeProgress.floatValue = target" in settle
+    settle = source.split("LaunchedEffect(expanded, dragging, animScaleOff)", 1)[1].split("BackHandler", 1)[0]
+    assert "if (dragging) return@LaunchedEffect" in settle
+    assert "if (animScaleOff) progress.floatValue = target" in settle
     assert "else if (start != target) animate(initialValue = start, targetValue = target" in settle
     assert "tween(durationMillis = homeDeckSettleDurationMs(start, target)" in settle
     assert "CubicBezierEasing(0.20f, 0f, 0.20f, 1f)" in settle and "spring(" not in settle
-    assert "if (!homeDragging) homeProgress.floatValue = value.coerceIn(0f, 1f)" in settle
-    area = source.split("EmptyHero(homeExpanded,", 1)[1].split("// ---------- .composer", 1)[0]
-    assert "homeDragIntent.start(homeExpanded)" in area
-    assert "homeDragIntent.record(delta, range)" in area
-    assert "homeExpanded = homeDeckSettleExpanded(homeDragIntent, velocity, threshold)" in area
-    cancel = area.split("onDragCancel = {", 1)[1].split("onSuggestion", 1)[0]
-    assert "homeDragging = false" in cancel and "homeExpanded =" not in cancel
+    assert "if (!motion.dragging) progress.floatValue = value.coerceIn(0f, 1f)" in settle
+    assert "intent.start(expanded)" in state
+    assert "intent.record(delta, range)" in state
+    assert "if (dragging && allowed) expanded = homeDeckSettleExpanded(intent, velocity, threshold)" in state
+    cancel = source.split("onDragCancel = {", 1)[1].split("onSuggestion", 1)[0]
+    assert "motion.cancel()" in cancel and "setTarget" not in cancel
     assert "if (claimed) latestCancel()" in hero
 
 
 def test_short_swipe_monotonic_settle_and_cancellation_contract():
-    assert_short_home_swipe_contract(UI)
-    for before, after in (
-        ("100.dp.toPx()", "180.dp.toPx()"),
-        ("500.dp.toPx()", "850.dp.toPx()"),
-        ("if (!homeDragging) homeProgress.floatValue = value.coerceIn", "homeProgress.floatValue = value.coerceIn"),
-        ("homeDragIntent.record(delta, range)", "Unit"),
-        ("homeDragIntent.start(homeExpanded)", "Unit"),
-        ("CubicBezierEasing(0.20f, 0f, 0.20f, 1f)", "CubicBezierEasing(0.20f, -1f, 0.20f, 2f)"),
+    assert_short_home_swipe_contract(DECK, STATE)
+    for where, before, after in (
+        ("deck", "100.dp.toPx()", "180.dp.toPx()"),
+        ("deck", "500.dp.toPx()", "850.dp.toPx()"),
+        ("deck", "if (!motion.dragging) progress.floatValue = value.coerceIn", "progress.floatValue = value.coerceIn"),
+        ("state", "intent.record(delta, range)", "Unit"),
+        ("state", "intent.start(expanded)", "Unit"),
+        ("deck", "CubicBezierEasing(0.20f, 0f, 0.20f, 1f)", "CubicBezierEasing(0.20f, -1f, 0.20f, 2f)"),
     ):
-        prefix, hero = UI.split("internal fun EmptyHero(", 1)
-        broken = prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1) if "dp.toPx" in before else UI.replace(before, after, 1)
+        original = DECK if where == "deck" else STATE
+        assert before in original
         with pytest.raises(AssertionError):
-            assert_short_home_swipe_contract(broken)
+            assert_short_home_swipe_contract(DECK.replace(before, after, 1) if where == "deck" else DECK,
+                                             STATE.replace(before, after, 1) if where == "state" else STATE)

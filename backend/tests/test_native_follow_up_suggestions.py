@@ -3,6 +3,7 @@ from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 UI = (NATIVE / "ui/ChatUi.kt").read_text()
+DECK = (NATIVE / "ui/HomeDeckUi.kt").read_text()
 API = (NATIVE / "Api.kt").read_text()
 PREFS = (NATIVE / "Prefs.kt").read_text()
 SETTINGS = (NATIVE / "ui/SettingsUi.kt").read_text()
@@ -44,7 +45,7 @@ def test_followups_only_for_canonical_completed_turn():
 
 def test_local_suggestions_are_contextual_and_compact_taps_only_fill():
     assert "localTurnFollowUps(finalUser.content, finalAssistant.content, finalAssistant.localId)" in UI
-    starters = UI.split("val quickPrompts = remember", 1)[1].split("val finalAssistant", 1)[0]
+    starters = DECK.split("val quickPrompts = remember", 1)[1].split("fun publishBoundary()", 1)[0]
     assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in starters
     for forbidden in ("sessions", "title", "Api.", "localStartFollowUps"):
         assert forbidden not in starters

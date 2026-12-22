@@ -114,4 +114,57 @@ class HomeDeckStateTest {
         assertEquals(0.7f, homeDeckLayerScale(0.4f, 0.5f), 0.001f)
         assertEquals(1f, homeDeckLayerScale(0.4f, 1f), 0.001f)
     }
+    @Test fun localMotionRejectsIneligibleAndCancelledGestures() {
+        val m = HomeDeckMotion()
+        assertFalse(m.begin(false))
+        assertEquals(0f, m.move(0f, -30f, 100f, true), 0.001f)
+        assertTrue(m.begin(true))
+        assertFalse(m.begin(true))
+        val p = m.move(0f, -25f, 100f, true)
+        assertEquals(0.25f, p, 0.001f)
+        assertEquals(p, m.move(p, -30f, 100f, false), 0.001f)
+        m.finish(-700f, 500f, false)
+        assertFalse(m.dragging)
+        assertFalse(m.expanded)
+        assertTrue(m.begin(true))
+        m.move(0f, -25f, 100f, true)
+        m.cancel()
+        m.finish(-900f, 500f, true)
+        assertFalse(m.expanded)
+    }
+
+    @Test fun localMotionCommitsShortBothDirectionsAndBackIsLocal() {
+        val m = HomeDeckMotion()
+        assertTrue(m.begin(true))
+        m.move(0f, -20f, 100f, true)
+        m.finish(0f, 500f, true)
+        assertTrue(m.expanded)
+        assertTrue(m.begin(true))
+        m.move(1f, 20f, 100f, true)
+        m.finish(0f, 500f, true)
+        assertFalse(m.expanded)
+        m.setTarget(true)
+        assertTrue(m.begin(true))
+        m.cancel()
+        assertTrue(m.expanded)
+        m.setTarget(false)
+        assertFalse(m.dragging)
+        assertFalse(m.expanded)
+    }
+
+    @Test fun eachScopeOwnsIndependentMotion() {
+        val k = HomeDeckScope("a", "b", "c", 1)
+        assertNotEquals(k, k.copy(owner = "z"))
+        assertNotEquals(k, k.copy(server = "z"))
+        assertNotEquals(k, k.copy(session = "z"))
+        assertNotEquals(k, k.copy(epoch = 2))
+        val old = HomeDeckMotion()
+        val fresh = HomeDeckMotion()
+        assertTrue(old.begin(true))
+        old.move(0f, -45f, 100f, true)
+        old.finish(0f, 500f, true)
+        assertTrue(old.expanded)
+        assertFalse(fresh.expanded)
+        assertFalse(fresh.dragging)
+    }
 }

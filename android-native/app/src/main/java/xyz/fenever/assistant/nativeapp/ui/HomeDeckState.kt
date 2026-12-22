@@ -60,6 +60,46 @@ internal fun homeDeckSettleExpanded(intent: HomeDeckDragIntent, velocityY: Float
 internal fun homeDeckSettleDurationMs(start: Float, target: Float): Int =
     (120f + 140f * abs(target - start).coerceIn(0f, 1f)).toInt()
 
+/** Non-secret identity of one mounted empty chat. Never shared across a scope change. */
+internal data class HomeDeckScope(val owner: String, val server: String, val session: String, val epoch: Int)
+
+/** Local motion controller. Progress is supplied separately by the host's draw-layer state;
+ * only gesture boundaries publish expanded/dragging to the host composition. */
+internal class HomeDeckMotion {
+    private val intent = HomeDeckDragIntent()
+    var expanded = false
+        private set
+    var dragging = false
+        private set
+
+    fun begin(allowed: Boolean): Boolean {
+        if (!allowed || dragging) return false
+        intent.start(expanded)
+        dragging = true
+        return true
+    }
+
+    fun move(progress: Float, delta: Float, range: Float, allowed: Boolean): Float {
+        if (!dragging || !allowed) return progress
+        intent.record(delta, range)
+        return homeDeckDragProgress(progress, delta, range)
+    }
+
+    fun finish(velocity: Float, threshold: Float, allowed: Boolean) {
+        if (dragging && allowed) expanded = homeDeckSettleExpanded(intent, velocity, threshold)
+        dragging = false
+    }
+
+    fun cancel() {
+        dragging = false
+    }
+
+    fun setTarget(target: Boolean) {
+        expanded = target
+        dragging = false
+    }
+}
+
 /** Curated new-chat starters: no recent titles, transcript, location, account or model reads. */
 internal enum class HomeStarterKind { CREATIVE, LIFE, EXPLORE, LEARN }
 
