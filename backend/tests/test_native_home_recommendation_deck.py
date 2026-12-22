@@ -31,12 +31,12 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     assert 'BackHandler(enabled = showHome && (homeExpanded || homeDeckVisible)' in UI
     hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
-    assert '.verticalScroll(scroll, enabled = fullyReady && interactive)' in hero
+    assert '.verticalScroll(scroll, enabled = expanded && interactive)' in hero
     assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
     assert '.graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }' in hero
     quick = UI.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
-    assert ".verticalScroll(rememberScrollState(), enabled = enabled)" in quick
+    assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
     assert "prompts.take(3).forEach" in quick
     assert "heightIn(min = 48.dp)" in quick
     assert "FenverIcon(icon, scheme.onSurfaceVariant, Modifier.size(18.dp))" in quick
@@ -45,14 +45,15 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
 
 def assert_layer_only_contract(source):
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
-    measure = hero.split("SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->", 1)[1]
+    assert "SubcomposeLayout" not in hero and "subcompose(" not in hero
+    assert hero.count("HomeRecommendationCard(recommendation,") == 1
+    measure = hero.split("Layout(modifier = Modifier.fillMaxWidth(), content = {", 1)[1]
     geometry, layers = measure.split("card.placeRelativeWithLayer(0, finalY", 1)
     assert "progress.floatValue" not in geometry, "drag progress must not invalidate measurement/placement"
     assert "collapsedHeight" not in geometry
-    assert geometry.count(".measure(") == 2  # one static calibration and one equal-size pass, not extra copies
-    assert "it.measure(Constraints.fixedWidth(width))" in geometry
+    assert geometry.count(".measure(") == 1
     assert "it.measure(Constraints.fixed(width, cardHeight))" in geometry
-    assert "val cardHeight = sample.maxOf { it.height }" in geometry
+    assert "measurables.maxOf { it.minIntrinsicHeight(width) }" in geometry
     assert "layout(width, expandedHeight.coerceIn(" in geometry
     assert "val finalY = (cardHeight + gap) * index" in geometry
     assert "progress.floatValue.coerceIn(0f, 1f)" in layers
@@ -70,11 +71,11 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
     for before, after in (
         ("val width = constraints.maxWidth", "val p = progress.floatValue; val width = constraints.maxWidth"),
         ("heightIn(max = maxHeight)", "heightIn(max = maxHeight * progress.floatValue)"),
-        ("it.measure(Constraints.fixedWidth(width))", "it.measure(Constraints.fixedWidth(width)); it.measure(Constraints.fixedWidth(width))"),
+        ("it.measure(Constraints.fixed(width, cardHeight))", "it.measure(Constraints.fixed(width, cardHeight)); it.measure(Constraints.fixed(width, cardHeight))"),
     ):
         # Restrict width mutation to the actual deck measure block.
         if before.startswith("val width"):
-            idx = UI.index("SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->")
+            idx = UI.index("Layout(modifier = Modifier.fillMaxWidth(), content = {")
             broken = UI[:idx] + UI[idx:].replace(before, after, 1)
         else:
             broken = UI.replace(before, after, 1)
@@ -92,7 +93,9 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert "latestDrag(stepY, dragRange)" in hero
     assert "tracker.calculateVelocity().y" in hero
     assert "change.consume()" in hero
-    assert 'Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }' in hero
+    assert 'CustomAccessibilityAction("收起推荐")' in hero
+    assert 'home-deck-close' not in hero and 'FenverIcon.Close' not in hero
+    assert 'Modifier.clickable(onClickLabel = "收起推荐")' not in hero
     assert 'Modifier.clickable(onClickLabel = "展开推荐", onClick = onOpen)' in hero
     assert "onOpen = { latestChange(true) }" in hero
     compact = hero.split("private fun CompactHomeRecommendation", 1)[1].split("private fun HomeRecommendationCard", 1)[0]
@@ -137,7 +140,7 @@ def assert_full_home_viewport_drag(source):
     assert "if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded, scroll)" in hero
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")\n        .then(gesture).padding(horizontal = 12.dp))' in hero
     assert hero.count(".then(gesture)") == 1
-    assert 'Box(Modifier.fillMaxWidth().testTag("home-deck-handle"))' in hero
+    assert 'Box(Modifier.fillMaxWidth().testTag("home-deck-handle")' in hero
     assert "pointerInput" not in hero.split("BoxWithConstraints", 1)[1]
     assert "awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)" in hero
     assert "awaitPointerEvent(PointerEventPass.Initial)" in hero
@@ -154,7 +157,7 @@ def assert_full_home_viewport_drag(source):
     assert "event.changes.any { it.id != down.id && it.pressed } || change.isConsumed" in hero
     assert hero.index("claimed = true") < hero.index("change.consume()", hero.index("claimed = true"))
     assert "if (claimed) latestCancel()" in hero
-    assert "verticalScroll(scroll, enabled = fullyReady && interactive)" in hero
+    assert "verticalScroll(scroll, enabled = expanded && interactive)" in hero
     assert hero.count("val scroll = rememberScrollState()") == 1
     assert hero.index("val scroll = rememberScrollState()") < hero.index("val gesture")
 
@@ -163,7 +166,7 @@ def test_full_viewport_drag_is_directional_and_exclusive():
     assert_full_home_viewport_drag(UI)
     for before, after in (
         (".then(gesture)", ".then(if (!expanded) gesture else Modifier)"),
-        ('testTag("home-deck-handle"))', 'testTag("home-deck-handle").then(gesture))'),
+        ('testTag("home-deck-handle")', 'testTag("home-deck-handle").then(gesture)'),
         ("if (interactive) Modifier.pointerInput", "if (true) Modifier.pointerInput"),
         ("PointerEventPass.Initial)", "PointerEventPass.Main)"),
         ("if (kotlin.math.abs(dy) <= slop) continue", "if (false) continue"),
@@ -177,3 +180,36 @@ def test_full_viewport_drag_is_directional_and_exclusive():
         with pytest.raises(AssertionError):
             prefix, hero = UI.split("internal fun EmptyHero(", 1)
             assert_full_home_viewport_drag(prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1))
+
+
+def assert_light_home_frame_contract(source):
+    area = source.split("EmptyHero(homeExpanded,", 1)[1].split("// ---------- .composer", 1)[0]
+    start = area.split("onDragStart = {", 1)[1].split("onDrag = {", 1)[0]
+    delta = area.split("onDrag = {", 1)[1].split("onDragEnd = {", 1)[0]
+    end = area.split("onDragEnd = {", 1)[1].split("onDragCancel = {", 1)[0]
+    assert "homeStillCurrent()" in start and "homeStillCurrent()" in end
+    assert "homeStillCurrent()" not in delta and "Prefs.currentEntry()" not in delta
+    assert "currentHomeAllowed && homeDragging" in delta
+    assert "homeEpoch == sessionEpoch" in delta and "card.sid == sessionId" in delta
+    assert "identityId == Prefs.currentId && homeServer == Prefs.baseUrl" in delta
+    assert "homeProgress.floatValue = homeDeckDragProgress" in delta
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "if (!fullyReady)" not in hero and "if (interactive && !fullyReady" not in hero
+    assert "if (interactive && quickHeight >= 48f)" in hero
+    assert 'CustomAccessibilityAction("收起推荐")' in hero and "home-deck-close" not in hero
+    quick = source.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
+    assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
+
+
+def test_light_home_frame_keeps_identity_boundaries_and_stable_tree():
+    assert_light_home_frame_contract(UI)
+    for before, after in (
+        ("currentHomeAllowed && homeDragging", "homeStillCurrent() && homeDragging"),
+        ("identityId == Prefs.currentId && homeServer == Prefs.baseUrl", "true"),
+        ("if (interactive && quickHeight >= 48f)", "if (interactive && !fullyReady && quickHeight >= 48f)"),
+        ('CustomAccessibilityAction("收起推荐")', 'CustomAccessibilityAction("其他")'),
+        ("if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}", "Modifier.verticalScroll(scroll, enabled = enabled)"),
+    ):
+        assert before in UI
+        with pytest.raises(AssertionError):
+            assert_light_home_frame_contract(UI.replace(before, after, 1))

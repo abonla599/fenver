@@ -126,6 +126,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onLongClick
@@ -134,7 +136,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.SubcomposeLayout
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
@@ -2632,7 +2634,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     }
                                 },
                                 onDrag = { delta, range ->
-                                    if (card.sid == sessionId && homeStillCurrent() && homeDragging)
+                                    // This is a visual-only frame update. Never JSON-decode the
+                                    // account list here: full identity validation stays at the
+                                    // start/end and the actual suggestion action.
+                                    if (card.sid == sessionId && homeEpoch == sessionEpoch &&
+                                        currentHomeAllowed && homeDragging &&
+                                        identityId == Prefs.currentId && homeServer == Prefs.baseUrl)
                                         homeProgress.floatValue = homeDeckDragProgress(homeProgress.floatValue, delta, range)
                                 },
                                 onDragEnd = { velocity, threshold ->
@@ -3162,11 +3169,19 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         LaunchedEffect(expanded) {
             if (!expanded && scroll.value != 0) scroll.scrollTo(0)
         }
-        Column(Modifier.fillMaxSize().verticalScroll(scroll, enabled = fullyReady && interactive)
+        // The parent owns claimed deltas. Do not toggle the child scroll node at drag start
+        // or the animation endpoint; only its stable expanded target changes scrolling.
+        Column(Modifier.fillMaxSize().verticalScroll(scroll, enabled = expanded && interactive)
             .padding(top = 14.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")) {
+            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")
+                .then(if (expanded && interactive) Modifier.semantics(mergeDescendants = true) {
+                    customActions = listOf(CustomAccessibilityAction("收起推荐") {
+                        latestChange(false)
+                        true
+                    })
+                } else Modifier)) {
                 Column(Modifier.fillMaxWidth().graphicsLayer {
                     translationY = liftPx * (1f - progress.floatValue)
                 }, horizontalAlignment = Alignment.CenterHorizontally,
@@ -3178,28 +3193,23 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                 }
             }
             Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
-                // Two static measurement passes establish one common natural height.
-                // Crucially, progress is NOT read in measurement or placement; only
-                // layer properties observe it, so drag frames never remeasure the cards.
-                SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+                // One composed tree. Resolve the common natural height from width-dependent
+                // intrinsics, then measure each actual card once. Progress is read only by
+                // the placement layers, not composition, measurement, or geometry.
+                Layout(modifier = Modifier.fillMaxWidth(), content = {
+                    HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
+                        HomeRecommendationCard(recommendation,
+                            modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady && interactive,
+                            onClick = { onSuggestion(recommendation.prompt) })
+                    }
+                }) { measurables, constraints ->
                     val width = constraints.maxWidth
-                    val count = HOME_RECOMMENDATIONS.size
-                    val sample = subcompose("equal-card-measure") {
-                        HOME_RECOMMENDATIONS.forEach { recommendation ->
-                            HomeRecommendationCard(recommendation, enabled = false, onClick = {})
-                        }
-                    }.map { it.measure(Constraints.fixedWidth(width)) }
-                    val cardHeight = sample.maxOf { it.height }
+                    val count = measurables.size
+                    val cardHeight = measurables.maxOf { it.minIntrinsicHeight(width) }.coerceAtLeast(1)
                     val gap = 8.dp.roundToPx()
                     val peek = 8.dp.toPx()
                     val compactScale = (72.dp.toPx() / cardHeight).coerceIn(0.25f, 1f)
-                    val cards = subcompose("equal-card-content") {
-                        HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
-                            HomeRecommendationCard(recommendation,
-                                modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady && interactive,
-                                onClick = { onSuggestion(recommendation.prompt) })
-                        }
-                    }.map { it.measure(Constraints.fixed(width, cardHeight)) }
+                    val cards = measurables.map { it.measure(Constraints.fixed(width, cardHeight)) }
                     val expandedHeight = cardHeight * count + gap * (count - 1)
                     layout(width, expandedHeight.coerceIn(constraints.minHeight, constraints.maxHeight)) {
                         cards.forEachIndexed { index, card ->
@@ -3216,33 +3226,21 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                         }
                     }
                 }
-                // The real compact card remains the same hit target throughout the drag.
-                // It crossfades into the expanding full cards; short tap opens, never sends.
-                if (!fullyReady) {
-                    CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(),
-                        modifier = Modifier.fillMaxWidth().testTag("home-deck-compact").graphicsLayer {
-                            val p = progress.floatValue.coerceIn(0f, 1f)
-                            translationY = liftPx * (1f - p)
-                            alpha = 1f - p
-                        },
-                        enabled = compactReady && interactive,
-                        onOpen = { latestChange(true) })
-                }
-            }
-        }
-        if (expanded || dragging) {
-            Box(Modifier.align(Alignment.TopStart).size(48.dp).testTag("home-deck-close").graphicsLayer {
-                alpha = progress.floatValue
-            }.clip(CircleShape)
-                .then(if (expanded && interactive) Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }
-                    else Modifier.clearAndSetSemantics {}),
-                contentAlignment = Alignment.Center) {
-                FenverIcon(FenverIcon.Close, scheme.onSurfaceVariant, Modifier.size(20.dp))
+                // Keep this lightweight compact tree mounted. Alpha and translation
+                // crossfade without inserting/removing a layout at the animation endpoint.
+                CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(),
+                    modifier = Modifier.fillMaxWidth().testTag("home-deck-compact").graphicsLayer {
+                        val p = progress.floatValue.coerceIn(0f, 1f)
+                        translationY = liftPx * (1f - p)
+                        alpha = 1f - p
+                    },
+                    enabled = compactReady && interactive,
+                    onOpen = { latestChange(true) })
             }
         }
         // Quick questions are a bottom-aligned overlay in the same fixed viewport.
         // They never alter composerPx or the deck's available height during a gesture.
-        if (interactive && !fullyReady && quickHeight >= 48f) {
+        if (interactive && quickHeight >= 48f) {
             HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,
                 modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")
                     .graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) },
@@ -3311,9 +3309,11 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
 private fun HomeStarterRows(prompts: List<String>, maxHeight: Dp, enabled: Boolean,
                             modifier: Modifier = Modifier, onSuggestion: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val scroll = rememberScrollState()
+    // A transparent, disabled overlay must not win hit-testing over the open card list.
     Column(modifier.widthIn(max = 440.dp).fillMaxWidth().heightIn(max = maxHeight)
-        .clipToBounds().then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
-        .verticalScroll(rememberScrollState(), enabled = enabled).padding(bottom = 2.dp)) {
+        .clipToBounds().then(if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {})
+        .padding(bottom = 2.dp)) {
         prompts.take(3).forEach { text ->
             val icon = when (homeStarterKind(text)) {
                 HomeStarterKind.CREATIVE -> FenverIcon.Star

@@ -45,10 +45,10 @@ def assert_voice_home_contract(chat, voice):
     assert composer.count("InputCard(") == 1
     hero = chat.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert "if (interactive) Modifier.pointerInput" in hero
-    assert "verticalScroll(scroll, enabled = fullyReady && interactive)" in hero
+    assert "verticalScroll(scroll, enabled = expanded && interactive)" in hero
     assert "enabled = fullyReady && interactive" in hero
     assert "enabled = compactReady && interactive" in hero
-    assert "if (interactive && !fullyReady && quickHeight >= 48f)" in hero
+    assert "if (interactive && quickHeight >= 48f)" in hero
     screen = voice.split("fun VoiceScreen(", 1)[1].split("private fun WaveBars(", 1)[0]
     assert "BoxWithConstraints(modifier.fillMaxWidth())" in screen
     assert "val panelMaxHeight = minOf(176.dp, maxHeight * 0.36f)" in screen
