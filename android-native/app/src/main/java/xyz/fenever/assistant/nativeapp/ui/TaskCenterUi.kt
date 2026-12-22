@@ -32,6 +32,7 @@ import xyz.fenever.assistant.core.TaskCenter
 import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.ApiException
 import xyz.fenever.assistant.nativeapp.Prefs
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
 
 private val taskFilters = listOf("" to "全部", "waiting_user" to "待回复", "running" to "执行中",
     "interrupted" to "已中断", "completed" to "已完成", "failed" to "未完成", "cancelled" to "已停止")
@@ -44,21 +45,39 @@ internal fun TaskCenterPage(onRequireAuth: (String) -> Unit) {
         Text("请先登录，再查看任务。")
         return
     }
-    val server = Prefs.baseUrl
-    key(owner, server) { TaskCenterContent(owner, server, onRequireAuth) }
+    val identity = Prefs.requestIdentity()
+    if (identity.owner != owner) return
+    val server = identity.server
+    key(identity) { TaskCenterContent(owner, server, identity, onRequireAuth) }
 }
 
 @Composable
-private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (String) -> Unit) {
+private fun TaskCenterContent(owner: String, server: String, identity: RenewalIdentity, onRequireAuth: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
-    var foreground by remember { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
-    DisposableEffect(lifecycle) {
+    val reads = remember(identity, lifecycle) { TaskCenterReadCycle() }
+    val repository = remember(identity) {
+        TaskCenterReadRepository(owner, { offset, status -> Api.taskPage(offset, status) },
+            { id -> Api.getTask(id) })
+    }
+    var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    // STOP -> START may coalesce into the same foreground value before a frame.
+    // Advancing this key still starts a fresh read cycle after invalidation.
+    var lifecycleEpoch by remember(lifecycle) { mutableIntStateOf(0) }
+    DisposableEffect(lifecycle, reads) {
         val observer = LifecycleEventObserver { _, _ ->
-            foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            val started = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+            if (foreground != started) {
+                reads.invalidate()
+                lifecycleEpoch++
+            }
+            foreground = started
         }
         lifecycle.addObserver(observer)
-        onDispose { lifecycle.removeObserver(observer) }
+        onDispose {
+            reads.dispose()
+            lifecycle.removeObserver(observer)
+        }
     }
     var status by remember { mutableStateOf("") }
     var offset by remember { mutableIntStateOf(0) }
@@ -73,7 +92,7 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
     var creating by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
 
-    fun current() = Prefs.currentEntry()?.userId == owner && Prefs.baseUrl == server
+    fun current() = reads.isMounted() && Prefs.requestIdentity() == identity
     fun report(e: Exception) {
         if (!current()) return
         if (e is ApiException && e.status == 401) {
@@ -102,39 +121,37 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
         refresh++
     }
 
+    fun readQuery(): TaskReadQuery? = if (foreground) TaskReadQuery(status, offset, selected, refresh) else null
+
     // 选择、筛选、刷新、前后台切换都会取消上次读取。写请求独立于读取生命周期。
-    LaunchedEffect(foreground, status, offset, selected, refresh) {
-        if (!foreground) return@LaunchedEffect
+    LaunchedEffect(foreground, lifecycleEpoch, status, offset, selected, refresh, reads) {
+        val query = readQuery() ?: return@LaunchedEffect
+        val ticket = reads.begin(query) ?: return@LaunchedEffect
+        fun readCurrent() = reads.current(ticket, readQuery(), ::current)
         try {
-            while (current()) {
-                val rows = TaskCenter.page(Api.taskPage(offset, status), owner, status, offset)
-                if (!current()) return@LaunchedEffect
-                if (rows.rows.isEmpty() && offset > 0) {
-                    changePage(status, offset - TaskCenter.PAGE_SIZE)
+            while (readCurrent()) {
+                val rows = repository.page(query, ::readCurrent) ?: return@LaunchedEffect
+                if (!readCurrent()) return@LaunchedEffect
+                val back = TaskCenterReadPolicy.previousOffset(rows, query.offset)
+                if (back != null) {
+                    changePage(query.status, back)
                     return@LaunchedEffect
                 }
                 page = rows
-                // 待回复置顶可能把当前任务挤出第一页。新建或轮询时保留这条明确的选择。
-                val preferred = selected.ifEmpty { detail?.row?.id.orEmpty() }
-                val id = if (preferred.isNotEmpty() && status.isEmpty() && rows.total > rows.rows.size)
-                    preferred else rows.selected(preferred)
+                val id = TaskCenterReadPolicy.selectedId(rows, query, detail?.row?.id.orEmpty())
                 if (detail?.row?.id != id) detail = null
                 if (id.isNotEmpty()) {
-                    val latest = TaskCenter.detail(Api.getTask(id), owner, id)
-                    if (!current()) return@LaunchedEffect
+                    val latest = repository.detail(id, ::readCurrent) ?: return@LaunchedEffect
+                    if (!readCurrent()) return@LaunchedEffect
                     detail = latest
                 }
-                val interval = when {
-                    detail?.row?.running == true -> 3000L
-                    rows.refreshMs != 0L -> rows.refreshMs
-                    detail?.row?.waiting == true -> 10000L
-                    else -> break
-                }
+                val interval = TaskCenterReadPolicy.refreshInterval(rows, detail) ?: break
                 delay(interval)
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!readCurrent()) return@LaunchedEffect
             if (e is ApiException && e.status == 404) selected = ""
             detail = null
             report(e)

@@ -34,8 +34,10 @@ def test_task_mutations_use_scoped_transport_without_automatic_replay():
 def test_task_ui_carries_the_displayed_identity_and_origin():
     center = (NATIVE / "ui/TaskCenterUi.kt").read_text(encoding="utf-8")
     chat = (NATIVE / "ui/ChatUi.kt").read_text(encoding="utf-8")
-    assert "key(owner, server)" in center
-    assert "Prefs.currentEntry()?.userId == owner && Prefs.baseUrl == server" in center
+    assert "key(identity) { TaskCenterContent(owner, server, identity, onRequireAuth) }" in center
+    assert "val identity = Prefs.requestIdentity()" in center
+    assert "fun current() = reads.isMounted() && Prefs.requestIdentity() == identity" in center
+    assert "if (identity.owner != owner) return" in center
     assert "Api.startTask(target, requestId, provider, owner, server)" in center
     assert "Api.stopTask(task.row.id, owner, server)" in center
     assert "Api.resumeTask(task.row.id, task.checkpoint, owner, server)" in center
