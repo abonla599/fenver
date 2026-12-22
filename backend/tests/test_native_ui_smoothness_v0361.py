@@ -1,7 +1,7 @@
 """v0.36.1「首帧卡顿 + 切会话竞态」的源码形状锁。
 
 射程（对应规划员定位并核实过的根因，一条根因至少一把锁）：
-1. SettingsUi：进程级 SettingsCache 按 owner 隔离；memoryCount/scheduleVal/cacheBytes
+1. SettingsUi：进程级 SettingsCache 按 owner 隔离，记忆独立按 owner/origin/generation；memoryCount/scheduleVal/cacheBytes
    用缓存值起算（命中缓存首帧画旧真值，不再走"计算中…"）；models+memory 并行拉；
    记忆页不许「loading=true 且空列表」的白屏首帧；模型服务页重进先画缓存、
    骨架只属于首次，后台刷新失败不清列表但错误照说。
@@ -30,6 +30,10 @@ NATIVE = REPO / "android-native" / "app" / "src" / "main" / "java" / "xyz" / \
 
 def _settings() -> str:
     return _code(NATIVE / "ui" / "SettingsUi.kt")
+
+
+def _memory_reads() -> str:
+    return _code(NATIVE / "ui" / "MemoryReads.kt")
 
 
 def _schedule() -> str:
@@ -69,45 +73,57 @@ def test_settings_cache_object_exists_and_is_owner_scoped():
     assert "fun adopt(who: String) {" in s, \
         "SettingsCache 不再按 owner 认领：换身份时上一个人的条数/清单会留给下一个人"
     assert 'SettingsCache.adopt(Prefs.currentEntry()?.userId ?: "")' in s, \
-        "进设置页没有先认领当前身份：owner 隔离只剩注释"
+        "日程与模型进设置页没有先认领当前身份"
+    # Memory now adopts one credential-free owner+origin+generation cache.
+    assert "Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let" in s
+    assert "MemoryScopeKey(it.owner, it.server, it.generation)" in s
+    assert s.index("memoryCache.adopt(memoryScope)") < s.index("memoryCache.snapshot(memoryScope)")
+    adopt = _block(_memory_reads(), "fun adopt(currentScope: MemoryScopeKey?)")
+    assert "if (scope == currentScope) return" in adopt
+    assert "scope = currentScope" in adopt and "snapshot = MemoryCacheSnapshot()" in adopt
+    assert "latestCount = null" in adopt and "latestList = null" in adopt
 
 
 def test_first_frame_values_come_from_the_cache_not_empty():
     s = _settings()
-    assert "var memoryCount by remember { mutableStateOf(SettingsCache.memoryCount) }" in s, \
-        "记忆条数又用空串起算：重进设置先闪空值槽"
+    assert "val cachedMemory = memoryCache.snapshot(memoryScope)" in s
+    assert "var memoryCount by remember(memoryScope) { mutableStateOf(cachedMemory.count) }" in s, \
+        "记忆条数又用空串或旧作用域起算：重进先闪空值槽"
     assert "var scheduleVal by remember { mutableStateOf(SettingsCache.scheduleVal) }" in s, \
         "日程值槽又用空串起算：同上"
     assert "var cacheBytes by remember { mutableStateOf(SettingsCache.cacheBytes) }" in s, \
         "缓存大小又用 -1 起算：每次开设置都要看一帧「计算中…）」"
     assert "var cacheBytes by remember { mutableStateOf(-1L) }" not in s, \
         "cacheBytes 的空初值回来了"
-    assert "SettingsCache.setMemoryCount(" in s, \
-        "记忆条数刷新成功没经 owner 闸写回缓存（审查批：裸赋值会把旧身份的在途尾巴落给新人）"
+    assert "memoryCache.publishCount(cacheTicket, c, currentMemoryScope()) && current()" in s, \
+        "记忆条数刷新没经过作用域、读票缓存闸"
     assert "SettingsCache.cacheBytes = b" in s, "缓存大小算完没写回进程级缓存"
 
 
 def test_models_and_memory_refresh_run_in_parallel():
     s = _settings()
-    body = _block(s, "coroutineScope {")
-    assert "Api.models()" in body and "Api.listMemory(50)" in body, \
-        "models/memory 有一路不在并行分支里：打开设置又串行等两次往返"
-    assert body.count("launch {") >= 2, "并行分支只剩一条：coroutineScope 退化成摆设"
+    # Independent LaunchedEffects run in parallel and neither awaits the other.
+    model = _block(s, "LaunchedEffect(Unit)")
+    memory = _block(s, "LaunchedEffect(countReads)")
+    assert "Api.models()" in model and "memoryReads.read(ticket, ::current)" in memory
+    assert "memoryReads.read(" not in model and "Api.models()" not in memory
+    assert 'countReads.begin("", currentMemoryScope())' in memory
+    assert "Api.listMemory(limit)" in s and "Api.searchMemory(query, topK)" in s
+    repo = _block(_memory_reads(), "internal class MemoryReadRepository")
+    assert "if (ticket.query.isBlank()) listRaw(50) else searchRaw(ticket.query, 20)" in repo
 
 
 def test_memory_page_has_no_blank_loading_first_frame():
     s = _settings()
-    assert "var items by remember { mutableStateOf(SettingsCache.memoryItems) }" in s, \
-        "记忆页又从空列表起算了"
-    assert "var loading by remember { mutableStateOf(!SettingsCache.memoryItemsLoaded) }" in s, \
-        "记忆页 loading 没跟着 loaded 位起算：0 条的人重进又要白屏一帧"
-    assert "var loading by remember { mutableStateOf(SettingsCache.memoryItems.isEmpty()) }" not in s, \
-        "空列表当\"没加载过\"的老判据回来了：加载过且为空与首次进入分不开"
-    assert "var loading by remember { mutableStateOf(true) }" not in s, \
-        "「loading=true 且空列表」的首帧形状回来了"
-    assert '"正在读取记忆…"' in s, "无缓存的首次读取没有可读的话，只剩空白"
-    assert "SettingsCache.setMemoryItems(who, items)" in s, \
-        "读取成功没经 owner 闸写回记忆列表缓存"
+    assert "val cached = memoryCache.snapshot(memoryScope)" in s
+    assert "var items by remember(memoryScope) { mutableStateOf(cached.items) }" in s
+    assert "var loading by remember(memoryScope) { mutableStateOf(!cached.loaded) }" in s
+    assert "mutableStateOf(cached.items.isEmpty())" not in s, "加载过且为空不能被当成首次进入"
+    assert "var loading by remember { mutableStateOf(true) }" not in s
+    assert '"正在读取记忆…"' in s
+    assert "loading = !(backgroundWarmStart && ticket.query.isBlank() && cached.loaded && items.isEmpty())" in s
+    assert "LaunchedEffect(reads) { reload(backgroundWarmStart = true) }" in s
+    assert "memoryCache.publishList(cacheTicket, result, currentMemoryScope())" in s
 
 
 def test_providers_page_renders_cache_first_and_keeps_list_on_failure():
@@ -327,41 +343,51 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
 
 
 def test_settings_cache_writes_are_owner_checked():
-    """审查批：SettingsCache 每次写入必须比对当前 owner，不一致就丢弃。
-
-    钉住四个带 who 的 setter 都在对象里，且调用方全部换成 setter 版本。"""
+    """The schedule/providers owner gates remain; memory uses stronger identity + ticket gates."""
     s = _settings()
     obj = _block(s, "private object SettingsCache {")
-    assert "fun setMemoryCount(who: String" in obj, "setMemoryCount owner 校验 setter 缺失"
-    assert "fun setScheduleVal(who: String" in obj, "setScheduleVal owner 校验 setter 缺失"
-    assert "fun setMemoryItems(who: String" in obj, "setMemoryItems owner 校验 setter 缺失"
-    assert "fun setProviders(who: String" in obj, "setProviders owner 校验 setter 缺失"
-    # 四个 setter 内部都必须是 "if (owner == who)" 校验
-    assert obj.count("if (owner == who)") >= 4, \
-        "SettingsCache setter 里有不校验 owner 的写入口"
-    # 调用方：三处已知的 owner 作用域写入都换成 setter 版本
-    assert "SettingsCache.setMemoryCount(cacheOwner, c)" in s, \
-        "记忆条数并行拉取路径没走 owner 闸"
-    assert "SettingsCache.setMemoryCount(cacheOwner, it)" in s, \
-        "onCountChanged 回调没走 owner 闸"
-    assert "SettingsCache.setScheduleVal(cacheOwner, it)" in s, \
-        "日程值刷新没走 owner 闸"
+    assert "fun setScheduleVal(who: String" in obj
+    assert "fun setProviders(who: String" in obj
+    assert obj.count("if (owner == who)") >= 2
+    assert "SettingsCache.setScheduleVal(cacheOwner, it)" in s
+    assert "SettingsCache.setProviders(who, shared, mine, myDefault)" in s
+    # Both memory write lanes validate cache scope, observed scope and latest ticket.
+    memory = _memory_reads()
+    for fn, lane in (("publishCount", "latestCount"), ("publishList", "latestList")):
+        block = _block(memory, "fun " + fn + "(")
+        assert "ticket.scope != scope" in block and "ticket.scope != currentScope" in block
+        assert lane + " !== ticket" in block
+        assert "return" in block
+        assert block.index("ticket.scope != currentScope") < block.index("snapshot = snapshot.copy")
+    snap = memory[memory.index("fun snapshot("):memory.index("fun beginCount(")]
+    assert "currentScope != null && scope == currentScope" in snap
+    assert "else MemoryCacheSnapshot()" in snap
+    assert "memoryCache.publishCount(cacheTicket, c, currentMemoryScope()) && current()" in s
+    assert "memoryCache.publishList(cacheTicket, result, currentMemoryScope())" in s
+    page = _block(s, "private fun MemoryPage(")
+    assert "reads.begin(query, currentMemoryScope())" in page
+    assert "if (ticket.query.isBlank()) memoryCache.beginList(ticket) else null" in page
+    assert "memoryReads.read(ticket, ::current)" in page
+    assert "if (!current()) return@launch" in page
+    assert "if (current()) err = memoryListErrorText(e)" in page
+    assert "if (current()) loading = false" in page
+    assert "DisposableEffect(reads) { onDispose { reads.dispose() } }" in page
+    assert "if (currentMemoryScope() == memoryScope) memoryCount = it" in s
 
 
 def test_settings_cache_fields_are_volatile():
-    """审查批：所有跨线程可读的字段必须 @Volatile，尤其是 cacheBytes（long，防撕裂）。"""
+    """Remaining settings fields are volatile; memory snapshot is synchronized as a unit."""
     s = _settings()
     obj = _block(s, "private object SettingsCache {")
-    assert "@Volatile var owner" in obj, "owner 字段没有 @Volatile"
-    assert "@Volatile var memoryCount" in obj
-    assert "@Volatile var memoryItems" in obj
+    assert "@Volatile var owner" in obj
     assert "@Volatile var provShared" in obj
-    assert "@Volatile var provListLoaded" in obj, \
-        "provListLoaded 没有 @Volatile：loaded 位跨线程不可见"
-    assert "@Volatile var memoryItemsLoaded" in obj, \
-        "memoryItemsLoaded 没有 @Volatile"
-    assert "@Volatile var cacheBytes" in obj, \
-        "cacheBytes 没有 @Volatile：long 撕裂理论风险不许赌"
+    assert "@Volatile var provListLoaded" in obj
+    assert "@Volatile var cacheBytes" in obj
+    cache = _block(_memory_reads(), "internal class ScopedMemoryCache")
+    for fn in ("adopt", "snapshot", "beginCount", "beginList", "publishCount", "publishList"):
+        assert "@Synchronized\n    fun " + fn in cache
+    assert "private var snapshot = MemoryCacheSnapshot<T>()" in cache
+    assert "snapshot = snapshot.copy(items = items.toList(), loaded = true," in cache
 
 
 def test_providers_page_uses_loaded_bit_not_empty_heuristic():

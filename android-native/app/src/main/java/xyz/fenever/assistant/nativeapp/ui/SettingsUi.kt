@@ -46,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,8 +76,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -137,15 +138,12 @@ internal var reenterRequested = false
  *   cacheBytes 是设备级事实（不随身份失效），不在这套闸里。
  * ② 跨线程可见性——写入发生在后台协程恢复的那一拍，读取发生在组合帧；
  *   字段统一 @Volatile（cacheBytes 是 long，没有它连"理论上的撕裂"都不该赌）。
- * ③ loaded 位——"加载过且为空"和"还没加载"是两回事：0 供应商/0 记忆的人
- *   重进不该再闪一帧"正在读取…"。memoryItemsLoaded/provListLoaded 按 owner
- *   记录"这份清单回来过"，adopt() 换人时一并作废。 */
+ * ③ loaded 位——"加载过且为空"和"还没加载"是两回事：0 供应商的人
+ *   重进不该再闪一帧"正在读取…"。provListLoaded 按 owner 记录。
+ * 长期记忆已移到单独的身份+来源+代际作用域缓存；日程与模型后续独立迁移。 */
 private object SettingsCache {
     @Volatile var owner = ""                    // 这份缓存属于谁；"" = 还没人写过
-    @Volatile var memoryCount = ""              // 「N 条」/「50+ 条」/""
     @Volatile var scheduleVal = ""              // 「N 天有安排」/""
-    @Volatile var memoryItems: List<JsonObject> = emptyList()   // 记忆页首帧（仅未搜索那一份）
-    @Volatile var memoryItemsLoaded = false     // 未搜索清单回来过没有（空清单也算回来过）
     @Volatile var provShared: List<ProvRow> = emptyList()       // 模型服务页首帧（共享）
     @Volatile var provMine: List<ProvRow> = emptyList()         // 模型服务页首帧（我的）
     @Volatile var provMyDefault: String? = null
@@ -155,19 +153,14 @@ private object SettingsCache {
     fun adopt(who: String) {
         if (owner == who) return
         owner = who
-        memoryCount = ""; scheduleVal = ""; memoryItems = emptyList()
-        memoryItemsLoaded = false
+        scheduleVal = ""
         provShared = emptyList(); provMine = emptyList(); provMyDefault = null
         provListLoaded = false
     }
 
-    // 按 owner 隔离的写入全部经这四扇闸：调用方在 launch/组合时扣下当时的 who，
+    // 日程与模型按 owner 隔离的写入经这些闸；调用方在 launch/组合时扣下当时的 who，
     // 落笔时 owner 已经换了人 = 这一笔属于旧身份，直接丢。
-    fun setMemoryCount(who: String, v: String) { if (owner == who) memoryCount = v }
     fun setScheduleVal(who: String, v: String) { if (owner == who) scheduleVal = v }
-    fun setMemoryItems(who: String, v: List<JsonObject>) {
-        if (owner == who) { memoryItems = v; memoryItemsLoaded = true }
-    }
     fun setProviders(who: String, shared: List<ProvRow>, mine: List<ProvRow>,
                      default: String?) {
         if (owner == who) {
@@ -176,6 +169,16 @@ private object SettingsCache {
         }
     }
 }
+
+// Depends on the Stage3 noncredential identity/generation accessor, not a bearer token.
+private fun currentMemoryScope(): MemoryScopeKey? = Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let {
+    MemoryScopeKey(it.owner, it.server, it.generation)
+}
+
+private val memoryCache = ScopedMemoryCache<JsonObject>()
+private val memoryReads = MemoryReadRepository<JsonElement>(
+    { limit -> Api.listMemory(limit) }, { query, topK -> Api.searchMemory(query, topK) }
+)
 
 private val SET_PAGES = mapOf(
     "providers" to "模型服务", "accounts" to "账户", "persona" to "角色设定",
@@ -225,7 +228,12 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     // v0.36.1 审查批：这一次组合对应的属主。凡是要往 SettingsCache 落笔的协程/回调
     // 都扣下它，写前经 setter 比对——换身份后在途刷新的同步尾巴不许写进新人的缓存。
     val cacheOwner = SettingsCache.owner
-    var memoryCount by remember { mutableStateOf(SettingsCache.memoryCount) }
+    val memoryScope = currentMemoryScope()
+    memoryCache.adopt(memoryScope)
+    val cachedMemory = memoryCache.snapshot(memoryScope)
+    var memoryCount by remember(memoryScope) { mutableStateOf(cachedMemory.count) }
+    val countReads = remember(memoryScope) { MemoryReadCycle(memoryScope) }
+    DisposableEffect(countReads) { onDispose { countReads.dispose() } }
     var scheduleVal by remember { mutableStateOf(SettingsCache.scheduleVal) }        // 「N 天有安排」              // 「N 条」/「50+ 条」/""
 
     /* 每页各存一份滚动位置：主列表滑到靠下 → 点进任意子页 → 返回，不再弹回顶部
@@ -247,28 +255,31 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
         }
     }
 
-    LaunchedEffect(Unit) {
-        // v0.36.1：模型清单和记忆条数互不依赖——旧版串着拉，内存条那一格要等两次
-        // 往返才动。现在两路各发各的，谁先回来谁先落。失败仍被 runCatching 收住：
-        // 有缓存时旧值继续显示（后台刷新失败不该把已经看见的数字抹掉），
-        // 错误不吞——模型那一格的"正在读取"判据（modelsLoaded）照旧会说话。
-        coroutineScope {
-            launch {
-                runCatching { val r = Api.models(); providers = r.models; serverDefault = r.default }
-                modelsLoaded = true
+    // Keep the model and memory requests independent; neither is a precondition
+    // of the other's first frame. Changing a memory identity also starts a new read.
+    LaunchedEffect(countReads) {
+        val ticket = countReads.begin("", currentMemoryScope()) ?: return@LaunchedEffect
+        val cacheTicket = memoryCache.beginCount(ticket) ?: return@LaunchedEffect
+        fun current() = countReads.current(ticket, currentMemoryScope())
+        try {
+            val el = memoryReads.read(ticket, ::current) ?: return@LaunchedEffect
+            // Preserve the previous count-only parsing: only a memories array is a count.
+            val arr = (el as? JsonObject)?.get("memories") as? JsonArray
+            if (arr != null && current()) {
+                val c = memoryCountLabel(arr.size)
+                if (memoryCache.publishCount(cacheTicket, c, currentMemoryScope()) && current())
+                    memoryCount = c
             }
-            launch {
-                runCatching {
-                    val el = Api.listMemory(50)
-                    val arr = (el as? JsonObject)?.get("memories") as? JsonArray
-                    val c = if (arr == null) "" else
-                        if (arr.size >= 50) "50+ 条" else "${arr.size} 条"
-                    // 审查批：这路协程在途时换身份，adopt() 已把缓存清空——
-                    // 回包尾巴只能经 owner 校验落笔，旧 owner 的那一笔直接丢。
-                    if (c.isNotEmpty()) { memoryCount = c; SettingsCache.setMemoryCount(cacheOwner, c) }
-                }
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Keep the previous successful count. MemoryPage surfaces its read failures.
         }
+    }
+    LaunchedEffect(Unit) {
+        runCatching { val r = Api.models(); providers = r.models; serverDefault = r.default }
+        modelsLoaded = true
+
         /* v0.34.2：这里不再拉 /health 的 build 往「版本」那一行拼。以前这一行是
          * 「壳 v0.34.0 · 服务端 v0.34.1」两个号码并排，而 build 那截本身就是
          * `git describe` 出来的 vX.Y.Z——在一部手机上，它长得和一个"我能装的版本"
@@ -308,9 +319,11 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     onSwitched = { reenterRequested = true; onLoggedOut() })
                 "persona" -> PersonaPage(onNote = { setStatus(it) },
                     onClose = { onOpenPage(null) })
-                "memory" -> MemoryPage(onCountChanged = { memoryCount = it;
-                        SettingsCache.setMemoryCount(cacheOwner, it) },
-                    onNote = { setStatus(it, true) })
+                "memory" -> key(memoryScope) {
+                    MemoryPage(memoryScope, onCountChanged = {
+                        if (currentMemoryScope() == memoryScope) memoryCount = it
+                    }, onNote = { setStatus(it, true) })
+                }
                 "tasks" -> TaskCenterPage(onRequireAuth)
                 "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
                     onRequireAuth = onRequireAuth,
@@ -1187,56 +1200,75 @@ private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit)
 
 /* ---------------- 长期记忆页（loadMemories + 两个表单） ---------------- */
 @Composable
-private fun MemoryPage(onCountChanged: (String) -> Unit, onNote: (String) -> Unit) {
+private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) -> Unit,
+                       onNote: (String) -> Unit) {
+    if (memoryScope == null) {
+        Text(memoryListErrorText(ApiException(401, "")), color = MaterialTheme.colorScheme.error)
+        return
+    }
     val scope = rememberCoroutineScope()
+    val reads = remember(memoryScope) { MemoryReadCycle(memoryScope) }
+    DisposableEffect(reads) { onDispose { reads.dispose() } }
     var query by remember { mutableStateOf("") }      // state.memoryQuery（已提交）
     var qInput by remember { mutableStateOf("") }
     var addInput by remember { mutableStateOf("") }
-    // 审查批：这一页对应的属主——adopt() 已在 SettingsSheet 组合期跑过，
-    // 这里扣下当时的 owner，写缓存前 setter 会比对；换身份后旧 owner 的在途尾巴落不了笔。
-    val who = SettingsCache.owner
-    var items by remember { mutableStateOf(SettingsCache.memoryItems) }
-    // v0.36.1：首帧不许落在「loading=true 且空列表」的白屏上。
-    // 审查批加 loaded 位：0 条时 memoryItems 也是空列表——"加载过且为空"与"还没加载"
-    // 必须分得开，否则重进又要闪一帧"正在读取…"。memoryItemsLoaded 只认真正回来过。
-    var loading by remember { mutableStateOf(!SettingsCache.memoryItemsLoaded) }
+    val cached = memoryCache.snapshot(memoryScope)
+    var items by remember(memoryScope) { mutableStateOf(cached.items) }
+    // A successful empty list is distinct from a list never loaded.
+    var loading by remember(memoryScope) { mutableStateOf(!cached.loaded) }
     var err by remember { mutableStateOf("") }
 
-    fun reload() {
+    fun stillMounted() = reads.mounted(currentMemoryScope())
+    fun reload(backgroundWarmStart: Boolean = false) {
+        // Capture the submitted query and invalidate previous reads before launching.
+        val ticket = reads.begin(query, currentMemoryScope()) ?: return
+        val cacheTicket = if (ticket.query.isBlank()) memoryCache.beginList(ticket) else null
+        // A background refresh of an already-loaded empty list must not flash a spinner
+        // on re-entry. Explicit searches still display their existing loading state.
+        loading = !(backgroundWarmStart && ticket.query.isBlank() && cached.loaded && items.isEmpty())
+        err = ""
         scope.launch {
-            loading = true; err = ""
+            fun current() = reads.current(ticket, currentMemoryScope())
             try {
-                val data: JsonElement = if (query.isBlank()) Api.listMemory(50)
-                else Api.searchMemory(query, 20)
+                val data = memoryReads.read(ticket, ::current) ?: return@launch
                 val arr = (data as? JsonObject)?.let {
                     (it["memories"] ?: it["results"]) as? JsonArray
                 } ?: JsonArray(emptyList())
-                items = arr.mapNotNull { it as? JsonObject }
-                if (query.isBlank()) {
-                    // 只有"未搜索"那一份进缓存：搜索结果不进首帧，别把一次过滤
-                    // 当成这个人的全部记忆留给下一次。
-                    // setMemoryItems 顺带把 memoryItemsLoaded 置真（0 条也算加载过），
-                    // owner 校验在 setter 里：换身份后这一笔被丢弃。
-                    SettingsCache.setMemoryItems(who, items)
-                    onCountChanged(if (items.size >= 50) "50+ 条" else "${items.size} 条")
+                val result = arr.mapNotNull { it as? JsonObject }
+                if (!current()) return@launch
+                items = result
+                // Only this completed unfiltered read can seed the cache; a search
+                // result cannot be mistaken for the list if the query has changed.
+                if (cacheTicket != null) {
+                    val published = memoryCache.publishList(cacheTicket, result, currentMemoryScope())
+                    if (current()) published?.count?.let { onCountChanged(it) }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                err = memoryListErrorText(e)
+                if (current()) err = memoryListErrorText(e)
+            } finally {
+                if (current()) loading = false
             }
-            loading = false
         }
     }
-    LaunchedEffect(Unit) { reload() }
+    LaunchedEffect(reads) { reload(backgroundWarmStart = true) }
 
     Spacer(Modifier.height(12.dp))
     // .row #memoryAddForm（添加在前，搜索在后——index.html 就这个序）
     FormRow("让助手记住一件事，例如：我叫张三", addInput, { addInput = it }, "添加") {
         val t = addInput.trim()
-        if (t.isEmpty()) return@FormRow
+        if (t.isEmpty() || !stillMounted()) return@FormRow
         scope.launch {
-            runCatching { Api.addMemory(t) }
-                .onSuccess { addInput = ""; reload() }
-                .onFailure { onNote("添加记忆失败：" + (it.message ?: "")) }
+            if (!stillMounted()) return@launch
+            try {
+                Api.addMemory(t)
+                if (stillMounted()) { addInput = ""; reload() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (stillMounted()) onNote("添加记忆失败：" + (e.message ?: ""))
+            }
         }
     }
     FormRow("语义搜索记忆…", qInput, { qInput = it }, "搜索") {
@@ -1250,8 +1282,8 @@ private fun MemoryPage(onCountChanged: (String) -> Unit, onNote: (String) -> Uni
     // - 没加载过（loading && 空 && 无错）：显示"正在读取记忆…"。
     // - 加载过且为空（!loading && 空 && 无错）：显示空态，不再闪"正在读取"。
     // - 首次失败（err 非空 && !loaded）：错误文案保留在上面的 Text(err) 行里。
-    // 判据用 loading/items.isEmpty()/err.isEmpty()，不另加状态——memoryItemsLoaded
-    // 已写进缓存，loading 初值由它决定，这里只需维持原有两分支。
+    // 判据用 loading/items.isEmpty()/err.isEmpty()，不另加状态——缓存 loaded
+    // 与条数无关，只有确认的未搜索清单才置真。
     if (loading && items.isEmpty() && err.isEmpty()) {
         Text("正在读取记忆…", fontSize = 14.sp, color = text3Color(),
             modifier = Modifier.padding(vertical = 8.dp))
@@ -1271,9 +1303,15 @@ private fun MemoryPage(onCountChanged: (String) -> Unit, onNote: (String) -> Uni
             MemRow(weight, content, onDelete = {
                 if (id == null) { onNote("这条记忆没有 id，无法删除"); return@MemRow }
                 scope.launch {
-                    runCatching { Api.deleteMemory(listOf(id)) }
-                        .onSuccess { reload() }
-                        .onFailure { onNote("删除失败：" + (it.message ?: "")) }
+                    if (!stillMounted()) return@launch
+                    try {
+                        Api.deleteMemory(listOf(id))
+                        if (stillMounted()) reload()
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (stillMounted()) onNote("删除失败：" + (e.message ?: ""))
+                    }
                 }
             })
         }
