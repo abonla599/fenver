@@ -1,0 +1,45 @@
+name: Build iOS Simulator Preview
+on:
+  push:
+    branches:
+      - 'feat/ios-native-preview'
+    paths:
+      - 'ios-native/**'
+      - '.github/workflows/build-ios-simulator.yml'
+permissions:
+  contents: read
+jobs:
+  simulator:
+    if: github.ref == 'refs/heads/feat/ios-native-preview'
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate local project configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -showsdks
+          plutil -lint ios-native/FenverApp.xcodeproj/project.pbxproj ios-native/FenverApp/Info.plist
+          python3 ios-native/tests/test_project_contract.py
+          xcodebuild -list -project ios-native/FenverApp.xcodeproj
+      - name: Compile unsigned iOS Simulator app
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project ios-native/FenverApp.xcodeproj \
+            -scheme FenverApp \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/fenver-ios-derived" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build
+          test -f "$RUNNER_TEMP/fenver-ios-derived/Build/Products/Debug-iphonesimulator/FenverApp.app/FenverApp"
+          echo "Unsigned simulator compile passed; device install and feature acceptance not tested."
