@@ -11,6 +11,27 @@ class HomeDeckStateTest {
         assertEquals(1f, homeDeckDragProgress(0.25f, -500f, 180f), 0.001f)
         assertEquals(0f, homeDeckDragProgress(0.8f, 500f, 180f), 0.001f)
     }
+    @Test fun expandedViewportHandoffWaitsForTopAndUsesOnlyFreshDelta() {
+        assertNull(homeDeckClaimDelta(true, true, false, 36f, 20f, 8f))
+        assertNull(homeDeckClaimDelta(true, true, true, 280f, 20f, 8f))
+        assertNull(homeDeckClaimDelta(true, false, true, 280f, -5f, 8f))
+        val delta = homeDeckClaimDelta(true, false, true, 290f, 10f, 8f)!!
+        assertEquals(10f, delta, 0.001f)
+        val progress = homeDeckDragProgress(1f, delta, 180f)
+        assertEquals(1f - 10f/180f, progress, 0.001f)
+        assertTrue(homeDeckSettleExpanded(progress, 0f, 1f, 850f))
+        assertFalse(homeDeckSettleExpanded(homeDeckDragProgress(progress, 90f, 180f), 0f, 1f, 850f))
+        assertEquals(1f, homeDeckDragProgress(progress, -10f, 180f), 0.001f)
+    }
+
+    @Test fun initialSwipeClaimsOnlyDeckDirectionAfterSlop() {
+        assertNull(homeDeckClaimDelta(true, false, false, 7f, 7f, 8f))
+        assertNull(homeDeckClaimDelta(true, false, false, -30f, -30f, 8f))
+        assertEquals(22f, homeDeckClaimDelta(true, false, false, 30f, 30f, 8f)!!, 0.001f)
+        assertNull(homeDeckClaimDelta(false, false, false, 30f, 30f, 8f))
+        assertEquals(-22f, homeDeckClaimDelta(false, false, false, -30f, -30f, 8f)!!, 0.001f)
+    }
+
     @Test fun settleUsesDistanceAndDeliberateFling() {
         assertFalse(homeDeckSettleExpanded(0.34f, 0f, 0f, 850f))
         assertTrue(homeDeckSettleExpanded(0.60f, 0f, 0f, 850f))

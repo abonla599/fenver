@@ -7,6 +7,19 @@ internal fun homeDeckDragProgress(current: Float, deltaPx: Float, rangePx: Float
     if (rangePx <= 0f) current.coerceIn(0f, 1f)
     else (current - deltaPx / rangePx).coerceIn(0f, 1f)
 
+/** First deck delta. After list scrolling established vertical intent, only the new
+ * movement at its top counts, never distance already consumed by the list. */
+internal fun homeDeckClaimDelta(expanded: Boolean, listAwayFromTop: Boolean,
+                                verticalIntent: Boolean, totalY: Float, stepY: Float,
+                                slop: Float): Float? {
+    if (expanded && listAwayFromTop) return null
+    val delta = if (verticalIntent) stepY else {
+        if (abs(totalY) <= slop) return null
+        totalY - if (totalY > 0f) slop else -slop
+    }
+    return delta.takeIf { if (expanded) it > 0f else it < 0f }
+}
+
 /** A deliberate flick can settle early; small movement always settles to the closest endpoint. */
 internal fun homeDeckSettleExpanded(progress: Float, velocityY: Float, startProgress: Float,
                                     velocityThreshold: Float): Boolean =

@@ -89,7 +89,7 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     hero = UI.split("internal fun EmptyHero(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert "awaitEachGesture {" in hero
     assert "if (claimed) latestCancel()" in hero
-    assert "latestDrag(change.position.y - change.previousPosition.y, dragRange)" in hero
+    assert "latestDrag(stepY, dragRange)" in hero
     assert "tracker.calculateVelocity().y" in hero
     assert "change.consume()" in hero
     assert 'Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }' in hero
@@ -134,37 +134,46 @@ def test_upper_recommendations_distinct_from_four_quick_suggestions():
 
 def assert_full_home_viewport_drag(source):
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
-    assert "if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded)" in hero
-    assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")\n        .then(if (!expanded) gesture else Modifier).padding(horizontal = 12.dp))' in hero
-    assert '.testTag("home-deck-handle")\n                .then(if (expanded) gesture else Modifier)' in hero
-    # Root and expanded handle are mutually exclusive; neither changes owner during drag.
-    assert hero.count("gesture else Modifier") == 2
-    assert ".then(gesture)" not in hero and "pointerInput" not in hero.split("BoxWithConstraints", 1)[1]
+    assert "if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded, scroll)" in hero
+    assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")\n        .then(gesture).padding(horizontal = 12.dp))' in hero
+    assert hero.count(".then(gesture)") == 1
+    assert 'Box(Modifier.fillMaxWidth().testTag("home-deck-handle"))' in hero
+    assert "pointerInput" not in hero.split("BoxWithConstraints", 1)[1]
     assert "awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)" in hero
     assert "awaitPointerEvent(PointerEventPass.Initial)" in hero
     assert "val slop = viewConfiguration.touchSlop" in hero
     assert "if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) break" in hero
     assert "if (kotlin.math.abs(dy) <= slop) continue" in hero
-    assert "if (if (expanded) dy < 0f else dy > 0f) break" in hero
+    assert "if (!expanded && dy > 0f) break" in hero
+    assert "homeDeckClaimDelta(expanded, scroll.value > 0,\n                            verticalIntent, dy, stepY, slop)" in hero
+    assert "if (firstDelta == null) continue" in hero
+    assert hero.index("if (firstDelta == null) continue") < hero.index("claimed = true")
+    assert "latestDrag(firstDelta, dragRange)" in hero
+    assert "val stepY = change.position.y - change.previousPosition.y" in hero
+    assert "latestDrag(stepY, dragRange)" in hero
     assert "event.changes.any { it.id != down.id && it.pressed } || change.isConsumed" in hero
     assert hero.index("claimed = true") < hero.index("change.consume()", hero.index("claimed = true"))
     assert "if (claimed) latestCancel()" in hero
     assert "verticalScroll(scroll, enabled = fullyReady && interactive)" in hero
+    assert hero.count("val scroll = rememberScrollState()") == 1
+    assert hero.index("val scroll = rememberScrollState()") < hero.index("val gesture")
 
 
 def test_full_viewport_drag_is_directional_and_exclusive():
     assert_full_home_viewport_drag(UI)
     for before, after in (
-        (".then(if (!expanded) gesture else Modifier)", ".then(Modifier)"),
-        (".then(if (expanded) gesture else Modifier)", ".then(gesture)"),
+        (".then(gesture)", ".then(if (!expanded) gesture else Modifier)"),
+        ('testTag("home-deck-handle"))', 'testTag("home-deck-handle").then(gesture))'),
         ("if (interactive) Modifier.pointerInput", "if (true) Modifier.pointerInput"),
         ("PointerEventPass.Initial)", "PointerEventPass.Main)"),
         ("if (kotlin.math.abs(dy) <= slop) continue", "if (false) continue"),
-        ("if (if (expanded) dy < 0f else dy > 0f) break", "if (false) break"),
-        ("flingThreshold, expanded)", "flingThreshold, expanded, dragging)"),
+        ("if (!expanded && dy > 0f) break", "if (false) break"),
+        ("scroll.value > 0,", "false,"),
+        ("if (firstDelta == null) continue", "if (firstDelta == null) break"),
+        ("latestDrag(firstDelta, dragRange)", "latestDrag(dy, dragRange)"),
+        ("flingThreshold, expanded, scroll)", "flingThreshold, expanded, scroll, dragging)"),
     ):
         assert before in UI
         with pytest.raises(AssertionError):
-            # Restrict mutations to EmptyHero, not another pointer observer.
             prefix, hero = UI.split("internal fun EmptyHero(", 1)
             assert_full_home_viewport_drag(prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1))

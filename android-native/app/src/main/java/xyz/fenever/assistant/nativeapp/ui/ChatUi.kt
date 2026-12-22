@@ -3087,16 +3087,17 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
     val latestCancel by rememberUpdatedState(onDragCancel)
     val dragRange = with(LocalDensity.current) { 180.dp.toPx() }
     val flingThreshold = with(LocalDensity.current) { 850.dp.toPx() }
-    // Claim an intentional vertical swipe before child scrolling can consume it.
-    // Until touch slop and direction are established, taps/sideways swipes remain untouched.
-    // The owner stays mounted throughout the drag; expanded changes only when settling.
-    val gesture = if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded) {
+    val scroll = rememberScrollState()
+    // One observer owns the entire viewport in both directions. The expanded list keeps
+    // scrolling until it reaches its top; the following downward movement belongs to the deck.
+    // Until intent is established, taps and sideways swipes remain untouched.
+    val gesture = if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded, scroll) {
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
             val tracker = VelocityTracker()
-            tracker.addPosition(down.uptimeMillis, down.position)
             val slop = viewConfiguration.touchSlop
             var claimed = false
+            var verticalIntent = false
             try {
                 while (true) {
                     val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -3111,20 +3112,32 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                         }
                         break
                     }
-                    tracker.addPosition(change.uptimeMillis, change.position)
                     val dy = change.position.y - down.position.y
                     val dx = change.position.x - down.position.x
+                    val stepY = change.position.y - change.previousPosition.y
                     if (!claimed) {
-                        if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) break
-                        if (kotlin.math.abs(dy) <= slop) continue
-                        if (if (expanded) dy < 0f else dy > 0f) break
+                        if (!verticalIntent) {
+                            if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) break
+                            if (kotlin.math.abs(dy) <= slop) continue
+                            if (!expanded && dy > 0f) break
+                        }
+                        val firstDelta = homeDeckClaimDelta(expanded, scroll.value > 0,
+                            verticalIntent, dy, stepY, slop)
+                        verticalIntent = true
+                        // At nonzero scroll, or when moving up in the expanded view, don't
+                        // consume anything. Keep observing subsequent events for top-edge handoff.
+                        if (firstDelta == null) continue
                         claimed = true
+                        // Track only the deck gesture, not velocity accumulated scrolling the list.
+                        tracker.addPosition(change.previousUptimeMillis, change.previousPosition)
+                        tracker.addPosition(change.uptimeMillis, change.position)
                         latestStart()
                         change.consume()
-                        latestDrag(dy - if (dy > 0f) slop else -slop, dragRange)
+                        latestDrag(firstDelta, dragRange)
                     } else {
+                        tracker.addPosition(change.uptimeMillis, change.position)
                         change.consume()
-                        latestDrag(change.position.y - change.previousPosition.y, dragRange)
+                        latestDrag(stepY, dragRange)
                     }
                 }
             } finally {
@@ -3137,7 +3150,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         "星期" + listOf("日", "一", "二", "三", "四", "五", "六")[day - 1] + "愉快"
     }
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")
-        .then(if (!expanded) gesture else Modifier).padding(horizontal = 12.dp)) {
+        .then(gesture).padding(horizontal = 12.dp)) {
         // Reserve room visually for independent quick questions, without measuring the
         // composer differently. The centre and all final card endpoints stay fixed.
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -3146,7 +3159,6 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         val collapsedLift = ((maxHeight.value - quickHeight - compactSpace) * 0.5f)
             .coerceAtLeast(0f).dp
         val liftPx = with(LocalDensity.current) { collapsedLift.toPx() }
-        val scroll = rememberScrollState()
         LaunchedEffect(expanded) {
             if (!expanded && scroll.value != 0) scroll.scrollTo(0)
         }
@@ -3154,9 +3166,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
             .padding(top = 14.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            // Only the expanded title handles a downward close; the list owns other scrolling.
-            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")
-                .then(if (expanded) gesture else Modifier)) {
+            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")) {
                 Column(Modifier.fillMaxWidth().graphicsLayer {
                     translationY = liftPx * (1f - progress.floatValue)
                 }, horizontalAlignment = Alignment.CenterHorizontally,
