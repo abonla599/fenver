@@ -28,6 +28,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,11 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -53,27 +59,40 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-/* 极简原生组件原语：所有颜色只从 MaterialTheme 取，默认无阴影，
- * 层级靠 1dp 发丝线与表面色阶，不靠渐变或光晕。 */
+/* 组件视觉层级：保留官网同源色板，只从既有表面派生低饱和中性层。
+ * 主操作、选中、焦点与错误才用强调色；普通容器靠明度、留白而非重复描边。 */
+internal fun neutralComponentSurface(color: Color): Color {
+    val gray = (color.red + color.green + color.blue) / 3f
+    // 在原表面的明度附近去饱和，不引入另一套色板或深浅主题。
+    fun muted(channel: Float) = channel * .4f + gray * .6f
+    return Color(red = muted(color.red), green = muted(color.green),
+        blue = muted(color.blue), alpha = color.alpha)
+}
 
-/** 中性表面：surface/surfaceVariant + 1dp outline，可选点击。 */
+/** 默认中性无描边表面；显式 color/border 继续由调用方决定。 */
 @Composable
 fun FenverSurface(
     modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.surface,
-    border: BorderStroke? = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
+    border: BorderStroke? = null,
     shape: Shape = RoundedCornerShape(16.dp),
     contentPadding: PaddingValues = PaddingValues(0.dp),
     contentAlignment: Alignment = Alignment.TopStart,
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
+    val scheme = MaterialTheme.colorScheme
+    // 派生色不会命中 MaterialTheme 的自动 contentColor 映射，明确给它 onSurface。
+    val ink = if (color == neutralComponentSurface(scheme.surface) ||
+        color == neutralComponentSurface(scheme.surfaceVariant)) scheme.onSurface else contentColorFor(color)
     Surface(
         modifier = modifier.then(
-            if (onClick != null) Modifier.clip(shape).clickable(onClick = onClick)
+            if (onClick != null) Modifier.minimumInteractiveComponentSize()
+                .clip(shape).clickable(role = Role.Button, onClick = onClick)
             else Modifier),
         shape = shape,
         color = color,
+        contentColor = ink,
         border = border,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -98,9 +117,10 @@ fun FenverRow(
     Column(modifier.fillMaxWidth()) {
         Row(
             Modifier.fillMaxWidth()
-                .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
-                .defaultMinSize(minHeight = minHeight)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .then(if (onClick != null) Modifier.clip(MaterialTheme.shapes.small)
+                    .clickable(role = Role.Button, onClick = onClick) else Modifier)
+                .defaultMinSize(minHeight = minHeight.coerceAtLeast(48.dp))
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -110,7 +130,7 @@ fun FenverRow(
             Column(Modifier.weight(1f)) {
                 Text(title, style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    maxLines = 2, overflow = TextOverflow.Ellipsis)
                 if (subtitle != null) {
                     Text(subtitle, style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -120,15 +140,16 @@ fun FenverRow(
             trailing?.invoke()
         }
         if (divider) {
-            Box(Modifier.fillMaxWidth().height(1.dp)
-                .background(MaterialTheme.colorScheme.outline))
+            Box(Modifier.fillMaxWidth()
+                .padding(start = if (leading != null) 48.dp else 16.dp, end = 16.dp)
+                .height(1.dp).background(MaterialTheme.colorScheme.outline.copy(alpha = .4f)))
         }
     }
 }
 
 enum class FenverButtonKind { Primary, Secondary, Ghost }
 
-/** 实心/次级/幽灵三档，统一 44dp 高，无渐变无光晕；禁用态整体降到中性表面。 */
+/** 实心/次级/幽灵三档，统一至少 48dp；仅主操作使用品牌强调色。 */
 @Composable
 fun FenverButton(
     text: String,
@@ -138,41 +159,37 @@ fun FenverButton(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val background = if (!enabled) scheme.surfaceVariant else when (kind) {
-        FenverButtonKind.Primary -> scheme.primary
-        FenverButtonKind.Secondary -> scheme.surfaceVariant
-        FenverButtonKind.Ghost -> Color.Transparent
+    val background = when {
+        kind == FenverButtonKind.Ghost -> Color.Transparent
+        !enabled -> neutralComponentSurface(scheme.surface)
+        kind == FenverButtonKind.Primary -> scheme.primary
+        else -> neutralComponentSurface(scheme.surfaceVariant)
     }
-    val ink = if (!enabled) scheme.onSurfaceVariant else when (kind) {
-        FenverButtonKind.Primary -> scheme.onPrimary
-        FenverButtonKind.Secondary -> scheme.onSurface
-        FenverButtonKind.Ghost -> scheme.primary
-    }
-    val border = when (kind) {
-        FenverButtonKind.Secondary -> BorderStroke(1.dp, scheme.outline)
-        else -> null
-    }
+    val ink = if (!enabled) scheme.onSurfaceVariant.copy(alpha = .55f)
+        else if (kind == FenverButtonKind.Primary) scheme.onPrimary else scheme.onSurface
+    // 使用 Material3 自身的 clickable Surface：按压波纹留在圆角内，
+    // disabled 由真实交互状态提供，不再仅靠移除 clickable 来表达。
     Surface(
-        modifier = modifier.heightIn(min = 44.dp)
-            .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
-        shape = RoundedCornerShape(12.dp),
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.heightIn(min = 48.dp).semantics { role = Role.Button },
+        shape = MaterialTheme.shapes.medium,
         color = background,
-        border = border,
+        contentColor = ink,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
         Box(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).padding(horizontal = 16.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(text, style = MaterialTheme.typography.labelLarge,
-                color = ink.copy(alpha = if (enabled) 1f else 0.5f),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-/** 输入框：surfaceVariant 底、12dp 圆角、获得焦点时 1dp primary 描边。
+/** 输入框：低饱和输入表面，平时无硬线；焦点/错误才画明确描边。
  *  密码遮蔽 / 行尾控件 / 就地报错走可选参数，登录页不必另写一套输入框。 */
 @Composable
 fun FenverTextField(
@@ -191,26 +208,28 @@ fun FenverTextField(
 ) {
     val scheme = MaterialTheme.colorScheme
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(12.dp)
+    val shape = MaterialTheme.shapes.medium
     val stroke = when {
         isError -> scheme.error
-        focused -> scheme.primary
-        else -> scheme.outline
+        enabled && focused -> scheme.primary
+        else -> Color.Transparent
     }
+    val fill = neutralComponentSurface(if (enabled) scheme.surfaceVariant else scheme.surface)
+    val ink = if (enabled) scheme.onSurface else scheme.onSurfaceVariant
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         enabled = enabled,
         singleLine = singleLine,
         visualTransformation = visualTransformation,
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink),
         cursorBrush = SolidColor(scheme.primary),
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
         modifier = modifier
             .fillMaxWidth()
-            .defaultMinSize(minHeight = minHeight)
-            .background(scheme.surfaceVariant, shape)
-            .border(BorderStroke(1.dp, stroke), shape)
+            .defaultMinSize(minHeight = minHeight.coerceAtLeast(48.dp))
+            .background(fill, shape)
+            .border(BorderStroke(if (isError || focused) 2.dp else 1.dp, stroke), shape)
             .padding(horizontal = 12.dp, vertical = 11.dp)
             .onFocusChanged { focused = it.isFocused },
         decorationBox = { inner ->
@@ -238,7 +257,7 @@ fun FenverTopBar(
     eyebrow: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
+    Column(modifier.fillMaxWidth().background(neutralComponentSurface(MaterialTheme.colorScheme.surface))) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = if (eyebrow == null) 56.dp else 64.dp)
                 .padding(start = 4.dp, end = 12.dp),
@@ -247,7 +266,7 @@ fun FenverTopBar(
             when {
                 onBack != null -> FenverTopBarAction(onBack) {
                     FenverIcon(FenverIcon.ChevronDown, MaterialTheme.colorScheme.onSurface,
-                        Modifier.size(20.dp).rotate(90f))
+                        Modifier.size(20.dp).rotate(90f).semantics { contentDescription = "返回" })
                 }
                 leading != null -> leading()
             }
@@ -255,7 +274,7 @@ fun FenverTopBar(
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (eyebrow != null) Text(eyebrow,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     title,
@@ -268,15 +287,15 @@ fun FenverTopBar(
             actions()
         }
         Box(Modifier.fillMaxWidth().height(1.dp)
-            .background(MaterialTheme.colorScheme.outline))
+            .background(MaterialTheme.colorScheme.outline.copy(alpha = .4f)))
     }
 }
 
-/** 顶栏动作位：44dp 可点区，图标由调用方给。 */
+/** 顶栏动作位：48dp 可点区，图标由调用方给。 */
 @Composable
 fun FenverTopBarAction(onClick: () -> Unit, content: @Composable () -> Unit) {
     Box(
-        Modifier.size(44.dp).clip(CircleShape).clickable(onClick = onClick),
+        Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) { content() }
 }
@@ -292,7 +311,7 @@ fun FenverSheet(
     // v0.41：壳的底色可覆盖。录音卡传页面底色（background），让「卡片 → 窗口底 →
     // 底部导轨」三处同一个色阶，从卡片顶一路连续到屏幕底——用户真机截图里的
     // 「语音输入还是没有填满」就是 surface 与 background 两个色阶接缝造成的。
-    color: Color = MaterialTheme.colorScheme.surface,
+    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (inline) {
@@ -319,7 +338,7 @@ private fun FenverSheetShell(
     Column(
         modifier
             .fillMaxWidth()
-            .shadow(24.dp, shape)
+            .shadow(8.dp, shape)
             .clip(shape)
             .background(color)
             .padding(horizontal = 16.dp, vertical = 16.dp),
@@ -338,20 +357,18 @@ fun FenverChip(
 ) {
     val scheme = MaterialTheme.colorScheme
     Box(
-        modifier.minimumInteractiveComponentSize()
-            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier),
+        modifier.then(if (onClick != null) Modifier.minimumInteractiveComponentSize()
+            .clip(CircleShape).clickable(role = Role.Button, onClick = onClick) else Modifier)
+            .then(if (selected) Modifier.semantics { this.selected = true } else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         Row(
             Modifier
                 .clip(CircleShape)
                 .background(
-                    if (selected) scheme.primaryContainer else scheme.surfaceVariant,
+                    if (selected) scheme.primaryContainer else neutralComponentSurface(scheme.surfaceVariant),
                     CircleShape)
-                .border(
-                    BorderStroke(1.dp, if (selected) scheme.primary else scheme.outline),
-                    CircleShape)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
@@ -364,11 +381,11 @@ fun FenverChip(
     }
 }
 
-/** 通用卡片：1dp outline、16dp 圆角、无阴影；内容由调用方按列排。 */
+/** 通用卡片：中性表面与留白，默认无描边/阴影；调用方仍能指定颜色和形状。 */
 @Composable
 fun FenverCard(
     modifier: Modifier = Modifier,
-    color: Color = MaterialTheme.colorScheme.surface,
+    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
     shape: Shape = RoundedCornerShape(16.dp),
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit,
@@ -376,7 +393,7 @@ fun FenverCard(
     FenverSurface(
         modifier = modifier,
         color = color,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        border = null,
         shape = shape,
         contentPadding = contentPadding,
     ) {

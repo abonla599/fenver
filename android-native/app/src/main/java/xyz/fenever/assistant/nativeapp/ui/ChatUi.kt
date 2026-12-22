@@ -2221,18 +2221,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         FenverTopBarAction(onClick = { scope.launch { drawerState.open() } }) {
                             FenverIcon(FenverIcon.Menu,
                                 MaterialTheme.colorScheme.onSurfaceVariant,
-                                Modifier.size(20.dp))
+                                Modifier.size(20.dp).semantics { contentDescription = "打开会话列表" })
                         }
                     },
                     actions = {
                         if (providers.any { it.usable }) {
+                            val modelName = currentProvider()?.name ?: "选择模型"
                             FenverChip(
-                                text = currentProvider()?.name ?: "选择模型",
+                                text = modelName,
+                                modifier = Modifier.semantics { contentDescription = "切换模型：$modelName" },
                                 onClick = { modelMenuOpen = true; attachOpen = false },
                                 trailing = {
                                     FenverIcon(FenverIcon.ChevronDown,
                                         MaterialTheme.colorScheme.onSurfaceVariant,
-                                        Modifier.size(14.dp))
+                                        Modifier.size(16.dp))
                                 },
                             )
                         }
@@ -3067,22 +3069,25 @@ internal fun hoverBg(): Color = FenverTokens.BgHover
  * 占位符跟着键盘走：键盘没起「发消息或按住说话…」（长按即说），起了「输入消息…」。
  * 录音中整屏由 VoiceScreen 接管（见 ChatScreen 根层），输入位只留手势锚点。 */
 
-/* 圆形图标钮：按下缩一点（无涟漪不糊），可选填充/描边色/整枚旋转。
- * 发送钮是它的 40dp 实心 primary 特化版，一族按钮同一只手筋；不再有彩色光晕。 */
+/* One 48dp touch target, smaller visual circle: primary send stands out, while the
+ * other tools stay quiet. Press/rotation affects the painted icon, not the touch target. */
 @Composable
-private fun GhostCircleButton(onClick: () -> Unit, size: Dp = 38.dp, rotation: Float = 0f,
-                              fill: Color? = null,
-                              stroke: Color = MaterialTheme.colorScheme.outline,
+private fun GhostCircleButton(onClick: () -> Unit, size: Dp = 36.dp, rotation: Float = 0f,
+                              fill: Color? = null, label: String,
                               content: @Composable () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.9f else 1f, tween(120), label = "btnScale")
-    Box(Modifier.size(size)
-        .graphicsLayer { scaleX = scale; scaleY = scale; rotationZ = rotation }
-        .background(fill ?: Color.Transparent, CircleShape)
-        .border(BorderStroke(1.dp, stroke), CircleShape)
-        .clickable(interactionSource = interaction, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center) { content() }
+    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, tween(120), label = "btnScale")
+    Box(Modifier.size(48.dp).clip(CircleShape)
+        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+        .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.size(size)
+            .graphicsLayer { scaleX = scale; scaleY = scale; rotationZ = rotation }
+            .background(fill ?: if (pressed) scheme.surfaceVariant else Color.Transparent, CircleShape),
+            contentAlignment = Alignment.Center) { content() }
+    }
 }
 
 /* 第二行的小胶囊入口（去开麦克风 / 试系统语音）：主色实心与中性两种档位。 */
@@ -3093,10 +3098,11 @@ private fun ActionPill(text: String, onClick: () -> Unit, filled: Boolean = true
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.94f else 1f, tween(120), label = "pillScale")
     Box(Modifier.graphicsLayer { scaleX = scale; scaleY = scale }
-        .background(if (filled) scheme.primaryContainer else scheme.surfaceVariant, CircleShape)
-        .border(BorderStroke(1.dp, if (filled) scheme.primary else scheme.outline), CircleShape)
+        .clip(RoundedCornerShape(12.dp))
+        .background(if (filled) scheme.primaryContainer else scheme.surfaceVariant)
         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-        .padding(horizontal = 10.dp, vertical = 5.dp)) {
+        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center) {
         Text(text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 200.dp),
             color = if (filled) scheme.primary else scheme.onSurfaceVariant)
@@ -3269,8 +3275,8 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     )
     FenverSurface(
         modifier = Modifier.fillMaxWidth(),
-        color = scheme.surfaceVariant,
-        border = BorderStroke(1.dp, scheme.outline),
+        color = scheme.surface,
+        border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f)),
         shape = RoundedCornerShape(24.dp),
     ) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
@@ -3282,7 +3288,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     // 收起左钮：声纹=语音模式开关；语音模式换键盘图标+主色实心一眼可辨
                     GhostCircleButton(onClick = onToggleVoice,
                         fill = if (voiceMode) scheme.primaryContainer else null,
-                        stroke = if (voiceMode) scheme.primary else scheme.outline) {
+                        label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
                         if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(19.dp))
                         else FenverIcon(FenverIcon.VoiceWave, scheme.onSurfaceVariant, Modifier.size(19.dp))
                     }
@@ -3345,7 +3351,8 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     // 收起右钮：＋附件面板开关；open 态整枚旋转 45° 变「×」语义
                     GhostCircleButton(onClick = onToggleAttach,
                         rotation = if (attachOpen) 45f else 0f,
-                        stroke = if (attachOpen) scheme.primary else scheme.outline) {
+                        fill = if (attachOpen) scheme.primaryContainer else null,
+                        label = if (attachOpen) "收起附件" else "添加附件") {
                         FenverIcon(FenverIcon.Plus,
                             if (attachOpen) scheme.primary else scheme.onSurfaceVariant,
                             Modifier.size(19.dp))
@@ -3360,7 +3367,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     GhostCircleButton(onClick = onToggleVoice,
                         fill = if (voiceMode) scheme.primaryContainer else null,
-                        stroke = if (voiceMode) scheme.primary else scheme.outline) {
+                        label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
                         if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(19.dp))
                         else FenverIcon(FenverIcon.VoiceWave, scheme.onSurfaceVariant, Modifier.size(19.dp))
                     }
@@ -3370,10 +3377,10 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     Spacer(Modifier.weight(1f))
                     if (busy) {
                         // 生成中：右侧只留「停止」一枚，＋/发送都让位，避免误点
-                        Row(Modifier.border(BorderStroke(1.dp, scheme.outline), CircleShape)
-                            .background(scheme.surface, CircleShape)
-                            .clickable(onClick = onStop)
-                            .padding(start = 12.dp, end = 14.dp, top = 7.dp, bottom = 7.dp),
+                        Row(Modifier.clip(CircleShape)
+                            .background(scheme.surfaceVariant, CircleShape)
+                            .clickable(onClickLabel = "停止生成", onClick = onStop)
+                            .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(13.dp))
@@ -3382,15 +3389,15 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     } else {
                         GhostCircleButton(onClick = onToggleAttach,
                             rotation = if (attachOpen) 45f else 0f,
-                            stroke = if (attachOpen) scheme.primary else scheme.outline) {
+                            fill = if (attachOpen) scheme.primaryContainer else null,
+                            label = if (attachOpen) "收起附件" else "添加附件") {
                             FenverIcon(FenverIcon.Plus, if (attachOpen) scheme.primary else scheme.onSurfaceVariant,
                                 Modifier.size(19.dp))
                         }
                         if (canSend) {
                             // 发送：40dp 实心 primary 圆钮，无光晕；字色跟着 onPrimary。
                             GhostCircleButton(onClick = onSend, size = 40.dp,
-                                fill = scheme.primary,
-                                stroke = Color.Transparent) {
+                                fill = scheme.primary, label = "发送消息") {
                                 FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(20.dp))
                             }
                         }
@@ -4200,10 +4207,10 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
 @Composable
 private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    Row(Modifier.background(scheme.surfaceVariant, RoundedCornerShape(14.dp))
-        .border(BorderStroke(1.dp, scheme.outline), RoundedCornerShape(14.dp))
+    Row(Modifier.clip(RoundedCornerShape(14.dp))
+        .background(scheme.surfaceVariant, RoundedCornerShape(14.dp))
         .clickable(onClick = onClick)
-        .padding(start = 9.dp, end = 16.dp, top = 9.dp, bottom = 9.dp),
+        .heightIn(min = 48.dp).padding(start = 12.dp, end = 16.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Box(Modifier.size(32.dp).background(hoverBg(), RoundedCornerShape(10.dp)),
@@ -4220,14 +4227,13 @@ private fun SuggestionPill(text: String, modifier: Modifier = Modifier, onClick:
     val scheme = MaterialTheme.colorScheme
     Row(modifier.clip(RoundedCornerShape(14.dp))
         .background(scheme.surface, RoundedCornerShape(14.dp))
-        .border(BorderStroke(1.dp, scheme.outline), RoundedCornerShape(14.dp))
-        .clickable(onClick = onClick)
-        .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 10.dp),
+        .clickable(onClickLabel = "填入输入框", onClick = onClick)
+        .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.size(5.dp)
-            .background(scheme.primary, CircleShape))
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface)
+        Text(text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface,
+            modifier = Modifier.weight(1f))
+        FenverIcon(FenverIcon.ChevronRight, scheme.onSurfaceVariant, Modifier.size(16.dp))
     }
 }
 
@@ -4470,14 +4476,14 @@ private fun ToolBtn(label: String = "", icon: FenverIcon? = null,
                     onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val ink = when {
-        !enabled -> text3Color().copy(alpha = 0.35f)
+        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.38f)
         on -> scheme.primary
-        else -> text3Color()
+        else -> scheme.onSurfaceVariant
     }
     Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
-        .clip(RoundedCornerShape(10.dp))
+        .clip(RoundedCornerShape(12.dp))
         .background(if (on) scheme.primaryContainer else Color.Transparent)
-        .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier)
+        .clickable(enabled = enabled, onClick = onClick)
         .then(if (icon != null) Modifier.semantics {
             contentDescription = when (icon) {
                 FenverIcon.ThumbUp -> "赞"
@@ -4487,8 +4493,8 @@ private fun ToolBtn(label: String = "", icon: FenverIcon? = null,
         } else Modifier)
         .padding(horizontal = 8.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center) {
-        if (icon != null) FenverIcon(icon, ink, Modifier.size(18.dp))
-        else Text(label, fontSize = 12.sp, color = ink)
+        if (icon != null) FenverIcon(icon, ink, Modifier.size(20.dp))
+        else Text(label, style = MaterialTheme.typography.labelMedium, color = ink)
     }
 }
 
