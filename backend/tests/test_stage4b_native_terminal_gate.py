@@ -30,11 +30,11 @@ def assert_terminal_gate(chat):
     assert "navigation.current(origin.ticket, ::identityCurrent) && !historyWritesBlocked() && verifiedTerminal" in forced
     assert "relayQueue.retain(origin.key, claim.item)" in forced
     stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
-    assert "val owner = streamControls.active ?: return" in stop
-    assert "val stoppingJob = owner.job" in stop
-    assert stop.index("Api.cancelStreamRun(rid, owner.scope)") < stop.index("stoppingJob.cancel()")
-    assert stop.count("if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob)") == 2
-    assert "stoppingJob.cancel()" in stop and "streamJob?.cancel()" not in stop
+    assert "val owner = actions.active ?: return" in stop
+    assert "actions.detach(owner)?.cancel()" in stop
+    assert stop.index("Api.cancelStreamRun(rid, owner.scope)") < stop.index("actions.detach(owner)?.cancel()")
+    assert stop.count("if (hostCurrent() && owner.scope.identityCurrent())") == 2
+    assert "actions.detach(owner)?.cancel()" in stop and "streamJob?.cancel()" not in stop
 
 
 def test_unknown_has_no_write_relay_or_false_stop_claim():
@@ -46,7 +46,7 @@ def test_unknown_has_no_write_relay_or_false_stop_claim():
         ("metadataRefreshBlocked = true", "metadataRefreshBlocked = false"),
         ("verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()", "verifiedTerminal = true"),
         ("!historyWritesBlocked() && verifiedTerminal", "!historyWritesBlocked()"),
-        ("if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob)", "if (true)"),
+        ("if (hostCurrent() && owner.scope.identityCurrent())", "if (true)"),
     ):
         assert before in UI
         # Target actual terminal gate, not an earlier unrelated metadata lock.

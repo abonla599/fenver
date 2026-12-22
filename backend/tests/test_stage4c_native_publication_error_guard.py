@@ -13,16 +13,16 @@ MAIN = (REPO / "backend/app/main.py").read_text()
 def assert_guard(chat, slot, state):
     stream = chat.split("fun streamInto(", 1)[1].split("fun stopNow()", 1)[0]
     run_callback = stream.split("onRun = {", 1)[1].split(").collect", 1)[0]
-    assert "runScope.identityCurrent()) streamControls.observeRun(control, it)" in run_callback
+    assert "runScope.identityCurrent()) actions.observeRun(control, it)" in run_callback
     assert "mine()" not in run_callback and "sameIdentity()" not in run_callback and "hostCurrent()" not in run_callback
-    assert "scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }" in stream
+    assert "scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }" in stream
     assert "@Volatile\n        var runId" in slot
     assert "@Volatile\n    var active" in slot
     for fn in ("begin(", "release(", "observeRun(owner:"):
         assert "@Synchronized\n    fun " + fn in slot
     assert "active === owner && owner.observeRun(id)" in slot
     assert "@Synchronized\n        fun observeRun(id:" in slot
-    assert "is ChatEvent.Start -> streamControls.observeRun(control, ev.runId)" in stream
+    assert "is ChatEvent.Start -> actions.observeRun(control, ev.runId)" in stream
     assert "needHistory = requiresCanonicalHistory(outcome)" in stream
     helper = state.split("internal fun requiresCanonicalHistory(", 1)[1].split("internal data class TurnCompletion", 1)[0]
     assert "outcome == TurnOutcome.HISTORY_REQUIRED || outcome == TurnOutcome.SERVER_ERROR" in helper
@@ -47,8 +47,8 @@ def test_actual_producer_can_save_assistant_before_done_then_error():
 def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed():
     assert_guard(CHAT, SLOT, STATE)
     for old, new in (
-        ("if (runScope.identityCurrent()) streamControls.observeRun(control, it)", "if (sameIdentity()) streamControls.observeRun(control, it)"),
-        ("scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }", "if (mine()) setStatus(statusText)"),
+        ("if (runScope.identityCurrent()) actions.observeRun(control, it)", "if (sameIdentity()) actions.observeRun(control, it)"),
+        ("scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }", "if (mine()) setStatus(statusText)"),
         ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
         ("if (!needHistory && mine())", "if (mine())"),
         ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch", "if (!hostCurrent()) return@launch"),

@@ -1,65 +1,75 @@
-"""Actual Android CTA transport entry points; mutation checks on stale run/ticket ownership."""
+"""Actual Android CTA transport entry points; exact run/ticket ownership."""
 from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 CHAT = (ROOT / "ui/ChatUi.kt").read_text()
+ACTIONS = (ROOT / "ui/StreamExecutionActions.kt").read_text()
+SLOT = (ROOT / "ui/StreamControlSlot.kt").read_text()
 
 
-def assert_contract(chat):
+def assert_contract(chat, actions=ACTIONS, slot=SLOT):
     stream = chat.split("fun streamInto(", 1)[1].split("fun stopNow()", 1)[0]
-    assert "streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)" in stream
-    assert "if (runScope.identityCurrent()) streamControls.observeRun(control, it)" in stream
-    assert "if (control.observeApproval(ev.ticketId)) streamApproval = ApprovalState(" in stream
-    assert stream.rindex("streamControls.release(control)") < stream.rindex("streamJob = null")
-    assert "!control.stopClaimed" in stream
+    assert "actions.begin(runScope, ownJob, sidAtSend, epochAtSend)" in stream
+    assert "if (runScope.identityCurrent()) actions.observeRun(control, it)" in stream
+    assert "actions.observeApproval(control, ApprovalState(" in stream
+    assert stream.rindex("actions.end(control)") < stream.rindex("streamUi.finish()")
+    assert "!control.detachRequested && !control.stopClaimed" in stream
+    assert "streamJob" not in chat and "stopRequested" not in chat and "var streamApproval" not in chat
     stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
-    assert "val owner = streamControls.active ?: return" in stop
-    assert "val stoppingJob = owner.job" in stop
-    assert stop.index("!owner.claimStop()") < stop.index("Api.cancelStreamRun(")
+    assert "val owner = actions.active ?: return" in stop
+    assert stop.index("!actions.claimStop(owner)") < stop.index("Api.cancelStreamRun(")
     assert "relayQueue.pause(queueKeyOf(owner.sessionId))" in stop
     assert "val rid = owner.runId" in stop
     assert "Api.cancelStreamRun(rid, owner.scope)" in stop
-    assert "if (!hostCurrent() || !streamControls.current(owner) || !owner.scope.identityCurrent() || streamJob !== stoppingJob)" in stop
-    assert stop.count("if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob)") == 2
-    assert "streamJob?.cancel()" not in stop
+    assert "if (!hostCurrent() || !actions.current(owner) || !owner.scope.identityCurrent())" in stop
+    assert stop.count("if (hostCurrent() && owner.scope.identityCurrent())") == 2
+    assert stop.count("actions.detach(owner)?.cancel()") == 2
+    assert "active === owner && owner.claimDetach()" in slot
+    assert "active === owner && owner.claimStop()" in slot
     approval = chat.split("val approvalAtRender = streamApproval", 1)[1].split("/*", 1)[0]
-    assert "val ownerAtRender = streamControls.active" in approval
+    assert "val ownerAtRender = actions.active" in approval
     assert "val cur = approvalAtRender ?: return@StreamingBubble" in approval
     assert "val owner = ownerAtRender ?: return@StreamingBubble" in approval
-    assert "streamControls.current(owner) && streamJob === owner.job" in approval
-    assert "owner.scope.identityCurrent() && hostCurrent()" in approval
-    assert "owner.sessionId == sessionId && owner.epoch == sessionEpoch" in approval
-    assert "owner.isApproval(cur.ticketId) && streamApproval === rendered" in approval
-    assert "if (!stillOwns(cur) || cur.resolved || cur.submitting)" in approval
-    assert "decision != \"allow\" && decision != \"reject\"" in approval
-    assert "if (!owner.scope.current() || !owner.claimApproval(cur.ticketId))" in approval
-    assert approval.index("streamApproval = submitting") < approval.index("scope.launch")
-    assert "if (!stillOwns(submitting)) return@launch" in approval
+    assert "actions.current(owner) && owner.scope.identityCurrent()" in approval
+    assert "hostCurrent() && owner.sessionId == sessionId && owner.epoch == sessionEpoch" in approval
+    assert "actions.claimApproval(owner, cur, decision," in approval
+    assert approval.index("actions.claimApproval(owner, cur, decision,") < approval.index("scope.launch")
+    assert "if (!stillHere() || !actions.owns(command)) return@launch" in approval
     assert "if (!owner.scope.current() || owner.stopClaimed)" in approval
-    assert "Api.confirmApproval(cur.ticketId, decision, owner.scope)" in approval
-    assert "if (stillOwns(submitting))" in approval
-    assert 'if (confirmed && owner.scope.current()) decision else "unknown"' in approval
+    assert "Api.confirmApproval(command.rendered.ticketId, command.decision, owner.scope)" in approval
+    assert "actions.completeApproval(command, confirmed && owner.scope.current())" in approval
+    assert "owner.isApproval(rendered.ticketId) && approval === rendered" in actions
+    assert "!owns(owner, rendered) || rendered.resolved || rendered.submitting" in actions
+    assert 'decision != "allow" && decision != "reject"' in actions
+    assert "!scopeCurrent || !owner.claimApproval(rendered.ticketId)" in actions
+    assert "present(submitting)" in actions
+    assert 'if (confirmed) command.decision else "unknown"' in actions
     assert "val resolved = state.resolved || state.submitting" in chat
     assert "审批结果未确认，请勿重复提交" in chat
     forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert forced.index("if (streamJob == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))") < forced.index("relayQueueVm.claim(item, origin, head = false)")
+    assert forced.index("if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))") < forced.index("relayQueueVm.claim(item, origin, head = false)")
 
 
 def test_exact_rendered_ticket_and_run_own_one_shot_writes():
     assert_contract(CHAT)
     for before, after in (
-        ("streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)", "streamControls.begin(runScope, checkNotNull(streamJob), sessionId, sessionEpoch)"),
+        ("actions.begin(runScope, ownJob, sidAtSend, epochAtSend)", "actions.begin(runScope, ownJob, sessionId, sessionEpoch)"),
         ("Api.cancelStreamRun(rid, owner.scope)", "Api.cancelStreamRun(rid)"),
-        ("!owner.claimStop()", "false"),
+        ("!actions.claimStop(owner)", "false"),
         ("relayQueue.pause(queueKeyOf(owner.sessionId))", "relayQueue.pause(queueKeyOf(sessionId))"),
         ("val cur = approvalAtRender", "val cur = streamApproval"),
-        ("owner.isApproval(cur.ticketId) && streamApproval === rendered", "true"),
-        ("!owner.scope.current() || !owner.claimApproval(cur.ticketId)", "!owner.scope.current()"),
-        ("Api.confirmApproval(cur.ticketId, decision, owner.scope)", "Api.confirmApproval(cur.ticketId, decision)"),
-        ('if (confirmed && owner.scope.current()) decision else "unknown"', "decision"),
-        ("if (streamJob == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
+        ("Api.confirmApproval(command.rendered.ticketId, command.decision, owner.scope)", "Api.confirmApproval(command.rendered.ticketId, command.decision)"),
+        ("actions.completeApproval(command, confirmed && owner.scope.current())", "actions.completeApproval(command, true)"),
+        ("if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
             assert_contract(CHAT.replace(before, after, 1))
+    for before, after in (
+        ("owner.isApproval(rendered.ticketId) && approval === rendered", "true"),
+        ("!scopeCurrent || !owner.claimApproval(rendered.ticketId)", "!scopeCurrent"),
+        ('if (confirmed) command.decision else "unknown"', "command.decision"),
+    ):
+        with pytest.raises(AssertionError):
+            assert_contract(CHAT, ACTIONS.replace(before, after, 1))

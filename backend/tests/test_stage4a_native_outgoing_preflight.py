@@ -35,7 +35,7 @@ def assert_preflight_contract(chat, state):
     assert stream.index("outgoingPreflight.beginOpening(operation, turnScope())") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
     assert stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)") < stream.index("prelaunch.invokeAccepted(onAccepted)") < stream.index("prelaunch.markStarted") < stream.index("Api.streamChat(")
     assert "val operation = preparation ?: outgoingPreflight.reserve(" in stream
-    assert "streamJob = coroutineContext[Job]" in stream
+    assert "val ownJob = checkNotNull(coroutineContext[Job])" in stream
     assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent)" in stream
     assert "outboundMsgs(pid.orEmpty()), atts, sidAtSend," in stream
     # Only blank draft may be created/rebound by send; navigation still validates both awaits.

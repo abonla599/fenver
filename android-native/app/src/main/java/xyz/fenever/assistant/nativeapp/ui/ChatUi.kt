@@ -268,16 +268,6 @@ data class TraceItem(
 
 /* v0.31 审批卡片状态。与 PWA holder._approval 同一份形状。
  * 文案与 backend/app/core/approval.py 的 APPROVAL_TITLE 等逐字对齐（契约测试钉死）。 */
-data class ApprovalState(
-    val ticketId: String,
-    val toolName: String,
-    val planSummary: String,
-    val expiresAt: Double,
-    val resolved: Boolean = false,
-    val decision: String = "",  // "allow" / "reject" / "timeout" / "unknown"
-    val submitting: Boolean = false,
-)
-
 /* 落盘步 → UI 步：全量读法（缺键给空值），认不出的 kind 不猜形状、只把能给的字留下。 */
 private fun jtStr(o: JsonObject, k: String): String =
     (o[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -546,7 +536,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val streamTraceOpen by streamUi.traceOpenState
     val streamTraceStats by streamUi.traceStatsState
     // v0.31 审批卡片：流式中收到的 approval_request 帧。用户允许/拒绝/超时后置 resolved。
-    var streamApproval by remember { mutableStateOf<ApprovalState?>(null) }
+    val streamApproval by executionVm.approvalState
+    val actions = executionVm.actions
     // v0.35 #99 任务卡片：当前在 waiting_user 的那一条（由 GET /v1/tasks 找到、详情由
     // GET /v1/tasks/{id} 现读）。流上的挂起前缀只触发"去读一次"，从不当卡片状态用。
     val taskCardVm = remember(navigationStore) { InlineTaskCardViewModel.obtain(navigationStore, Prefs.requestIdentity()) }
@@ -637,11 +628,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     var drawerTick by remember { mutableStateOf(0) }
     var settingsPage by remember { mutableStateOf<String?>(null) }  // null=关；""=一级列表
-    var streamJob by remember { mutableStateOf<Job?>(null) }
-    var stopRequested by remember { mutableStateOf(false) }
     // 这一轮的 run_id：从 start 帧/onRun 抓来存着——"停止"要打服务端 cancel 就认它，
     // 断线续播也认它。没有它就退化成只能本地断连（等于没停生产）。
-    val streamControls = remember(navigationStore) { StreamControlSlot<MessageScope, Job>() }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     // v0.23 T2.2 AC-3：提交失败回编辑态时，草稿要原样还在——父侧存一份，
     // 只给 MessageRow 当初始值（子侧照常自己维护输入），重试成功即清空。
@@ -1583,7 +1571,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
         try {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            streamJob = coroutineContext[Job]
+            val ownJob = checkNotNull(coroutineContext[Job])
             // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
             // pullFromHistory 的机制，扣的换成发流这一刻的请求号与会话 id）。用户从 A
             // 切到 B 之后，A 这一枪的流式回答绝不能 append 进 B 的 messages、更不能
@@ -1594,13 +1582,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val epochAtSend = navigationAtSend.epoch
             val sidAtSend = navigationAtSend.sessionId
             val control = try {
-                streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)
+                actions.begin(runScope, ownJob, sidAtSend, epochAtSend)
             } catch (e: CancellationException) {
-                streamJob = null
                 abortUnstarted()
                 throw e
             } catch (_: Exception) {
-                streamJob = null
                 abortUnstarted()
                 return@launch
             }
@@ -1619,8 +1605,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return@launch
             } finally {
                 if (!prelaunch.started) {
-                    streamControls.release(control)
-                    streamJob = null
+                    actions.end(control)
                     abortUnstarted()
                 }
             }
@@ -1629,7 +1614,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // transport alone uses the original strict credential scope.
             fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()
             fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()
-            stopRequested = false
             val acc = StringBuilder()
             // 过程步的本地累积（网页 holder.trace 的原生对位）：只 append 不重排，
             // 每帧发布一份快照给组合读（思考帧服务端已按 120 字/0.4 秒攒片，频率可控）。
@@ -1667,7 +1651,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // publishJob = launch 之前：payload 抛错时 ticker 还没起来，不会留下孤儿快照。
             try {
                 streamUi.begin()
-                streamApproval = null
                 setStatus("生成中…")
                 val pid = currentProvider()?.id
                 // v0.39.x 驾驶舱：出发锚点——usage 与校准 clientK 都只写给「出发时那个
@@ -1700,7 +1683,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 切了会话就不许再占用 B 屏幕上的状态行。
                     onStatus = { statusText ->
                         // Upstream flowOn(IO): only Main owns Compose/navigation state.
-                        scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }
+                        scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }
                     },
                     // run_id 不设守卫是刻意的：它是「停止」要打的那一枪的靶子，不是
                     // 画面/持久化落点。认下最新 run_id，用户切了会话按停止也够得着
@@ -1708,7 +1691,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     messageScope = runScope,
                     onRun = {
                         // Publish immediately on IO, without reading Compose or navigation.
-                        if (runScope.identityCurrent()) streamControls.observeRun(control, it)
+                        if (runScope.identityCurrent()) actions.observeRun(control, it)
                     }
                 ).collect { ev ->
                     // 流式期间切了会话：这一帧整包丢弃，屏上/list/状态行一概不碰；
@@ -1718,13 +1701,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     if (!mine()) {
                         if (!staleSwept) {
                             staleSwept = true
-                            streamUi.hideOrphan(); streamApproval = null
+                            streamUi.hideOrphan(); actions.clearApproval(control)
                         }
                         return@collect
                     }
-                    if (stopRequested) throw CancellationException("stop")
+                    if (control.detachRequested) throw CancellationException("stop")
                     when (ev) {
-                        is ChatEvent.Start -> streamControls.observeRun(control, ev.runId)
+                        is ChatEvent.Start -> actions.observeRun(control, ev.runId)
                         is ChatEvent.Content -> acc.append(ev.text)
                         // v0.29.0 过程帧：与网页 accumulateTrace 同规则 —— 连续 thinking
                         // 并进最后一步（30 个分片不许变 30 行）、tool_result 按 id 认领它的
@@ -1778,9 +1761,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         }
                         // v0.31 审批帧：不进 trace 面板，单独显示确认卡片。
                         is ChatEvent.ApprovalRequest -> {
-                            if (control.observeApproval(ev.ticketId)) streamApproval = ApprovalState(
+                            actions.observeApproval(control, ApprovalState(
                                 ticketId = ev.ticketId, toolName = ev.toolName,
-                                planSummary = ev.planSummary, expiresAt = ev.expiresAt)
+                                planSummary = ev.planSummary, expiresAt = ev.expiresAt))
                         }
                         // cancelled / cannot_resume 都不是终止帧：半句与"续不上"的信号都在流里，
                         // 等随后那条 done 收尾，这里不单独终结（与网页内核同一语义，别自创）。
@@ -1864,8 +1847,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // v0.39 性能 A 包：先撤 ticker 再清槽——反过来的话，被撤的那一拍
                 // 可能把一份孤儿快照写回刚清空的 streamText。
                 publishJob?.cancel()
-                streamControls.release(control)
-                streamUi.finish(); streamJob = null; streamApproval = null
+                actions.end(control)
+                streamUi.finish()
             }
             outgoingPreflight.enterLegacyReconciliation(operation)
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
@@ -1922,7 +1905,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 val thisTurnInHistory = !doneId.isNullOrBlank() && messages.lastOrNull { !it.transient }?.let {
                     it.role == "assistant" && it.messageId == doneId
                 } == true
-                normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !stopRequested && !control.stopClaimed && !awaitingReplySync &&
+                normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !control.detachRequested && !control.stopClaimed && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 if (mine() && normal && suggestionHistoryReady) {
                     suggestionReady = messages.lastOrNull()?.let { Triple(sidAtSend, epochAtSend, it.localId) }
@@ -1994,16 +1977,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 正常收尾（半句 +「（已停止生成）」照样落本地）。run_id 由 streamInto 的 onRun 抓来落在
      * 原始 run 控制槽。次序钉死：服务端取消在本地取消前面。 */
     fun stopNow() {
-        val owner = streamControls.active ?: return
-        val stoppingJob = owner.job
-        if (!hostCurrent() || !owner.scope.identityCurrent() || streamJob !== stoppingJob ||
-            !owner.claimStop()) return
+        val owner = actions.active ?: return
+        if (!hostCurrent() || !owner.scope.identityCurrent() || !actions.claimStop(owner)) return
         // Stop belongs to the original run, even if the drawer switched sessions.
         relayQueue.pause(queueKeyOf(owner.sessionId))
         val rid = owner.runId
         if (rid != null && owner.scope.current()) {
             scope.launch {
-                if (!hostCurrent() || !streamControls.current(owner) || !owner.scope.identityCurrent() || streamJob !== stoppingJob)
+                if (!hostCurrent() || !actions.current(owner) || !owner.scope.identityCurrent())
                     return@launch
                 if (owner.scope.current()) try {
                     Api.cancelStreamRun(rid, owner.scope)
@@ -2013,19 +1994,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 } catch (_: Exception) {
                     // Unknown delivery: do not replay against a renewed credential or a new run.
                 }
-                if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob) {
-                    stopRequested = true
-                    stoppingJob.cancel()
-                }
+                if (hostCurrent() && owner.scope.identityCurrent())
+                    actions.detach(owner)?.cancel()
             }
             return
         }
         // Without the original run id/credential, local detachment is the only safe option.
         // Stage4B will not claim server cancellation or advance the queue.
-        if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob) {
-            stopRequested = true
-            stoppingJob.cancel()
-        }
+        if (hostCurrent() && owner.scope.identityCurrent())
+            actions.detach(owner)?.cancel()
     }
 
     /* IME 压制件（原本挂在语音闸门那段，v0.30 上移到这里）：
@@ -2317,7 +2294,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val origin = QueueOrigin(confirmation.identity, confirmation.ticket, key)
         if (busy) {
             val turn = outgoingPreflight.activeTicket
-            if (streamJob == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn)) {
+            if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn)) {
                 setStatus("已有一条插话或当前正在收尾，这条仍保留在队列")
                 return
             }
@@ -3009,11 +2986,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     // 流式气泡属于"当下这张卡"：旧卡退场 220ms 里若新会话
                                     // 恰好在流式，不许把这轮的字画到旧卡上。
                                     val approvalAtRender = streamApproval
-                                    val ownerAtRender = streamControls.active
+                                    val ownerAtRender = actions.active
                                     StreamingBubble(streamText.orEmpty(), streamTrace, streamTraceOpen,
                                         onToggleTrace = {
                                     val owner = ownerAtRender
-                                    if (owner != null && streamControls.current(owner) && owner.scope.identityCurrent() &&
+                                    if (owner != null && actions.current(owner) && owner.scope.identityCurrent() &&
                                         hostCurrent() && owner.sessionId == sessionId && owner.epoch == sessionEpoch)
                                         streamUi.toggleTrace()
                                 },
@@ -3022,44 +2999,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         onApprovalDecision = { decision ->
                                     val cur = approvalAtRender ?: return@StreamingBubble
                                     val owner = ownerAtRender ?: return@StreamingBubble
-                                    fun stillOwns(rendered: ApprovalState) =
-                                        streamControls.current(owner) && streamJob === owner.job &&
-                                            owner.scope.identityCurrent() && hostCurrent() &&
-                                            owner.sessionId == sessionId && owner.epoch == sessionEpoch &&
-                                            owner.isApproval(cur.ticketId) && streamApproval === rendered
-                                    if (!stillOwns(cur) || cur.resolved || cur.submitting) return@StreamingBubble
-                                    if (decision == "__timeout__") {
-                                        if (owner.claimApproval(cur.ticketId))
-                                            streamApproval = cur.copy(resolved = true, decision = "timeout")
-                                        return@StreamingBubble
-                                    }
-                                    if (decision != "allow" && decision != "reject") return@StreamingBubble
-                                    if (System.currentTimeMillis() >= cur.expiresAt * 1000) {
-                                        if (owner.claimApproval(cur.ticketId))
-                                            streamApproval = cur.copy(resolved = true, decision = "timeout")
-                                        return@StreamingBubble
-                                    }
-                                    if (!owner.scope.current() || !owner.claimApproval(cur.ticketId)) return@StreamingBubble
-                                    val submitting = cur.copy(submitting = true)
-                                    streamApproval = submitting // one-shot before launch/suspension
+                                    fun stillHere() = actions.current(owner) && owner.scope.identityCurrent() &&
+                                        hostCurrent() && owner.sessionId == sessionId && owner.epoch == sessionEpoch
+                                    if (!stillHere()) return@StreamingBubble
+                                    val command = actions.claimApproval(owner, cur, decision,
+                                        System.currentTimeMillis(), owner.scope.current()) ?: return@StreamingBubble
                                     scope.launch {
-                                        if (!stillOwns(submitting)) return@launch
+                                        if (!stillHere() || !actions.owns(command)) return@launch
                                         if (!owner.scope.current() || owner.stopClaimed) {
-                                            streamApproval = cur.copy(resolved = true, decision = "unknown")
+                                            actions.completeApproval(command, false)
                                             return@launch
                                         }
                                         val confirmed = try {
-                                            Api.confirmApproval(cur.ticketId, decision, owner.scope)
+                                            Api.confirmApproval(command.rendered.ticketId, command.decision, owner.scope)
                                             true
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (_: Exception) {
                                             false // A lost response is not an approval/rejection receipt.
                                         }
-                                        if (stillOwns(submitting)) {
-                                            streamApproval = cur.copy(resolved = true,
-                                                decision = if (confirmed && owner.scope.current()) decision else "unknown")
-                                        }
+                                        if (stillHere()) actions.completeApproval(command, confirmed && owner.scope.current())
                                     }
                                 })
                             }

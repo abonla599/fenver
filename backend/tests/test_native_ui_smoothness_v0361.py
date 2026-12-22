@@ -314,9 +314,9 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
         "epoch+sid 双守卫比对没有成形：锁要求的两处都齐了才算守卫"
     assert "if (!mine()) {" in body and "return@collect" in body, \
         "流式帧落点没有对号丢包闸门：旧会话的 token 仍在刷 streamText/trace"
-    assert "streamUi.hideOrphan(); streamApproval = null" in body, \
+    assert "streamUi.hideOrphan(); actions.clearApproval(control)" in body, \
         "对不上号的孤儿流不再顺手撤下临时气泡：A 的半截字会挂着画在 B 的卡上"
-    assert "scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }" in body, \
+    assert "scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }" in body, \
         "断线重连的状态行不再对号：A 的重连文案会占掉 B 的状态行"
     assert body.count("if (mine()) {") >= 3, \
         "终局/本地取消/异常三支消息落点不再逐支对号（只锁一处不满足本批判据）"

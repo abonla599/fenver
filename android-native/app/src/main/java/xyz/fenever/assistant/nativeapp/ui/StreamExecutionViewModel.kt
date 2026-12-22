@@ -7,6 +7,8 @@ import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import kotlinx.coroutines.Job
+import xyz.fenever.assistant.nativeapp.MessageScope
 
 /** One mounted exact turn gate. Legacy stream coroutine still owns canonical
  * terminal policy; no second busy/preparing state is written by the UI. */
@@ -19,7 +21,11 @@ internal class StreamExecutionViewModel(val identity: TurnIdentity) : ViewModel(
     val preparingState: State<Boolean> = derivedStateOf(structuralEqualityPolicy()) {
         phase.value == TurnPhase.PREPARING
     }
+    private val approval = mutableStateOf<ApprovalState?>(null)
+    val approvalState: State<ApprovalState?> = approval
+    val actions = StreamExecutionActions<MessageScope, Job> { approval.value = it }
     override fun onCleared() {
+        actions.dispose()
         lifecycle.dispose()
         super.onCleared()
     }

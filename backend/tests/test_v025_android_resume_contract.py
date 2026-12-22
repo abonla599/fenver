@@ -230,9 +230,9 @@ def test_native_stop_button_asks_the_server_to_cancel_this_run():
     assert "cancelStreamRun" in api and '"/v1/chat/stream/"' in api and '"/cancel"' in api, \
         "Api.kt 没有打向 /v1/chat/stream/{run_id}/cancel 的封装"
     assert "Api.cancelStreamRun(" in chat, "停止没打服务端取消：只是本地 abort"
-    assert "streamControls.observeRun(control, it)" in chat and "val rid = owner.runId" in chat, "停止没拿住这一轮的 run_id"
+    assert "actions.observeRun(control, it)" in chat and "val rid = owner.runId" in chat, "停止没拿住这一轮的 run_id"
     assert "onRun" in chat, "没从流里抓 run_id：cancel 的目标无从取得"
-    assert chat.index("Api.cancelStreamRun(") < chat.index("stoppingJob.cancel()"), \
+    assert chat.index("Api.cancelStreamRun(") < chat.index("actions.detach(owner)?.cancel()"), \
         "本地取消排在了服务端取消前面：主路径/兜底路径反了"
 
 

@@ -20,6 +20,15 @@ internal class StreamControlSlot<S : Any, J : Any> {
         @Volatile
         var stopClaimed = false
             private set
+        @Volatile
+        var detachRequested = false
+            private set
+        @Synchronized
+        fun claimDetach(): Boolean {
+            if (!stopClaimed || detachRequested) return false
+            detachRequested = true
+            return true
+        }
         private var approval: String? = null
         private val seen = mutableSetOf<String>()
         private val claimed = mutableSetOf<String>()
@@ -53,13 +62,14 @@ internal class StreamControlSlot<S : Any, J : Any> {
             !stopClaimed && isApproval(id) && claimed.add(id)
     }
 
+    private var mounted = true
     @Volatile
     var active: Owner<S, J>? = null
         private set
 
     @Synchronized
     fun begin(scope: S, job: J, sessionId: String, epoch: Int): Owner<S, J> {
-        check(active == null)
+        check(mounted && active == null)
         return Owner(scope, job, sessionId, epoch).also { active = it }
     }
 
@@ -69,6 +79,19 @@ internal class StreamControlSlot<S : Any, J : Any> {
     @Synchronized
     fun observeRun(owner: Owner<S, J>, id: String): Boolean =
         active === owner && owner.observeRun(id)
+
+    @Synchronized
+    fun claimStop(owner: Owner<S, J>): Boolean = active === owner && owner.claimStop()
+
+    @Synchronized
+    fun detach(owner: Owner<S, J>): J? =
+        if (active === owner && owner.claimDetach()) owner.job else null
+
+    @Synchronized
+    fun dispose() {
+        mounted = false
+        active = null
+    }
 
     @Synchronized
     fun release(owner: Owner<S, J>) {
