@@ -13,10 +13,11 @@ import xyz.fenever.assistant.core.ExportName
 import xyz.fenever.assistant.core.ExportRedeem
 import xyz.fenever.assistant.core.PrivateExportWriter
 import xyz.fenever.assistant.nativeapp.Api
+import xyz.fenever.assistant.nativeapp.Prefs
+import kotlinx.coroutines.CancellationException
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import java.io.File
 import java.io.FileInputStream
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 入队之后的账房（v0.23 T2.5，PRD R2 边缘）。
@@ -35,12 +36,14 @@ object ExportTracker {
 
     const val CHANNEL_ID = "ai_session_export"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val retriedSids = ConcurrentHashMap.newKeySet<String>()
+    private val retryBudget = ExportRetryBudget()
 
     /** DownloadManager 入队失败时的兜底：票据字节直接落到 App 私有 Downloads。 */
-    suspend fun savePrivateCopy(ctx: Context, ticketPath: String, fileName: String): String {
-        val bytes = Api.fetchTicketBytes(ticketPath)
+    internal suspend fun savePrivateCopy(ctx: Context, ticketPath: String, fileName: String,
+                                         intent: ExportIntent): String {
+        val bytes = Api.fetchTicketBytes(ticketPath, intent.identity)
         return kotlinx.coroutines.withContext(Dispatchers.IO) {
+            check(intent.current(Prefs.requestIdentity())) { "导出所属账号或服务器已变化，请刷新后重试" }
             val dir = ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
                 ?: File(ctx.filesDir, "downloads").apply { mkdirs() }
             PrivateExportWriter.save(dir, fileName, bytes).absolutePath
@@ -48,11 +51,12 @@ object ExportTracker {
     }
 
     /** 盯一张已入队的下载。只在失败/超时时发声；成功交给系统通知。 */
-    fun watch(ctx: Context, downloadId: Long, sid: String) {
-        scope.launch { poll(ctx, downloadId, sid) }
+    internal fun watch(ctx: Context, downloadId: Long, intent: ExportIntent) {
+        scope.launch { poll(ctx.applicationContext, downloadId, intent) }
     }
 
-    private suspend fun poll(ctx: Context, downloadId: Long, sid: String) {
+    private suspend fun poll(ctx: Context, downloadId: Long, intent: ExportIntent) {
+        val sid = intent.sessionId
         for (waitMs in ExportRedeem.watchDelaysMs()) {
             delay(waitMs.toLong())
             val status = statusOf(ctx, downloadId) ?: return   // 记录被人删了，不追
@@ -69,29 +73,35 @@ object ExportTracker {
                 // 空间不足、取消、重试过多这些本地原因都落在区间外，不会白占重签预算。
                 val reason = reasonOf(ctx, downloadId)
                 val httpish = expired || (reason != null && reason in 400..599)
-                if (httpish && retriedSids.add(sid)) {
+                if (httpish && retryBudget.claim(intent, Prefs.requestIdentity())) {
                     // 重签之后不再交给同一个 DownloadManager：真机（MIUI）实测它会
                     // 在入队后以 590 失败，重入队等于把同一次故障再演一遍。票据自取
                     // 走 App 自己的 OkHttp，既避开了 ROM 的下载器，也少给系统下载
                     // 队列留一份可被其他进程看到的票据 URL。
                     val again = runCatching {
-                        val title = Api.getSession(sid).title
-                        val ticket = Api.exportTicket(sid)
+                        check(intent.current(Prefs.requestIdentity())) { "导出所属账号或服务器已变化" }
+                        val detail = Api.getSessionForExport(sid, intent.identity)
+                        check(detail.session_id == sid) { "会话已变化，请刷新后重试" }
+                        val title = detail.title
+                        val ticket = Api.exportTicket(sid, intent.identity)
                         if (!ExportName.isTicketPath(ticket.path)) {
                             error("服务端给的票据形状不对")
                         }
-                        savePrivateCopy(ctx, ticket.path, ExportName.exportFileName(title))
+                        savePrivateCopy(ctx, ticket.path, ExportName.exportFileName(title), intent)
                     }
+                    (again.exceptionOrNull() as? CancellationException)?.let { throw it }
                     if (again.isSuccess) {
-                        notify(ctx, sid, "导出完成：文件已保存在应用私有目录")
+                        notify(ctx, intent.hashCode().toString(), "导出完成：文件已保存在应用私有目录")
                         return
                     }
                 }
-                notify(ctx, sid, ExportRedeem.failureNotice(expired))
+                val notice = if (intent.current(Prefs.requestIdentity())) ExportRedeem.failureNotice(expired)
+                    else "导出未完成：原账号或服务器已变化，请切回后重试"
+                notify(ctx, intent.hashCode().toString(), notice)
                 return
             }
         }
-        notify(ctx, sid, ExportRedeem.timeoutNotice())
+        notify(ctx, intent.hashCode().toString(), ExportRedeem.timeoutNotice())
     }
 
     private fun manager(ctx: Context): DownloadManager =

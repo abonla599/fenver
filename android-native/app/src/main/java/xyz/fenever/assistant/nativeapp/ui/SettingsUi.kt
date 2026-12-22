@@ -96,6 +96,7 @@ import xyz.fenever.assistant.nativeapp.AuthResult
 import xyz.fenever.assistant.nativeapp.BuildConfig
 import xyz.fenever.assistant.core.ExportName
 import xyz.fenever.assistant.nativeapp.export.ExportTracker
+import xyz.fenever.assistant.nativeapp.export.ExportIntent
 import xyz.fenever.assistant.nativeapp.export.SessionDownloads
 import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.Prefs
@@ -545,35 +546,51 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // ---------- 导出（T2.5）：一次点击汇到 startExport ----------
     // 落点是 App 私有外部目录（M-8 第 5 条）：公共 Downloads 里的整段对话对
     // 其他应用可读，私有目录不需要存储权限，也不再走授权框那条分支。
+    val exportIdentity = Prefs.requestIdentity()
     fun startExport(sid: String) {
+        val intent = ExportIntent(exportIdentity, sid)
+        if (!intent.current(Prefs.requestIdentity())) return
         scope.launch {
             runCatching {
                 // 先取服务端标题再签票：标题拿不到就不浪费一张一次性票据；
                 // 用服务端算好的 title 而不是本地消息重切，避免第二份截断规则。
-                val title = Api.getSession(sid).title
-                val ticket = Api.exportTicket(sid)
+                val detail = Api.getSessionForExport(sid, intent.identity)
+                check(detail.session_id == sid) { "会话已变化，请刷新后重试" }
+                val title = detail.title
+                val ticket = Api.exportTicket(sid, intent.identity)
                 if (!ExportName.isTicketPath(ticket.path))
                     throw IllegalStateException("服务端给的票据形状不对")
                 val fileName = ExportName.exportFileName(title)
                 var queued = false
-                val dest = try {
+                check(intent.current(Prefs.requestIdentity())) { "导出所属账号或服务器已变化" }
+                val downloadId = try {
                     SessionDownloads.enqueue(ctx,
-                        Prefs.baseUrl.trimEnd('/') + ticket.path, fileName)
-                        .also { ExportTracker.watch(ctx, it, sid) }
-                    queued = true
-                    "Download/$fileName"
+                        intent.identity.server.trimEnd('/') + ticket.path, fileName)
                 } catch (e: Exception) {
-                    // 系统下载队列偶尔会被 ROM 拒（或同名目录不可写）：退回票据自取。
-                    ExportTracker.savePrivateCopy(ctx, ticket.path, fileName)
+                    // Only a failed enqueue permits fallback redemption. Once the
+                    // downloader accepted it, the watcher must not redeem the same ticket.
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    null
+                }
+                val dest = if (downloadId != null) {
+                    queued = true
+                    ExportTracker.watch(ctx, downloadId, intent)
+                    "Download/$fileName"
+                } else {
+                    ExportTracker.savePrivateCopy(ctx, ticket.path, fileName, intent)
                 }
                 dest to queued
             }.onSuccess { (dest, queued) ->
+                if (!intent.current(Prefs.requestIdentity())) return@onSuccess
                 // 入队只代表系统下载器接下了任务，不代表已经落盘；落盘结果由
                 // ExportTracker 在失败时兜底。真机实测 MIUI 下载器会在入队后
                 // 以 590 失败——这里若报"已导出"，用户会去找一个不存在的文件。
                 onNote(if (queued) "已开始导出到应用私有目录 $dest"
                        else "已导出到应用私有目录 $dest", false)
-            }.onFailure { onNote(exportClickFailure(it), true) }
+            }.onFailure {
+                if (it is kotlinx.coroutines.CancellationException) throw it
+                if (intent.current(Prefs.requestIdentity())) onNote(exportClickFailure(it), true)
+            }
         }
     }
 

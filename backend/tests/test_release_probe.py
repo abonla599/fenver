@@ -973,15 +973,15 @@ def test_the_expired_ticket_gets_exactly_one_reissue():
                / "xyz" / "fenever" / "assistant" / "nativeapp" / "export"
                / "ExportTracker.kt")
     body = _code(tracker)
-    assert "Api.exportTicket(sid)" in body, "重签没有回到签票端点？"
-    assert "retriedSids.add(sid)" in body and "savePrivateCopy(ctx, ticket.path" in body, \
+    assert "Api.exportTicket(sid, intent.identity)" in body, "重签没有回到签票端点？"
+    assert "retryBudget.claim(intent, Prefs.requestIdentity())" in body and "savePrivateCopy(ctx, ticket.path" in body, \
         "失败之后没有『重签→私有目录自取』这一拍"
     assert "SessionDownloads.enqueue" not in body, \
         "重签后仍把票据交回同一台 ROM 下载器，同一次故障会再演一遍"
     assert '"导出完成：文件已保存在应用私有目录"' in body, \
         "自取成功后没有告诉用户文件已经落盘"
     assert "ExportRedeem.looksExpired" in body, "没有先认服务端那句 detail 再决定重签？"
-    assert "retriedSids" in body, "重签预算的记账不见了——套娃重签就回来了"
+    assert "retryBudget" in body, "重签预算的记账不见了——套娃重签就回来了"
     # DownloadManager 压根没有 ERROR_HTTP 这个常量（第一次 CI 构建就是这么红的）：
     # HTTP 失败时 COLUMN_REASON 直接就是状态码。只认 4xx/5xx，本地失败原因
     # （空间不足/取消/重试过多，都落在 1xx~3xx）不许白占重签预算。

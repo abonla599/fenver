@@ -8,7 +8,7 @@ WRITER = (ROOT / "core/PrivateExportWriter.java").read_text()
 
 def test_private_export_fallback_redeems_then_writes_in_existing_directory():
     fallback = TRACKER.split("suspend fun savePrivateCopy(", 1)[1].split("fun watch(", 1)[0]
-    assert fallback.index("Api.fetchTicketBytes(ticketPath)") < fallback.index("withContext(Dispatchers.IO)") < fallback.index("PrivateExportWriter.save(dir, fileName, bytes).absolutePath")
+    assert fallback.index("Api.fetchTicketBytes(ticketPath, intent.identity)") < fallback.index("withContext(Dispatchers.IO)") < fallback.index("PrivateExportWriter.save(dir, fileName, bytes).absolutePath")
     assert "getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)" in fallback
     assert 'File(ctx.filesDir, "downloads").apply { mkdirs() }' in fallback
     assert "target.exists()" not in fallback and "writeBytes" not in fallback

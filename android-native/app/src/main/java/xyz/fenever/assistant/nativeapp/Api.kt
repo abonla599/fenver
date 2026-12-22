@@ -25,6 +25,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import xyz.fenever.assistant.core.ExportName
+import xyz.fenever.assistant.nativeapp.export.TicketRedeemTransport
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -253,10 +254,16 @@ object Api {
         }.getOrNull() ?: "HTTP $status"
 
     private suspend fun call(path: String, method: String = "GET", body: String? = null,
-                             tokenOverride: String? = null): String {
+                             tokenOverride: String? = null,
+                             expectedIdentity: RenewalIdentity? = null): String {
         // Capture before dispatch. A 401 may heal only the original request's
         // identity, never the account selected while the old response was in flight.
+        if (expectedIdentity != null && Prefs.requestIdentity() != expectedIdentity)
+            throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
         val requestCapture = Prefs.requestCapture()
+        if (expectedIdentity != null && (requestCapture.identity != expectedIdentity ||
+                requestCapture.token.isEmpty()))
+            throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
         val origin = requestCapture.identity.server
         val token = tokenOverride ?: requestCapture.token
         val initialScope = requestCapture.takeIf { tokenOverride == null && it.token.isNotEmpty() }
@@ -521,8 +528,12 @@ object Api {
     /* 导出：换一张一次性下载票据。T2.4 起原生不再把票据交给外部浏览器——
        签回的 path 过 ExportName.isTicketPath 门后直接进 DownloadManager 兑换
        （正常链路），或走下面 fetchTicketBytes 自取字节（≤28 拒权的私有目录兜底）。 */
-    suspend fun exportTicket(id: String): ExportTicket =
-        callJson("/v1/sessions/" + enc(id) + "/export-ticket", "POST")
+    internal suspend fun exportTicket(id: String, identity: RenewalIdentity): ExportTicket =
+        json.decodeFromString(call("/v1/sessions/" + enc(id) + "/export-ticket", "POST",
+            expectedIdentity = identity))
+
+    internal suspend fun getSessionForExport(id: String, identity: RenewalIdentity): SessionDetail =
+        json.decodeFromString(call("/v1/sessions/" + enc(id), expectedIdentity = identity))
 
     /**
      * 匿名兑换票据字节流（v0.23 T2.5 的 DownloadManager 替代路）。
@@ -532,18 +543,24 @@ object Api {
      * 形状门在发网之前再过一遍：这是服务端 path 字段唯一可能流向网络的第二处，
      * 门禁不收窄成一处有例外。
      */
-    suspend fun fetchTicketBytes(path: String): ByteArray = withContext(Dispatchers.IO) {
-        if (!ExportName.isTicketPath(path)) throw IllegalStateException("服务端给的票据形状不对")
-        client.newCall(Request.Builder()
-                .url(Prefs.baseUrl.trimEnd('/') + path).build())
-            .execute().use { res ->
+    private val ticketRedeemTransport = TicketRedeemTransport(client)
+
+    internal suspend fun fetchTicketBytes(path: String, identity: RenewalIdentity): ByteArray =
+        withContext(Dispatchers.IO) {
+            fun current() = Prefs.requestIdentity() == identity && identity.owner.isNotBlank()
+            if (!ExportName.isTicketPath(path)) throw IllegalStateException("服务端给的票据形状不对")
+            ticketRedeemTransport.fetch(identity.server, path, ::current).use { res ->
+                if (!current()) throw ApiException(409, "导出所属账号或服务器已变化，请刷新后重试。")
                 if (!res.isSuccessful) {
-                    val text = runCatching { res.body?.string() }.getOrNull() ?: ""
+                    val text = res.body?.string().orEmpty()
+                    if (!current()) throw ApiException(409, "导出所属账号或服务器已变化，请刷新后重试。")
                     throw ApiException(res.code, failDetail(text, res.code))
                 }
-                res.body?.bytes() ?: ByteArray(0)
+                val bytes = res.body?.bytes() ?: ByteArray(0)
+                if (!current()) throw ApiException(409, "导出所属账号或服务器已变化，请刷新后重试。")
+                bytes
             }
-    }
+        }
 
     private fun enc(v: String) = java.net.URLEncoder.encode(v, "UTF-8")
 
