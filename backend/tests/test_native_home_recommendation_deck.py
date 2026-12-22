@@ -17,50 +17,86 @@ def test_home_requires_current_empty_and_unobstructed_chat():
     assert "homeServer == Prefs.baseUrl" in gate
 
 
-def test_home_deck_scrolls_and_quick_suggestions_live_above_composer():
+def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     message_area = UI.split("val areaListState", 1)[1].split("// ---------- .composer", 1)[0]
     composer = UI.split("// ---------- .composer", 1)[1].split("InputCard(", 1)[0]
     assert 'if (card.loading) item {' in message_area
-    assert '} else if (live && showHome) {' in message_area
-    assert 'item(key = "home-recommendation-deck")' in message_area
-    assert 'home-quick-suggestions' not in message_area
-    assert 'QuickHomeSuggestions(quickPrompts, homeProgress,' in composer
-    assert 'allowSelection = !homeDragging && !homeExpanded' in composer
+    assert 'if (live && showHome && !card.loading) {' in message_area
+    assert 'item(key = "home-recommendation-deck")' not in message_area
+    assert 'EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,' in message_area
+    assert 'QuickHomeSuggestions' not in composer
+    assert 'homeProgress' not in composer
     assert 'if (card.sid == sessionId) chooseHomeSuggestion(text)' in message_area
     assert 'BackHandler(enabled = showHome && (homeExpanded || homeDeckVisible)' in UI
+    hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
+    assert '.verticalScroll(scroll, enabled = fullyReady)' in hero
+    assert 'QuickHomeSuggestions(quickPrompts, progress, quickHeight, compactReady,' in hero
+    assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
     quick = UI.split("private fun QuickHomeSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
-    assert "if (p >= 0.999f) return" in quick
-    assert "LocalConfiguration.current.screenHeightDp" in quick
-    assert ".heightIn(max = maxHeight * fraction)" in quick
-    assert ".graphicsLayer { alpha = fraction }" in quick
-    assert ".verticalScroll(rememberScrollState())" in quick
+    assert ".heightIn(max = maxHeight)" in quick
+    assert ".graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }" in quick
+    assert ".verticalScroll(rememberScrollState(), enabled = enabled)" in quick
     assert "SuggestionPill(text, Modifier.fillMaxWidth(), enabled = enabled)" in quick
 
 
+def assert_layer_only_contract(source):
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    measure = hero.split("SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->", 1)[1]
+    geometry, layers = measure.split("card.placeRelativeWithLayer(0, finalY", 1)
+    assert "progress.floatValue" not in geometry, "drag progress must not invalidate measurement/placement"
+    assert "collapsedHeight" not in geometry
+    assert geometry.count(".measure(") == 2  # one static calibration and one equal-size pass, not extra copies
+    assert "it.measure(Constraints.fixedWidth(width))" in geometry
+    assert "it.measure(Constraints.fixed(width, cardHeight))" in geometry
+    assert "val cardHeight = sample.maxOf { it.height }" in geometry
+    assert "layout(width, expandedHeight.coerceIn(" in geometry
+    assert "val finalY = (cardHeight + gap) * index" in geometry
+    assert "progress.floatValue.coerceIn(0f, 1f)" in layers
+    assert "homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)" in layers
+    assert "homeDeckLayerScale(compactScale, p)" in layers
+    quick = source.split("private fun QuickHomeSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
+    assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
+    assert quick.count("progress.floatValue") == 1
+    assert "graphicsLayer { alpha = (1f - progress.floatValue)" in quick
+
+
+def test_deck_measurement_and_quick_rows_do_not_follow_progress():
+    assert_layer_only_contract(UI)
+    # Mutation checks: regress to animated measurement/height or a second natural-height pass.
+    for before, after in (
+        ("val width = constraints.maxWidth", "val p = progress.floatValue; val width = constraints.maxWidth"),
+        ("heightIn(max = maxHeight)", "heightIn(max = maxHeight * (1f - progress.floatValue))"),
+        ("it.measure(Constraints.fixedWidth(width))", "it.measure(Constraints.fixedWidth(width)); it.measure(Constraints.fixedWidth(width))"),
+    ):
+        # Restrict width mutation to the actual deck measure block.
+        if before.startswith("val width"):
+            idx = UI.index("SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->")
+            broken = UI[:idx] + UI[idx:].replace(before, after, 1)
+        else:
+            broken = UI.replace(before, after, 1)
+        try:
+            assert_layer_only_contract(broken)
+        except AssertionError:
+            continue
+        raise AssertionError("performance regression mutation was not rejected: " + before)
+
+
 def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
-    hero = UI.split("private fun EmptyHero(", 1)[1].split("private fun QuickHomeSuggestions", 1)[0]
+    hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun QuickHomeSuggestions", 1)[0]
     assert "detectVerticalDragGestures(" in hero
     assert "onDragCancel = { latestCancel() }" in hero
     assert "latestDrag(amount, dragRange)" in hero
     assert "tracker.calculateVelocity().y" in hero
     assert "change.consume()" in hero
-    assert 'clickable(onClickLabel = if (expanded) "收起推荐" else "展开推荐")' in hero
-    assert '.semantics { stateDescription =' in hero
-    assert "SubcomposeLayout(" in hero
-    assert "val cardHeight = sample.maxOf { it.height }" in hero
-    assert "it.measure(Constraints.fixed(width, cardHeight))" in hero
-    assert "val p = progress.floatValue.coerceIn(0f, 1f)" in hero
-    assert "collapsedHeight + (expandedHeight - collapsedHeight) * p" in hero
-    assert "(cardHeight + gap) * index * p" in hero
-    assert "scaleX = 1f - index * 0.055f * (1f - p)" in hero
-    assert "scaleY = 1f - index * 0.035f * (1f - p)" in hero
-    assert "alpha = 1f - index * 0.07f * (1f - p)" in hero
-    assert "card.placeRelativeWithLayer(0, y" in hero
+    assert 'Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }' in hero
+    assert 'Modifier.clickable(onClickLabel = "展开推荐", onClick = onOpen)' in hero
+    assert "onOpen = { latestChange(true) }" in hero
+    compact = hero.split("private fun CompactHomeRecommendation", 1)[1].split("private fun HomeRecommendationCard", 1)[0]
+    assert compact.count("maxLines = 1, overflow = TextOverflow.Ellipsis") == 2
+    assert "填入输入框" not in compact
+    assert compact.count("Modifier.matchParentSize()") == 2
     assert "onSuggestion(recommendation.prompt)" in hero
-    assert "textAlign = TextAlign.Center" in hero
-    assert 'if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick)' in hero
-    assert "else Modifier.clearAndSetSemantics {}" in hero
-    assert "recommendation.title" in hero and "recommendation.description" in hero
     assert 'Text("填入输入框"' in hero
     assert "homeProgress.floatValue = homeDeckDragProgress" in UI
     assert "homeExpanded = homeDeckSettleExpanded" in UI

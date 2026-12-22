@@ -53,6 +53,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -140,7 +141,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -2338,36 +2339,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     // 不发生第二次转场。
                                     Text("正在读取会话…", fontSize = 13.sp, color = text3Color(),
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp))
-                                } else if (live && showHome) {
-                                    item(key = "home-recommendation-deck") {
-                                        EmptyHero(homeExpanded, homeProgress, homeDragging,
-                                            onExpandedChange = { expanded ->
-                                                if (card.sid == sessionId && homeStillCurrent()) homeExpanded = expanded
-                                            },
-                                            onDragStart = {
-                                                if (card.sid == sessionId && homeStillCurrent()) {
-                                                    homeDragStart = homeProgress.floatValue
-                                                    homeDragging = true
-                                                }
-                                            },
-                                            onDrag = { delta, range ->
-                                                if (card.sid == sessionId && homeStillCurrent() && homeDragging)
-                                                    homeProgress.floatValue = homeDeckDragProgress(homeProgress.floatValue, delta, range)
-                                            },
-                                            onDragEnd = { velocity, threshold ->
-                                                if (card.sid == sessionId && homeStillCurrent() && homeDragging) {
-                                                    homeExpanded = homeDeckSettleExpanded(homeProgress.floatValue, velocity,
-                                                        homeDragStart, threshold)
-                                                    homeDragging = false
-                                                }
-                                            },
-                                            onDragCancel = {
-                                                if (card.sid == sessionId && homeStillCurrent()) homeDragging = false
-                                            },
-                                            onSuggestion = { text ->
-                                                if (card.sid == sessionId) chooseHomeSuggestion(text)
-                                            })
-                                    }
                                 }
                             }
                             itemsIndexed(card.msgs, key = { _, m -> m.messageId ?: "local-${m.localId}" }, contentType = { _, m -> m.role }) { index, m ->
@@ -2563,6 +2534,36 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 }
                             }
                         }
+                        // Home is a fixed sibling viewport, not a variable-height lazy item.
+                        if (live && showHome && !card.loading) {
+                            EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,
+                                onExpandedChange = { expanded ->
+                                    if (card.sid == sessionId && homeStillCurrent()) homeExpanded = expanded
+                                },
+                                onDragStart = {
+                                    if (card.sid == sessionId && homeStillCurrent()) {
+                                        homeDragStart = homeProgress.floatValue
+                                        homeDragging = true
+                                    }
+                                },
+                                onDrag = { delta, range ->
+                                    if (card.sid == sessionId && homeStillCurrent() && homeDragging)
+                                        homeProgress.floatValue = homeDeckDragProgress(homeProgress.floatValue, delta, range)
+                                },
+                                onDragEnd = { velocity, threshold ->
+                                    if (card.sid == sessionId && homeStillCurrent() && homeDragging) {
+                                        homeExpanded = homeDeckSettleExpanded(homeProgress.floatValue, velocity,
+                                            homeDragStart, threshold)
+                                        homeDragging = false
+                                    }
+                                },
+                                onDragCancel = {
+                                    if (card.sid == sessionId && homeStillCurrent()) homeDragging = false
+                                },
+                                onSuggestion = { text ->
+                                    if (card.sid == sessionId) chooseHomeSuggestion(text)
+                                })
+                        }
                     }
                 }
 
@@ -2621,11 +2622,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             },
                             onShowNow = { item -> queueNowConfirm = item },
                         )
-                    if (showHome) {
-                        QuickHomeSuggestions(quickPrompts, homeProgress,
-                            allowSelection = !homeDragging && !homeExpanded,
-                            onSuggestion = { text -> chooseHomeSuggestion(text) })
-                    }
                     InputCard(
                         input = input, onInput = { input = it },
                         focusRequester = inputFocus,
@@ -2971,19 +2967,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 }
 
-/* Follow touch continuously; the parent controls the progress shared by the deck and quick list. */
+/* Fixed home viewport. Progress changes only layer transforms/opacity. The normal
+ * conversation list and measured composer never participate in the animation. */
 @Composable
-private fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean,
-                      onExpandedChange: (Boolean) -> Unit, onDragStart: () -> Unit,
-                      onDrag: (Float, Float) -> Unit, onDragEnd: (Float, Float) -> Unit,
-                      onDragCancel: () -> Unit, onSuggestion: (String) -> Unit) {
+internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean,
+                      quickPrompts: List<String>, onExpandedChange: (Boolean) -> Unit,
+                      onDragStart: () -> Unit, onDrag: (Float, Float) -> Unit,
+                      onDragEnd: (Float, Float) -> Unit, onDragCancel: () -> Unit,
+                      onSuggestion: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    // Only endpoint interactivity recomposes; continuous motion is read in the measure phase.
-    val compactReady by remember(progress, dragging) {
-        derivedStateOf { !dragging && progress.floatValue <= 0.02f }
+    val compactReady by remember(progress, dragging, expanded) {
+        derivedStateOf { !expanded && !dragging && progress.floatValue <= 0.001f }
     }
-    val fullyReady by remember(progress, dragging) {
-        derivedStateOf { !dragging && progress.floatValue >= 0.98f }
+    val fullyReady by remember(progress, dragging, expanded) {
+        derivedStateOf { expanded && !dragging && progress.floatValue >= 0.999f }
     }
     val latestChange by rememberUpdatedState(onExpandedChange)
     val latestStart by rememberUpdatedState(onDragStart)
@@ -3005,65 +3002,141 @@ private fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean
             }
         )
     }
-    Column(Modifier.fillMaxWidth().padding(top = 18.dp, bottom = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        AiBrandMark(36)
-        Text("今天，想推进哪件事？", style = MaterialTheme.typography.headlineSmall,
-            color = scheme.onSurface, textAlign = TextAlign.Center)
-        Column(Modifier.widthIn(max = 440.dp).fillMaxWidth().then(gesture)
-            .clickable(onClickLabel = if (expanded) "收起推荐" else "展开推荐") {
-                latestChange(!expanded)
-            }
-            .semantics { stateDescription = if (expanded) "推荐已展开" else "推荐已收起" }
-            .heightIn(min = 48.dp).padding(vertical = 5.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center) {
-            Box(Modifier.width(32.dp).height(3.dp)
-                .background(scheme.primary, RoundedCornerShape(3.dp)))
-            Spacer(Modifier.height(5.dp))
-            Text(if (expanded) "下滑或点击收起" else "上滑或点击展开全部推荐",
-                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant,
-                textAlign = TextAlign.Center)
+    val weekdayGreeting = remember {
+        val day = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK)
+        "星期" + listOf("日", "一", "二", "三", "四", "五", "六")[day - 1] + "愉快"
+    }
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().padding(horizontal = 12.dp)) {
+        // Reserve room visually for independent quick questions, without measuring the
+        // composer differently. The centre and all final card endpoints stay fixed.
+        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val compactSpace = 158f * fontScale
+        val quickHeight = minOf((maxHeight.value * 0.42f).coerceIn(72f, 218f),
+            (maxHeight.value - compactSpace).coerceAtLeast(0f)).dp
+        val collapsedLift = ((maxHeight.value - quickHeight.value - compactSpace) * 0.5f)
+            .coerceAtLeast(0f).dp
+        val liftPx = with(LocalDensity.current) { collapsedLift.toPx() }
+        val scroll = rememberScrollState()
+        LaunchedEffect(expanded) {
+            if (!expanded && scroll.value != 0) scroll.scrollTo(0)
         }
-        // Measure natural heights at the actual width and font scale first; final cards all
-        // use the largest height. Intermediate progress changes graphics/placement, not text.
-        SubcomposeLayout(Modifier.widthIn(max = 440.dp).fillMaxWidth().clipToBounds()) { constraints ->
-            val width = constraints.maxWidth
-            val count = HOME_RECOMMENDATIONS.size
-            val sample = subcompose("deck-measure") {
-                HOME_RECOMMENDATIONS.forEach { recommendation ->
-                    HomeRecommendationCard(recommendation, enabled = false, onClick = {})
+        Column(Modifier.fillMaxSize().verticalScroll(scroll, enabled = fullyReady)
+            .padding(top = 14.dp, bottom = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            // Outer gesture anchor is stable while the title is translated.
+            Box(Modifier.fillMaxWidth().testTag("home-deck-handle").then(gesture)) {
+                Column(Modifier.fillMaxWidth().graphicsLayer {
+                    translationY = liftPx * (1f - progress.floatValue)
+                }, horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(weekdayGreeting, style = MaterialTheme.typography.bodyMedium,
+                        color = scheme.onSurfaceVariant, textAlign = TextAlign.Center)
+                    Text("今天，想推进哪件事？", style = MaterialTheme.typography.titleLarge,
+                        color = scheme.onSurface, textAlign = TextAlign.Center)
                 }
-            }.map { it.measure(Constraints.fixedWidth(width)) }
-            val cardHeight = sample.maxOf { it.height }
-            val gap = 8.dp.roundToPx()
-            val peek = 9.dp.roundToPx()
-            val p = progress.floatValue.coerceIn(0f, 1f)
-            val cards = subcompose("deck-cards") {
-                HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
-                    val enabled = (index == 0 && compactReady) || fullyReady
-                    HomeRecommendationCard(recommendation,
-                        modifier = if (index == 0) gesture else Modifier,
-                        enabled = enabled,
-                        onClick = { onSuggestion(recommendation.prompt) })
-                }
-            }.map { it.measure(Constraints.fixed(width, cardHeight)) }
-            val collapsedHeight = cardHeight + peek * (count - 1)
-            val expandedHeight = cardHeight * count + gap * (count - 1)
-            val deckHeight = (collapsedHeight + (expandedHeight - collapsedHeight) * p).toInt()
-                .coerceIn(constraints.minHeight, constraints.maxHeight)
-            layout(width, deckHeight) {
-                cards.forEachIndexed { index, card ->
-                    val y = (peek * index * (1f - p) + (cardHeight + gap) * index * p).toInt()
-                    card.placeRelativeWithLayer(0, y, zIndex = (count - index).toFloat()) {
-                        scaleX = 1f - index * 0.055f * (1f - p)
-                        scaleY = 1f - index * 0.035f * (1f - p)
-                        alpha = 1f - index * 0.07f * (1f - p)
-                        transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+            }
+            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()
+                .then(if (!expanded || dragging) gesture else Modifier)) {
+                // Two static measurement passes establish one common natural height.
+                // Crucially, progress is NOT read in measurement or placement; only
+                // layer properties observe it, so drag frames never remeasure the cards.
+                SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+                    val width = constraints.maxWidth
+                    val count = HOME_RECOMMENDATIONS.size
+                    val sample = subcompose("equal-card-measure") {
+                        HOME_RECOMMENDATIONS.forEach { recommendation ->
+                            HomeRecommendationCard(recommendation, enabled = false, onClick = {})
+                        }
+                    }.map { it.measure(Constraints.fixedWidth(width)) }
+                    val cardHeight = sample.maxOf { it.height }
+                    val gap = 8.dp.roundToPx()
+                    val peek = 8.dp.toPx()
+                    val compactScale = (72.dp.toPx() / cardHeight).coerceIn(0.25f, 1f)
+                    val cards = subcompose("equal-card-content") {
+                        HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
+                            HomeRecommendationCard(recommendation,
+                                modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady,
+                                onClick = { onSuggestion(recommendation.prompt) })
+                        }
+                    }.map { it.measure(Constraints.fixed(width, cardHeight)) }
+                    val expandedHeight = cardHeight * count + gap * (count - 1)
+                    layout(width, expandedHeight.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+                        cards.forEachIndexed { index, card ->
+                            val finalY = (cardHeight + gap) * index
+                            card.placeRelativeWithLayer(0, finalY, zIndex = (count - index).toFloat()) {
+                                val p = progress.floatValue.coerceIn(0f, 1f)
+                                val collapsedY = liftPx + peek * index
+                                translationY = homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)
+                                scaleX = homeDeckLayerScale(1f - index * 0.045f, p)
+                                scaleY = homeDeckLayerScale(compactScale, p)
+                                alpha = p
+                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+                            }
+                        }
                     }
                 }
+                // The real compact card remains the same hit target throughout the drag.
+                // It crossfades into the expanding full cards; short tap opens, never sends.
+                if (!fullyReady) {
+                    CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(),
+                        modifier = Modifier.fillMaxWidth().testTag("home-deck-compact").graphicsLayer {
+                            val p = progress.floatValue.coerceIn(0f, 1f)
+                            translationY = liftPx * (1f - p)
+                            alpha = 1f - p
+                        },
+                        enabled = compactReady,
+                        onOpen = { latestChange(true) })
+                }
             }
+        }
+        if (expanded || dragging) {
+            Box(Modifier.align(Alignment.TopStart).size(48.dp).testTag("home-deck-close").graphicsLayer {
+                alpha = progress.floatValue
+            }.clip(CircleShape)
+                .then(if (expanded) Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }
+                    else Modifier.clearAndSetSemantics {}),
+                contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Close, scheme.onSurfaceVariant, Modifier.size(20.dp))
+            }
+        }
+        // Quick questions are a bottom-aligned overlay in the same fixed viewport.
+        // They never alter composerPx or the deck's available height during a gesture.
+        if (!fullyReady && quickHeight >= 48.dp) {
+            QuickHomeSuggestions(quickPrompts, progress, quickHeight, compactReady,
+                modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows"),
+                onSuggestion = onSuggestion)
+        }
+    }
+}
+
+@Composable
+private fun CompactHomeRecommendation(recommendation: HomeRecommendation, modifier: Modifier,
+                                      enabled: Boolean, onOpen: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(18.dp)
+    Box(modifier.widthIn(max = 440.dp)) {
+        // Only the surfaces peek out. No duplicate semantics or repeated CTA in collapsed mode.
+        Box(Modifier.matchParentSize().padding(start = 20.dp, end = 20.dp, top = 12.dp)
+            .background(scheme.surfaceVariant, shape)
+            .border(BorderStroke(1.dp, scheme.outline), shape))
+        Box(Modifier.matchParentSize().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 5.dp)
+            .background(scheme.surfaceVariant, shape)
+            .border(BorderStroke(1.dp, scheme.outline), shape))
+        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp).clip(shape)
+            .background(scheme.surface, shape).border(BorderStroke(1.dp, scheme.outline), shape)
+            .then(if (enabled) Modifier.clickable(onClickLabel = "展开推荐", onClick = onOpen)
+                else Modifier.clearAndSetSemantics {})
+            .heightIn(min = 64.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(recommendation.description, style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            FenverIcon(FenverIcon.ChevronDown, scheme.onSurfaceVariant, Modifier.size(16.dp))
         }
     }
 }
@@ -3072,37 +3145,36 @@ private fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean
 private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier: Modifier = Modifier,
                                    enabled: Boolean = true, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(20.dp)
     Column(modifier.clip(shape).background(scheme.surface, shape)
         .border(BorderStroke(1.dp, scheme.outline), shape)
-        .then(if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick)
-            else Modifier.clearAndSetSemantics {})
-        .heightIn(min = 80.dp).padding(horizontal = 18.dp, vertical = 15.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp)) {
-        Box(Modifier.width(24.dp).height(3.dp)
-            .background(scheme.primary, RoundedCornerShape(3.dp)))
-        Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
-            color = scheme.onSurface)
+        .then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
+        .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(recommendation.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
         Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
             color = scheme.onSurfaceVariant)
-        Text("填入输入框", style = MaterialTheme.typography.labelMedium, color = scheme.primary)
+        Spacer(Modifier.weight(1f))
+        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+            .background(scheme.surfaceVariant)
+            .then(if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick) else Modifier)
+            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+            contentAlignment = Alignment.Center) {
+            Text("填入输入框", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
+        }
     }
 }
 
 @Composable
-private fun QuickHomeSuggestions(prompts: List<String>, progress: FloatState, allowSelection: Boolean,
+private fun QuickHomeSuggestions(prompts: List<String>, progress: FloatState, maxHeight: Dp,
+                                 enabled: Boolean, modifier: Modifier = Modifier,
                                  onSuggestion: (String) -> Unit) {
-    val p = progress.floatValue
-    if (p >= 0.999f) return
-    val enabled = allowSelection && p <= 0.02f
-    val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.34f).coerceIn(80f, 246f).dp
-    val fraction = (1f - p).coerceIn(0f, 1f)
-    Column(Modifier.fillMaxWidth().heightIn(max = maxHeight * fraction)
-        .clipToBounds().graphicsLayer { alpha = fraction }
+    // Fixed maximum height; only the draw layer fades. Invisible rows cannot capture touch.
+    Column(modifier.widthIn(max = 440.dp).fillMaxWidth().heightIn(max = maxHeight)
+        .clipToBounds().graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }
         .then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
-        .verticalScroll(rememberScrollState())
-        .padding(bottom = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        .verticalScroll(rememberScrollState(), enabled = enabled).padding(bottom = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)) {
         prompts.forEach { text ->
             SuggestionPill(text, Modifier.fillMaxWidth(), enabled = enabled) { onSuggestion(text) }
         }
@@ -4316,8 +4388,8 @@ private fun SuggestionPill(text: String, modifier: Modifier = Modifier,
                            enabled: Boolean = true, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Row(modifier.clip(RoundedCornerShape(14.dp))
-        .background(scheme.surface, RoundedCornerShape(14.dp))
-        .clickable(enabled = enabled, onClickLabel = "填入输入框", onClick = onClick)
+        .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框", onClick = onClick)
+            else Modifier.clearAndSetSemantics {})
         .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {

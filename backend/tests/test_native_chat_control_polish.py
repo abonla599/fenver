@@ -34,9 +34,9 @@ def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract()
 
 def test_quick_suggestions_and_attachment_tiles_use_subordinate_surfaces():
     suggestions = UI.split("private fun SuggestionPill(", 1)[1].split("/* ---------------- 消息行", 1)[0]
-    assert "background(scheme.surface" in suggestions
+    assert ".background(" not in suggestions
     assert ".border(" not in suggestions
-    assert '.clickable(enabled = enabled, onClickLabel = "填入输入框", onClick = onClick)' in suggestions
+    assert 'if (enabled) Modifier.clickable(onClickLabel = "填入输入框", onClick = onClick)' in suggestions
     assert ".heightIn(min = 48.dp)" in suggestions
     assert "FenverIcon.ChevronRight" in suggestions
     attachments = UI.split("private fun AttachTile(", 1)[1].split("private fun SuggestionPill(", 1)[0]

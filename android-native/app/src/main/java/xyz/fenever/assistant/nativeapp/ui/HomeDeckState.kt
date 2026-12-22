@@ -19,10 +19,10 @@ internal val HOME_QUICK_PROMPT_GROUPS = listOf(
         "今天晚饭吃什么？帮我想个菜单", "帮我列一份一周采购清单",
         "帮我安排一次简单的房间整理", "给我一个轻松的作息调整方案",
         "帮我规划周末的家务和休息时间", "怎样把日常开销记录得更简单？"),
-    listOf("帮我把今天的学习任务分成几个小步骤", "帮我设计一个25分钟专注学习安排",
-        "给我一个复习笔记的整理模板", "帮我梳理这周需要完成的工作",
-        "帮我想一个高效会议纪要模板", "帮我制定明天的工作计划",
-        "给我一个周末复盘的简单清单", "帮我做一份下周学习计划"),
+    listOf("给我一个专注学习的小技巧", "用简单例子解释我接下来发的知识点",
+        "帮我想个笔记标题", "给我一个记单词的小方法",
+        "帮我出一道小练习题", "解释一下我接下来发的公式",
+        "学习累了，怎么短暂休息一下？", "给我一个适合周末练习的英语小话题"),
     listOf("帮我写条请假消息，自然一点", "这段话帮我改得更客气一点",
         "帮我写一句简短的感谢", "帮我准备一条礼貌的提醒消息",
         "怎样婉拒一个不方便接受的邀请？", "帮我把一件事解释得更清楚",
@@ -55,3 +55,10 @@ internal fun homeQuickPrompts(hour: Int, weekday: Int, dayOfYear: Int, epoch: In
         eligible[index]
     }
 }
+
+/** Layer-only interpolation. At 1f every expanded card ends at its measured slot. */
+internal fun homeDeckLayerTranslation(collapsedY: Float, finalY: Float, progress: Float): Float =
+    (collapsedY - finalY) * (1f - progress.coerceIn(0f, 1f))
+
+internal fun homeDeckLayerScale(compactScale: Float, progress: Float): Float =
+    compactScale + (1f - compactScale) * progress.coerceIn(0f, 1f)

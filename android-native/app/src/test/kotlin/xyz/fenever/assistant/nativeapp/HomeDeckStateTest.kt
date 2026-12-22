@@ -38,4 +38,14 @@ class HomeDeckStateTest {
             homeQuickPrompts(19, 7, 355, epoch).any { it.contains("周末") }
         })
     }
+
+    @Test fun layerInterpolationUsesFixedEndpoints() {
+        assertEquals(180f, homeDeckLayerTranslation(180f, 0f, 0f), 0.001f)
+        assertEquals(90f, homeDeckLayerTranslation(180f, 0f, 0.5f), 0.001f)
+        assertEquals(-40f, homeDeckLayerTranslation(180f, 260f, 0.5f), 0.001f)
+        assertEquals(0f, homeDeckLayerTranslation(180f, 260f, 1f), 0.001f)
+        assertEquals(0.4f, homeDeckLayerScale(0.4f, 0f), 0.001f)
+        assertEquals(0.7f, homeDeckLayerScale(0.4f, 0.5f), 0.001f)
+        assertEquals(1f, homeDeckLayerScale(0.4f, 1f), 0.001f)
+    }
 }
