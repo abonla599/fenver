@@ -159,7 +159,7 @@ def test_the_warmer_loop_fetches_through_the_single_cache_entry(monkeypatch):
 def test_metadata_gets_travel_on_the_fast_lane_with_one_retry():
     api = _code(NATIVE / "Api.kt")
     meta_client = api[api.index("private val metaClient = OkHttpClient.Builder()"):
-                      api.index("private fun request(")]
+                      api.index("private fun failDetail(")]
     assert "connectTimeout(10, TimeUnit.SECONDS)" in meta_client
     assert "readTimeout(15, TimeUnit.SECONDS)" in meta_client, "快线读超时不是 15 秒档"
     assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in meta_client
@@ -180,9 +180,26 @@ def test_metadata_gets_travel_on_the_fast_lane_with_one_retry():
         "重试没按'只重网络层失败'收口"
     assert "class ApiException(val status: Int, message: String) : Exception(message)" in api
     assert "throw last!!" in get_meta
-    # 大超时保留给流式与字节；普通非 GET 从长线派生、禁止自动重发。
-    assert "readTimeout(5, TimeUnit.MINUTES)" in api, "流式的 5 分钟档被一起改掉了"
-    assert "client.newCall(rb.build()).execute()" in api
+    # 大超时保留给流式与字节；实际入口现为固定原身份的独立 transport，
+    # 不再以活 Prefs 拼请求。不能只证明一个未接线的 5 分钟 client 存在。
+    long_client = api[api.index("private val client = OkHttpClient.Builder()"):
+                      api.index("private val metaClient = OkHttpClient.Builder()")]
+    assert "readTimeout(5, TimeUnit.MINUTES)" in long_client, "流式的 5 分钟档被一起改掉了"
+    assert "private fun request(" not in api, "废弃的活身份请求构造器不应复活"
+    assert "private val streamTransport = ScopedStreamTransport(client)" in api
+    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)" in api
+    stream = _code(NATIVE / "ScopedStreamTransport.kt")
+    assert "client = baseClient.newBuilder()" in stream
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in stream
+    assert "Request.Builder().url(origin.trimEnd('/') + \"/v1/chat/stream\")" in stream
+    assert 'header("Authorization", "Bearer " + token)' in stream
+    assert "override fun isOneShot() = true" in stream
+    assert stream.rindex("if (!current())") < stream.index("client.newCall(request).execute()")
+    assert "private val attachmentTransport = AttachmentTransport(client)" in api
+    assert "attachmentTransport.exchange(path, body, scope.server, scope.token, scope::current)" in api
+    attachments = _code(NATIVE / "AttachmentTransport.kt")
+    assert "client = base.newBuilder()" in attachments
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in attachments
     assert "mutationClient.newCall(req).execute()" in call_once, "非 GET 被挪进快线了"
     mutation = api[api.index("private val mutationClient"):api.index("private val ladderClient")]
     assert "mutationClient = client.newBuilder()" in mutation

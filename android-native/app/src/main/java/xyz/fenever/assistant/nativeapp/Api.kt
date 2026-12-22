@@ -241,13 +241,6 @@ object Api {
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .build()
 
-    private fun request(path: String, tokenOverride: String? = null): Request.Builder =
-        Request.Builder().url(Prefs.baseUrl.trimEnd('/') + path)
-            .apply {
-                val t = tokenOverride ?: Prefs.token
-                if (t.isNotEmpty()) header("Authorization", "Bearer " + t)
-            }
-
     private fun failDetail(body: String, status: Int): String =
         runCatching {
             json.parseToJsonElement(body).jsonObject["detail"]?.jsonPrimitive?.contentOrNull

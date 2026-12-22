@@ -50,7 +50,9 @@ def test_paste_toolbar_default_restored_round11():
 def test_status_banners_self_dismiss():
     assert re.search(r"LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)", CHAT), \
         "状态条要 6 秒自收：红色提示常驻被真机点名（第 4 轮反馈）"
-    denied = re.search(r"voice\.onMicServiceDenied = \{[\s\S]*?\n    \}", CHAT)
+    assert re.search(r'LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)\s*streamUi\.setStatus\(""\)', CHAT), \
+        "状态条计时结束必须清空实际 ViewModel 提示"
+    denied = re.search(r"voice\.onMicServiceDenied = (?:denied@)?\{[\s\S]*?\n    \}", CHAT)
     assert denied and ", true)" not in denied.group(0), \
         "语音服务拒录音的提示是提醒不是报错，不许用红色档"
 

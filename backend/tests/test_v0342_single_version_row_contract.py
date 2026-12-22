@@ -83,7 +83,7 @@ OLD_DIALOG = 'UpdateAvailableDialog('
 NEXT_ROW = 'SetRow(FenverIcon.Mail, "意见反馈"'
 # 新口径的按钮：文字里带版本号（号码只出现在这一颗带标签的按钮里），点击一步进下载。
 OFFER_CHIP = 'SetMini("发现新版本 " + Updater.available.orEmpty()'
-OFFER_CLICK = 'Updater.attemptDownload(appCtx)'
+OFFER_CLICK = 'Updater.attemptDownload(appCtx, accountIdentity)'
 
 # 禁止字符串那一族：第二个号的来源与拼装手法。条数与集合各钉一道（独立手抄，
 # 不是 len() 派生）——砍味或换味都必红，见 test_the_forbidden_list_keeps_its_full_length。
@@ -142,6 +142,8 @@ def _version_row_problems(ui: str) -> list[str]:
     ver = _row(ui)
     if OFFER_CLICK not in ver:
         return ["no-trigger"]
+    if ver.count(OFFER_CLICK) != 1 or ui.count(OFFER_CLICK) != 1:
+        return ["duplicate-trigger"]
     persist = ver[:ver.index(OFFER_CLICK)]
     if persist.count("SetValText(") != 1 or "SetValText(shellVer)" not in persist:
         problems.append("value-slot")
@@ -304,7 +306,8 @@ def test_the_offer_button_labels_the_number_and_starts_the_download():
     # 用 enabled 当开关，没有新版时那一行就会多出一颗点不动的「发现新版本 」
     assert "enabled = Updater.available != null" not in ui, \
         "按钮又用 enabled 当开关了：没新版时它会以置灰形态常驻在版本行里"
-    assert OFFER_CLICK in ui, "点「发现新版本」没有一步进下载"
+    assert ui.count(OFFER_CLICK) == 1, "点「发现新版本」必须有且仅有一个固定身份的一步下载入口"
+    assert "if (accountCurrent()) " + OFFER_CLICK in _row(ui), "旧设置页不许触发另一身份的下载"
     assert "Updater.startCheck(" not in ui and "Updater.startCheck(" not in upd, \
         "更新这条路里又出现了「先检查」那一拍：两步形状回来了"
     # 全页只有这一处报可安装的版本号
@@ -312,6 +315,15 @@ def test_the_offer_button_labels_the_number_and_starts_the_download():
     assert OLD_DIALOG not in ui and OLD_DIALOG not in upd, "旧的一次性邀约弹层还在"
     assert "offerUpdate" not in ui, "旧的待弹旗标还在：它会让弹层与按钮同时成为报号出口"
     assert "fun UpdateAvailableDialog(" not in upd, "旧邀约弹层函数没删干净"
+
+
+def test_the_offer_trigger_rejects_live_rebinding_and_duplicate_click():
+    """Scoped action anchor must not silently accept the old live-origin call."""
+    ui = _ui()
+    assert not _version_row_problems(ui)
+    for invalid in ("Updater.attemptDownload(appCtx)", "Updater.attemptDownload(appCtx, Prefs.requestIdentity())"):
+        assert "no-trigger" in _version_row_problems(ui.replace(OFFER_CLICK, invalid, 1))
+    assert "duplicate-trigger" in _version_row_problems(ui.replace(OFFER_CLICK, OFFER_CLICK + "\n        " + OFFER_CLICK, 1))
 
 
 def test_the_download_path_reports_human_reasons():
