@@ -185,6 +185,8 @@ import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.ReplyTarget
 import xyz.fenever.assistant.nativeapp.MessageScope
+import xyz.fenever.assistant.nativeapp.MessageMetadataIdentity
+import xyz.fenever.assistant.nativeapp.matchMessageMetadata
 import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
 import xyz.fenever.assistant.nativeapp.StreamNeedHistoryException
 import xyz.fenever.assistant.nativeapp.Usage
@@ -498,6 +500,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var replyDraft by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<ReplyTarget?>(null) }
     var replyDraftScope by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<MessageScope?>(null) }
     var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
+    var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
+    // A reopen is only authoritative after its GET succeeds, not when the drawer is tapped.
+    var historyAwaitingLoad by remember(identityId, Prefs.baseUrl) { mutableStateOf<Pair<String, Int>?>(null) }
     val reactionsPending = remember(identityId, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
     // 同一份快照也给模型清单：顶栏模型芯片与设置页首帧都不再空一拍。
     var providers by remember { mutableStateOf(bootSnapshot.models) }
@@ -649,6 +654,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val focusManager = LocalFocusManager.current
 
     fun setStatus(t: String, err: Boolean = false) { status = t; statusErr = err }
+    fun historyWritesBlocked() = metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)
+    fun historyWriteStatus() {
+        setStatus("会话历史未确认，已暂停发送和修改。请重新打开会话；输入框草稿会保留。" +
+            if (editingIndex != null) "编辑中的文字请先复制。" else "", true)
+    }
+    fun allowHistoryWrite(): Boolean {
+        if (!historyWritesBlocked()) return true
+        historyWriteStatus()
+        return false
+    }
 
     // 提示条 6 秒自己收（第 4 轮真机反馈：红色提示常驻非常影响观感）。
     // 「生成中…」这类由流程自己清的空串不碍事；常驻从此没有。
@@ -938,6 +953,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // switchSession：getSession 拉全量消息（含服务端留存的附件条目）
     fun openSession(id: String) {
         val epoch = sessionEpoch + 1
+        historyAwaitingLoad = id to epoch
         sessionEpoch = epoch
         swappedOnce = true   // v0.36.1 动效：从这一次起切换才走「挤入卡片」转场
         sessionId = id; Prefs.lastSessionId = id
@@ -952,6 +968,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         scope.launch {
             runCatching { Api.getSession(id) }.onSuccess { d ->
                 if (epoch != sessionEpoch || Prefs.currentEntry()?.userId.orEmpty() != ownerAtLoad || Prefs.baseUrl != serverAtLoad) return@onSuccess   // 已不是当前会话的请求：丢
+                if (d.session_id != id) {
+                    sessionLoading = false
+                    historyWriteStatus()
+                    return@onSuccess
+                }
                 messages = d.messages.map { m ->
                     UiMsg(m.role, m.content, m.message_id, m.model,
                         attachments = (m.attachments ?: emptyList())
@@ -959,7 +980,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // 落盘回放：重开一条会话也看得见过程（服务端那份 trace 就是为这一句留的）
                         trace = traceFromStored(m.trace), messageRef = m.message_ref, reaction = m.reaction, replyTo = m.reply_to)
                 }
+                historyAwaitingLoad = null
                 sessionLoading = false
+                if (status.startsWith("会话历史未确认")) setStatus("")
             }.onFailure {
                 if (epoch == sessionEpoch && Prefs.currentEntry()?.userId.orEmpty() == ownerAtLoad &&
                     Prefs.baseUrl == serverAtLoad) {
@@ -1125,6 +1148,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // ---------- 持久化与出站（app.js replaceMessages / outbound 的原生对位） ----------
     /** 返回是否落到了服务端。true 也涵盖"本地草稿会话根本没 id"——那没什么可落。 */
     suspend fun persist(list: List<UiMsg>, messageScope: MessageScope? = null): Boolean {
+        if (!allowHistoryWrite()) return false
         if (sessionId.isEmpty()) return true
         return try {
             // trace 必须随行回写：整份历史是 PUT 全量替换，这一句不带 trace，
@@ -1163,7 +1187,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val epoch = sessionEpoch
         val requestScope = canonicalReplyScope ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
-        if (sid.isBlank()) return false
+        if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
         val detail = runCatching { Api.getMessageMetadata(sid, requestScope) }.getOrNull() ?: return false
         if (!requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
             detail.session_id != sid) return false
@@ -1177,18 +1201,37 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     reaction = m.reaction, replyTo = m.reply_to)
             }
             awaitingReplySync = false
+            metadataRefreshBlocked = false
             return true
         }
-        if (messages.filter { !it.transient } != snapshot || detail.messages.size != snapshot.size) return false
-        if (detail.messages.zip(snapshot).any { (remote, local) ->
-                remote.role != local.role || remote.content != local.content ||
-                    remote.message_id != local.messageId
-            }) return false
-        val metadata = snapshot.zip(detail.messages).associate { (local, remote) -> local.localId to remote }
+        if (messages.filter { !it.transient } != snapshot) return false
+        val match = matchMessageMetadata(
+            snapshot.map { MessageMetadataIdentity(it.role, it.content, it.messageId, it.messageRef) },
+            detail.messages.map { MessageMetadataIdentity(it.role, it.content, it.message_id, it.message_ref) }
+        )
+        if (match == null) {
+            // Proven disagreement: stop using this stale positional snapshot for metadata.
+            // Reopening the session restores authoritative rows and resets the scope.
+            metadataRefreshBlocked = true
+            // The same stale snapshot is also unsafe for the legacy whole-history PUT.
+            historyWriteStatus()
+            messages = messages.map {
+                if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null)
+            }
+            replyDraft = null; replyDraftScope = null
+            return false
+        }
+        val metadata = detail.messages.zip(snapshot).mapIndexed { index, (remote, local) ->
+            local.localId to if (match[index]) remote else null
+        }.toMap()
         messages = messages.map { local ->
-            metadata[local.localId]?.let { remote ->
-                local.copy(messageRef = remote.message_ref, reaction = remote.reaction, replyTo = remote.reply_to)
-            } ?: local
+            if (local.transient) local else {
+                val remote = metadata[local.localId]
+                local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)
+            }
+        }
+        if (replyDraft?.message_ref?.let { ref -> messages.none { it.messageRef == ref } } == true) {
+            replyDraft = null; replyDraftScope = null
         }
         return true
     }
@@ -1348,7 +1391,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * maybeRelay/sendNow——先声明空槽，sendNow/maybeRelay 全部就位后再接线。 */
     var afterStreamEnd: (String, Int, Boolean) -> Unit = { _, _, _ -> }
     fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {
-        if (busy) return
+        if (!allowHistoryWrite() || busy) return
         streamJob = scope.launch {
             // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
             // pullFromHistory 的机制，扣的换成发流这一刻的请求号与会话 id）。用户从 A
@@ -1620,12 +1663,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // NonCancellable 块内：裸调一抛，后面的 afterStreamEnd 就被截掉，
                 // forceNext 插话隐身（用户点了「立即插话」却什么都没有）。
                 if (sawSuspend) runCatching { refreshTaskCard() }
-                if (mine() && !failed && !stopped && !awaitingReplySync) setStatus("")
+                if (!historyWritesBlocked()) {
+                    if (mine() && !failed && !stopped && !awaitingReplySync) setStatus("")
+                }
                 // 收尾同一 job 内触发接力。normal 只认「真的好好说完了」：停止/失败/
                 // 断线取回/服务端 cancelled、cannot_resume 全算异常——异常时不该在用户
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
                 val normal = !failed && !stopped && !needHistory && !stopRequested && !awaitingReplySync &&
-                    doneStatus != "cancelled" && doneStatus != "cannot_resume"
+                    doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 afterStreamEnd(sidAtSend, epochAtSend, normal)
             }
         }
@@ -1682,6 +1727,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
      * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
     fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {
+        if (!allowHistoryWrite()) {
+            // Voice input can arrive outside the composer; preserve it instead of sending it.
+            if (input.text.isEmpty() && text.isNotBlank())
+                input = TextFieldValue(text, selection = TextRange(text.length))
+            return
+        }
         if (awaitingReplySync) {
             setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
             return
@@ -1721,6 +1772,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (t.isEmpty() && pending.isEmpty()) return
         streamJob = null
         scope.launch {
+            if (!allowHistoryWrite()) return@launch
             if (providers.isEmpty()) {
                 // 冷启动清单还没回来的那几秒按了发送：先说一声在补拉，别让键像坏了
                 //（v0.28.2 真机反馈 2；快线超时见 Api.metaClient，不会再挂 5 分钟）
@@ -1735,7 +1787,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 settingsPage = "providers"
                 return@launch
             }
-            if (!ensureSession()) return@launch
+            if (!allowHistoryWrite() || !ensureSession()) return@launch
+            if (!allowHistoryWrite()) return@launch
             if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return@launch }
             val atts = pending.toList()
             pending = emptyList()
@@ -1763,6 +1816,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val key = queueKeyOf(sidAtSend)
         val items = queues[key].orEmpty()
         val sameSession = epochAtSend == sessionEpoch && sidAtSend == sessionId
+        if (sameSession && !allowHistoryWrite()) {
+            queuePaused[key] = true
+            return
+        }
         if (!canRelay(normal, sameSession, foreground, queuePaused[key] == true,
                 busy, items.isNotEmpty())) {
             if (!normal || !sameSession) queuePaused[key] = true
@@ -1773,6 +1830,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // ——用户可能又发了一条/切了会话/退到后台/按了暂停，所以醒来后全量重验。
             delay(300)
             val fresh = queues[key].orEmpty()
+            if (epochAtSend == sessionEpoch && sidAtSend == sessionId && !allowHistoryWrite()) {
+                queuePaused[key] = true
+                return@launch
+            }
             if (!canRelay(true, epochAtSend == sessionEpoch && sidAtSend == sessionId,
                     foreground, queuePaused[key] == true, busy, fresh.isNotEmpty()) ||
                 sendingQueueId != null) return@launch
@@ -1807,6 +1868,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * stopNow 的停是暂停与取消，不是发送信号，那条消息要等这一轮按旧坐标收尾后放行。 */
     fun sendQueuedNow(item: QueuedMsg) {
         val key = queueKeyOf(sessionId)
+        if (!allowHistoryWrite()) {
+            val rest = queues[key].orEmpty()
+            if (rest.none { it.id == item.id }) queues[key] = listOf(item) + rest
+            queuePaused[key] = true
+            return
+        }
         val blocked = relayImageBlocked(item.attachments,
             currentProvider()?.supports_vision == true)
         if (blocked || currentProvider() == null || sessionId.isEmpty()) {
@@ -1839,7 +1906,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val fn = forceNext
         if (fn != null) {
             if (fn.sid == sid && fn.epoch == epoch &&
-                fn.sid == sessionId && fn.epoch == sessionEpoch) {
+                fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked()) {
                 // 四个条件缺一不可：前两个对「被停的那条流」恒真（靶就是它立的），
                 // 真判据是后两个——当前屏幕仍是原会话。终帧前切了会话，A 的插话
                 // 绝不能替 B 按下发送；对不上就落回下面的回队支路。
@@ -1855,7 +1922,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 if (rest.none { it.id == fn.item.id }) queues[fk] = listOf(fn.item) + rest
                 forceNext = null
                 queuePaused[fk] = true
-                setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
+                if (fn.sid == sessionId && fn.epoch == sessionEpoch && historyWritesBlocked())
+                    historyWriteStatus()
+                else setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
             }
         } else {
             maybeRelay(sid, epoch, normal)
@@ -2217,14 +2286,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     Prefs.baseUrl == actionServer &&
                                     messages.getOrNull(index)?.localId == m.localId
                                 fun editableRow(): Boolean = currentRow() && m.role == "user" &&
-                                    !m.transient && !busy && !streamVisible && !awaitingReplySync
+                                    !m.transient && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked()
                                 MessageRow(
                                     m = m,
                                     active = live,
                                     isLastAssistant = m.role == "assistant" &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
                                     editing = live && m.role == "user" && editingIndex == index,
-                                    streaming = live && (busy || streamVisible || awaitingReplySync),
+                                    streaming = live && (busy || streamVisible || awaitingReplySync || historyWritesBlocked()),
                                     seedDraft = if (live) editingDraft else null,
                                     copyTip = if (live) copyTip?.takeIf { it.first == index }?.second else null,
                                     onStartEdit = { if (editableRow()) { editingDraft = null; editingIndex = index } },
@@ -2330,11 +2399,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     onRegen = {
                                         scope.launch {
                                             if (!live || awaitingReplySync || !currentRow()) return@launch
+                                            if (!allowHistoryWrite()) return@launch
                                             if (busy || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val keep = messages.take(index)
-                                            persist(keep)
+                                            if (!persist(keep)) return@launch
                                             // 挂起在途切了会话：截断列表与起重流都作废，
                                             // 否则 A 的截断挂到 B 上、A 的回答流进 B。
                                             if (epochAtAction != sessionEpoch ||

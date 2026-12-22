@@ -23,7 +23,7 @@ def _region(source, start, end):
 
 def _regions():
     source = SWAP.read_text(encoding="ascii")
-    functions = _region(source, "function Show-Rollback {", "function Assert-SwapWithinBudget {")
+    functions = _region(source, "function Show-Rollback {", "function Stop-AfterFailure {")
     abort = _region(source, "function Stop-AfterFailure {", "# ------------------------------------------- step 0:")
     reserve = _region(source, "$markerPath = Join-Path $ProjectRoot", "\ntry {\n    Disable-ScheduledTask")
     acceptance = _region(source, "# ------------------------------------- step 7: acceptance", "# Ticket #49: the /health fallback")
@@ -49,6 +49,9 @@ $ExpectedVersion = if ($Rollback) { 'old-fixture' } else { 'new-fixture' }
 $Marker = 'NEW-FIXTURE-ONLY'
 $Port = 1
 $StartTimeoutSeconds = 2
+$SwapTimeoutSeconds = if ($Case -eq 'timeout-disabled') { 0 } else { 300 }
+$script:fixtureElapsed = if ($Case -eq 'timeout-before-health') { 301 } else { 0 }
+function Get-SwapElapsedSeconds { return $script:fixtureElapsed }
 $task = [pscustomobject]@{TaskName='FenverRehearsalOnly'; TaskPath='\FenverRehearsalOnly\'}
 $script:enabled = $false
 $script:watchdogDisabled = $true
@@ -90,11 +93,15 @@ function Start-Process {
     [System.IO.File]::AppendAllText($events, "start-old-mock" + [Environment]::NewLine)
 }
 function Get-HealthOnce {
+    if ($Case -eq 'timeout-before-health') { throw 'unexpected health call after deadline' }
+    if ($Case -eq 'timeout-health' -or $Case -eq 'timeout-disabled') { $script:fixtureElapsed = 301 }
     return [pscustomobject]@{build=[System.IO.File]::ReadAllText((Join-Path $Live 'build.txt'))}
 }
 function Invoke-WebRequest {
     param($Uri, $TimeoutSec, [switch] $UseBasicParsing)
+    if ($Case -eq 'timeout-before-health' -or $Case -eq 'timeout-health') { throw 'unexpected fetch call after deadline' }
     if ($Uri -cne 'http://127.0.0.1:1/app/app.js') { throw 'unexpected fixture URL' }
+    if ($Case -eq 'timeout-fetch' -or $Case -eq 'rollback-timeout-fetch') { $script:fixtureElapsed = 301 }
     return [pscustomobject]@{Content=[System.IO.File]::ReadAllText((Join-Path $Live 'app.js'))}
 }
 """
@@ -143,6 +150,20 @@ def test_rehearsal_source_is_actual_bounded_regions_not_full_script():
     assert "step 0: preflight" not in src
 
 
+def test_acceptance_timeout_checkpoints_guard_the_real_calls_and_enable():
+    functions, _, _, acceptance = _regions()
+    assert "Stop-AfterFailure $At" in functions, "timeout must use the existing post-rename abort"
+    for call, stage in (("$h = Get-HealthOnce", "accept-health"),
+                        ("$js = Invoke-WebRequest", "accept-fetch")):
+        index = acceptance.index(call)
+        checkpoint = f"Assert-SwapWithinBudget '{stage}'"
+        assert acceptance.rfind(checkpoint, 0, index) >= 0
+        assert index < acceptance.index(checkpoint, index) < acceptance.index("Enable-ScheduledTask -TaskPath")
+    assert acceptance.index("Assert-SwapWithinBudget 'accept-before-enable'") < acceptance.index("Enable-ScheduledTask -TaskPath")
+    after_enable = acceptance[acceptance.index("Enable-ScheduledTask -TaskPath"):]
+    assert "Assert-SwapWithinBudget" not in after_enable, "do not issue a post-rename rollback after returning guard"
+
+
 def _shell():
     shell = shutil.which("powershell.exe" if os.name == "nt" else "pwsh")
     if not shell:
@@ -189,6 +210,11 @@ CASES = (
     ("pre-stopped", "moved=no watchdog=re-enabled package=old-package-restarted", 17, ["start-old-mock", "enable-mock"], True),
     ("wrong-build", "ABORT stage=health-build moved=yes watchdog=left-disabled-by-design", 17, [], True),
     ("wrong-marker", "ABORT stage=accept-marker moved=yes watchdog=left-disabled-by-design", 17, [], True),
+    ("timeout-before-health", "ABORT stage=accept-health moved=yes watchdog=left-disabled-by-design", 17, [], True),
+    ("timeout-health", "ABORT stage=accept-health moved=yes watchdog=left-disabled-by-design", 17, [], True),
+    ("timeout-fetch", "ABORT stage=accept-fetch moved=yes watchdog=left-disabled-by-design", 17, [], True),
+    ("rollback-timeout-fetch", "ABORT stage=accept-fetch moved=yes watchdog=left-disabled-by-design", 17, [], True),
+    ("timeout-disabled", "SWAP-MARKER cleared-after-verified-enable", 0, ["enable-mock"], False),
     ("accepted", "SWAP-MARKER cleared-after-verified-enable", 0, ["enable-mock"], False),
     ("rollback-accepted", "SWAP-MARKER cleared-after-verified-enable", 0, ["enable-mock"], False),
     ("rollback-wrong-marker", "ABORT stage=accept-marker-rollback moved=yes watchdog=left-disabled-by-design", 17, [], True),
@@ -220,7 +246,11 @@ def test_disposable_phase_rehearsal(tmp_path, case, token, rc, events, retained)
             assert value == "other-owner-fixture"
         else:
             assert value.startswith("pending-v1:")
-    if case.startswith("wrong-") or case == "rollback-wrong-marker":
+    timed_out = case.startswith("timeout-") and case != "timeout-disabled" or case == "rollback-timeout-fetch"
+    if timed_out:
+        assert "TIMEOUT stage=" in out and "elapsed=301s budget=300s" in out
+        assert "ACCEPT marker-lines=" not in out and "ENABLED state=" not in out
+    if case.startswith("wrong-") or case == "rollback-wrong-marker" or timed_out:
         assert "ROLLBACK backup-package=" in out and str(tmp_path / "backup") in out
         assert "ROLLBACK-HOWTO 1)" in out and "ROLLBACK-HOWTO 6)" in out
         # Observe guardian's response to the actual reservation that survived

@@ -1,0 +1,55 @@
+"""Source entrypoint contract: ordinary metadata refresh is scoped and cannot rebind stale rows."""
+from pathlib import Path
+
+UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
+
+
+def test_metadata_reconciliation_is_scoped_and_ordered():
+    body = UI.split("suspend fun refreshMessageMetadata(", 1)[1].split("/* 轻量整理", 1)[0]
+    assert "if (!requestScope.current() || sid != sessionId || epoch != sessionEpoch ||" in body
+    assert "detail.session_id != sid) return false" in body
+    assert "if (messages.filter { !it.transient } != snapshot) return false" in body
+    assert body.index("if (messages.filter { !it.transient } != snapshot)") < body.index("val match = matchMessageMetadata(")
+    assert body.index("if (match == null)") < body.index("val metadata = detail.messages.zip(snapshot)")
+    assert "local.localId to if (match[index]) remote else null" in body
+    assert "local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)" in body
+
+
+def test_stale_refs_and_reply_draft_are_invalidated_until_reopen():
+    assert "var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId)" in UI
+    body = UI.split("suspend fun refreshMessageMetadata(", 1)[1].split("/* 轻量整理", 1)[0]
+    assert "(canonicalReplyScope == null && metadataRefreshBlocked)" in body
+    conflict = body.split("if (match == null) {", 1)[1].split("val metadata =", 1)[0]
+    assert "metadataRefreshBlocked = true" in conflict
+    assert "copy(messageRef = null, reaction = null, replyTo = null)" in conflict
+    assert "replyDraft = null; replyDraftScope = null" in conflict
+    assert "return false" in conflict
+
+
+def test_proven_disagreement_blocks_all_history_replacements_and_sends():
+    guard = UI.split("fun historyWritesBlocked()", 1)[1].split("fun allowHistoryWrite()", 1)[0]
+    assert "metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)" in guard
+    persist = UI.split("suspend fun persist(", 1)[1].split("suspend fun refreshMessageMetadata(", 1)[0]
+    assert persist.index("if (!allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
+    send = UI.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
+    assert send.index("if (!allowHistoryWrite())") < send.index("if (busy)")
+    assert send.index("if (!allowHistoryWrite()) return@launch", send.index("ensureSession()")) < send.index("pending = emptyList()", send.index("ensureSession()"))
+    assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
+    regen = UI.split("onRegen = {", 1)[1].split("onFeedback =", 1)[0]
+    assert "if (!allowHistoryWrite()) return@launch" in regen
+    assert "if (!persist(keep)) return@launch" in regen
+
+
+def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue():
+    reopen = UI.split("fun openSession(id: String)", 1)[1].split("// 抽屉拉开", 1)[0]
+    assert reopen.index("historyAwaitingLoad = id to epoch") < reopen.index("Api.getSession(id)")
+    assert reopen.index("if (d.session_id != id)") < reopen.index("historyAwaitingLoad = null") < reopen.index("}.onFailure")
+    assert "historyAwaitingLoad = null" not in reopen.split("}.onFailure")[1]
+    assert "input =" not in reopen and "pending =" not in reopen
+    queue = UI.split("fun sendQueuedNow(item: QueuedMsg)", 1)[1].split("afterStreamEnd = {", 1)[0]
+    assert queue.index("if (!allowHistoryWrite())") < queue.index("queues[key] = queues[key].orEmpty().filter")
+    relay = UI.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
+    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("queues[key] = fresh.drop(1)")
+    forced = UI.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
+    assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked()" in forced
+    assert "listOf(fn.item) + rest" in forced

@@ -288,7 +288,7 @@ $script:backupDone = $false
 # relative inputs were made absolute and before ANY step that can block, so the number
 # it answers covers the wait the operator actually experiences.
 $script:swapStartedAt = Get-Date
-# Seconds since this run entered the guarded window. The three checkpoints below all
+# Seconds since this run entered the guarded window. The checkpoints below all
 # read the elapsed time through this one function so "how long have we been in here"
 # has a single answer instead of three copies of the same arithmetic.
 function Get-SwapElapsedSeconds {
@@ -976,7 +976,7 @@ function Restore-WatchdogTask {
 }
 
 function Assert-SwapWithinBudget {
-    # The total-duration ceiling. One checkpoint shape for all three call sites:
+    # The total-duration ceiling. One checkpoint shape for all call sites:
     # measure, and if the run has overrun its budget, say WHERE it is stuck (a bare
     # "timed out" is the thing the 2026-11-27 log could already tell us), print the
     # existing rollback recipe and leave through Stop-AfterFailure.
@@ -996,7 +996,7 @@ function Assert-SwapWithinBudget {
     # One physical line: PS 5.1 ends a statement at the newline unless it ends on an
     # operator, and all_or_nothing_move's lock bans continuation lines starting with one.
     Write-Output ('TIMEOUT stage=' + $At + ' elapsed=' + $elapsed + 's budget=' + $SwapTimeoutSeconds + 's moved=' + $(if ($script:backupDone) { 'yes' } else { 'no' }) + ' watchdog=' + $(if ($script:watchdogDisabled) { 'held-down-by-this-run' } else { 'up' }))
-    Stop-AfterFailure $At ('the swap blew its ' + $SwapTimeoutSeconds + ' second budget while in stage ' + $At + ' (' + $elapsed + 's elapsed). This is the total-duration ceiling, not a per-step timeout: the step it names was still running when the budget ran out, so assume the machine is stuck there rather than slow. Nothing after this checkpoint ran, so anything the recipe below needs may still be half-done - read moved= and watchdog= on the line above to see what was already changed. Follow the ROLLBACK recipe and re-enable the task only once the package you decide to keep is proven healthy.')
+    Stop-AfterFailure $At ('the swap blew its ' + $SwapTimeoutSeconds + ' second budget while in stage ' + $At + ' (' + $elapsed + 's elapsed). This is a total-duration checkpoint, not a hard per-step timeout: the named stage reached a checkpoint after the budget expired. A blocked call cannot be interrupted by this check. Nothing after this checkpoint ran, so inspect actual state before following the recipe - read moved= and watchdog= on the line above to see what was already changed. Follow the ROLLBACK recipe and re-enable the task only once the package you decide to keep is proven healthy.')
 }
 
 function Stop-AfterFailure {
@@ -1455,7 +1455,7 @@ try {
 } catch {
     Stop-AfterFailure 'stop' ('aborted in the stop/port stage, before any package was moved: ' + $_.Exception.Message)
 }
-# CHECKPOINT 1 of 3: the service is now down. If the run already burnt its total
+# CHECKPOINT 1: the service is now down. If the run already burnt its total
 # budget getting this far, stop here - before the backup rename - where the recovery
 # is complete (package intact, guard restored by Stop-AfterFailure's pre-backupDone
 # branch) instead of half-swapping and then discovering the overrun.
@@ -1488,7 +1488,7 @@ if (-not (Test-Path -LiteralPath $LiveExe)) {
     Stop-AfterFailure 'stage-move' ('no exe at ' + $LiveExe + ' after the swap')
 }
 Write-Output 'SWAPPED'
-# CHECKPOINT 2 of 3: the new package is in the live slot and nothing has been started
+# CHECKPOINT 2: the new package is in the live slot and nothing has been started
 # yet. Past this line Stop-AfterFailure takes its post-backupDone branch (moved=yes,
 # recipe printed, guard left down on purpose), so this is the last moment where an
 # overrun is still cheap to report honestly.
@@ -1589,7 +1589,7 @@ $bootPollError = ''
 $bootPollFails = 0
 while ((Get-Date) -lt $bootDeadline) {
     Start-Sleep -Seconds 2
-    # CHECKPOINT 3 of 3: inside the boot poll, which is the longest single wait in the
+    # CHECKPOINT 3: inside the boot poll, which is the longest single wait in the
     # run. It keeps its own window (-StartTimeoutSeconds, untouched) and this one only
     # fires when the TOTAL budget is gone - so a slow cold start still gets its full
     # window, while a run stuck somewhere the window cannot see stops adding two-second
@@ -1701,24 +1701,29 @@ Write-Output ('STARTED pid=' + $livePid)
 $h = $null
 $deadline = (Get-Date).AddSeconds($StartTimeoutSeconds)
 while ((Get-Date) -lt $deadline) {
+    Assert-SwapWithinBudget 'accept-health'
     $h = Get-HealthOnce
+    Assert-SwapWithinBudget 'accept-health'
     if ($h -and $h.build) { break }
     Start-Sleep -Milliseconds 800
 }
+Assert-SwapWithinBudget 'accept-health'
 if (-not $h -or -not $h.build) {
-    Stop-AfterFailure 'health' ('/health gave no build field within 30s on port ' + $Port)
+    Stop-AfterFailure 'health' ('/health gave no build field within ' + $StartTimeoutSeconds + 's on port ' + $Port)
 }
 if ($h.build -ne $ExpectedVersion) {
     Stop-AfterFailure 'health-build' ('served build=' + $h.build + ' expected=' + $ExpectedVersion)
 }
 Write-Output ('HEALTH build=' + $h.build)
 
+Assert-SwapWithinBudget 'accept-fetch'
 $js = $null
 try {
     $js = Invoke-WebRequest -Uri ('http://127.0.0.1:{0}/app/app.js' -f $Port) -TimeoutSec 10 -UseBasicParsing
 } catch {
     Stop-AfterFailure 'accept-fetch' ('could not fetch /app/app.js: ' + $_.Exception.Message)
 }
+Assert-SwapWithinBudget 'accept-fetch'
 $markerLines = @(($js.Content -split "`n") | Where-Object { $_ -like ('*' + $Marker + '*') }).Count
 if ($Rollback) {
     # backward swap: -Marker named the build being RETIRED, so after a rollback
@@ -1728,11 +1733,13 @@ if ($Rollback) {
     if ($markerLines -ge 1) {
         Stop-AfterFailure 'accept-marker-rollback' ('served app.js still carries ' + $Marker + ' lines=' + $markerLines + ' - the build being retired is still the build being served')
     }
+    Assert-SwapWithinBudget 'accept-marker'
     Write-Output ('ACCEPT marker-lines=' + $markerLines + ' mode=rollback expect=absent')
 } else {
     if ($markerLines -lt 1) {
         Stop-AfterFailure 'accept-marker' ('served app.js contains no ' + $Marker + ' - still running the old package')
     }
+    Assert-SwapWithinBudget 'accept-marker'
     Write-Output ('ACCEPT marker-lines=' + $markerLines + ' mode=forward expect=present')
 }
 
@@ -1740,6 +1747,7 @@ if ($Rollback) {
 # health and marker assertions above. Enabling it earlier would let it "protect"
 # a half-baked or wrong-build package; the task staying disabled through the
 # whole acceptance window is the point of ordering it last.
+Assert-SwapWithinBudget 'accept-before-enable'
 try {
     Enable-ScheduledTask -TaskPath $task.TaskPath -TaskName $task.TaskName | Out-Null
     # The flag means "this run is holding the guard down", so it comes off with

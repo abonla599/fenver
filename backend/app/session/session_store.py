@@ -163,7 +163,13 @@ class SessionStore:
                 "messages": [],
                 "owner": owner,
             }
-            self._flush()
+            try:
+                self._flush()
+            except Exception:
+                # The atomic writer raises before replacing the file. Do not
+                # expose a failed create or commit it with the next mutation.
+                del self._sessions[session_id]
+                raise
         return {"session_id": session_id, "created_at": now}
 
     # 对外字段白名单。owner 不在其中：归属是存储内部实现，不是对客户端的承诺，
@@ -223,10 +229,22 @@ class SessionStore:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
                 return False
+            had_title = "title" in session
+            previous_title = session.get("title")
             session["messages"].append(entry)
             if len(session["messages"]) == 1 and entry["content"]:
                 session["title"] = entry["content"][:20]
-            self._flush()
+            try:
+                self._flush()
+            except Exception:
+                # Keep RAM and the previous durable snapshot in agreement:
+                # otherwise a later reaction could persist this failed reply.
+                session["messages"].pop()
+                if had_title:
+                    session["title"] = previous_title
+                else:
+                    session.pop("title", None)
+                raise
             return True
 
     @staticmethod
@@ -299,7 +317,12 @@ class SessionStore:
             if session is None or session.get("owner") != owner:
                 return False
             del self._sessions[session_id]
-            self._flush()
+            try:
+                self._flush()
+            except Exception:
+                # A failed delete remains a live session until retry succeeds.
+                self._sessions[session_id] = session
+                raise
             return True
 
     def replace(self, session_id: str, owner: str, messages: list) -> bool:
