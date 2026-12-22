@@ -6,7 +6,7 @@ UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xy
 
 def test_metadata_reconciliation_is_scoped_and_ordered():
     body = UI.split("suspend fun refreshMessageMetadata(", 1)[1].split("/* 轻量整理", 1)[0]
-    assert "if (!requestScope.current() || sid != sessionId || epoch != sessionEpoch ||" in body
+    assert "if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||" in body
     assert "detail.session_id != sid) return false" in body
     assert "if (messages.filter { !it.transient } != snapshot) return false" in body
     assert body.index("if (messages.filter { !it.transient } != snapshot)") < body.index("val match = matchMessageMetadata(")

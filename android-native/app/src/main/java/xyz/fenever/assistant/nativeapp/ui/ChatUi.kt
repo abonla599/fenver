@@ -460,11 +460,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Session navigation owns the single Compose snapshot for history/read state.
     // Legacy send/edit paths delegate to that same state until their next migration.
     val navigationServer = Prefs.baseUrl
-    val navigation = remember(identityId, navigationServer) {
-        val snapshot = mutableStateOf(SessionNavigationSnapshot<UiMsg>(Prefs.lastSessionId))
-        SessionNavigation(identityId, navigationServer, { snapshot.value }, { snapshot.value = it })
+    val navigationStore = remember(identityId, navigationServer) { androidx.lifecycle.ViewModelStore() }
+    val navigationViewModel = remember(navigationStore) {
+        SessionViewModel.obtain<UiMsg>(navigationStore, identityId, navigationServer, Prefs.lastSessionId)
     }
-    DisposableEffect(navigation) { onDispose { navigation.dispose() } }
+    DisposableEffect(navigationStore) { onDispose { navigationStore.clear() } }
+    val navigation = navigationViewModel.navigation
     var sessionId by navigation.sessionId
     var sessionEpoch by navigation.epoch
     var sessionLoading by navigation.loading
@@ -661,12 +662,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val focusManager = LocalFocusManager.current
 
     fun setStatus(t: String, err: Boolean = false) { status = t; statusErr = err }
-    fun historyWritesBlocked() = metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)
+    // The identity was resolved by currentEntry on host mount. Compare its
+    // stored selector without decoding all identities (or selecting a fallback) per message row.
+    fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId &&
+        Prefs.baseUrl == navigationServer
+    fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)
+    fun historyWritesBlocked() = !hostCurrent() ||
+        metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)
     fun historyWriteStatus() {
         setStatus("会话历史未确认，已暂停发送和修改。请重新打开会话；输入框草稿会保留。" +
             if (editingIndex != null) "编辑中的文字请先复制。" else "", true)
     }
     fun allowHistoryWrite(): Boolean {
+        if (!hostCurrent()) return false
         if (!historyWritesBlocked()) return true
         historyWriteStatus()
         return false
@@ -687,6 +695,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 一起抹掉，把一次可恢复的过期放大成"账户全没"。改为只 forgetCurrent()。 */
     fun logoutIf401(e: Throwable): Boolean {
         if (e is ApiException && e.status == 401) {
+            if (!hostCurrent()) return true // Consume stale 401; never forget the newly active identity.
             // 任务卡片里常是短信验证码/收货地址：落登录页这一刻就要让它消失，
             // 不等下一次重组或下一次读列表。
             taskCard = null
@@ -867,7 +876,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * loadModelsNow 与 refreshSessionsNow 的成功分支——失败时不覆盖旧快照，
      * 否则一次断网就会把上次的真值擦成空表（那正是要避免的"冷启动空白"）。 */
     fun persistStartupSnapshot() {
-        if (bootOwner.isEmpty()) return
+        if (bootOwner.isEmpty() || !hostCurrent()) return
         Prefs.saveSnapshot(Prefs.StartupSnapshot(
             owner = bootOwner, sessions = sessions, models = providers,
             serverDefault = serverDefault))
@@ -875,7 +884,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // ---------- 冷启动：模型清单 + 会话列表（网页 boot 的 loadModels/loadSessions） ----------
     suspend fun loadModelsNow() {
+        if (!hostCurrent()) return
         runCatching { Api.models() }.onSuccess { r ->
+            if (!hostCurrent()) return
             providers = r.models
             serverDefault = r.default
             if (providers.none { it.id == Prefs.defaultProviderId && it.usable })
@@ -927,16 +938,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             modelSaving = false
         }
     }
-    suspend fun refreshSessionsNow(): String? =
-        try {
-            sessions = Api.listSessions()
+    suspend fun refreshSessionsNow(): String? {
+        if (!hostCurrent()) return null
+        return try {
+            val fresh = Api.listSessions()
+            if (!hostCurrent()) return null
+            sessions = fresh
             persistStartupSnapshot()
             null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (!hostCurrent()) return null
             if (!logoutIf401(e)) e.message ?: "加载失败" else null
         }
+    }
     fun refreshSessions() {
         scope.launch { refreshSessionsNow() }
     }
@@ -959,9 +975,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // switchSession：getSession 拉全量消息（含服务端留存的附件条目）
     fun openSession(id: String) {
-        fun identityCurrent() = Prefs.currentEntry()?.userId.orEmpty() == identityId &&
-            Prefs.baseUrl == navigationServer
-        if (!identityCurrent()) return
+        if (!hostCurrent()) return
         val ticket = navigation.beginRead(id)
         swappedOnce = true   // v0.36.1 动效：从这一次起切换才走「挤入卡片」转场
         Prefs.lastSessionId = id
@@ -1150,15 +1164,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     suspend fun persist(list: List<UiMsg>, messageScope: MessageScope? = null): Boolean {
         if (!allowHistoryWrite()) return false
         if (sessionId.isEmpty()) return true
+        val ticket = navigation.capture()
         return try {
             // trace 必须随行回写：整份历史是 PUT 全量替换，这一句不带 trace，
             // 每一次保存都会把服务端落好的过程留痕抹平（v0.29.0 落盘回放）。
-            Api.replaceMessages(sessionId, list.filter { !it.transient }
+            Api.replaceMessages(ticket.sessionId, list.filter { !it.transient }
                 .map { StoredMessage(it.role, it.content, it.messageId, it.model,
                     trace = traceToJson(it.trace), message_ref = it.messageRef) }, messageScope)
+            if (!navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteSuccess()
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (!navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteFailure(e)
             when {
                 logoutIf401(e) -> false
@@ -1172,7 +1191,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     messages = emptyList()
                     sessionLoading = false
                     editingIndex = null; editingDraft = null
-                    runCatching { sessions = Api.listSessions() }
+                    val resetTicket = navigation.capture()
+                    runCatching { Api.listSessions() }.onSuccess {
+                        if (navigation.current(resetTicket, ::identityCurrent)) sessions = it
+                    }
                     false
                 }
                 else -> { setStatus("同步到服务端失败：" + e.message, true); false }
@@ -1183,13 +1205,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Only adopt server refs if the complete persisted history matches the local snapshot.
     // A concurrent edit/other device append must not attach a different message's ref.
     suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null): Boolean {
+        if (!hostCurrent()) return false
         val sid = sessionId
         val epoch = sessionEpoch
         val requestScope = canonicalReplyScope ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
         val detail = runCatching { Api.getMessageMetadata(sid, requestScope) }.getOrNull() ?: return false
-        if (!requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
+        if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
             detail.session_id != sid) return false
         // A quoted turn is already persisted by the server, including attachment text.
         // Take canonical history directly rather than replacing it with the local approximation.
@@ -1325,15 +1348,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* app.js ensureSession：会话不在清单里（或压根还没有）才建一条，model 记当前 provider。 */
     suspend fun ensureSession(): Boolean {
+        if (!allowHistoryWrite()) return false
         if (sessionId.isNotEmpty() && sessions.any { it.session_id == sessionId }) return true
+        val ticket = navigation.capture()
         return try {
             val created = Api.createSession(currentProvider()?.id)
+            if (!navigation.current(ticket, ::identityCurrent)) return false
             sessionId = created.session_id
             Prefs.lastSessionId = created.session_id
             messages = emptyList()
-            runCatching { sessions = Api.listSessions() }
-            true
+            val createdTicket = navigation.capture()
+            try {
+                val fresh = Api.listSessions()
+                if (!navigation.current(createdTicket, ::identityCurrent)) return false
+                sessions = fresh
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The new session is already created: list refresh is best effort.
+            }
+            navigation.current(createdTicket, ::identityCurrent)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (!navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteFailure(e)
             if (!logoutIf401(e)) setStatus("会话创建失败：" + e.message, true)
             false

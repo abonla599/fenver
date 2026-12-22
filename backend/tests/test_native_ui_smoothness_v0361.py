@@ -181,8 +181,13 @@ def test_open_session_carries_a_request_epoch():
     body = _block(c, "fun openSession(id: String) {")
     assert "val ticket = navigation.beginRead(id)" in body
     assert "navigation.load(ticket, repository, ::identityCurrent)" in body
-    assert "Prefs.currentEntry()?.userId.orEmpty() == identityId" in body
-    assert "Prefs.baseUrl == navigationServer" in body
+    identity = c.split("fun identityCurrent()", 1)[1].split("fun hostCurrent()", 1)[0]
+    assert "identityId.isNotBlank() && Prefs.currentId == identityId" in identity
+    assert "Prefs.currentEntry()" not in identity
+    assert "Prefs.baseUrl == navigationServer" in identity
+    assert "fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)" in c
+    assert body.index("if (!hostCurrent()) return") < body.index("navigation.beginRead(id)")
+    assert "ticket.host === host" in nav
     assert "ticket.epoch == read().epoch && ticket.sessionId == read().sessionId" in nav
     assert "if (!current(ticket, identityCurrent)) return SessionReadOutcome.Stale" in nav
     assert "loading = true, historyAwaitingLoad = id to next" in nav

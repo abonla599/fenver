@@ -21,6 +21,7 @@ internal data class SessionReadTicket(
     val epoch: Int,
     val owner: String,
     val server: String,
+    val host: Any,
 )
 
 internal data class SessionReadResult<M>(val sessionId: String, val messages: List<M>)
@@ -42,6 +43,14 @@ internal class SessionNavigation<M>(
     private val write: (SessionNavigationSnapshot<M>) -> Unit,
 ) {
     private var mounted = true
+    private val host = Any()
+
+    fun isMountedCurrent(identityCurrent: () -> Boolean): Boolean = mounted && identityCurrent()
+
+    // Capture a non-read operation without changing the selection or epoch.
+    fun capture(): SessionReadTicket = read().let {
+        SessionReadTicket(it.sessionId, it.epoch, owner, server, host)
+    }
 
     // Transitional delegates: send/edit/stream still read and mutate the same
     // snapshot; these are aliases, not a second copy of navigation state.
@@ -63,14 +72,14 @@ internal class SessionNavigation<M>(
 
     fun beginRead(id: String): SessionReadTicket {
         val next = read().epoch + 1
-        val ticket = SessionReadTicket(id, next, owner, server)
+        val ticket = SessionReadTicket(id, next, owner, server, host)
         if (mounted) write(read().copy(sessionId = id, epoch = next, messages = emptyList(),
             loading = true, historyAwaitingLoad = id to next))
         return ticket
     }
 
     fun current(ticket: SessionReadTicket, identityCurrent: () -> Boolean): Boolean =
-        mounted && ticket.owner == owner && ticket.server == server &&
+        mounted && ticket.host === host && ticket.owner == owner && ticket.server == server &&
             ticket.epoch == read().epoch && ticket.sessionId == read().sessionId &&
             identityCurrent()
 

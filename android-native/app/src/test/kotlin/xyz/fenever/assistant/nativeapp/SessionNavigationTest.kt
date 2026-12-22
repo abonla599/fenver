@@ -147,4 +147,45 @@ class SessionNavigationTest {
         assertEquals(SessionReadOutcome.Stale, f.outcomes[a]!!.getOrThrow())
         assertEquals(fresh, f.state)
     }
+    @Test fun destroyedHostAndEqualIdentityReentryNeverPermitOldOperation() {
+        var owner = "A"
+        var server = "origin"
+        fun host(expectedOwner: String): SessionNavigation<String> {
+            var state = SessionNavigationSnapshot<String>("")
+            return SessionNavigation(expectedOwner, server, { state }, { state = it })
+        }
+        fun identityA() = owner == "A" && server == "origin"
+        val first = host("A")
+        val old = first.capture()
+        assertTrue(first.isMountedCurrent(::identityA))
+        assertTrue(first.current(old, ::identityA))
+        // A blank new session may be indistinguishable in state after onCleared;
+        // scope remains permanently invalid in the destroyed navigation owner.
+        owner = "B"
+        assertFalse(first.isMountedCurrent(::identityA))
+        first.dispose()
+        val second = host("B")
+        assertFalse(second.current(old) { true })
+        second.dispose()
+        owner = "A"
+        val third = host("A")
+        assertFalse(first.isMountedCurrent(::identityA))
+        assertFalse(first.current(old, ::identityA))
+        assertFalse(third.current(old, ::identityA))
+        val fresh = third.capture()
+        assertTrue(third.current(fresh, ::identityA))
+        server = "different"
+        assertFalse(third.current(fresh, ::identityA))
+    }
+
+    @Test fun nonReadOperationTicketCannotFollowSelectionABA() {
+        val f = Fixture()
+        val first = f.navigation.beginRead("A")
+        val original = f.navigation.capture()
+        assertEquals(first, original)
+        f.navigation.beginRead("B")
+        f.navigation.beginRead("A")
+        assertFalse(f.navigation.current(original) { true })
+        assertTrue(f.navigation.current(f.navigation.capture()) { true })
+    }
 }
