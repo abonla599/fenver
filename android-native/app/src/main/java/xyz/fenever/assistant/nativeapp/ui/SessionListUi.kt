@@ -109,7 +109,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
 
     FenverSurface(
         modifier = Modifier.width(drawerW).fillMaxHeight().shadow(8.dp, drawerShape, clip = false),
-        color = neutralComponentSurface(scheme.surface),
+        color = scheme.surface,
         border = null,
         shape = drawerShape,
         contentPadding = PaddingValues(0.dp),
@@ -163,13 +163,14 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                         value = search,
                         onValueChange = { search = it },
                         placeholder = "搜索会话",
+                        placeholderColor = xyz.fenever.assistant.nativeapp.theme.text3Color(),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                         imeAction = ImeAction.Search,
                     )
                 }
                 item(key = "drawer-heading") {
                     Text("会话", style = MaterialTheme.typography.labelLarge,
-                        color = scheme.onSurfaceVariant,
+                        color = scheme.onSurface,
                         modifier = Modifier.fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp))
                 }
@@ -192,7 +193,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 groupedList.forEach { (label, list) ->
                     item {
                         Text(label, style = MaterialTheme.typography.labelMedium,
-                            color = scheme.onSurfaceVariant,
+                            color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
                             modifier = Modifier.fillMaxWidth()
                                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 4.dp))
                     }
@@ -204,11 +205,10 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                 }
             }
 
-            // 独立的底部账号入口只留一张无边线的柔和表面；整个区域仍可打开设置。
+            // 独立底部账号入口保留原透明底、无边线与圆角点击反馈；整个区域仍可打开设置。
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
                 .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(18.dp))
-                .background(neutralComponentSurface(scheme.surfaceVariant))
                 .clickable(role = Role.Button, onClick = { onSettings(); onClose() })
                 .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -217,7 +217,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                     .background(scheme.primaryContainer, CircleShape),
                     contentAlignment = Alignment.Center) {
                     Text(Prefs.username.take(1).ifBlank { "·" },
-                        fontSize = 15.sp, color = scheme.onPrimaryContainer,
+                        fontSize = 15.sp, color = scheme.primary,
                         fontWeight = FontWeight.SemiBold)
                 }
                 Column(Modifier.weight(1f)) {
@@ -226,7 +226,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                     Text("设置", style = MaterialTheme.typography.bodySmall,
                         color = scheme.onSurfaceVariant)
                 }
-                FenverIcon(FenverIcon.Settings, scheme.onSurfaceVariant, Modifier.size(20.dp))
+                FenverIcon(FenverIcon.Settings, xyz.fenever.assistant.nativeapp.theme.text3Color(), Modifier.size(20.dp))
             }
         }
     }
@@ -280,7 +280,7 @@ private fun SessionDrawerRow(s: xyz.fenever.assistant.nativeapp.SessionSummary,
     val scheme = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).heightIn(min = 48.dp)
         .clip(RoundedCornerShape(14.dp))
-        .then(if (active) Modifier.background(neutralComponentSurface(scheme.surfaceVariant)) else Modifier)
+        .then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)
         .semantics { selected = active }
         .combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onDelete)
         .padding(start = 12.dp, end = 4.dp),

@@ -28,38 +28,51 @@ def contrast(first, second):
     return (high + .05) / (low + .05)
 
 
-def test_neutral_surfaces_derive_from_shared_theme_and_keep_readable_text():
-    helper = part("internal fun neutralComponentSurface(", "fun FenverSurface(")
-    assert "val gray = (color.red + color.green + color.blue) / 3f" in helper
-    weights = re.search(r"channel \* (\.\d+)f \+ gray \* (\.\d+)f", helper)
-    assert weights and "alpha = color.alpha" in helper
-    source, neutral = map(float, weights.groups())
-    assert source + neutral == 1 and neutral > .5
+def test_component_surfaces_use_original_theme_directly_and_keep_readable_text():
+    # Component redesign may change spacing, shape and interaction, never derive a second
+    # palette. These source mappings are the actual colors passed to Compose primitives.
+    assert "neutralComponentSurface" not in COMPONENTS
+    assert not re.search(r"Color\(0x[0-9a-fA-F]+\)", COMPONENTS)
     for token in ("Surface", "Surface2"):
         base = rgb(token)
-        gray = sum(base) / 3
-        muted = tuple(v * source + gray * neutral for v in base)
-        assert max(muted) - min(muted) < max(base) - min(base)
-        assert contrast(muted, rgb("Text")) >= 4.5
-        assert contrast(muted, rgb("Text2")) >= 4.5
+        assert contrast(base, rgb("Text")) >= 4.5
+        assert contrast(base, rgb("Text2")) >= 4.5
     assert contrast(rgb("Accent"), rgb("BrandInk")) >= 4.5
     surface = part("fun FenverSurface(", "fun FenverRow(")
-    assert "color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface)" in surface
+    assert "color: Color = MaterialTheme.colorScheme.surface" in surface
     assert "border: BorderStroke? = null" in surface and "border = border" in surface
-    assert "contentColor = ink" in surface and "scheme.onSurface else contentColorFor(color)" in surface
+    assert "color = color," in surface
+    topbar = part("fun FenverTopBar(", "fun FenverTopBarAction(")
+    assert "background(MaterialTheme.colorScheme.surface)" in topbar
+    assert re.search(r"if \(eyebrow != null\) Text\(eyebrow,[\s\S]*?color = MaterialTheme.colorScheme.primary", topbar)
+    sheet = part("fun FenverSheet(", "fun FenverChip(")
+    assert "color: Color = MaterialTheme.colorScheme.surface" in sheet
+    card = part("fun FenverCard(", "fun BrandText(")
+    assert "color: Color = MaterialTheme.colorScheme.surface" in card
+    assert "border = null" in card
 
 
 def test_buttons_and_fields_keep_parameters_real_input_and_focus_error_feedback():
     button = part("fun FenverButton(", "fun FenverTextField(")
-    assert "kind == FenverButtonKind.Ghost -> Color.Transparent" in button
-    assert "kind == FenverButtonKind.Primary -> scheme.primary" in button
-    assert "else -> neutralComponentSurface(scheme.surfaceVariant)" in button
+    assert re.search(r"val background = if \(!enabled\) scheme.surfaceVariant else when \(kind\) \{\s*"
+                     r"FenverButtonKind.Primary -> scheme.primary\s*"
+                     r"FenverButtonKind.Secondary -> scheme.surfaceVariant\s*"
+                     r"FenverButtonKind.Ghost -> Color.Transparent", button)
+    assert re.search(r"val ink = if \(!enabled\) scheme.onSurfaceVariant else when \(kind\) \{\s*"
+                     r"FenverButtonKind.Primary -> scheme.onPrimary\s*"
+                     r"FenverButtonKind.Secondary -> scheme.onSurface\s*"
+                     r"FenverButtonKind.Ghost -> scheme.primary", button)
+    assert "ink.copy(alpha = if (enabled) 1f else 0.5f)" in button
     assert "onClick = onClick" in button and "enabled = enabled" in button
     assert "heightIn(min = 48.dp)" in button and "role = Role.Button" in button
     assert "border =" not in button
     field = part("fun FenverTextField(", "fun FenverTopBar(")
     assert "isError -> scheme.error" in field and "enabled && focused -> scheme.primary" in field
     assert "else -> Color.Transparent" in field
+    assert ".background(scheme.surfaceVariant, shape)" in field
+    assert "textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface)" in field
+    assert "placeholderColor: Color = MaterialTheme.colorScheme.onSurfaceVariant" in field
+    assert "color = placeholderColor" in field
     assert "defaultMinSize(minHeight = minHeight.coerceAtLeast(48.dp))" in field
     assert "BasicTextField(" in field and "onValueChange = onValueChange" in field
     assert "visualTransformation = visualTransformation" in field
@@ -75,7 +88,8 @@ def test_action_slots_rows_and_sheets_keep_interaction_contracts():
     assert "Modifier.size(48.dp)" in action and "clickable(role = Role.Button, onClick = onClick)" in action
     chip = part("fun FenverChip(", "fun FenverCard(")
     assert "minimumInteractiveComponentSize()" in chip and "this.selected = true" in chip
-    assert "if (selected) scheme.primaryContainer else neutralComponentSurface" in chip
+    assert "if (selected) scheme.primaryContainer else scheme.surfaceVariant" in chip
+    assert "color = if (selected) scheme.primary else scheme.onSurface" in chip
     assert ".border(" not in chip
     sheet = part("fun FenverSheet(", "fun FenverChip(")
     assert "if (inline)" in sheet and "FenverSheetShell(modifier, color, content)" in sheet

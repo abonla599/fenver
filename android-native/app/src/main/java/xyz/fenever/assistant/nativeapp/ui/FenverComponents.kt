@@ -28,7 +28,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
-import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,21 +58,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-/* 组件视觉层级：保留官网同源色板，只从既有表面派生低饱和中性层。
- * 主操作、选中、焦点与错误才用强调色；普通容器靠明度、留白而非重复描边。 */
-internal fun neutralComponentSurface(color: Color): Color {
-    val gray = (color.red + color.green + color.blue) / 3f
-    // 在原表面的明度附近去饱和，不引入另一套色板或深浅主题。
-    fun muted(channel: Float) = channel * .4f + gray * .6f
-    return Color(red = muted(color.red), green = muted(color.green),
-        blue = muted(color.blue), alpha = color.alpha)
-}
+/* 部件改版只改变形状、触区与边线；颜色直接使用官网同源的原 MaterialTheme 色板。
+ * 禁止对组件表面二次调色，以免侧栏、顶栏等悄悄偏离原墨绿色。 */
 
-/** 默认中性无描边表面；显式 color/border 继续由调用方决定。 */
+/** 默认原主题表面、无描边；显式 color/border 继续由调用方决定。 */
 @Composable
 fun FenverSurface(
     modifier: Modifier = Modifier,
-    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
+    color: Color = MaterialTheme.colorScheme.surface,
     border: BorderStroke? = null,
     shape: Shape = RoundedCornerShape(16.dp),
     contentPadding: PaddingValues = PaddingValues(0.dp),
@@ -81,10 +73,6 @@ fun FenverSurface(
     onClick: (() -> Unit)? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
-    val scheme = MaterialTheme.colorScheme
-    // 派生色不会命中 MaterialTheme 的自动 contentColor 映射，明确给它 onSurface。
-    val ink = if (color == neutralComponentSurface(scheme.surface) ||
-        color == neutralComponentSurface(scheme.surfaceVariant)) scheme.onSurface else contentColorFor(color)
     Surface(
         modifier = modifier.then(
             if (onClick != null) Modifier.minimumInteractiveComponentSize()
@@ -92,7 +80,6 @@ fun FenverSurface(
             else Modifier),
         shape = shape,
         color = color,
-        contentColor = ink,
         border = border,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -149,7 +136,7 @@ fun FenverRow(
 
 enum class FenverButtonKind { Primary, Secondary, Ghost }
 
-/** 实心/次级/幽灵三档，统一至少 48dp；仅主操作使用品牌强调色。 */
+/** 原主题实心/次级/幽灵三档，统一至少 48dp 与按压、禁用语义。 */
 @Composable
 fun FenverButton(
     text: String,
@@ -159,14 +146,16 @@ fun FenverButton(
     modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val background = when {
-        kind == FenverButtonKind.Ghost -> Color.Transparent
-        !enabled -> neutralComponentSurface(scheme.surface)
-        kind == FenverButtonKind.Primary -> scheme.primary
-        else -> neutralComponentSurface(scheme.surfaceVariant)
+    val background = if (!enabled) scheme.surfaceVariant else when (kind) {
+        FenverButtonKind.Primary -> scheme.primary
+        FenverButtonKind.Secondary -> scheme.surfaceVariant
+        FenverButtonKind.Ghost -> Color.Transparent
     }
-    val ink = if (!enabled) scheme.onSurfaceVariant.copy(alpha = .55f)
-        else if (kind == FenverButtonKind.Primary) scheme.onPrimary else scheme.onSurface
+    val ink = if (!enabled) scheme.onSurfaceVariant else when (kind) {
+        FenverButtonKind.Primary -> scheme.onPrimary
+        FenverButtonKind.Secondary -> scheme.onSurface
+        FenverButtonKind.Ghost -> scheme.primary
+    }
     // 使用 Material3 自身的 clickable Surface：按压波纹留在圆角内，
     // disabled 由真实交互状态提供，不再仅靠移除 clickable 来表达。
     Surface(
@@ -175,7 +164,7 @@ fun FenverButton(
         modifier = modifier.heightIn(min = 48.dp).semantics { role = Role.Button },
         shape = MaterialTheme.shapes.medium,
         color = background,
-        contentColor = ink,
+        contentColor = ink.copy(alpha = if (enabled) 1f else 0.5f),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
     ) {
@@ -184,12 +173,13 @@ fun FenverButton(
             contentAlignment = Alignment.Center,
         ) {
             Text(text, style = MaterialTheme.typography.labelLarge,
-                color = ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                color = ink.copy(alpha = if (enabled) 1f else 0.5f),
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
-/** 输入框：低饱和输入表面，平时无硬线；焦点/错误才画明确描边。
+/** 输入框：原 surfaceVariant 输入表面，平时无硬线；焦点/错误才画明确描边。
  *  密码遮蔽 / 行尾控件 / 就地报错走可选参数，登录页不必另写一套输入框。 */
 @Composable
 fun FenverTextField(
@@ -204,6 +194,7 @@ fun FenverTextField(
     keyboardType: KeyboardType = KeyboardType.Text,
     imeAction: ImeAction = ImeAction.Done,
     visualTransformation: VisualTransformation = VisualTransformation.None,
+    placeholderColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -214,21 +205,19 @@ fun FenverTextField(
         enabled && focused -> scheme.primary
         else -> Color.Transparent
     }
-    val fill = neutralComponentSurface(if (enabled) scheme.surfaceVariant else scheme.surface)
-    val ink = if (enabled) scheme.onSurface else scheme.onSurfaceVariant
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         enabled = enabled,
         singleLine = singleLine,
         visualTransformation = visualTransformation,
-        textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink),
+        textStyle = MaterialTheme.typography.bodyLarge.copy(color = scheme.onSurface),
         cursorBrush = SolidColor(scheme.primary),
         keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
         modifier = modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = minHeight.coerceAtLeast(48.dp))
-            .background(fill, shape)
+            .background(scheme.surfaceVariant, shape)
             .border(BorderStroke(if (isError || focused) 2.dp else 1.dp, stroke), shape)
             .padding(horizontal = 12.dp, vertical = 11.dp)
             .onFocusChanged { focused = it.isFocused },
@@ -237,7 +226,7 @@ fun FenverTextField(
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (value.isEmpty() && placeholder.isNotEmpty()) {
                         Text(placeholder, style = MaterialTheme.typography.bodyLarge,
-                            color = scheme.onSurfaceVariant)
+                            color = placeholderColor)
                     }
                     inner()
                 }
@@ -257,7 +246,7 @@ fun FenverTopBar(
     eyebrow: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
-    Column(modifier.fillMaxWidth().background(neutralComponentSurface(MaterialTheme.colorScheme.surface))) {
+    Column(modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
         Row(
             Modifier.fillMaxWidth().heightIn(min = if (eyebrow == null) 56.dp else 64.dp)
                 .padding(start = 4.dp, end = 12.dp),
@@ -274,7 +263,7 @@ fun FenverTopBar(
                 verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (eyebrow != null) Text(eyebrow,
                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = MaterialTheme.colorScheme.primary,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(
                     title,
@@ -311,7 +300,7 @@ fun FenverSheet(
     // v0.41：壳的底色可覆盖。录音卡传页面底色（background），让「卡片 → 窗口底 →
     // 底部导轨」三处同一个色阶，从卡片顶一路连续到屏幕底——用户真机截图里的
     // 「语音输入还是没有填满」就是 surface 与 background 两个色阶接缝造成的。
-    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
+    color: Color = MaterialTheme.colorScheme.surface,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     if (inline) {
@@ -366,7 +355,7 @@ fun FenverChip(
             Modifier
                 .clip(CircleShape)
                 .background(
-                    if (selected) scheme.primaryContainer else neutralComponentSurface(scheme.surfaceVariant),
+                    if (selected) scheme.primaryContainer else scheme.surfaceVariant,
                     CircleShape)
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -381,11 +370,11 @@ fun FenverChip(
     }
 }
 
-/** 通用卡片：中性表面与留白，默认无描边/阴影；调用方仍能指定颜色和形状。 */
+/** 通用卡片：原主题表面与留白，默认无描边/阴影；调用方仍能指定颜色和形状。 */
 @Composable
 fun FenverCard(
     modifier: Modifier = Modifier,
-    color: Color = neutralComponentSurface(MaterialTheme.colorScheme.surface),
+    color: Color = MaterialTheme.colorScheme.surface,
     shape: Shape = RoundedCornerShape(16.dp),
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit,

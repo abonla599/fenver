@@ -21,6 +21,8 @@
 import re
 from pathlib import Path
 
+from tests.test_native_trace_polish_and_icon_v0300_contract import _body, _strip_kotlin_comments
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" / "assistant" / "nativeapp"
 
@@ -33,15 +35,61 @@ CHAT = _read(UI / "ui" / "ChatUi.kt")
 VOICE = _read(UI / "ui" / "VoiceUi.kt")
 
 
+def _recording_takeover_is_anchored(src: str) -> bool:
+    """只在实际录音接线的根层 composer 与 InputCard 判行内遮盖；推荐卡的装饰层无关。"""
+    code = _strip_kotlin_comments(src)
+    screen = _body(code, "fun ChatScreen(")
+    card = _body(code, "private fun InputCard(")
+    # 测量 composer 的节点就是录音期间透明、但不卸载的节点。alpha 不能只挂到某一枚按钮。
+    header = re.search(
+        r"Column\(Modifier\.fillMaxWidth\(\)\.imePadding\(\)\s*"
+        r"\.graphicsLayer\s*\{\s*alpha\s*=\s*if\s*\(voice\.listening\)\s*0f\s+else\s+1f\s*\}\s*"
+        r"\.onSizeChanged\s*\{\s*composerPx\s*=\s*it\.height\s*\}\s*"
+        r"\.padding\(horizontal = 12\.dp\)\s*\.padding\(top = 4\.dp, bottom = 12\.dp\)\)\s*\{",
+        screen)
+    if not header:
+        return False
+    composer = _body(screen[header.end() - 1:], "{")
+    # 根层底卡必须在 composer 之外；composer 仍持有同一份输入位手势，不能换一行遮住。
+    overlay = re.search(r"if\s*\(voice\.listening\)\s*\{\s*VoiceScreen\(voice\.heard,\s*"
+                        r"voice\.level,\s*voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)",
+                        screen[header.end() - 1 + len(composer):])
+    anchor = re.search(r"Box\(Modifier\.weight\(1f\)\.heightIn\(min = 42\.dp\)\.then\(voiceMod\)"
+                       r"\s*\.then\(pasteGuardMod\)", card)
+    return bool(overlay and anchor and card.count(".then(voiceMod)") == 1
+                and "InputCard(" in composer and "voiceMod = voiceHoldMod" in composer
+                and "voiceLive = voice.listening" in composer
+                and "matchParentSize" not in card and "matchParentSize" not in composer
+                and not re.search(r"\bVoiceBar\s*\(", code))
+
+
 def test_recording_bar_fully_replaces_input_row():
-    # 第 12 轮改判：行级 matchParentSize 覆盖层被真机判「明显是嵌入进对话框的，
-    # 模型切换按钮都显示出来了」——录音 UI 升级为全屏 VoiceScreen（判据搬家，
-    # 见 v02311 契约）。本条只保留还活着的锚点纪律与「覆写不许复活」。
-    assert "matchParentSize" not in CHAT and "VoiceBar(" not in CHAT, \
-        "行内覆盖层已退役：只盖输入行不算完全取代（第 12 轮截图控诉），不许回魂"
-    assert ".then(voiceMod)" in CHAT, \
-        "手势锚点必须留在输入位 Box：覆盖层没挂 pointerInput 不抢事件，" \
-        "把锚点摘进 if 分支会挪 slot 掐死录音中的 pointerInput——onFinish 永不回"
+    # 行级 matchParentSize 覆盖层已退役。合法的推荐背卡不在录音区域，不应误伤。
+    assert _recording_takeover_is_anchored(CHAT), (
+        "录音须由根层底卡接管，原 composer 完整透明但不卸载，手势锚点仍在输入位 Box；"
+        "输入区内的 matchParentSize / 退役 VoiceBar 不许回魂")
+
+
+def test_recording_takeover_rejects_inline_overlay_and_detached_anchor():
+    # 真源码变异，防止收窄搜索面之后意外放过旧录音罩层或误伤首页装饰。
+    assert _recording_takeover_is_anchored(CHAT)
+    alpha = ".graphicsLayer { alpha = if (voice.listening) 0f else 1f }"
+    anchor = ".heightIn(min = 42.dp).then(voiceMod)"
+    input_call = "InputCard(\n"
+    for old, new in (
+        (anchor, ".heightIn(min = 42.dp).matchParentSize().then(voiceMod)"),
+        (anchor, ".heightIn(min = 42.dp)"),
+        (alpha, ""),
+        (alpha, ".graphicsLayer { alpha = 1f }"),
+        (input_call, "Box(Modifier.matchParentSize()) {}\n                    " + input_call),
+        (input_call, "VoiceBar()\n                    " + input_call),
+        ("VoiceScreen(voice.heard, voice.level, voiceCancel,", "VoiceBar(voice.heard, voice.level, voiceCancel,"),
+    ):
+        assert CHAT.count(old) == 1, old
+        assert not _recording_takeover_is_anchored(CHAT.replace(old, new)), new
+    # 同一个词进合法的独立装饰 composable 不算录音罩层，证明不是回到全文件禁词。
+    decorated = CHAT + "\nprivate fun DecorativeCard() { Box(Modifier.matchParentSize()) {} }\n"
+    assert _recording_takeover_is_anchored(decorated)
 
 
 def test_default_text_toolbar_restored_round11():

@@ -1,4 +1,5 @@
 """Source contracts for a bottom-anchored, border-free session drawer."""
+import re
 from pathlib import Path
 
 UI = Path(__file__).resolve().parents[2] / (
@@ -25,7 +26,8 @@ def test_drawer_has_soft_outer_shape_and_no_full_or_horizontal_rule():
     assert "Modifier.width(drawerW).fillMaxHeight().shadow(8.dp, drawerShape, clip = false)" in DRAWER
     shell = DRAWER.split("val drawerShape =", 1)[1].split("Column(Modifier.fillMaxSize()", 1)[0]
     assert "border = null" in shell and "shape = drawerShape" in shell
-    assert "neutralComponentSurface(scheme.surface)" in shell
+    assert "color = scheme.surface" in shell
+    assert "neutralComponentSurface" not in DRAWER
     # Inactive and active rows may not restore the old hard rectangular boundary or marker.
     assert "BorderStroke" not in DRAWER and ".border(" not in DRAWER
     assert ".height(1.dp)" not in DRAWER
@@ -56,3 +58,19 @@ def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
     assert "onRefreshSessions()" in DRAWER and "Api.listSessions(" not in DRAWER
     assert "gesturesEnabled = !voice.listening" in CHAT
     assert 'onSettings = { settingsPage = ""; closeDrawer() }' in CHAT
+
+
+
+def test_drawer_uses_original_color_roles_not_desaturated_new_palette():
+    assert not re.search(r"Color\(0x[0-9a-fA-F]+\)", DRAWER)
+    assert "placeholderColor = xyz.fenever.assistant.nativeapp.theme.text3Color()" in DRAWER
+    assert re.search(r'Text\("会话",[\s\S]*?color = scheme.onSurface,', DRAWER)
+    assert re.search(r'Text\(label,[\s\S]*?color = xyz.fenever.assistant.nativeapp.theme.text3Color\(\)', DRAWER)
+    footer = DRAWER.split("// 独立底部账号入口", 1)[1].split("pendingDelete?.let", 1)[0]
+    # Only the original avatar has a colored background: the account row itself is transparent.
+    assert footer.count(".background(") == 1
+    assert ".background(scheme.primaryContainer, CircleShape)" in footer
+    assert "color = scheme.primary" in footer and "color = scheme.onSurfaceVariant" in footer
+    assert "FenverIcon(FenverIcon.Settings, xyz.fenever.assistant.nativeapp.theme.text3Color()" in footer
+    row = DRAWER.split("private fun SessionDrawerRow(", 1)[1]
+    assert ".then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)" in row

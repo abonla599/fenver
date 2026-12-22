@@ -22,7 +22,7 @@ def test_composer_controls_share_visible_size_and_independent_touch_target():
 
 def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract():
     card = UI.split("private fun InputCard(", 1)[1].split("private class PopupTextToolbar", 1)[0]
-    assert "color = scheme.surface," in card
+    assert "color = scheme.surfaceVariant," in card
     assert "border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f))" in card
     assert "Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)" in card
     assert ".then(pasteGuardMod)" in card
@@ -36,7 +36,7 @@ def test_quick_suggestions_and_attachment_tiles_use_subordinate_surfaces():
     suggestions = UI.split("private fun SuggestionPill(", 1)[1].split("/* ---------------- 消息行", 1)[0]
     assert "background(scheme.surface" in suggestions
     assert ".border(" not in suggestions
-    assert '.clickable(onClickLabel = "填入输入框", onClick = onClick)' in suggestions
+    assert '.clickable(enabled = enabled, onClickLabel = "填入输入框", onClick = onClick)' in suggestions
     assert ".heightIn(min = 48.dp)" in suggestions
     assert "FenverIcon.ChevronRight" in suggestions
     attachments = UI.split("private fun AttachTile(", 1)[1].split("private fun SuggestionPill(", 1)[0]
