@@ -88,7 +88,7 @@ def test_earlier_rounds_do_not_regress():
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE and \
         re.search(r"var settled = false", VOICE), \
         "第 13 轮必退场双保险（settled 一次收尾 + 60s 硬顶）在位"
-    assert re.search(r"pending = t\n\s*return", VOICE), \
+    assert re.search(r"pending = t\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "第 13 轮松手发送铁律（引擎提前回包先暂存）在位"
     assert not re.search(r"if \(!expanded\) \{[\s\S]{0,220}if \(chipVisible\) ModelChip", CHAT), \
         "v0.41 起收起态不再有模型钮（模型切换只在顶栏右上角）"

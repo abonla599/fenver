@@ -95,12 +95,16 @@ def test_release_closes_the_session_on_the_spot():
     s = send.group(0)
     assert re.search(r"val t = \(pending\?\.takeIf \{ it\.isNotBlank\(\) \} \?: heard\)\.orEmpty\(\)", s), \
         "手到擒来：pending（按住期间已回终包）优先，其次最后半截识别字"
-    assert re.search(r"listening = false[\s\S]*?rec\?\.cancel\(\)[\s\S]*?onFinal\?\.invoke\(t\)", s), \
+    assert re.search(r"closePress\(\)[\s\S]*?onFinal\?\.invoke\(t\)", s), \
         "先关状态、掐引擎，再把话发出去——全在松手这一刻，不挂任何闹钟"
-    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening\) return", VOICE), \
+    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening \|\| !attempts\.terminal\(ticket\)\) return", VOICE), \
         "迟到终包作废守卫：收尾后引擎再回不许二次发送"
+    close = VOICE.split("private fun closePress()", 1)[1].split("fun finish(", 1)[0]
+    assert close.index("attempts.close()") < close.index("listening = false") < close.index("releaseRecognizer()")
+    release = VOICE.split("private fun releaseRecognizer()", 1)[1].split("private fun closePress()", 1)[0]
+    assert release.index("rec = null") < release.index("old?.cancel()") < release.index("old?.destroy()")
     # 第 13 轮铁律不回退：按住期间提前回包仍只进 pending；硬顶 watchdog 仍值守未知
-    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*return", VOICE), \
+    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "还没松手就来的终包照旧暂存——松手发送是铁律"
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE and \
         "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE and \

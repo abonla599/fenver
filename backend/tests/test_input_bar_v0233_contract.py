@@ -62,8 +62,13 @@ def test_voice_mode_is_explicit_and_service_hint_reachable():
     assert "speechServicePackage(ctx)" in CHAT and "ACTION_APPLICATION_DETAILS_SETTINGS" in CHAT, \
         "拒录音时给直达入口：跳语音服务 App 的系统详情页开麦克风"
     assert "去开语音服务权限" in CHAT
-    assert re.search(r"runCatching \{ rec\?\.destroy\(\) \}\s*\n\s*rec = null\s*\n\s*onMicServiceDenied", VOICE), \
+    error = VOICE.split("override fun onError(error: Int)", 1)[1].split("override fun", 1)[0]
+    assert error.index("closePress()") < error.index("onMicServiceDenied?.invoke()"), \
         "拒权后必须拆掉旧识别器：授权态可能被旧 binder 缓存，下次长按要重绑新实例"
+    close = VOICE.split("private fun closePress()", 1)[1].split("fun finish(", 1)[0]
+    assert close.index("attempts.close()") < close.index("releaseRecognizer()")
+    release = VOICE.split("private fun releaseRecognizer()", 1)[1].split("private fun closePress()", 1)[0]
+    assert release.index("rec = null") < release.index("old?.cancel()") < release.index("old?.destroy()")
 
 
 def test_placeholder_follows_keyboard_like_the_reference():

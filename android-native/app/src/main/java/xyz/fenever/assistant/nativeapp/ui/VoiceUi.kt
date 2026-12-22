@@ -115,7 +115,7 @@ class VoiceRecorder(context: Context) {
 
     private var keepSend = true
     private var holding = false        // 手指是否还按着：错误自动重试只发生在按住期间
-    private var permRetried = false    // 权限错自动重建重试一次，防"明明开了权限还说没权限"
+    private val attempts = VoiceAttemptGate()
     // 第 13 轮（用户点名「还没松手就发送了」）：手指还按着时引擎提前回了终包/
     // 提前报错——绝不当场发送、绝不当场退场，把结果暂存这里，UI 原地留住，
     // 等松手的 finish() 一次性收尾。松手发送是铁律。
@@ -136,20 +136,31 @@ class VoiceRecorder(context: Context) {
     @Suppress("DEPRECATION")
     fun start() {
         if (listening || !available) return
+        val ticket = attempts.begin() ?: return
         listening = true; holding = true; heard = ""; level = 0.15f; keepSend = true
         pending = null
+        startAttempt(ticket)
+    }
+
+    /** The listener belongs to one new recognizer; never relabel delayed callbacks. */
+    @Suppress("DEPRECATION")
+    private fun startAttempt(ticket: VoiceAttemptGate.Ticket) {
+        if (!attempts.accepts(ticket)) return
         val r = try {
-            rec ?: (engine?.let { e ->
-                // 用户（或自动轮换）指定的引擎优先；它绑不上就退回系统默认，
-                // 别让一次选错引擎把语音整个打死（第 6 轮）。
+            (engine?.let { e ->
                 runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx, e) }.getOrNull()
             } ?: SpeechRecognizer.createSpeechRecognizer(appCtx))
-                .also { it.setRecognitionListener(listener) }
-                .also { rec = it }
+                .also { rec = it; it.setRecognitionListener(listener(ticket)) }
         } catch (_: Exception) { null }
+        if (!attempts.isCurrent(ticket)) return
+        if (!attempts.accepts(ticket)) {
+            armWatchdog(ticket)
+            return
+        }
         if (r == null) {
-            listening = false; holding = false
-            onError?.invoke("这台设备没有可用的语音识别服务"); return
+            closePress()
+            onError?.invoke("这台设备没有可用的语音识别服务")
+            return
         }
         try {
             r.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -158,129 +169,127 @@ class VoiceRecorder(context: Context) {
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
                 .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                // 不少识别服务（Google/OEM）拿 calling_package 去查调用方的录音权限，
-                // 不填就直接回 ERROR_INSUFFICIENT_PERMISSIONS——哪怕权限早就开了。
-                // 该 extra 在新 API 上标了废弃但服务侧仍在读，必须留着。
                 .putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appCtx.packageName))
         } catch (_: Exception) {
-            listening = false; holding = false
+            // A reentrant old listener may have already retried or finished the press.
+            if (!attempts.isCurrent(ticket)) return
+            if (!attempts.accepts(ticket)) {
+                armWatchdog(ticket)
+                return
+            }
+            closePress()
             onError?.invoke("语音识别没能启动，再按住试一次")
+            return
         }
+        armWatchdog(ticket)
+    }
+
+    private fun armWatchdog(ticket: VoiceAttemptGate.Ticket) {
+        if (!attempts.isCurrent(ticket)) return
         clearWatchdog()
         val wd = Runnable {
+            if (!attempts.isCurrent(ticket) || !listening) return@Runnable
             watchdog = null
-            if (!listening) return@Runnable
-            listening = false; holding = false
             val t = pending?.takeIf { it.isNotBlank() } ?: heard
-            pending = null
-            if (t.isNotBlank()) { heard = ""; onFinal?.invoke(t) }
-            else { heard = ""; onError?.invoke("这轮语音自己收场了，再按住试一次") }
+            closePress()
+            if (t.isNotBlank()) onFinal?.invoke(t)
+            else onError?.invoke("这轮语音自己收场了，再按住试一次")
         }
         watchdog = wd
         mainHandler.postDelayed(wd, MAX_SESSION_MS)
     }
 
-    /** 松手。第 15 轮改判（用户点名「松开手指之后软件不能立即响应，希望立刻响
-     *  应」）：send=true 也当场收——不再挂最多 1.6 秒的迟到包闹钟。松手这一刻
-     *  手里有什么就发什么（pending 优先：按住期间引擎已回的终包；其次最后半截
-     *  识别字），有字立刻发、没字立刻提示，识别器就地 cancel；之后引擎再补回的
-     *  迟到包由 onResults 的 !listening 守卫作废。取消（send=false）照旧秒收。 */
+    /** Call only after the recognition ticket is invalidated or replaced. */
+    private fun releaseRecognizer() {
+        val old = rec
+        rec = null
+        runCatching { old?.cancel() }
+        runCatching { old?.destroy() }
+    }
+
+    private fun closePress() {
+        attempts.close()
+        clearWatchdog()
+        pending = null
+        listening = false; holding = false; heard = ""; level = 0.15f
+        releaseRecognizer()
+    }
+
+    /** Release consumes the available final/partial immediately, never waits for late callbacks. */
     fun finish(send: Boolean) {
         if (!listening) return
         holding = false
-        permRetried = false   // 一次按压只自愈一次；下次长按重新计数
-        clearWatchdog()       // 松手了：硬顶闹钟退役，收尾走下面这条一步到位的路
+        clearWatchdog()
         if (send) {
             keepSend = true
             val t = (pending?.takeIf { it.isNotBlank() } ?: heard).orEmpty()
-            pending = null
-            listening = false; heard = ""
-            runCatching { rec?.cancel() }
+            closePress()
             if (t.isNotBlank()) onFinal?.invoke(t)
             else onError?.invoke("没听到说话，这次先不收")
         } else {
-            pending = null
-            keepSend = false; listening = false; heard = ""; runCatching { rec?.cancel() }
+            keepSend = false
+            closePress()
         }
     }
 
     fun destroy() {
-        clearWatchdog()
-        pending = null
-        runCatching { rec?.cancel() }
-        runCatching { rec?.destroy() }
-        rec = null; listening = false; holding = false
+        keepSend = false
+        closePress()
     }
 
-    private val listener = object : RecognitionListener {
+    private fun listener(ticket: VoiceAttemptGate.Ticket) = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = Unit
         override fun onBeginningOfSpeech() = Unit
         override fun onEndOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) {
+            if (!attempts.accepts(ticket)) return
             level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
         override fun onPartialResults(partialResults: Bundle?) {
+            if (!attempts.accepts(ticket)) return
             firstText(partialResults)?.let { heard = it }
         }
         override fun onResults(results: Bundle?) {
-            // 第 15 轮：松手已当场收尾，引擎后补的迟到终包一律作废——不然它会
-            // 绕过 finish 再触发一次 onFinal，同一句话发两遍。
-            if (!listening) return
+            if (!listening || !attempts.terminal(ticket)) return
             val t = firstText(results).orEmpty()
             heard = t
             if (holding) {
-                // 引擎提前判停（静音/最长时限）而手指还按着：不发送、不退场，
-                // 结果存进 pending，UI 原地留住等松手的 finish() 收尾（第 13 轮）。
                 pending = t
+                releaseRecognizer()
                 return
             }
-            listening = false
+            closePress()
             if (keepSend && t.isNotBlank()) onFinal?.invoke(t)
         }
         override fun onError(error: Int) {
-            if (!listening) return
+            if (!listening || !attempts.accepts(ticket)) return
             lastErrorCode = error
-            // 权限错且手指还按着、还没重试过：旧识别器可能攥着授权前的拒权缓存，
-            // 拆掉重建再启一次。用户下次长按就是新实例，"开了权限还说没权限"就地自愈。
-            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS &&
-                keepSend && holding && !permRetried) {
-                permRetried = true
-                runCatching { rec?.destroy() }
-                rec = null; listening = false
-                start()
-                return
+            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && keepSend && holding) {
+                val retry = attempts.retry(ticket)
+                if (retry != null) {
+                    releaseRecognizer()
+                    clearWatchdog()
+                    pending = null; heard = ""; level = 0.15f
+                    startAttempt(retry)
+                    return
+                }
             }
-            // 第 13 轮：手指还按着时引擎提前报错（没听清/静音超时这类）——同样
-            // 不提前退场：暂存已识别到的半截字，UI 留住等松手，finish 里统一收尾。
-            // 引擎死亡码和权限错不放行：那两条要立刻拆 binder、弹修复入口，退场是对的。
+            if (!attempts.terminal(ticket)) return
             if (holding && keepSend && error !in ENGINE_DEAD_CODES &&
                 error != SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
                 pending = heard
+                releaseRecognizer()
                 return
             }
-            listening = false; holding = false; heard = ""
-            // 取消时部分设备也会回调一个错码，别拿它吓用户
+            closePress()
             if (!keepSend) return
-            // 自愈过一次还是权限错，而我们自己查权限是"已允许"：锅在识别服务
-            //（它查的是它自己的录音授权，用户在本 App 的设置里怎么找都找不到那一格，
-            // 2026-09-28 真机反馈）。别再指挥用户去设置里瞎找，喊接线方给一句
-            // 日常提示（第 3 轮反馈后不再自动拉系统语音界面：它弹服务自己的错误白框）。
-            // 顺手把识别器拆掉：授权态可能被旧 binder 缓存着，拆了下次长按才重绑新实例，
-            // 用户去系统里给语音服务开完麦克风，回来就能直接用（第 4 轮反馈）。
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && micGranted()) {
-                runCatching { rec?.destroy() }
-                rec = null
                 onMicServiceDenied?.invoke()
                 return
             }
-            // 引擎连不上自家服务器/服务自杀/语言包缺失（4/5/8/10/11）：这是引擎本身
-            // 在这台机器上用不了，再长按一百次也是同一个死法（第 6 轮真机反馈的
-            // 「语音识别没成功（11）」）。拆掉旧 binder，喊接线方换引擎。
             if (error in ENGINE_DEAD_CODES) {
-                runCatching { rec?.destroy() }
-                rec = null
                 onEngineDead?.invoke(error)
                 return
             }

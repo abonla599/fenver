@@ -43,19 +43,19 @@ def test_release_send_waits_for_finger_up():
     # 引擎提前判停（说话中自己断了回 onResults）而手指还按着：只许暂存，不许发
     assert re.search(r"private var pending: String\? = null", VOICE), \
         "pending 暂存位：按住期间引擎提前回的终包先攒着"
-    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*return\s*\n\s*\}"
-                     r"[\s\S]{0,80}listening = false", VOICE), \
+    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return\s*\n\s*\}"
+                     r"[\s\S]{0,80}closePress\(\)", VOICE), \
         "onResults 里 holding 优先：回 pending 后直接 return，onFinal 绝不提前触发"
     # 提前报错（没听清/静音超时）同样暂存半截字等松手；死亡码/权限错照常立刻退
-    assert re.search(r"if \(holding && keepSend && error !in ENGINE_DEAD_CODES &&[\s\S]{0,160}pending = heard\n\s*return", VOICE), \
+    assert re.search(r"if \(holding && keepSend && error !in ENGINE_DEAD_CODES &&[\s\S]{0,160}pending = heard\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "onError 的 holding 分支：引擎没松手先报错也不提前退场"
     # finish(send=true) 当场消费手里结果：第 15 轮改判「松手要立刻响应」，
     # 等迟到包的闹钟整个退役——pending（按住期间已回的终包）优先，其次最后半截
     assert re.search(r"val t = \(pending\?\.takeIf \{ it\.isNotBlank\(\) \} \?: heard\)\.orEmpty\(\)\n"
-                     r"\s*pending = null\n\s*listening = false", VOICE), \
+                     r"\s*closePress\(\)", VOICE), \
         "松手收尾先看手里有什么：有字发送、没字提示，当场关闭不等引擎第二次回包"
     # 取消路径必须清掉暂存，不留脏字到下一次的按下
-    assert re.search(r"pending = null\n\s*keepSend = false", VOICE), \
+    assert re.search(r"keepSend = false\n\s*closePress\(\)", VOICE), \
         "finish(send=false)：pending 一起清，取消不留残包"
 
 
@@ -72,7 +72,7 @@ def test_silent_release_always_exits():
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE, \
         "60 秒会话硬顶：任何路径都不许让录音状态无限挂死"
     assert re.search(r"mainHandler\.postDelayed\(wd, MAX_SESSION_MS\)", VOICE) \
-        and re.search(r"Runnable \{[\s\S]{0,200}listening = false; holding = false", VOICE), \
+        and re.search(r"Runnable \{[\s\S]{0,260}closePress\(\)", VOICE), \
         "start 挂 watchdog 闹钟，到点强制退场"
     assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,140}clearWatchdog\(\)", VOICE), \
         "松手即撤硬顶闹钟：收尾交回 pending/settle 常规路径"

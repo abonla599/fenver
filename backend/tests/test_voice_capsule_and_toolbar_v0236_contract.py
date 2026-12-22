@@ -48,11 +48,11 @@ def test_release_exits_without_stuck_overlay():
         "等包闹钟不许复活：它就是『松手后卡 1.6 秒才动』的本体"
     assert "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE, \
         "硬顶闹钟在位：抬手事件整个丢了，会话也得最迟一分钟自己收场"
-    assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,400}listening = false", VOICE), \
+    assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,400}closePress\(\)", VOICE), \
         "finish 的收尾一步做完，不留第二阶段"
     assert re.search(r"if \(t\.isNotBlank\(\)\) onFinal\?\.invoke\(t\)\n\s*else onError\?\.invoke", VOICE), \
         "松手那一刻手里有什么就发什么（半截字也算），别把用户说过的话吞了"
-    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening\) return", VOICE), \
+    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening \|\| !attempts\.terminal\(ticket\)\) return", VOICE), \
         "迟到的终包必须被守卫作废：收尾之后引擎再回不许二次发送"
 
 
