@@ -1512,21 +1512,15 @@ a.set-mini { text-decoration: none; }
   #paneTasks .task-compose, #paneTasks .task-details { padding: 12px; }
 }
 
-/* 消息动作：短按钮可键盘聚焦，长按或右键只打开同一面板。原文继续可选。 */
-.app .msg-menu-toggle {
-  align-self: flex-start; color: var(--fv-text-2); background: transparent; border: 1px solid var(--fv-line);
-  border-radius: var(--fv-radius-xs); font-size: 19px; line-height: 1;
-  min-width: 44px; min-height: 36px; cursor: pointer;
-}
-.app .msg.user .msg-menu-toggle { align-self: flex-end; }
-.app .msg-menu-toggle:hover, .app .msg-menu-toggle[aria-expanded="true"] {
-  color: var(--fv-text); background: var(--fv-surface-2);
+/* 消息动作仅在长按/右键/键盘菜单键之后出现，原文仍可选。
+   键盘聚焦的边线不占布局，也不在普通触摸/点击时显示。 */
+.app .msg[tabindex]:focus-visible {
+  outline: 2px solid var(--fv-accent); outline-offset: 4px; border-radius: var(--fv-radius-xs);
 }
 .app .msg-tools { opacity: 1; max-width: 100%; padding: 5px; border: 1px solid var(--fv-line);
   border-radius: var(--fv-radius-sm); background: var(--fv-surface); align-self: flex-start; }
 .app .msg.user .msg-tools { border: 1px solid var(--fv-line); align-self: flex-end; }
 .app .msg-tools button { min-height: 44px; padding: 6px 10px; color: var(--fv-text-2); }
-@media (pointer: coarse) { .app .msg-menu-toggle { min-height: 44px; } }
 
 .app .msg-reactions { display: flex; flex-wrap: wrap; gap: 3px; width: 100%;
   border-bottom: 1px solid var(--fv-line); padding-bottom: 5px; margin-bottom: 2px; }

@@ -985,9 +985,9 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
       const before = pane.querySelector(".msg-task").classList.contains("busy");
       replyDraft = {ref:"old-ref", excerpt: SC.secret};
       __el("replyDraftText").textContent = SC.secret;
-      const trigger = __el("oldMenuTrigger"), tools = __el("oldMenuTools");
-      trigger.setAttribute("aria-expanded", "true");
-      openMessageMenu = {trigger, tools};
+      const anchor = __el("oldMenuAnchor"), tools = __el("oldMenuTools");
+      anchor.classList.add("menu-open");
+      openMessageMenu = {node: anchor, tools};
       messageViewEpoch = 14;
       resetViewForIdentity();
       const card = pane.querySelector(".msg-task");
@@ -997,7 +997,7 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
         before,
         reply_cleared: replyDraft === null && __el("replyDraftText").textContent === ""
                       && __el("replyDraft").classList.contains("hidden"),
-        menu_closed: openMessageMenu === null && trigger.getAttribute("aria-expanded") === "false"
+        menu_closed: openMessageMenu === null && !anchor.classList.contains("menu-open")
                       && tools.classList.contains("hidden"),
         message_epoch: messageViewEpoch,
         input: __el("taskAnswerInput").value,

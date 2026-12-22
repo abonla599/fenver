@@ -3747,7 +3747,7 @@ async function reactToMessage(m, index, node, emoji, renderedScope) {
     if (!result || result.message_ref !== ref || !(result.reaction === null || MESSAGE_REACTIONS.includes(result.reaction))) throw Error("表情回执无效");
     m.reaction = result.reaction;
     paintReaction(node,m);
-    closeMessageMenu();
+    if (openMessageMenu?.node === node) closeMessageMenu(true);
   } catch (e) {
     if (!sameMessageScope(scope) || state.messages[index] !== m || !node.isConnected) return;
     if (e.status === 404 || e.status === 409) { m.message_ref = null; m.ref_unverified = true; closeMessageMenu(); renderMessages(); }
@@ -3795,12 +3795,12 @@ function closeMessageMenu(restoreFocus = false) {
   if (!open) return false;
   openMessageMenu = null;
   open.tools.classList.add("hidden");
-  open.trigger.setAttribute("aria-expanded", "false");
-  if (restoreFocus && open.trigger.isConnected) open.trigger.focus();
+  open.node.classList.remove("menu-open");
+  if (restoreFocus && open.node.isConnected) open.node.focus({ preventScroll: true });
   return true;
 }
 
-function bindMessageMenu(node, m, index, trigger, tools) {
+function bindMessageMenu(node, m, index, tools) {
   const scope = messageScope();
   const current = () => sameMessageScope(scope) && node.isConnected && state.messages[index] === m && !state.streaming && !m.transient;
   const selected = () => !!window.getSelection()?.toString();
@@ -3809,15 +3809,21 @@ function bindMessageMenu(node, m, index, trigger, tools) {
     if (!current()) return;
     if (openMessageMenu?.node === node) return;
     closeMessageMenu();
-    openMessageMenu = { node, trigger, tools };
+    openMessageMenu = { node, tools };
     tools.classList.remove("hidden");
-    trigger.setAttribute("aria-expanded", "true");
+    node.classList.add("menu-open");
     if (focus) tools.querySelector("button:not(.hidden)")?.focus();
   };
-  trigger.onclick = (e) => {
-    if (openMessageMenu?.node === node) closeMessageMenu();
-    else open(e.detail === 0);
-  };
+  // 消息自身是键盘焦点，不再占用一个常驻的三点按钮。
+  node.tabIndex = 0;
+  node.setAttribute("aria-describedby", "messageActionHint");
+  node.setAttribute("aria-keyshortcuts", "Shift+F10 ContextMenu");
+  node.addEventListener("keydown", (e) => {
+    if (e.target !== node || !current() || selected()) return;
+    if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
+      e.preventDefault(); open(true);
+    }
+  });
   // 右键与键盘 ContextMenu/Shift+F10。选中的原文、链接和代码保留浏览器自己的菜单。
   node.addEventListener("contextmenu", (e) => {
     if (!current() || selected() || interactive(e.target)) return;
@@ -3880,14 +3886,12 @@ function messageNode(m, index) {
   if (!m.attachments) atts.remove();
 
   const tools = node.querySelector(".msg-tools");
-  const trigger = node.querySelector(".msg-menu-toggle");
   const complete = !state.streaming && !m.transient && (m.role === "user" || !!m.content);
-  trigger.classList.toggle("hidden", !complete);
   if (m.role !== "user") {
     tools.querySelector('[data-act="edit"]').remove();
     tools.querySelector('[data-act="del"]').remove();
   }
-  bindMessageMenu(node, m, index, trigger, tools);
+  if (complete) bindMessageMenu(node, m, index, tools);
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
   const capable = !!m.message_ref && complete;
@@ -3900,7 +3904,7 @@ function messageNode(m, index) {
     reactions.appendChild(b);
   });
   const badge = document.createElement("span"); badge.className = "msg-reaction-badge hidden";
-  node.insertBefore(badge, trigger); paintReaction(node,m);
+  node.insertBefore(badge, tools); paintReaction(node,m);
   if (m.reply_to && m.reply_to.excerpt) {
     const quote = document.createElement("div"); quote.className = "msg-quote";
     quote.textContent = (m.reply_pending ? "引用待确认 · " : "回复 ") + (m.reply_to.role === "user" ? "我" : "助手") + "：" + m.reply_to.excerpt;

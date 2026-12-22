@@ -10,15 +10,35 @@ def test_assistant_messages_cannot_edit_or_delete():
     assert 'fun editableRow(): Boolean = currentRow() && m.role == "user"' in UI
     assert 'if (!editableRow() || editingIndex != index) return@launch' in UI
     assert 'if (!editableRow()) return@launch' in UI
-    assert 'else if (mine) ToolBtn("编辑"' in UI
-    assert 'if (mine) ToolBtn("删除"' in UI
-    assert 'if (m.role == "user") {' in UI.split("private fun MessageActionsDialog", 1)[1]
+    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    dialog = UI.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
+    assert 'ToolBtn("编辑"' not in row and 'ToolBtn("删除"' not in row
+    assert 'if (m.role == "user" && !m.transient) {' in dialog
+    own_actions = dialog.split('if (m.role == "user" && !m.transient) {', 1)[1].split('}', 1)[0]
+    assert 'ToolBtn("编辑"' in own_actions and 'ToolBtn("删除"' in own_actions
 
 
 def test_completed_message_menu_and_text_selection():
-    assert "active = live && !m.transient" in UI
-    assert 'onLongClick = { menuOpen = true }' in UI
-    assert 'ToolBtn("更多")' in UI
+    assert "active = live," in UI
+    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    gesture = row.split("val messageGesture =", 1)[1].split("else Modifier", 1)[0]
+    assert "if (active && !editing)" in gesture
+    assert "detectTapGestures(onLongPress = { menuOpen = true })" in gesture
+    assert 'onLongClick(label = "消息操作") { menuOpen = true; true }' in gesture
+    assert "onClick =" not in gesture and "onTap =" not in gesture
+    for action in ('ToolBtn("更多")', 'ToolBtn("复制")', 'ToolBtn(copyTip',
+                   'ToolBtn("重新生成"', 'ToolBtn(icon = FenverIcon.ThumbUp',
+                   'ToolBtn(icon = FenverIcon.ThumbDown', 'ToolBtn(emoji'):
+        assert action not in row
+    dialog = UI.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
+    assert 'if (isLastAssistant) ToolBtn("重新生成"' in dialog
+    assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
+    assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
+    assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog
+    assert 'if (mine && editing) {' in row
+    assert row.count("menuOpen = true") == 2
+    assert row.count(".then(messageGesture)") == 2
+    assert "if (active && menuOpen && !editing)" in row
     assert 'ToolBtn("复制"' in UI
     assert 'ToolBtn("选择文本"' in UI
     assert "SelectionContainer {" in UI

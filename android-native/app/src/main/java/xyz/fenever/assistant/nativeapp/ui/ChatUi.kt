@@ -36,16 +36,15 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -121,6 +120,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
@@ -2220,7 +2220,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     !m.transient && !busy && !streamVisible && !awaitingReplySync
                                 MessageRow(
                                     m = m,
-                                    active = live && !m.transient,
+                                    active = live,
                                     isLastAssistant = m.role == "assistant" &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
                                     editing = live && m.role == "user" && editingIndex == index,
@@ -2330,6 +2330,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     onRegen = {
                                         scope.launch {
                                             if (!live || awaitingReplySync || !currentRow()) return@launch
+                                            if (busy || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val keep = messages.take(index)
@@ -4053,11 +4054,10 @@ private fun SuggestionPill(text: String, modifier: Modifier = Modifier, onClick:
     }
 }
 
-/* ---------------- 消息行（.msg：role 行 + 气泡 + 附件 + 工具行，条目内 gap 5） ----------------
- * 工具行手机上常显（style.css @media：.msg-tools{opacity:1}）；
- * 「重新生成」只在最后一条助手消息上出现，👍/👎 只属于助手 —— 与 messageNode 的两条
- * classList.toggle 同规则。 */
-@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
+/* ---------------- 消息行：正文、附件、回应徽标；操作统一收进长按菜单 ----------------
+ * 「重新生成」只在最后一条助手消息上出现，👍/👎 反馈只属于助手。
+ * 正在编辑时保留保存/取消，退回阅读态后不再占用消息下面的空间。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
@@ -4078,9 +4078,16 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
         val ok = runCatching { clipboard.setText(AnnotatedString(m.content)); true }.getOrDefault(false)
         onCopy(ok)
     }
-    val messageGesture = if (active && !editing) Modifier.combinedClickable(
-        onClick = { menuOpen = true }, onLongClick = { menuOpen = true },
-        onClickLabel = "消息操作", onLongClickLabel = "消息操作") else Modifier
+    // The menu is intentionally long-press only: a tap simply leaves the message alone.
+    // Feed pointer and accessibility long-click into the same state, without a fake click.
+    // detectTapGestures cancels a pending hold when scrolling consumes pointer movement.
+    val messageGesture = if (active && !editing) Modifier
+        .pointerInput(m.localId) {
+            detectTapGestures(onLongPress = { menuOpen = true })
+        }
+        .semantics(mergeDescendants = true) {
+            onLongClick(label = "消息操作") { menuOpen = true; true }
+        } else Modifier
     Column(Modifier.fillMaxWidth(),
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -4151,39 +4158,36 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
                 m.attachments.forEach { a -> AttPreview(a) }
             }
         }
-        // .msg-tools：复制 / 编辑(→保存) / 重新生成 / 👍 / 👎 / 删除
-        FlowRow(Modifier.fillMaxWidth().padding(horizontal = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            if (active) ToolBtn("更多") { menuOpen = true }
-            m.reaction?.takeIf { it in MESSAGE_REACTIONS }?.let { emoji ->
-                ToolBtn(emoji, on = true, enabled = active && !reactionPending && !m.messageRef.isNullOrBlank()) {
-                    onReaction(emoji)
+        // The selected emoji is a read-only badge; changing or removing it is a long-press action.
+        m.reaction?.takeIf { it in MESSAGE_REACTIONS }?.let { emoji ->
+            Text(emoji, fontSize = 14.sp, modifier = Modifier
+                .background(scheme.primaryContainer, CircleShape)
+                .padding(horizontal = 9.dp, vertical = 4.dp)
+                .semantics { contentDescription = "表情回应 $emoji" })
+        }
+        copyTip?.let { tip ->
+            Text(tip, fontSize = 12.sp, color = scheme.onSurfaceVariant)
+        }
+        if (mine && editing) {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                ToolBtn("保存", enabled = !streaming && active) {
+                    val t = draft.trim(); if (t.isNotEmpty()) onSaveEdit(t) else onCancelEdit()
                 }
+                ToolBtn("取消", onClick = onCancelEdit)
             }
-            ToolBtn(copyTip ?: "复制") { copyText() }
-            if (mine && editing) ToolBtn("保存", enabled = !streaming && active) {
-                val t = draft.trim(); if (t.isNotEmpty()) onSaveEdit(t) else onCancelEdit()
-            } else if (mine) ToolBtn("编辑", enabled = !streaming && active) { onStartEdit() }
-            // R1 边界条款：流式进行中禁止编辑类提交（置灰不隐藏）——网页没有这道闸，
-            // 是 PRD R1-AC 明确要求原生补上的唯一有意偏差，核对记录见 T2.3 文档。
-            if (!mine && isLastAssistant) ToolBtn("重新生成", enabled = !streaming) { onRegen() }
-            if (!mine) {
-                ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1) { onFeedback(1) }
-                ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1) { onFeedback(-1) }
-            }
-            if (mine) ToolBtn("删除", enabled = !streaming && active) { onDelete() }
         }
     }
     if (active && menuOpen && !editing) {
-        MessageActionsDialog(m, streaming, reactionPending,
+        MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
             onClose = { menuOpen = false },
             onSelect = { menuOpen = false; selectionOpen = true },
             onCopy = { menuOpen = false; copyText() },
             onEdit = { menuOpen = false; onStartEdit() },
-            onDelete = { menuOpen = false; onDelete() })
+            onDelete = { menuOpen = false; onDelete() },
+            onRegen = { menuOpen = false; onRegen() },
+            onFeedback = { rating -> menuOpen = false; onFeedback(rating) })
     }
     if (active && selectionOpen && !editing) {
         Dialog(onDismissRequest = { selectionOpen = false }) {
@@ -4207,18 +4211,19 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
-                                 onReply: () -> Unit, onReaction: (String) -> Unit,
+                                 isLastAssistant: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
                                  onCopy: () -> Unit, onEdit: () -> Unit,
-                                 onDelete: () -> Unit) {
+                                 onDelete: () -> Unit, onRegen: () -> Unit,
+                                 onFeedback: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     Dialog(onDismissRequest = onClose) {
         Surface(shape = RoundedCornerShape(24.dp), color = scheme.surface,
             border = BorderStroke(1.dp, scheme.outline)) {
-            Column(Modifier.fillMaxWidth().padding(16.dp),
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("消息操作", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-                val supported = !m.messageRef.isNullOrBlank()
+                val supported = !m.transient && !m.messageRef.isNullOrBlank()
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     MESSAGE_REACTIONS.forEach { emoji ->
                         ToolBtn(emoji, on = m.reaction == emoji,
@@ -4231,9 +4236,17 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                     ToolBtn("回复", enabled = supported && !streaming, onClick = onReply)
                     ToolBtn("复制", onClick = onCopy)
                     ToolBtn("选择文本", enabled = m.content.isNotEmpty(), onClick = onSelect)
-                    if (m.role == "user") {
+                    if (m.role == "user" && !m.transient) {
                         ToolBtn("编辑", enabled = !streaming, onClick = onEdit)
                         ToolBtn("删除", enabled = !streaming, onClick = onDelete)
+                    }
+                    if (m.role == "assistant") {
+                        if (isLastAssistant) ToolBtn("重新生成", enabled = !streaming, onClick = onRegen)
+                        if (!m.messageId.isNullOrBlank()) {
+                            // Model feedback is not the same as an emoji reaction.
+                            ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1) { onFeedback(1) }
+                            ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1) { onFeedback(-1) }
+                        }
                     }
                 }
                 ToolBtn("取消", onClick = onClose)

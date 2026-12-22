@@ -255,3 +255,77 @@ const sameMessageScope=()=>true;
  assert.equal(await replaceMessages(state.messages),true);
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
+
+
+def test_message_actions_only_open_on_hold_context_menu_or_keyboard(tmp_path):
+    """Execute gesture wiring; clicking/scrolling/text selection leave native behavior intact."""
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert "msg-menu-toggle" not in app + html + css
+    assert 'id="messageActionHint" hidden' in html
+    functions = app[app.index("function closeMessageMenu("):app.index("function messageNode(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+let openMessageMenu=null, timer=null, selection='', focused=null, scopeCurrent=true;
+const setTimeout=fn=>{timer=fn;return 1;};
+const clearTimeout=()=>{timer=null;};
+const window={getSelection:()=>({toString:()=>selection})};
+const m={role:'assistant',content:'text'};
+const state={messages:[m],streaming:false};
+const messageScope=()=>({});
+const sameMessageScope=()=>scopeCurrent;
+function fakeNode(){
+ const listeners={}, classes=new Set(), attrs={};
+ return {isConnected:true,listeners,attrs,
+  classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},
+  addEventListener:(type,fn)=>listeners[type]=fn,
+  setAttribute:(k,v)=>attrs[k]=v,
+  focus:()=>focused='message',closest:()=>null};
+}
+const node=fakeNode(),tools=fakeNode();
+tools.querySelector=()=>({focus:()=>focused='action'});
+tools.classList.add('hidden');
+function emit(type,props={}){
+ let prevented=false;
+ const e={target:node,clientX:0,clientY:0,pointerType:'touch',isPrimary:true,pointerId:1,
+  preventDefault:()=>prevented=true,...props};
+ node.listeners[type]?.(e);
+ return prevented;
+}
+const fire=()=>{const fn=timer;if(fn)fn();};
+""" + functions + """
+bindMessageMenu(node,m,0,tools);
+assert.equal(node.tabIndex,0);
+assert.equal(node.attrs['aria-keyshortcuts'],'Shift+F10 ContextMenu');
+assert.equal(node.listeners.click,undefined);
+emit('pointerdown');emit('pointerup');fire();
+assert.ok(tools.classList.contains('hidden'));
+emit('pointerdown');emit('pointermove',{clientY:30});fire();
+assert.ok(tools.classList.contains('hidden'));
+emit('pointerdown',{pointerType:'mouse'});fire();
+assert.ok(tools.classList.contains('hidden'));
+emit('pointerdown');fire();
+assert.ok(!tools.classList.contains('hidden'));
+emit('pointerup');
+assert.ok(!tools.classList.contains('hidden'));
+closeMessageMenu(true);
+assert.equal(focused,'message');
+assert.ok(tools.classList.contains('hidden'));
+assert.equal(emit('keydown',{key:'F10',shiftKey:true}),true);
+assert.equal(focused,'action');
+closeMessageMenu(true);
+assert.equal(emit('keydown',{key:'ContextMenu'}),true);
+closeMessageMenu();
+selection='selected text';
+assert.equal(emit('contextmenu'),false);
+assert.ok(tools.classList.contains('hidden'));
+selection='';
+assert.equal(emit('contextmenu',{target:{closest:()=>({tagName:'A'})}}),false);
+assert.ok(tools.classList.contains('hidden'));
+assert.equal(emit('contextmenu'),true);
+assert.ok(!tools.classList.contains('hidden'));
+closeMessageMenu();
+emit('pointerdown');scopeCurrent=false;fire();
+assert.ok(tools.classList.contains('hidden'));
+""")
