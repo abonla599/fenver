@@ -53,7 +53,10 @@ def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
     assert "onValueChange = { search = it }" in DRAWER
     assert "val groupedListAll = remember(sessions)" in DRAWER
     assert "onOpen = { onOpen(s.session_id); onClose() }" in DRAWER
-    assert "Api.deleteSession(target.session_id)" in DRAWER and "onDeleted(target.session_id)" in DRAWER
+    assert "onPrepareDelete(s.session_id)" in DRAWER
+    assert "onDeleteConfirmed(target)" in DRAWER and "Api.deleteSession(" not in DRAWER
+    assert "Api.deleteSession(ticket.sessionId, requestScope)" in CHAT
+    assert "sessionCatalog.completeDelete(ticket, sessions, Prefs.requestIdentity())" in CHAT
     assert "combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onDelete)" in DRAWER
     assert ".semantics { selected = active }" in DRAWER
     assert "onRefreshSessions()" in DRAWER and "Api.listSessions(" not in DRAWER

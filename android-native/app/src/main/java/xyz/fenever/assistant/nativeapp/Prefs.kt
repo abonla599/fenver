@@ -439,6 +439,7 @@ object Prefs {
         val serverDefault: String? = null,
         val modelsOrigin: String = "",
         val modelsAdmin: Boolean? = null,
+        val sessionsOrigin: String = "",
     )
 
     private fun snapshotKey(owner: String): String = "startup_snapshot:" + owner

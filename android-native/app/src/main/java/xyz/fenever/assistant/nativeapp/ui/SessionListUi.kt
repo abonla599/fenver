@@ -46,9 +46,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 
@@ -57,25 +55,27 @@ import xyz.fenever.assistant.nativeapp.SessionSummary
  * 非活动行没有删除钮，长按兜底；活动行才露「×」。 */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSummary>,
+internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionSummary>,
                   onNewChat: () -> Unit, onOpen: (String) -> Unit,
                   onMemory: () -> Unit, onTasks: () -> Unit, onSettings: () -> Unit,
-                  onModelService: () -> Unit, onDeleted: (String) -> Unit,
+                  onModelService: () -> Unit, hostCurrent: () -> Boolean,
+                  onPrepareDelete: (String) -> SessionDeleteIntent?,
+                  deleteIntentCurrent: (SessionDeleteIntent) -> Boolean,
+                  onCancelDelete: (SessionDeleteIntent) -> Unit,
+                  onDeleteConfirmed: suspend (SessionDeleteIntent) -> String?,
                   onRefreshSessions: suspend () -> String?, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var sessions by remember { mutableStateOf(initialSessions) }
-    var loading by remember { mutableStateOf(initialSessions.isEmpty()) }
+    var loading by remember { mutableStateOf(sessions.isEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
     var search by remember { mutableStateOf("") }
-    var pendingDelete by remember { mutableStateOf<xyz.fenever.assistant.nativeapp.SessionSummary?>(null) }
+    var pendingDelete by remember { mutableStateOf<SessionDeleteIntent?>(null) }
 
-    // 抽屉先显示 ChatScreen 已预取的列表，再在后台刷新；不在打开时清空重拉。
-    LaunchedEffect(initialSessions) { sessions = initialSessions }
+    // Render the mounted catalog directly; refresh does not own another list.
     LaunchedEffect(tick) {
         if (tick == 0) return@LaunchedEffect
         loading = sessions.isEmpty()
-        error = onRefreshSessions()
-        loading = false
+        val result = onRefreshSessions()
+        if (hostCurrent()) { error = result; loading = false }
     }
 
     val kw = search.trim().lowercase()
@@ -200,7 +200,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
                     items(list, key = { it.session_id }) { s ->
                         SessionDrawerRow(s, active = s.session_id == currentId,
                             onOpen = { onOpen(s.session_id); onClose() },
-                            onDelete = { pendingDelete = s })
+                            onDelete = { pendingDelete = onPrepareDelete(s.session_id) })
                     }
                 }
             }
@@ -232,27 +232,23 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
     }
 
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
+        fun cancel() {
+            onCancelDelete(target)
+            pendingDelete = null
+        }
+        if (deleteIntentCurrent(target)) AlertDialog(
+            onDismissRequest = ::cancel,
             title = { Text("删除这个会话？") },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
                     scope.launch {
-                        try {
-                            Api.deleteSession(target.session_id)
-                            sessions = sessions.filter { it.session_id != target.session_id }
-                            onDeleted(target.session_id)
-                        } catch (e: CancellationException) {
-                            // 删除请求在抽屉随组合退出时被取消：不是删除失败，不写红字。
-                            throw e
-                        } catch (e: Exception) {
-                            error = e.message
-                        }
+                        val result = onDeleteConfirmed(target)
+                        if (hostCurrent()) error = result
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = ::cancel) { Text("取消") } },
         )
     }
 }

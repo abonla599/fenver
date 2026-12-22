@@ -71,7 +71,7 @@ def test_content_event_only_appends_and_ticker_publishes_with_guard():
     assert "delay(STREAM_PUBLISH_MS)" in body, "ticker 不按固定窗口跑"
     assert re.search(r"if \(!mine\(\)\) break", body), \
         "ticker 没有 mine() 停笔守卫：A 的孤儿流会把字画到 B"
-    assert "if (snapshot != streamText) streamText = snapshot" in body, \
+    assert "if (snapshot != streamText) streamUi.publishText(snapshot)" in body, \
         "ticker 的发布行变了形状：无变化不写、对号才写是这条设计的本体"
 
 
@@ -81,23 +81,23 @@ def test_finally_cancels_ticker_before_clearing_slots():
     at = fin.index("finally {")
     tail = fin[at:]
     assert "publishJob?.cancel()" in tail, "finally 没先撤 ticker"
-    assert tail.index("publishJob?.cancel()") < tail.index("streamText = null"), \
+    assert tail.index("publishJob?.cancel()") < tail.index("streamUi.finish()"), \
         "先清槽后撤表：被撤的 ticker 可能又写回一份孤儿快照"
-    assert "streamActive = false" in tail and "busy = false" in tail, \
+    assert "streamUi.finish()" in tail and "busy = false" in tail, \
         "finally 没落 streamActive/busy：is-streaming 语义与 busy 闸一起漏"
 
 
 def test_stream_active_and_derived_visibility():
     code = _chat()
-    assert "var streamActive by remember { mutableStateOf(false) }" in code, \
+    assert "val streamActive by streamUi.activeState" in code, \
         "streamActive 状态位没建：起流/收尾两条路无从翻转"
-    assert "val streamVisible by remember { derivedStateOf { streamText != null } }" in code, \
+    assert "val streamVisible by streamUi.visibleState" in code, \
         "streamVisible 派生没建：父级组合又要直读 streamText"
     assert "import androidx.compose.runtime.derivedStateOf" in code, \
         "derivedStateOf 没 import：Kotlin 编译期就红"
     body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
-    assert "streamActive = true" in body, "起流没翻 streamActive"
-    assert body.index("streamActive = true") < body.index("Api.streamChat("), \
+    assert "streamUi.begin()" in body, "起流没翻 streamActive"
+    assert body.index("streamUi.begin()") < body.index("Api.streamChat("), \
         "streamActive 晚于起流才置真：跟随循环起跑晚一拍"
 
 
@@ -117,7 +117,7 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
     # streamText == null 这一读法只许活在两条 effect 的协程体内（落定判据/跟随条件），
     # 把这两块摘掉后，剩下的（组合期）文本里不许再出现这一读。
     settle = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                          "streamTrace.size, streamTraceChars) {")
+                          "streamTraceStats.size, streamTraceStats.chars) {")
     follow = _block(code, "LaunchedEffect(streamActive) {")
     rest = code.replace(settle, "").replace(follow, "")
     assert "streamText == null" not in rest, \
@@ -129,7 +129,7 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
 def test_settled_effect_keys_swapped_to_stream_active():
     code = _chat()
     body = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                       "streamTrace.size, streamTraceChars) {")
+                       "streamTraceStats.size, streamTraceStats.chars) {")
     assert "streamText == null && !busy" in body, \
         "落定判据（effect 协程内读）没了：v0.25.1 的旧高度单发公式会回来"
     assert "withFrameNanos" in body and "repeat(MAX_BOTTOM_CORRECTIONS)" in body, \

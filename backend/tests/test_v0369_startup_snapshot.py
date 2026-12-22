@@ -36,8 +36,8 @@ def test_snapshot_is_per_user_and_validated_on_read():
 
 def test_chat_screen_first_frame_comes_from_the_snapshot():
     chat = _read("ui/ChatUi.kt")
-    assert "val bootSnapshot = remember(bootOwner) { Prefs.snapshot(bootOwner) }" in chat
-    assert "var sessions by remember { mutableStateOf(bootSnapshot.sessions) }" in chat, \
+    assert "val bootSnapshot = remember(navigationStore) { Prefs.snapshot(bootOwner) }" in chat
+    assert "SessionCatalogViewModel.obtain(navigationStore, catalogIdentity, warmSessions, bootSnapshot.sessions)" in chat, \
         "会话列表首帧要来自快照；退回空表就是这次要修的「空一拍」"
     assert "var providers by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.models else emptyList()) }" in chat
     assert "canWarmProviderSnapshot(bootSnapshot.owner, bootSnapshot.modelsOrigin," in chat
@@ -54,7 +54,8 @@ def test_snapshot_is_written_only_on_success():
     assert "Prefs.saveSnapshot(" in body
     assert "proof == currentProviderScope() && proof.owner == bootOwner" in body
     assert "modelsOrigin = proof.server, modelsAdmin = proof.admin" in body
-    assert "old.copy(owner = bootOwner, sessions = sessions)" in body
+    assert "sessionCatalog.provenFor(current)" in body
+    assert "if (sessionProof) next = next.copy(sessions = sessions, sessionsOrigin = current.server)" in body
     # 写入点必须在成功分支：数一遍调用位置，且都不在 onFailure 里
     calls = [m.start() for m in re.finditer(r"persistStartupSnapshot\(\)", chat)]
     assert len(calls) >= 3, "至少：定义 1 处 + 两处成功写入"

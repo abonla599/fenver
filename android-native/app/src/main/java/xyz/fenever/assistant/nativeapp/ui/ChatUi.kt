@@ -468,15 +468,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     DisposableEffect(navigationStore) { onDispose { navigationStore.clear() } }
     val navigation = navigationViewModel.navigation
+    val catalogIdentity = remember(navigationStore) { Prefs.requestIdentity() }
     var sessionId by navigation.sessionId
     var sessionEpoch by navigation.epoch
     var sessionLoading by navigation.loading
     // v0.41 冷启动首帧（用户真机反馈「打开软件会话要加载一下才显示」）：上一次退出时的
     // 会话清单已经落在本机（按 userId 隔离），首帧直接用它；网络刷新只负责把顺序、标题、
     // 可用性变得更准。没有快照（首次安装 / 换了账号）时仍是空表，行为与以前完全相同。
-    val bootOwner = Prefs.currentEntry()?.userId ?: ""
-    val bootSnapshot = remember(bootOwner) { Prefs.snapshot(bootOwner) }
-    var sessions by remember { mutableStateOf(bootSnapshot.sessions) }
+    val bootOwner = catalogIdentity.owner
+    val bootSnapshot = remember(navigationStore) { Prefs.snapshot(bootOwner) }
+    val warmSessions = canWarmSessionSnapshot(bootSnapshot.owner, bootSnapshot.sessionsOrigin, catalogIdentity)
+    val catalogVm = remember(navigationStore) {
+        SessionCatalogViewModel.obtain(navigationStore, catalogIdentity, warmSessions, bootSnapshot.sessions)
+    }
+    val sessionCatalog = catalogVm.catalog
+    val sessions by catalogVm.sessionsState
     var messages by navigation.messages
     // Suggestions are only eligible after a successfully settled/read turn.
     var suggestionReady by remember(identityId, Prefs.baseUrl) {
@@ -522,8 +528,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var serverDefault by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.serverDefault else null) }
     var providerProvenance by remember(bootProviderScope) { mutableStateOf(bootProviderScope.takeIf { bootModelsValid }) }
     var pending by remember { mutableStateOf(listOf<AttItem>()) }
-    var status by remember { mutableStateOf("") }
-    var statusErr by remember { mutableStateOf(false) }
+    val streamUi = remember(navigationStore) { StreamUiViewModel.obtain(navigationStore) }
+    val status by streamUi.statusState
+    val statusErr by streamUi.statusErrorState
     var busy by remember { mutableStateOf(false) }
     // Stage4A: local preflight has one authority; legacy busy owns the paid stream
     // only after the synchronous handoff. Later stages migrate terminal/stop/relay.
@@ -531,19 +538,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val outgoingPreflight = remember(navigationStore) { StreamTurnLifecycle(outgoingIdentity) }
     var preparingSend by remember(navigationStore) { mutableStateOf(false) }
     DisposableEffect(outgoingPreflight) { onDispose { outgoingPreflight.dispose() } }
-    var streamText by remember { mutableStateOf<String?>(null) }
-    // v0.39 性能 A 包：组合期不再逐 token 读 streamText 的字符串——streamActive 是
-    // "这一轮在流式"的开关（起流置真、finally 置假），streamVisible 只回答
-    // "有没有正文"；streamText 的真实读取挪进 item 体内（StreamingBubble 要字）
-    // 与两条 effect 的协程内（落定判据、跟随退出条件），父级条件全吃派生量。
-    var streamActive by remember { mutableStateOf(false) }
-    val streamVisible by remember { derivedStateOf { streamText != null } }
-    // v0.29.0 过程面板：流式期间累积的过程步 + 面板开合。流式期间默认展开、落定自动
-    // 折叠（网页 plan §7 同一判据）；用户点过头（touched）就把他的选择带进落定态，
-    // 任何自动逻辑不再替他改主意。
-    var streamTrace by remember { mutableStateOf(listOf<TraceItem>()) }
-    var streamTraceOpen by remember { mutableStateOf(true) }
-    var streamTraceTouched by remember { mutableStateOf(false) }
+    val streamText by streamUi.textState
+    val streamActive by streamUi.activeState
+    val streamVisible by streamUi.visibleState
+    val streamTrace by streamUi.traceState
+    val streamTraceOpen by streamUi.traceOpenState
+    val streamTraceStats by streamUi.traceStatsState
     // v0.31 审批卡片：流式中收到的 approval_request 帧。用户允许/拒绝/超时后置 resolved。
     var streamApproval by remember { mutableStateOf<ApprovalState?>(null) }
     // v0.35 #99 任务卡片：当前在 waiting_user 的那一条（由 GET /v1/tasks 找到、详情由
@@ -673,7 +673,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
-    fun setStatus(t: String, err: Boolean = false) { status = t; statusErr = err }
+    fun setStatus(t: String, err: Boolean = false) { streamUi.setStatus(t, err) }
     // The identity was resolved by currentEntry on host mount. Compare its
     // stored selector without decoding all identities (or selecting a fallback) per message row.
     fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId &&
@@ -698,8 +698,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     LaunchedEffect(status) {
         if (status.isEmpty()) return@LaunchedEffect
         delay(6000)
-        status = ""
-        statusErr = false
+        streamUi.setStatus("")
     }
 
     /* 第 16 轮真机回归（v0.28.0 后「模型丢失 + 会话丢失」）：服务端把每账户令牌
@@ -892,13 +891,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         synchronized(Prefs) {
             if (bootOwner.isEmpty() || !hostCurrent()) return
             val proof = providerProvenance
-            val next = if (proof != null && proof == currentProviderScope() && proof.owner == bootOwner)
-                Prefs.StartupSnapshot(owner = bootOwner, sessions = sessions, models = providers,
-                    serverDefault = serverDefault, modelsOrigin = proof.server, modelsAdmin = proof.admin)
-            else {
-                val old = Prefs.snapshot(bootOwner)
-                old.copy(owner = bootOwner, sessions = sessions)
-            }
+            val current = Prefs.requestIdentity()
+            val sessionProof = sessionCatalog.provenFor(current) && current.owner == bootOwner
+            val modelProof = proof != null && proof == currentProviderScope() && proof.owner == bootOwner
+            if (!sessionProof && !modelProof) return
+            var next = Prefs.snapshot(bootOwner).copy(owner = bootOwner)
+            if (sessionProof) next = next.copy(sessions = sessions, sessionsOrigin = current.server)
+            if (modelProof && proof != null) next = next.copy(models = providers,
+                serverDefault = serverDefault, modelsOrigin = proof.server, modelsAdmin = proof.admin)
             Prefs.saveSnapshot(next)
         }
     }
@@ -979,23 +979,66 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             modelSaving = false
         }
     }
+    fun currentCatalog(ticket: SessionCatalogTicket) =
+        hostCurrent() && sessionCatalog.current(ticket, Prefs.requestIdentity())
+    fun publishCatalog(ticket: SessionCatalogTicket, fresh: List<SessionSummary>): Boolean =
+        hostCurrent() && sessionCatalog.publish(ticket, fresh, Prefs.requestIdentity())
     suspend fun refreshSessionsNow(): String? {
         if (!hostCurrent()) return null
+        val ticket = sessionCatalog.begin(Prefs.requestIdentity()) ?: return null
         return try {
-            val fresh = Api.listSessions()
-            if (!hostCurrent()) return null
-            sessions = fresh
-            persistStartupSnapshot()
+            val fresh = Api.listSessions(ticket.identity)
+            if (publishCatalog(ticket, fresh)) persistStartupSnapshot()
             null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!hostCurrent()) return null
+            if (!currentCatalog(ticket)) return null
             if (!logoutIf401(e)) e.message ?: "加载失败" else null
         }
     }
     fun refreshSessions() {
         scope.launch { refreshSessionsNow() }
+    }
+
+    fun drawerCurrent() = hostCurrent() && catalogIdentity == Prefs.requestIdentity()
+    fun prepareSessionDelete(id: String): SessionDeleteIntent? {
+        if (!drawerCurrent() || sessions.none { it.session_id == id }) return null
+        val ticket = sessionCatalog.prepareDelete(id, catalogIdentity) ?: return null
+        return SessionDeleteIntent(ticket, navigation.capture())
+    }
+    fun pendingSessionDelete(intent: SessionDeleteIntent): Boolean =
+        drawerCurrent() && sessionCatalog.pendingDelete(intent.ticket, Prefs.requestIdentity()) &&
+            sessions.any { it.session_id == intent.ticket.sessionId }
+    suspend fun deleteConfirmedSession(intent: SessionDeleteIntent): String? {
+        if (!pendingSessionDelete(intent)) return null
+        val ticket = intent.ticket
+        val credential = Prefs.latestRenewalScope(ticket.identity) ?: return "登录状态已变化，请重新登录。"
+        val requestScope = MessageScope(ticket.identity.owner, ticket.identity.server, credential)
+        if (!requestScope.current() || !sessionCatalog.claimDelete(ticket, Prefs.requestIdentity())) return null
+        fun currentDelete() = drawerCurrent() && requestScope.current() &&
+            sessionCatalog.deleting(ticket, Prefs.requestIdentity())
+        try {
+            if (!currentDelete()) return null
+            Api.deleteSession(ticket.sessionId, requestScope)
+            if (!currentDelete()) return null
+            if (!sessionCatalog.completeDelete(ticket, sessions, Prefs.requestIdentity()) { it.session_id }) return null
+            if (intent.shouldResetSelection(navigation, Prefs.requestIdentity())) {
+                swappedOnce = true
+                sessionEpoch++
+                sessionId = ""; Prefs.lastSessionId = ""; messages = emptyList()
+                sessionLoading = false
+            }
+            persistStartupSnapshot()
+            refreshSessions()
+            return null
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return if (currentDelete()) e.message ?: "删除失败" else null
+        } finally {
+            sessionCatalog.finishDelete(ticket)
+        }
     }
     // 离开任务中心后重读聊天里的问题，避免另一处仍保留已经答过的卡片。
     var inTaskCenter by remember(identityId) { mutableStateOf(false) }
@@ -1078,8 +1121,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 80ms 环（下面紧跟着那条），这里的 key 从 streamText 换成 streamActive——
     // 组合期逐 token 读正文本身就是病根，面板变化量（步数 + 思考总字数）留在 key 里
     // 继续叫醒"落定"那一支的判据重估；落定分支照旧在协程内读 streamText == null。
-    val streamTraceChars = streamTrace.sumOf { it.text.length }
-    LaunchedEffect(messages.size, streamActive, streamTrace.size, streamTraceChars) {
+    LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars) {
         val first = listState.layoutInfo
         val total = first.totalItemsCount
         if (total == 0) return@LaunchedEffect
@@ -1233,8 +1275,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     sessionLoading = false
                     editingIndex = null; editingDraft = null
                     val resetTicket = navigation.capture()
-                    runCatching { Api.listSessions() }.onSuccess {
-                        if (navigation.current(resetTicket, ::identityCurrent)) sessions = it
+                    val listTicket = sessionCatalog.begin(Prefs.requestIdentity())
+                    if (listTicket != null) runCatching { Api.listSessions(listTicket.identity) }.onSuccess {
+                        if (navigation.current(resetTicket, ::identityCurrent)) publishCatalog(listTicket, it)
                     }
                     false
                 }
@@ -1392,6 +1435,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     suspend fun ensureSession(onCreatedForSend: ((String) -> Boolean)? = null,
                               requestCurrent: () -> Boolean = { true }): Boolean {
         if (!requestCurrent() || !allowHistoryWrite()) return false
+        if (!drawerCurrent()) return false
         if (sessionId.isNotEmpty() && sessions.any { it.session_id == sessionId }) return true
         // A paid outgoing intent tied to a nonempty session must not silently
         // become a different session merely because the local list is stale.
@@ -1400,31 +1444,50 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return false
         }
         val ticket = navigation.capture()
+        if (!drawerCurrent()) return false
+        val creation = sessionCatalog.beginCreation(catalogIdentity) ?: return false
+        fun currentCreation() = drawerCurrent() && sessionCatalog.creating(creation, Prefs.requestIdentity())
         return try {
-            val created = Api.createSession(currentProvider()?.id)
+            if (!currentCreation() || !requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
+            val created = Api.createSession(currentProvider()?.id, creation.identity)
             if (!requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
+            if (!currentCreation()) return false
+            if (created.session_id.isBlank()) {
+                setStatus("会话创建结果未确认，请刷新会话列表", true)
+                return false
+            }
             if (onCreatedForSend != null && !onCreatedForSend(created.session_id)) return false
+            val summary = SessionSummary(created.session_id, created.title, created.created_at, created.model)
+            if (!sessionCatalog.recordCreated(creation, sessions, summary, Prefs.requestIdentity()) { it.session_id }) return false
             sessionId = created.session_id
             Prefs.lastSessionId = created.session_id
             messages = emptyList()
             val createdTicket = navigation.capture()
+            persistStartupSnapshot()
             try {
-                val fresh = Api.listSessions()
+                if (!currentCreation()) return false
+                val listTicket = sessionCatalog.begin(creation.identity) ?: return false
+                val fresh = Api.listSessions(listTicket.identity)
                 if (!requestCurrent() || !navigation.current(createdTicket, ::identityCurrent)) return false
-                sessions = fresh
+                if (!currentCreation()) return false
+                if (publishCatalog(listTicket, fresh)) persistStartupSnapshot()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // The new session is already created: list refresh is best effort.
             }
+            if (!currentCreation()) return false
             requestCurrent() && navigation.current(createdTicket, ::identityCurrent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (!requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
+            if (!currentCreation()) return false
             NetMinder.noteFailure(e)
             if (!logoutIf401(e)) setStatus("会话创建失败：" + e.message, true)
             false
+        } finally {
+            sessionCatalog.finishCreation(creation)
         }
     }
 
@@ -1477,18 +1540,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()
             fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()
             stopRequested = false
-            streamText = ""
-            // 顺序有讲究：streamActive 在 streamText 落好之后翻——跟随环的退出条件
-            // 读 streamText != null，先翻表会让环在"槽位还是 null"的那一拍直接空转退出。
-            streamActive = true
-            streamTrace = emptyList(); streamTraceOpen = true; streamTraceTouched = false
+            streamUi.begin()
             streamApproval = null
             setStatus("生成中…")
             val acc = StringBuilder()
             // 过程步的本地累积（网页 holder.trace 的原生对位）：只 append 不重排，
             // 每帧发布一份快照给组合读（思考帧服务端已按 120 字/0.4 秒攒片，频率可控）。
             val traceAcc = ArrayList<TraceItem>()
-            fun publishTrace() { streamTrace = traceAcc.toList() }
+            fun publishTrace() { streamUi.publishTrace(traceAcc) }
             var doneTrace = emptyList<JsonObject>()   // done 带回的权威步序（服务端裁过）
             // 落定形状：done.trace 是含 omitted 的权威版，优先用它——屏幕上的过程与
             // 重开会话后看到的才是同一份；没有（老服务端/半途断）就用本地累积收掉未决步。
@@ -1496,7 +1555,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 if (doneTrace.isNotEmpty()) closePendingTrace(traceFromStored(doneTrace))
                 else closePendingTrace(traceAcc.toList())
             // 面板开合：用户点过就带走他的选择；没点过，落定即自动折叠。
-            fun settledExpanded(): Boolean = streamTraceTouched && streamTraceOpen
+            fun settledExpanded(): Boolean = streamUi.settledExpanded()
             var doneId: String? = null
             var doneModel: String? = null
             var doneStatus: String? = null
@@ -1542,7 +1601,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         delay(STREAM_PUBLISH_MS)
                         if (!mine()) break
                         val snapshot = acc.toString()
-                        if (snapshot != streamText) streamText = snapshot
+                        if (snapshot != streamText) streamUi.publishText(snapshot)
                     }
                 }
                 Api.streamChat(payload,
@@ -1568,7 +1627,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     if (!mine()) {
                         if (!staleSwept) {
                             staleSwept = true
-                            streamText = null; streamTrace = emptyList(); streamApproval = null
+                            streamUi.hideOrphan(); streamApproval = null
                         }
                         return@collect
                     }
@@ -1715,9 +1774,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 可能把一份孤儿快照写回刚清空的 streamText。
                 publishJob?.cancel()
                 streamControls.release(control)
-                streamText = null; streamActive = false; streamJob = null; streamApproval = null
-                // 过程已经随 UiMsg 落地，流上的临时累积就地清空（面板不会双倍挂两份）
-                streamTrace = emptyList()
+                streamUi.finish(); streamJob = null; streamApproval = null
             }
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
             if (needHistory && mine()) {
@@ -1751,9 +1808,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     }
                 }
                 if (sameIdentity()) {
-                    val refreshed = runCatching { Api.listSessions() }.getOrNull()
-                    if (refreshed != null && sameIdentity())
-                        sessions = refreshed
+                    val listTicket = sessionCatalog.begin(requestIdentity)
+                    if (listTicket != null) {
+                        val refreshed = runCatching { Api.listSessions(listTicket.identity) }.getOrNull()
+                        if (refreshed != null && sameIdentity()) publishCatalog(listTicket, refreshed)
+                    }
                 }
                 // 任务卡读的是「当前身份在等哪一条」：身份级状态、不是这一轮的消息落点，无需守卫。
                 // 取消态下它自己会再抛 CancellationException——必须 runCatching 接住并留在
@@ -2451,33 +2510,34 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             SessionDrawer(
                 tick = drawerTick,
                 currentId = sessionId,
-                initialSessions = sessions,
+                sessions = if (drawerCurrent()) sessions else emptyList(),
                 onNewChat = {
                     // 网页 newChat：先清空再 ensureSession —— 新对话立刻建出来
-                    scope.launch {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                        if (!drawerCurrent() || sessionCatalog.creationBusy()) return@launch
                         sessionId = ""; Prefs.lastSessionId = ""
                         // v0.36.1：换会话根同样先作废在途的 getSession、清屏再走，
                         // 旧列表不许挂到"新对话"标题下。
                         // 动效批：这也是一次切换，打过标后走完整转场。
                         swappedOnce = true
                         sessionEpoch++; sessionLoading = false; messages = emptyList()
-                        if (ensureSession()) closeDrawer()
+                        if (ensureSession(requestCurrent = ::drawerCurrent) && drawerCurrent()) closeDrawer()
                     }
                 },
-                onOpen = { id -> openSession(id); closeDrawer() },
+                onOpen = { id ->
+                    if (drawerCurrent() && sessions.any { it.session_id == id }) {
+                        openSession(id); closeDrawer()
+                    }
+                },
                 onMemory = { settingsPage = "memory"; closeDrawer() },
                 onTasks = { settingsPage = "tasks"; closeDrawer() },
                 onSettings = { settingsPage = ""; closeDrawer() },
                 onModelService = { settingsPage = "providers"; closeDrawer() },
-                onDeleted = { id ->
-                    if (id == sessionId) {
-                        swappedOnce = true   // 动效批：删当前会话清零也算一次切换
-                        sessionEpoch++   // 在途的那一枪作废：删掉的会话不该再往屏上落字
-                        sessionId = ""; Prefs.lastSessionId = ""; messages = emptyList()
-                        sessionLoading = false
-                    }
-                    refreshSessions()
-                },
+                hostCurrent = ::drawerCurrent,
+                onPrepareDelete = ::prepareSessionDelete,
+                deleteIntentCurrent = ::pendingSessionDelete,
+                onCancelDelete = { sessionCatalog.cancelDelete(it.ticket) },
+                onDeleteConfirmed = ::deleteConfirmedSession,
                 onRefreshSessions = { refreshSessionsNow() },
                 onClose = { closeDrawer() },
             )
@@ -2758,8 +2818,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     val ownerAtRender = streamControls.active
                                     StreamingBubble(streamText.orEmpty(), streamTrace, streamTraceOpen,
                                         onToggleTrace = {
-                                    streamTraceTouched = true
-                                    streamTraceOpen = !streamTraceOpen
+                                    val owner = ownerAtRender
+                                    if (owner != null && streamControls.current(owner) && owner.scope.identityCurrent() &&
+                                        hostCurrent() && owner.sessionId == sessionId && owner.epoch == sessionEpoch)
+                                        streamUi.toggleTrace()
                                 },
                                         onOpenUrl = onOpenUrl,
                                         approval = approvalAtRender,

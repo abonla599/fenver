@@ -192,10 +192,11 @@ def test_drawer_groups_are_memoized_and_formatter_is_shared():
 
 def test_drawer_prefetch_wiring_is_untouched():
     s = _drawer()
-    assert "var sessions by remember { mutableStateOf(initialSessions) }" in s, \
-        "预取初值接线断了"
-    assert "LaunchedEffect(initialSessions) { sessions = initialSessions }" in s, \
-        "预取同步接线断了"
+    assert "sessions: List<SessionSummary>" in s, "预取列表必须直接投影"
+    assert "var sessions by remember" not in s and "LaunchedEffect(initialSessions)" not in s, \
+        "抽屉不应复制或延迟同步预取列表"
+    assert "sessions = if (drawerCurrent()) sessions else emptyList()" in _chat(), \
+        "仅当前挂载身份可以显示预取列表"
 
 
 # ---------- ④ ChatUi：切会话竞态 + 贴底循环 + 组合内不查系统服务 ----------
@@ -234,7 +235,7 @@ def test_settled_scroll_is_single_pass_with_one_next_frame_correction():
     c = _chat()
     assert "repeat(24)" not in c, \
         "24 帧贴底循环回来了：进会话整屏替换那一拍又要随帧连贴"
-    body = _block(c, "LaunchedEffect(messages.size, streamActive, streamTrace.size, streamTraceChars) {")
+    body = _block(c, "LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars) {")
     assert "withFrameNanos { }" in body, "落定不再等下一帧量高矮：贴的是旧高度"
     assert "scrollToItem(t - 1, MAX_SCROLL_OFFSET)" in body, \
         "没贴实时不再补夹滚动边界"
@@ -249,7 +250,7 @@ def test_settled_bottom_correction_is_bounded_not_an_unbounded_loop():
     c = _chat()
     assert "private const val MAX_BOTTOM_CORRECTIONS = 3" in c, \
         "贴底校正的轮数上限没了/被改大：校正必须是有界的 3 轮"
-    body = _block(c, "LaunchedEffect(messages.size, streamActive, streamTrace.size, streamTraceChars) {")
+    body = _block(c, "LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars) {")
     assert "repeat(MAX_BOTTOM_CORRECTIONS)" in body, \
         "落定分支不再走有界常量：要么退回单发、要么在别处自造循环"
     assert body.count("repeat(") == 1, \
@@ -313,7 +314,7 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
         "epoch+sid 双守卫比对没有成形：锁要求的两处都齐了才算守卫"
     assert "if (!mine()) {" in body and "return@collect" in body, \
         "流式帧落点没有对号丢包闸门：旧会话的 token 仍在刷 streamText/trace"
-    assert "streamText = null; streamTrace = emptyList(); streamApproval = null" in body, \
+    assert "streamUi.hideOrphan(); streamApproval = null" in body, \
         "对不上号的孤儿流不再顺手撤下临时气泡：A 的半截字会挂着画在 B 的卡上"
     assert "scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }" in body, \
         "断线重连的状态行不再对号：A 的重连文案会占掉 B 的状态行"

@@ -455,9 +455,12 @@ object Api {
 
     // ---------- 会话 ----------
     suspend fun listSessions(): List<SessionSummary> = callJson<SessionsList>("/v1/sessions").sessions
-    suspend fun createSession(model: String? = null): SessionDetail =
-        callJson("/v1/sessions" + (if (model.isNullOrEmpty()) ""
-            else "?model=" + java.net.URLEncoder.encode(model, "UTF-8")), "POST")
+    internal suspend fun listSessions(identity: RenewalIdentity): List<SessionSummary> =
+        json.decodeFromString<SessionsList>(call("/v1/sessions", expectedIdentity = identity)).sessions
+    internal suspend fun createSession(model: String?, identity: RenewalIdentity): SessionDetail =
+        json.decodeFromString(call("/v1/sessions" + (if (model.isNullOrEmpty()) ""
+            else "?model=" + java.net.URLEncoder.encode(model, "UTF-8")), "POST",
+            expectedIdentity = identity))
     suspend fun getSession(id: String): SessionDetail =
         callJson("/v1/sessions/" + enc(id))
     internal fun messageScope(owner: String, server: String): MessageScope {
@@ -505,7 +508,9 @@ object Api {
             "/v1/sessions/" + enc(id) + "/messages/" + enc(ref) + "/reaction", body, "PUT", scope))
     }
 
-    suspend fun deleteSession(id: String) { call("/v1/sessions/" + enc(id), "DELETE") }
+    internal suspend fun deleteSession(id: String, scope: MessageScope) {
+        messageRequest("/v1/sessions/" + enc(id), null, "DELETE", scope)
+    }
     internal suspend fun replaceMessages(id: String, messages: List<StoredMessage>, scope: MessageScope? = null) {
         val arr = JsonArray(messages.map { m ->
             buildJsonObject {
