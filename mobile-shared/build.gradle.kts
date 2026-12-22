@@ -18,6 +18,7 @@ kotlin {
             kotlin.setIncludes(listOf(
                 "xyz/fenever/assistant/nativeapp/MessageMetadataMatch.kt",
                 "xyz/fenever/assistant/shared/MessageMetadataCore.kt",
+                "xyz/fenever/assistant/shared/LocalModelPolicy.kt",
             ))
         }
         commonTest { dependencies { implementation(kotlin("test")) } }
@@ -35,6 +36,7 @@ val verifySharedSourceRoster by tasks.registering {
         val allowed = setOf(
             rootProject.file("../android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/MessageMetadataMatch.kt").canonicalFile,
             rootProject.file("src/commonMain/kotlin/xyz/fenever/assistant/shared/MessageMetadataCore.kt").canonicalFile,
+            rootProject.file("src/commonMain/kotlin/xyz/fenever/assistant/shared/LocalModelPolicy.kt").canonicalFile,
         )
         val actual = kotlin.sourceSets.getByName("commonMain").kotlin.files.map { it.canonicalFile }.toSet()
         check(actual == allowed) { "Unexpected commonMain source roster" }
