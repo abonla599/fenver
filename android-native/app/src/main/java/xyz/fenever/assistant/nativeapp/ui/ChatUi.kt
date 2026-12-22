@@ -1377,11 +1377,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* 轻量整理与发送的同一份切片：先按本会话的 drop 从最早处切掉，再滤空/瞬时条。
      * clientCtx 与 outboundMsgs 各自 .drop( 同一张 contextDropBySession 的同一个数——
      * 两边各维护一套 offset 迟早分叉（网页 Task 4 的同一教训）。 */
-    fun clientCtx(): ClientCtx {
+    fun clientCtx(persona: String = Prefs.persona(sessionId)): ClientCtx {
         val drop = contextDropBySession[sessionId] ?: 0
         val msgs = messages.drop(drop).filter { it.content.isNotEmpty() && !it.transient }
             .map { ChatMessageDto(it.role, it.content) }
-        val persona = Prefs.persona(sessionId)
         val personaTokens = if (persona.isNotEmpty()) Api.estimateTokens(persona) + 4 else 0
         val historyTokens = msgs.sumOf { Api.estimateTokens(it.content) + 4 }
         return ClientCtx(personaTokens, historyTokens, msgs, persona)
@@ -1399,11 +1398,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /** 环与账本的读数（token 原值算，K 只为显示）：与 outboundMsgs 同一条 drop、
      *  同一个 pid（currentProvider 是唯一来源）；校准锚点吃「会话:模型」那一份 usage。 */
-    fun contextRingInfo(): ContextRingInfo {
+    fun contextRingInfo(ctx: ClientCtx, inputTokens: Int): ContextRingInfo {
         ringTick   // 预算写在 SharedPreferences 里，快照看不见：每次落笔手动敲一拍
         val cm = currentProvider()
         val pid = cm?.id ?: Prefs.defaultProviderId
-        val ctx = clientCtx()
         val known = ctx.personaTokens + ctx.historyTokens          // token 原值
         val last = lastUsageByKey["$sessionId:$pid"]
         val lastClient = lastClientKByKey["$sessionId:$pid"] ?: 0
@@ -1412,7 +1410,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val budgetK = if (cm != null) minOf(Prefs.contextBudgetK(pid), capK) else 0
         val budgetTokens = maxOf(1, budgetK * 1000)                // K → token：显式换算
         val pct = if (cm == null) 0 else minOf(100, used * 100 / budgetTokens)
-        val inputTokens = Api.estimateTokens(input.text)
         return ContextRingInfo(
             available = cm != null,
             modelName = cm?.name ?: "",
@@ -2659,9 +2656,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val ringClientK = lastClientKByKey["$sessionId:$ringProviderId"]
     val ringDrop = contextDropBySession[sessionId] ?: 0
     val ringQueue = relayQueue.items(queueKeyOf(sessionId))
-    val ringInfo = remember(messages, input.text, ringTick, sessionId, sessionEpoch,
+    // Typing recomputes the draft estimate only. History tokenization is keyed
+    // to the actual mounted history/persona/drop, not to keystrokes or queue edits.
+    val ringCtx = remember(identityId, navigationServer, sessionId, sessionEpoch, messages, ringDrop, ringPersona) {
+        clientCtx(ringPersona)
+    }
+    val ringInputTokens = remember(input.text) { Api.estimateTokens(input.text) }
+    val ringInfo = remember(ringCtx, ringInputTokens, ringTick, sessionId, sessionEpoch,
         providers, ringProviderId, ringBudget, ringPersona, ringUsage, ringClientK,
-        ringDrop, ringQueue) { contextRingInfo() }
+        ringDrop, ringQueue) { contextRingInfo(ringCtx, ringInputTokens) }
     // 队列的「待发」只在账本里做附注：usedK/pct 是实发口径，还没发出去的不许混进去。
     val queuedK = relayQueue.items(queueKeyOf(sessionId)).sumOf { it.k }
     ModalNavigationDrawer(

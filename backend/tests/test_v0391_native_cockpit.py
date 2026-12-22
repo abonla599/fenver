@@ -258,7 +258,9 @@ def test_native_relay_identity_and_ring_remember():
     le = _block(c, "LaunchedEffect(identityId)")
     assert "resetQueuesForIdentity()" in le
     # Task 6 遗留收口：环读数从每拍组合改 remember，且队列 K 单独一行不进 usedK
-    assert "val ringInfo = remember(messages, input.text" in c
+    assert "val ringCtx = remember(identityId, navigationServer, sessionId, sessionEpoch, messages, ringDrop, ringPersona)" in c
+    assert "val ringInputTokens = remember(input.text) { Api.estimateTokens(input.text) }" in c
+    assert "val ringInfo = remember(ringCtx, ringInputTokens" in c
     assert "queuedK" in c and "待发 +" in c
     ring_body = _block(c, "fun contextRingInfo(")
     assert "relayQueue.items(" not in ring_body, "queuedK 混进了环读数公式：usedK/pct 不许动"
@@ -584,7 +586,7 @@ def test_i1_ring_remember_keys_use_values_not_sizes():
     变异：把任一按值键（如 ringDrop）换回 contextDropBySession.size → 本测试必须红
     （覆写既有键 size 不变，第二次轻量整理/换模型/改预算回来都会吃旧缓存）。"""
     c = _c("ui/ChatUi.kt")
-    keys = _between(c, "val ringInfo = remember(", ") { contextRingInfo() }")
+    keys = _between(c, "val ringInfo = remember(", ") { contextRingInfo(ringCtx, ringInputTokens) }")
     for needle in ("ringProviderId", "ringBudget", "ringPersona", "ringDrop",
                    "ringUsage", "ringClientK", "ringQueue"):
         assert needle in keys, f"环 remember 键缺按值项：{needle}"
