@@ -224,6 +224,7 @@ data class QueuedMsg(val id: String, val text: String,
  *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
 private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
 private data class AttachmentLaunch(val navigation: SessionReadTicket, val scope: MessageScope)
+private data class VoiceOrigin(val navigation: SessionReadTicket, val identity: RenewalIdentity)
 private data class AttachmentPayload(val bytes: ByteArray, val name: String, val mime: String)
 
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
@@ -457,6 +458,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     DisposableEffect(navigationStore) { onDispose { navigationStore.clear() } }
     val navigation = navigationViewModel.navigation
     val catalogIdentity = remember(navigationStore) { Prefs.requestIdentity() }
+    // Thumbnails are authenticated private bytes, never a process-global id cache.
+    val thumbnailCache = remember(navigationStore) {
+        android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>(48)
+    }
+    DisposableEffect(thumbnailCache) { onDispose { thumbnailCache.evictAll() } }
     var sessionId by navigation.sessionId
     var sessionEpoch by navigation.epoch
     var sessionLoading by navigation.loading
@@ -503,8 +509,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val composerVm = remember(navigationStore) { ComposerViewModel.obtain(navigationStore) }
     val composer = composerVm.composer
     var input by composer.draft
-    var replyDraft by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<ReplyTarget?>(null) }
-    var replyDraftScope by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf<MessageScope?>(null) }
+    fun currentQuoteOrigin() = QuoteOrigin(Prefs.requestIdentity(), navigation.capture())
+    fun currentReply() = composerVm.reply.current(currentQuoteOrigin())
+    val quoteOriginAtRender = currentQuoteOrigin()
+    val replyPresentation by composerVm.replyState
+    val renderedReply = replyPresentation?.takeIf { it.origin == quoteOriginAtRender }
+    val replyDraft = renderedReply?.target
+    LaunchedEffect(navigationStore, quoteOriginAtRender) {
+        composerVm.reply.clearOutside(currentQuoteOrigin())
+    }
     var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     // A reopen is only authoritative after its GET succeeds, not when the drawer is tapped.
@@ -1355,7 +1368,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             messages = messages.map {
                 if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null)
             }
-            replyDraft = null; replyDraftScope = null
+            composerVm.reply.clearCurrent(currentQuoteOrigin())
             return false
         }
         val metadata = detail.messages.zip(snapshot).mapIndexed { index, (remote, local) ->
@@ -1367,8 +1380,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)
             }
         }
-        if (replyDraft?.message_ref?.let { ref -> messages.none { it.messageRef == ref } } == true) {
-            replyDraft = null; replyDraftScope = null
+        currentReply()?.let { selected ->
+            if (messages.none { it.messageRef == selected.target.message_ref }) composerVm.reply.clear(selected)
         }
         return true
     }
@@ -2038,7 +2051,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
      * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
-    fun sendNow(text: String, reply: ReplyTarget? = replyDraft,
+    fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,
                 queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null) {
         val queuedItem = queuedDispatch?.item
         val origin = turnScope()
@@ -2077,7 +2090,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             retainUnsentQueue()
             return
         }
-        val replyScope = if (reply != null) replyDraftScope else null
+        val replyLease = if (reply != null) currentReply()?.takeIf { it.target == reply } else null
+        val replyScope = replyLease?.scope
         val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)
         if (!sameRequest() || !runScope.current()) { retainUnsentQueue(); return }
         val replyEpoch = sessionEpoch
@@ -2089,7 +2103,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
         fun validReply() = reply == null || (replyScope?.current() == true &&
             replyEpoch == sessionEpoch && replySid == sessionId &&
-            replyDraft == reply && replyDraftScope === replyScope &&
+            replyLease != null && currentReply() === replyLease &&
             messages.any { it.messageRef == reply.message_ref && !it.transient })
         if (!validReply()) {
             setStatus("引用的消息已变化，请重新选择", true)
@@ -2183,9 +2197,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     runCatching { stashIme() }
                     if (reply != null) {
                         awaitingReplySync = true
-                        if (replyDraft == reply && replyDraftScope === replyScope) {
-                            replyDraft = null; replyDraftScope = null
-                        }
+                        replyLease?.let(composerVm.reply::clear)
                     }
                 }, onUndispatched = {
                     if (queuedItem == null) {
@@ -2207,6 +2219,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
             }
         }
+    }
+
+    fun sendComposer(text: String, rendered: ReplyPresentation<ReplyTarget, QuoteOrigin>?, origin: QuoteOrigin) {
+        if (origin != currentQuoteOrigin() || !hostCurrent() ||
+            !composerVm.reply.matches(rendered, origin)) {
+            if (hostCurrent()) setStatus("引用的消息已变化，请重新选择", true)
+            return
+        }
+        sendNow(text, reply = rendered?.target)
     }
 
     /* 接力（网页 maybeRelay 的原生对位）：正常收尾且还是出发时那个会话才往下发。
@@ -2335,21 +2356,45 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* ---------------- 按住说话（VoiceUi 接线，放在 sendNow 之后：局部函数不能前向引用） ----------------
      * 只在输入框为空、没在生成时接管长按；松手出字直接 sendNow，上滑取消。 */
-    val voice = rememberVoiceRecorder()
-    var voiceCancel by remember { mutableStateOf(false) }
+    val voiceOrigin = remember(navigationStore, sessionId, sessionEpoch) {
+        VoiceOrigin(navigation.capture(), catalogIdentity)
+    }
+    fun voiceCurrent(origin: VoiceOrigin) = navigation.current(origin.navigation, ::identityCurrent) &&
+        origin.identity == Prefs.requestIdentity()
+    val voice = key(voiceOrigin) { rememberVoiceRecorder() }
+    val pressSlot = remember(voiceOrigin) { ExternalInputSlot<VoiceOrigin>() }
+    val micSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
+    val systemVoiceSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
+    DisposableEffect(pressSlot) { onDispose { pressSlot.dispose() } }
+    DisposableEffect(micSlot, systemVoiceSlot) { onDispose { micSlot.dispose(); systemVoiceSlot.dispose() } }
+    fun takePress() = pressSlot.consume()?.takeIf(::voiceCurrent)
+    var voiceCancel by remember(voiceOrigin) { mutableStateOf(false) }
     // 第 19 轮：一次「长按真的开成了录音」的计数。粘贴兜底观察器在按下时记下它，
     // 抬手时对不上就说明这一按被语音接管了，整趟让位（详见 pasteBackstop）。
     var voiceGestureTick by remember { mutableIntStateOf(0) }
     // 自检快照在这里量：要读 voice.checkup()，它只能在录音器备好之后才拿得到
     //（上面那两个 state 是界面开关，先声明后使用没有问题）。
-    LaunchedEffect(voiceCheckOpen) {
-        if (!voiceCheckOpen) return@LaunchedEffect
-        voiceCheck = withContext(Dispatchers.IO) { voice.checkup() }
+    LaunchedEffect(voiceCheckOpen, voiceOrigin) {
+        if (!voiceCheckOpen || !voiceCurrent(voiceOrigin)) return@LaunchedEffect
+        val check = withContext(Dispatchers.IO) { voice.checkup() }
+        if (voiceCurrent(voiceOrigin)) voiceCheck = check
     }
-    val micPermission = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) setStatus("麦克风打开了，按住说话就行")
-        else setStatus("没让用麦克风，语音暂时用不了；想用的话再长按一次输入框", true)
+    val micPermission = key(navigationStore) {
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            val origin = micSlot.consume()
+            if (origin != null && voiceCurrent(origin)) {
+                if (granted) setStatus("麦克风打开了，按住说话就行")
+                else setStatus("没让用麦克风，语音暂时用不了；想用的话再长按一次输入框", true)
+            }
+        }
+    }
+    fun requestMicPermission() {
+        if (!voiceCurrent(voiceOrigin) || !micSlot.begin(voiceOrigin)) return
+        try { micPermission.launch(android.Manifest.permission.RECORD_AUDIO) }
+        catch (e: Exception) {
+            micSlot.cancel(voiceOrigin)
+            if (voiceCurrent(voiceOrigin)) setStatus("麦克风授权界面打不开", true)
+        }
     }
     // 识别服务自己拒录音（权限明明给了）：不再拉起系统语音界面兜底——那东西在
     // 部分 ROM 上会弹它自己的白框错误「似乎出错了呢(2)」，比不响还吓人
@@ -2357,9 +2402,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 用户拿本 App「Fenver」的麦克风页来对答案——提示必须点名是哪个语音服务 App，
     // 入口按钮也带上它的名字；另给一条手动的「系统语音输入」备用通路（用户点按
     // 才拉起，不违反第 3 轮"不自动弹"的教训）。
-    voice.onFinal = { t -> voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendNow(t) }
-    voice.onError = { m -> setStatus(m, true) }
-    voice.onMicServiceDenied = {
+    voice.onFinal = { t ->
+        if (takePress() != null) {
+            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendNow(t)
+        }
+    }
+    voice.onError = { m -> if (takePress() != null) setStatus(m, true) }
+    voice.onMicServiceDenied = denied@{
+        if (takePress() == null) return@denied
         val cands = speechServiceCandidates(ctx)
         voiceServicePkg = speechServicePackage(ctx) ?: cands.firstOrNull()?.pkg
         voiceServiceLabel = cands.firstOrNull { it.pkg == voiceServicePkg }?.label
@@ -2381,10 +2431,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         Prefs.voiceEngineCls = info?.cls.orEmpty()
         voice.engine = info?.cls?.takeIf { it.isNotEmpty() }
             ?.let { ComponentName(info.pkg, it) }
+        pressSlot.consume()
         voice.destroy()   // 拆掉旧 binder：下次长按重绑新引擎
         engineDeadStreak = 0
     }
-    voice.onEngineDead = { code ->
+    voice.onEngineDead = dead@{ code ->
+        if (takePress() == null) return@dead
         val cands = speechServiceCandidates(ctx)
         val curPkg = voice.engine?.packageName ?: speechServicePackage(ctx)
         voiceServicePkg = curPkg
@@ -2402,9 +2454,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             setStatus(who + "连不上它自己的服务器（$code），开麦克风没用——点「换个语音引擎」挑一个能用的")
         }
     }
-    val trySystemVoice = rememberSystemVoiceFallback(
-        onText = { t -> voiceHintOn = false; sendNow(t) },
-        onFail = { m -> setStatus(m) })
+    val launchSystemVoice = key(navigationStore) {
+        rememberSystemVoiceFallback(
+            onText = { t ->
+                val origin = systemVoiceSlot.consume()
+                if (origin != null && voiceCurrent(origin)) { voiceHintOn = false; sendNow(t) }
+            },
+            onFail = { m ->
+                val origin = systemVoiceSlot.consume()
+                if (origin != null && voiceCurrent(origin)) setStatus(m)
+            })
+    }
+    fun trySystemVoice() {
+        if (voiceCurrent(voiceOrigin) && systemVoiceSlot.begin(voiceOrigin)) launchSystemVoice()
+    }
     // 键盘弹出时长按归文本框自己（选字），键盘没出来才接管为按住说话。
     // 第 3 轮只用 IME 内衬判——本机是 adjustResize 非 edge-to-edge，键盘把窗口
     // 整个顶扁、内衬恒为 0，门控在真机上形同虚设（第 4 轮反馈的根因）。
@@ -2445,18 +2508,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceHoldMod = Modifier.voiceHold(
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
-        enabled = { !busy && !voice.listening && !preparingSend &&
+        enabled = { voiceCurrent(voiceOrigin) && !busy && !voice.listening && !preparingSend &&
             (voiceMode || (input.text.isEmpty() && !keyboardUp)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
-        onTap = { if (!voiceMode) fieldPending = true },
-        onStart = {
+        onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode) fieldPending = true },
+        onStart = start@{
+            if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening) return@start
             if (!voice.available) {
                 setStatus("这台设备没有语音识别服务，用不了按住说话", true)
             } else if (ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED
             ) {
-                micPermission.launch(android.Manifest.permission.RECORD_AUDIO)
+                requestMicPermission()
             } else {
+                if (!pressSlot.begin(voiceOrigin)) return@start
                 voiceCancel = false
                 // 双保险压键盘：第 10 轮起闸门在位时文本框压根不挂载，正常路径这里
                 // 是空转；只防极窄的重组间隙里键盘恰好在升的动画途中。
@@ -2465,8 +2530,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 voice.start()
             }
         },
-        onZone = { voiceCancel = it },
-        onFinish = { cancelling -> voice.finish(!cancelling) },
+        onZone = { if (voiceCurrent(voiceOrigin)) voiceCancel = it },
+        onFinish = { cancelling ->
+            val send = !cancelling && voiceCurrent(voiceOrigin)
+            if (!send) pressSlot.consume()
+            voice.finish(send)
+        },
     )
     // 语音模式开关：切过去先收键盘（stashIme：clearFocus+窗口控制器双保险，第 8 轮
     // 实测 clearFocus 单独用在这 ROM 上键盘不收），输入区整块变成「按住说话」；
@@ -2581,14 +2650,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!currentTurnAllowed || homeEpoch != sessionEpoch ||
             identityId != Prefs.currentEntry()?.userId.orEmpty() || homeServer != Prefs.baseUrl ||
             input.text.isNotEmpty() || busy || streamVisible || sessionLoading || voice.listening ||
-            pending.isNotEmpty() || replyDraft != null || messages.lastOrNull()?.localId != finalAssistant?.localId) return
+            pending.isNotEmpty() || currentReply() != null || messages.lastOrNull()?.localId != finalAssistant?.localId) return
         input = TextFieldValue(text, selection = TextRange(text.length))
         runCatching { inputFocus.requestFocus() }
     }
     fun homeStillCurrent() = currentHomeAllowed && homeEpoch == sessionEpoch &&
         identityId == Prefs.currentEntry()?.userId.orEmpty() && homeServer == Prefs.baseUrl &&
         messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
-        input.text.isEmpty() && pending.isEmpty() && replyDraft == null && !voice.listening &&
+        input.text.isEmpty() && pending.isEmpty() && currentReply() == null && !voice.listening &&
         !historyWritesBlocked()
     fun chooseHomeSuggestion(text: String): Boolean {
         if (!homeStillCurrent()) return false
@@ -2790,6 +2859,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     streaming = live && (busy || preparingSend || streamVisible || awaitingReplySync || historyWritesBlocked()),
                                     seedDraft = if (live) editingDraft else null,
                                     copyTip = if (live) copyTip?.takeIf { it.first == index }?.second else null,
+                                    thumbnailCache = thumbnailCache,
+                                    thumbnailIdentity = catalogIdentity,
+                                    thumbnailEligible = live && card.sid == sessionId,
+                                    thumbnailCurrent = {
+                                        live && drawerCurrent() && actionEpoch == sessionEpoch && card.sid == sessionId &&
+                                            messages.any { it.localId == m.localId && it.attachments == m.attachments }
+                                    },
                                     onStartEdit = { if (editableRow()) { editingDraft = null; editingIndex = index } },
                                     onCancelEdit = { if (currentRow() && m.role == "user") { editingIndex = null; editingDraft = null } },
                                     onSaveEdit = { text ->
@@ -2835,9 +2911,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             messages[index].messageRef == m.messageRef) {
                                             val ref = m.messageRef
                                             if (!ref.isNullOrBlank()) {
-                                                replyDraft = ReplyTarget(ref, m.role, m.content.take(180))
-                                                replyDraftScope = Api.messageScope(identityId, actionServer)
-                                                setVoiceMode(false)
+                                                val quoteScope = Api.messageScope(identityId, actionServer)
+                                                val quoteOrigin = currentQuoteOrigin()
+                                                if (quoteScope.current() && quoteScope.renewal?.identity == quoteOrigin.identity) {
+                                                    composerVm.reply.select(ReplyTarget(ref, m.role, m.content.take(180)),
+                                                        quoteScope, quoteOrigin)
+                                                    setVoiceMode(false)
+                                                }
                                             }
                                         }
                                     },
@@ -2868,7 +2948,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                             messages = messages.map {
                                                                 if (it.localId == m.localId) it.copy(messageRef = null) else it
                                                             }
-                                                            if (replyDraft?.message_ref == ref) replyDraft = null
+                                                            currentReply()?.takeIf { it.target.message_ref == ref }
+                                                                ?.let(composerVm.reply::clear)
                                                         }
                                                     }
                                                 } finally {
@@ -3023,7 +3104,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .onSizeChanged { composerPx = it.height }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
-                    replyDraft?.let { target ->
+                    renderedReply?.let { selection ->
+                        val target = selection.target
                         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
                             RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
                             verticalAlignment = Alignment.CenterVertically) {
@@ -3033,7 +3115,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 Text(target.excerpt, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurface, fontSize = 13.sp)
                             }
-                            ToolBtn("取消") { replyDraft = null; replyDraftScope = null }
+                            ToolBtn("取消") { composerVm.reply.clearRendered(selection, currentQuoteOrigin()) }
                         }
                     }
                     if (pending.isNotEmpty())
@@ -3084,7 +3166,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     InputCard(
                         input = input, onInput = { input = it },
                         focusRequester = inputFocus,
-                        onSendKey = { sendNow(input.text) },
+                        onSendKey = { sendComposer(input.text, renderedReply, quoteOriginAtRender) },
                         attachOpen = attachOpen,
                         onToggleAttach = { attachOpen = !attachOpen; modelMenuOpen = false },
                         status = status, statusErr = statusErr, busy = busy,
@@ -3095,7 +3177,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         ringBudgetK = ringInfo.budgetK,
                         onRingClick = { contextPanelOpen = true },
                         onStop = { stopNow() },
-                        onSend = { sendNow(input.text) },
+                        onSend = { sendComposer(input.text, renderedReply, quoteOriginAtRender) },
                         canSend = input.text.isNotBlank() || pending.isNotEmpty(),
                         voiceMod = voiceHoldMod,
                         voiceMode = voiceMode,
@@ -3207,8 +3289,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         if (snap != null && !snap.micGranted)
                                             ActionPill(text = "去允许麦克风", onClick = {
                                                 voiceCheckOpen = false
-                                                micPermission.launch(
-                                                    android.Manifest.permission.RECORD_AUDIO)
+                                                requestMicPermission()
                                             })
                                         ActionPill(text = "知道了", filled = false,
                                             onClick = { voiceCheckOpen = false })
@@ -4689,6 +4770,9 @@ private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -
 private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
                        copyTip: String?,
+                       thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                       thumbnailIdentity: RenewalIdentity, thumbnailEligible: Boolean,
+                       thumbnailCurrent: () -> Boolean,
                        onStartEdit: () -> Unit, onCancelEdit: () -> Unit,
                        onSaveEdit: (String) -> Unit,
                        reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
@@ -4779,7 +4863,9 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
             Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)
                 .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                m.attachments.forEach { a -> AttPreview(a) }
+                m.attachments.forEach { a ->
+                    AttPreview(a, thumbnailCache, thumbnailIdentity, thumbnailEligible, thumbnailCurrent)
+                }
             }
         }
         // The selected emoji is a read-only badge; changing or removing it is a long-press action.
@@ -5341,12 +5427,12 @@ private fun BlinkCursor() {
 
 /* ---------------- 附件缩略图：按 id 现取字节（网页 fileBlobUrl 的原生对位） ----------------
  * LruCache 32 张；取不到 → 📄 文件名胶囊（hydrateImageUrls 的 catch 就是这句"只显示文件名"）。 */
-private object AttCache {
-    val mem = android.util.LruCache<String, android.graphics.Bitmap>(48)
-}
+private data class AttachmentPreviewKey(val identity: RenewalIdentity, val id: String)
 
 @Composable
-private fun AttPreview(a: AttItem) {
+private fun AttPreview(a: AttItem,
+                       cache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                       identity: RenewalIdentity, eligible: Boolean, current: () -> Boolean) {
     val scheme = MaterialTheme.colorScheme
     val tag: @Composable () -> Unit = {
         Row(Modifier.background(scheme.surfaceVariant, CircleShape)
@@ -5359,17 +5445,25 @@ private fun AttPreview(a: AttItem) {
             Text(a.name, fontSize = 12.sp, color = scheme.onSurfaceVariant)
         }
     }
-    if (a.kind != "image") { tag(); return }
-    var bmp by remember(a.id) { mutableStateOf(AttCache.mem.get(a.id)) }
-    LaunchedEffect(a.id) {
-        if (bmp == null) runCatching { Api.uploadBytes(a.id) }.onSuccess { bytes ->
-            // 解码是一段不短的 CPU 工作（还有 2× 下采样），放默认调度器，别占主线程。
+    if (a.kind != "image" || Prefs.requestIdentity() != identity) { tag(); return }
+    val cacheKey = AttachmentPreviewKey(identity, a.id)
+    var bmp by remember(cache, cacheKey) { mutableStateOf(cache.get(cacheKey)) }
+    LaunchedEffect(cache, cacheKey, eligible) {
+        if (bmp != null || !eligible || !current() || Prefs.requestIdentity() != identity) return@LaunchedEffect
+        val scope = Api.messageScope(identity.owner, identity.server)
+        if (scope.renewal?.identity != identity || !scope.current()) return@LaunchedEffect
+        try {
+            val bytes = Api.uploadBytes(a.id, scope)
+            if (!current() || !scope.current()) return@LaunchedEffect
+            // Decode private bytes off Main; validate scope again before cache/UI.
             val b = withContext(Dispatchers.Default) {
                 val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
                 android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             }
-            if (b != null) { AttCache.mem.put(a.id, b); bmp = b }
-        }
+            if (b != null && current() && scope.current()) { cache.put(cacheKey, b); bmp = b }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) { /* Keep the filename fallback. */ }
     }
     val b = bmp
     if (b == null) { tag(); return }

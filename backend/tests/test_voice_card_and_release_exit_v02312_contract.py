@@ -63,10 +63,10 @@ def test_silent_release_always_exits():
     # onFinish 一次且仅一次：循环出口正常走，协程被掐/异常由 finally 兜底
     assert re.search(r"var settled = false", VOICE), \
         "settled 位点：抬手收尾的幂等标记（第 13 轮『不说话松手 UI 依然在』）"
-    assert re.search(r"if \(started\) \{ settled = true; onFinish\(cancelling\) \}", VOICE)
-    assert re.search(r"else if \(!movedOut\) \{ settled = true; tapRef\.value\(\) \}", VOICE), \
+    assert re.search(r"if \(started\) \{ settled = true; finish\(cancelling \|\| !released\) \}", VOICE)
+    assert re.search(r"else if \(!movedOut && released\) \{ settled = true; tap\(\) \}", VOICE), \
         "没到判定线的正常抬手仍转发给点按（第 10 轮短按语义不许被兜底逻辑吃掉）"
-    assert re.search(r"finally \{\s*timer\.cancel\(\)\s*\n\s*if \(started && !settled\) onFinish\(cancelling\)", VOICE), \
+    assert re.search(r"finally \{\s*timer\.cancel\(\)\s*\n\s*if \(started && !settled\) finish\(true\)", VOICE), \
         "finally 兜底：手势协程半途被掐也必须把收尾交回状态机，一次都不许漏"
     # 硬顶闹钟：连事件都丢了（系统吞掉 up），最迟 MAX_SESSION_MS 自己收场
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE, \

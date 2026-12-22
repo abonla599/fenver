@@ -592,6 +592,9 @@ fun Modifier.voiceHold(enabled: () -> Boolean, holdMs: Long = VOICE_HOLD_MS, can
     // rememberUpdatedState 让每次按下现取最新那份 lambda，键盘态才吃得上。
     val enabledRef = rememberUpdatedState(enabled)
     val tapRef = rememberUpdatedState(onTap)
+    val startRef = rememberUpdatedState(onStart)
+    val zoneRef = rememberUpdatedState(onZone)
+    val finishRef = rememberUpdatedState(onFinish)
     return pointerInput(holdMs, cancelUp) {
         // PointerGestureScope 本身不是 CoroutineScope（1.6 实测 launch 报接收者
         // 类型不匹配），长按定时器要挂在外面这层 coroutineScope 上。
@@ -599,6 +602,12 @@ fun Modifier.voiceHold(enabled: () -> Boolean, holdMs: Long = VOICE_HOLD_MS, can
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
             if (!enabledRef.value()) return@awaitEachGesture
+            // Bind this press to the callbacks rendered at its down event;
+            // recomposition must not retarget release to a new chat or recorder.
+            val start = startRef.value
+            val zone = zoneRef.value
+            val finish = finishRef.value
+            val tap = tapRef.value
             // 第 10 轮（豆包/DeepSeek 式接管）：闸门生效就把按下在 Initial 段一口吃掉
             // ——本分支下文本框压根没挂载，消费只是把"绝不冒键盘"钉死在源头。
             down.consume()
@@ -609,11 +618,12 @@ fun Modifier.voiceHold(enabled: () -> Boolean, holdMs: Long = VOICE_HOLD_MS, can
             // 一次且仅一次交到状态机手里——正常抬手走循环出口，协程被掐/异常
             // 退出走 finally 兜底。漏掉一次，录音状态就没人收尾，UI 挂死在屏上。
             var settled = false
+            var released = false
             // 抬手/手势终止时显式掐掉定时器：定时器挂在 pointerInput 级的作用域上，
             // 不会随手势自己收摊——不掐就是"手指都离开了还凭空开始录音"。
             val timer = launch {
                 delay(holdMs)
-                if (!movedOut) { started = true; onStart() }
+                if (!movedOut && enabledRef.value()) { started = true; start() }
             }
             try {
                 while (true) {
@@ -625,15 +635,15 @@ fun Modifier.voiceHold(enabled: () -> Boolean, holdMs: Long = VOICE_HOLD_MS, can
                         movedOut = true
                     if (started) {
                         val nowCancel = upShift > cancelPx
-                        if (nowCancel != cancelling) { cancelling = nowCancel; onZone(nowCancel) }
+                        if (nowCancel != cancelling) { cancelling = nowCancel; zone(nowCancel) }
                     }
-                    if (!c.pressed) break
+                    if (!c.pressed) { released = true; break }
                 }
-                if (started) { settled = true; onFinish(cancelling) }
-                else if (!movedOut) { settled = true; tapRef.value() }
+                if (started) { settled = true; finish(cancelling || !released) }
+                else if (!movedOut && released) { settled = true; tap() }
             } finally {
                 timer.cancel()
-                if (started && !settled) onFinish(cancelling)
+                if (started && !settled) finish(true)
             }
         }
         }

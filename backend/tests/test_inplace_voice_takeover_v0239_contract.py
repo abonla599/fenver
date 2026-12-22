@@ -56,14 +56,14 @@ def test_field_not_mounted_while_voice_gate_armed():
 def test_short_tap_forwards_to_remount_field():
     assert re.search(r"onTap: \(\) -> Unit = \{\}", VOICE), \
         "voiceHold 必须有短按出口：按下没到 260ms 正常抬手 = 用户想打字"
-    assert "val tapRef = rememberUpdatedState(onTap)" in VOICE and "tapRef.value()" in VOICE, \
+    assert "val tapRef = rememberUpdatedState(onTap)" in VOICE and "val tap = tapRef.value" in VOICE and "tap()" in VOICE, \
         "onTap 与 enabled 同罪：pointerInput 不重启协程，裸闭包吃旧快照"
     # 第 13 轮：同一分支搬进 settled 幂等位——抬手收尾一次且仅一次
-    assert "if (started) { settled = true; onFinish(cancelling) }" in VOICE and \
-        "else if (!movedOut) { settled = true; tapRef.value() }" in VOICE
+    assert "if (started) { settled = true; finish(cancelling || !released) }" in VOICE and \
+        "else if (!movedOut && released) { settled = true; tap() }" in VOICE
     assert "down.consume()" in VOICE, \
         "闸门生效就把按下在 Initial 段吃掉：把『绝不冒键盘』钉死在事件源头"
-    assert re.search(r"onTap = \{ if \(!voiceMode\) fieldPending = true \}", CHAT), \
+    assert re.search(r"onTap = \{ if \(voiceCurrent\(voiceOrigin\) && !voiceMode\) fieldPending = true \}", CHAT), \
         "短按记一笔 fieldPending：语音模式里的短按不该抢着挂字"
     assert "LaunchedEffect(fieldPending, keyboardUp)" in CHAT, \
         "挂回走效果：等重组把文本框挂上再聚焦请键盘"

@@ -22,7 +22,7 @@ def test_stale_refs_and_reply_draft_are_invalidated_until_reopen():
     conflict = body.split("if (match == null) {", 1)[1].split("val metadata =", 1)[0]
     assert "metadataRefreshBlocked = true" in conflict
     assert "copy(messageRef = null, reaction = null, replyTo = null)" in conflict
-    assert "replyDraft = null; replyDraftScope = null" in conflict
+    assert "composerVm.reply.clearCurrent(currentQuoteOrigin())" in conflict
     assert "return false" in conflict
 
 

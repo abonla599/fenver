@@ -106,6 +106,7 @@ import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import xyz.fenever.assistant.nativeapp.ReminderScheduler
 import xyz.fenever.assistant.nativeapp.ReminderStore
+import xyz.fenever.assistant.nativeapp.ReminderPageAuthority
 import xyz.fenever.assistant.nativeapp.update.Updater
 import xyz.fenever.assistant.nativeapp.theme.text3Color
 import java.io.File
@@ -349,7 +350,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     })
                 "feedback" -> FeedbackPage(onNote = { t, err -> setStatus(t, err) },
                     onClose = { onOpenPage("") })
-                "reminders" -> RemindersPage(onNote = { t, err -> setStatus(t, err) })
+                "reminders" -> key(accountIdentity) {
+                    RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
+                }
                 else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
                     accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
                     providerScope = providerScope, providers = providers, memoryCount = memoryCount,
@@ -775,7 +778,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // —— 设备 ——
     SetGroup("设备")
     SetRow(FenverIcon.Reminder, "提醒", divider = false, valSlot = {
-        val n = ReminderStore.list().size
+        val n = if (accountCurrent()) ReminderStore.list(accountIdentity.owner).size else 0
         SetValText(if (n > 0) "$n 条" else "")
     }) { onOpenPage("reminders") }
 
@@ -822,7 +825,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         if (Updater.available != null) {
             SetMini("发现新版本 " + Updater.available.orEmpty(),
                 onClick = {
-                    Updater.attemptDownload(appCtx) { err -> err?.let { onNote(it, true) } }
+                    if (accountCurrent()) Updater.attemptDownload(appCtx, accountIdentity) { err ->
+                        if (accountCurrent()) err?.let { onNote(it, true) }
+                    }
                 })
         }
     })
@@ -908,12 +913,15 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // 两个状态都住在 Updater 上，弹层被划掉再进来时会原样挂回来（下载不丢）。
     // 「发现新版本」不再是一次性弹层邀约：它现在是版本行里那颗按钮，点下去直接下载。
     if (Updater.downloading) {
-        UpdateProgressDialog(onCancel = { Updater.cancelDownload() })
+        val downloadId = Updater.downloadId
+        UpdateProgressDialog(onCancel = {
+            if (accountCurrent() && downloadId != null) Updater.cancelDownload(downloadId)
+        })
     }
     if (Updater.installGuideVersion != null) {
         InstallGuideDialog(
-            onGoSettings = { Updater.openInstallPermissionSettings(ctx.applicationContext) },
-            onDismiss = { Updater.dismissInstallGuide() })
+            onGoSettings = { if (accountCurrent()) Updater.openInstallPermissionSettings(ctx.applicationContext) },
+            onDismiss = { if (accountCurrent()) Updater.dismissInstallGuide() })
     }
 }
 
@@ -1953,14 +1961,18 @@ private fun Field(label: String, placeholder: String, value: String,
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
+private fun RemindersPage(identity: RenewalIdentity, hostCurrent: () -> Boolean,
+                          onNote: (String, Boolean) -> Unit) {
     val ctx = LocalContext.current
+    val authority = remember(identity) { ReminderPageAuthority(identity) }
+    DisposableEffect(authority) { onDispose { authority.dispose() } }
+    fun current() = hostCurrent() && authority.current(Prefs.requestIdentity(), ReminderStore.activeOwner())
     // 从系统设置那一页回来：网页靠 visibilitychange 重画状态卡，原生对位 ON_RESUME
     var permTick by remember { mutableIntStateOf(0) }
     val owner = LocalContext.current as? LifecycleOwner
     DisposableEffect(owner) {
         val obs = LifecycleEventObserver { _, ev ->
-            if (ev == Lifecycle.Event.ON_RESUME) permTick++
+            if (ev == Lifecycle.Event.ON_RESUME && current()) permTick++
         }
         owner?.lifecycle?.addObserver(obs)
         onDispose { owner?.lifecycle?.removeObserver(obs) }
@@ -1976,13 +1988,17 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
     var repeat by remember { mutableStateOf("once") }
     var showDate by remember { mutableStateOf(false) }
     var showTime by remember { mutableStateOf(false) }
-    val items = remember(remTick) { ReminderStore.list() }
+    val items = remember(remTick, permTick) {
+        if (current()) ReminderStore.list(identity.owner) else emptyList()
+    }
+    if (!current()) return
 
     Spacer(Modifier.height(12.dp))
     // 状态卡排在表单之前、且空列表时也在（网页注释原话：它回答的是"为什么不响"）
     SetCard {
         ReminderStatusRow("通知", notifGranted, "已授权", "没授权：到点发不出去",
             onGo = {
+                if (!current()) return@ReminderStatusRow
                 val ok = runCatching {
                     if (Build.VERSION.SDK_INT >= 26) {
                         ctx.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
@@ -2000,6 +2016,7 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
         ReminderStatusRow("闹钟", exactOk, "能准点", "没给精准闹钟：可能被省电推迟",
             divider = false,
             onGo = {
+                if (!current()) return@ReminderStatusRow
                 val ok = runCatching {
                     if (Build.VERSION.SDK_INT >= 31) {
                         ctx.startActivity(
@@ -2057,12 +2074,13 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
         }
         Spacer(Modifier.weight(1f))
         SetMiniPrimary("添加") {
+            if (!current()) return@SetMiniPrimary
             val t = title.trim()
             if (t.isEmpty()) { onNote("先写上要提醒什么", true); return@SetMiniPrimary }
             val d = dateMillis; val hm = timeHM
             if (d == null || hm == null) { onNote("时间还没选好", true); return@SetMiniPrimary }
             // too_many 的整句文案（壳侧判据同 REMinders.MAX_PER_OWNER）
-            if (ReminderStore.list().size >= 32) {
+            if (ReminderStore.list(identity.owner).size >= 32) {
                 onNote("这个人已经有 32 条提醒了，先取消几条", true); return@SetMiniPrimary
             }
             val cal = java.util.Calendar.getInstance().apply {
@@ -2072,11 +2090,23 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
                 set(java.util.Calendar.SECOND, 0)
                 set(java.util.Calendar.MILLISECOND, 0)
             }
-            val item = ReminderStore.add(cal.timeInMillis, t, "", repeat)
-            if (item == null) {
-                onNote("没能设这条提醒：壳没有应答", true); return@SetMiniPrimary
+            val scheduled = synchronized(Prefs) {
+                if (!current()) return@SetMiniPrimary
+                val item = ReminderStore.add(identity.owner, cal.timeInMillis, t, "", repeat)
+                if (item == null) {
+                    onNote("没能设这条提醒：存储未确认", true); return@SetMiniPrimary
+                }
+                if (ReminderScheduler.schedule(ctx, item)) true
+                else {
+                    val removed = ReminderStore.cancel(identity.owner, item.id)
+                    ReminderScheduler.cancel(ctx, item.id)
+                    onNote(if (removed) "没能安排这条闹钟，请检查系统设置后再试"
+                           else "闹钟未确认且记录未能撤回，请检查提醒列表", true)
+                    remTick++
+                    false
+                }
             }
-            ReminderScheduler.schedule(ctx, item)
+            if (!scheduled || !current()) return@SetMiniPrimary
             onNote("", false)
             title = ""; dateMillis = null; timeHM = null; repeat = "once"
             remTick++
@@ -2103,9 +2133,13 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
                             if (hist.isNotEmpty()) " · $hist" else "",
                         fontSize = 14.sp, color = text3Color(), maxLines = 1)
                     SetMini("取消", del = true) {
-                        ReminderScheduler.cancel(ctx, r.id)
-                        ReminderStore.cancel(r.id)
-                        remTick++
+                        synchronized(Prefs) {
+                            if (!current() || r.owner != identity.owner) return@SetMini
+                            if (ReminderStore.cancel(identity.owner, r.id)) {
+                                ReminderScheduler.cancel(ctx, r.id)
+                                remTick++
+                            } else onNote("这条提醒未能取消，请刷新后再试", true)
+                        }
                     }
                 }
                 if (i != items.size - 1) {
@@ -2121,6 +2155,7 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
         DatePickerDialog(onDismissRequest = { showDate = false },
             confirmButton = {
                 TextButton(onClick = {
+                    if (!current()) { showDate = false; return@TextButton }
                     st.selectedDateMillis?.let { utc ->
                         val c = java.util.Calendar.getInstance(
                             java.util.TimeZone.getTimeZone("UTC")).apply {
@@ -2144,7 +2179,10 @@ private fun RemindersPage(onNote: (String, Boolean) -> Unit) {
             initialMinute = timeHM?.second ?: 0, is24Hour = true)
         AlertDialog(onDismissRequest = { showTime = false },
             confirmButton = {
-                TextButton(onClick = { timeHM = st.hour to st.minute; showTime = false }) {
+                TextButton(onClick = {
+                    if (current()) timeHM = st.hour to st.minute
+                    showTime = false
+                }) {
                     Text("确定")
                 }
             },

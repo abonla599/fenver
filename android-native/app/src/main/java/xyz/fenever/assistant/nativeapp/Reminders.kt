@@ -8,6 +8,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.os.Build
+import android.util.AtomicFile
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -38,14 +39,15 @@ object ReminderStore {
     private val items = mutableListOf<ReminderItem>()
     private var owner: String? = null
 
-    fun init(ctx: Context) {
+    @Synchronized fun init(ctx: Context) {
         file = File(ctx.filesDir, "reminders.json")
         load()
     }
 
     private fun load() {
         items.clear()
-        val raw = runCatching { if (file.exists()) file.readText() else null }.getOrNull()
+        owner = null
+        val raw = runCatching { AtomicFile(file).openRead().bufferedReader().use { it.readText() } }.getOrNull()
         if (raw == null || raw.isBlank()) return
         val root = runCatching { json.decodeFromString<StoreDump>(raw) }.getOrNull() ?: return
         owner = root.owner?.ifEmpty { null }
@@ -56,9 +58,16 @@ object ReminderStore {
     @Serializable private data class StoreDump(val owner: String? = null,
                                                val items: List<ReminderItem> = emptyList())
 
-    private fun flush() {
-        runCatching {
-            file.writeText(json.encodeToString(StoreDump(owner, items.toList())))
+    private fun flush(): Boolean {
+        val atomic = AtomicFile(file)
+        val output = try { atomic.startWrite() } catch (_: Exception) { return false }
+        return try {
+            output.write(json.encodeToString(StoreDump(owner, items.toList())).toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(output)
+            true
+        } catch (_: Exception) {
+            runCatching { atomic.failWrite(output) }
+            false
         }
     }
 
@@ -76,48 +85,51 @@ object ReminderStore {
     @Synchronized fun activeOwner(): String? = owner
 
     /** 添加：owner 取当前身份；超过 32 条回 false（界面那句 too_many 文案照抄壳）。 */
-    @Synchronized fun add(at: Long, title: String, body: String, repeat: String): ReminderItem? {
-        val own = owner ?: return null
-        if (list().size >= MAX_PER_OWNER) return null
+    @Synchronized fun add(expectedOwner: String, at: Long, title: String, body: String, repeat: String): ReminderItem? {
+        val own = owner?.takeIf { it == expectedOwner && it.isNotBlank() } ?: return null
+        if (items.count { it.owner == own } >= MAX_PER_OWNER) return null
         val r = ReminderItem(id = java.util.UUID.randomUUID().toString().replace("-", "").take(12),
             owner = own, at = at, title = title, body = body, repeat = repeat)
         items.add(r)
         sort()
-        flush()
-        return r
+        if (!flush()) { items.remove(r); return null }
+        return r.copy()
     }
 
-    @Synchronized fun cancel(id: String): Boolean {
-        val removed = items.removeAll { it.id == id }
-        if (removed) flush()
-        return removed
+    @Synchronized fun cancel(expectedOwner: String, id: String): Boolean {
+        if (owner != expectedOwner || expectedOwner.isBlank()) return false
+        val removed = items.firstOrNull { it.owner == expectedOwner && it.id == id } ?: return false
+        items.remove(removed)
+        if (!flush()) { items.add(removed); sort(); return false }
+        return true
     }
 
-    /** 只回当前 owner 的；没 setOwner 时空表（fail-closed，同壳）。 */
-    @Synchronized fun list(): List<ReminderItem> {
-        val own = owner ?: return emptyList()
-        return items.filter { it.owner == own }
+    /** UI gets copies, never mutable aliases to receiver-owned records. */
+    @Synchronized fun list(expectedOwner: String): List<ReminderItem> {
+        if (owner != expectedOwner || expectedOwner.isBlank()) return emptyList()
+        return items.filter { it.owner == expectedOwner }.map { it.copy() }
     }
 
-    @Synchronized fun dueAt(now: Long): List<ReminderItem> = list().filter { it.at <= now }
+    @Synchronized fun dueAt(now: Long): List<ReminderItem> =
+        items.filter { it.owner == owner && it.at <= now }
 
-    @Synchronized fun byId(id: String): ReminderItem? = items.firstOrNull { it.id == id }
+    @Synchronized fun byId(id: String): ReminderItem? = items.firstOrNull { it.owner == owner && it.id == id }
 
     @Synchronized fun markFired(r: ReminderItem?, at: Long) {
-        if (r == null) return
+        if (r == null || r.owner != owner || r !in items) return
         r.firedAt = at
         flush()
     }
 
     @Synchronized fun markMissed(r: ReminderItem?) {
-        if (r == null) return
+        if (r == null || r.owner != owner || r !in items) return
         r.missed += 1
         flush()
     }
 
     /** once 删除；daily/weekly 推到下一个【未来】时刻。 */
     @Synchronized fun advance(r: ReminderItem?, now: Long) {
-        if (r == null) return
+        if (r == null || r.owner != owner || r !in items) return
         if (r.repeat == "daily" || r.repeat == "weekly") {
             val step = if (r.repeat == "daily") DAY else WEEK
             var next = r.at
@@ -137,20 +149,20 @@ object ReminderScheduler {
     /** 档位判定与旧壳 AlarmPolicy 逐字一致：31 以下不问也不需要问。 */
     fun exactAllowed(ctx: Context): Boolean {
         val manager = ctx.getSystemService(AlarmManager::class.java) ?: return false
-        return Build.VERSION.SDK_INT < 31 || manager.canScheduleExactAlarms()
+        return Build.VERSION.SDK_INT < 31 || runCatching { manager.canScheduleExactAlarms() }.getOrDefault(false)
     }
 
-    fun schedule(ctx: Context, r: ReminderItem) {
-        val manager = ctx.getSystemService(AlarmManager::class.java) ?: return
-        val pending = pendingFor(ctx, r.id)
-        val exact = Build.VERSION.SDK_INT < 31 || manager.canScheduleExactAlarms()
-        if (exact) manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, r.at, pending)
-        else manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, r.at, pending)
+    fun schedule(ctx: Context, r: ReminderItem): Boolean {
+        val manager = ctx.getSystemService(AlarmManager::class.java) ?: return false
+        val pending = try { pendingFor(ctx, r.id) } catch (_: Exception) { return false }
+        return scheduleReminderAlarm(exactAllowed(ctx),
+            { manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, r.at, pending) },
+            { manager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, r.at, pending) })
     }
 
-    fun cancel(ctx: Context, id: String) {
-        val manager = ctx.getSystemService(AlarmManager::class.java) ?: return
-        manager.cancel(pendingFor(ctx, id))
+    fun cancel(ctx: Context, id: String): Boolean {
+        val manager = ctx.getSystemService(AlarmManager::class.java) ?: return false
+        return runCatching { manager.cancel(pendingFor(ctx, id)); true }.getOrDefault(false)
     }
 
     private fun pendingFor(ctx: Context, id: String): PendingIntent {
@@ -186,30 +198,38 @@ object ReminderChannels {
                 android.Manifest.permission.POST_NOTIFICATIONS) ==
                 android.content.pm.PackageManager.PERMISSION_GRANTED
         val manager = ctx.getSystemService(NotificationManager::class.java)
-        return permission && (manager?.areNotificationsEnabled() ?: true)
+        val channelEnabled = Build.VERSION.SDK_INT < 26 || runCatching {
+            (manager?.getNotificationChannel(ID)?.importance ?: NotificationManager.IMPORTANCE_NONE) !=
+                NotificationManager.IMPORTANCE_NONE
+        }.getOrDefault(false)
+        return reminderNotificationAllowed(permission,
+            runCatching { manager?.areNotificationsEnabled() ?: false }.getOrDefault(false), channelEnabled)
     }
 }
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        ReminderStore.init(context)
-        ReminderChannels.ensure(context)
-        val now = System.currentTimeMillis()
-        val due = ReminderStore.dueAt(now)
-        if (due.isEmpty()) return
-
-        val granted = ReminderChannels.notificationsGranted(context)
-        for (r in due) {
-            if (granted) {
-                notify(manager, context, r)
-                ReminderStore.markFired(r, now)   // 先记账再推进：advance 对 once 就是删除
-            } else {
-                ReminderStore.markMissed(r)       // 没响也推进重排，绝不留孤儿轮次
+        synchronized(Prefs) {
+            synchronized(ReminderStore) {
+                ReminderStore.init(context)
+                val expectedOwner = Prefs.persistedReminderOwner(context)
+                if (expectedOwner.isNullOrBlank() || ReminderStore.activeOwner() != expectedOwner) return
+                runCatching { ReminderChannels.ensure(context) }
+                val manager = context.getSystemService(NotificationManager::class.java)
+                val now = System.currentTimeMillis()
+                val due = ReminderStore.dueAt(now)
+                val granted = ReminderChannels.notificationsGranted(context) && manager != null
+                for (r in due) {
+                    val delivered = granted && runCatching {
+                        notify(checkNotNull(manager), context, r)
+                    }.isSuccess
+                    if (delivered) ReminderStore.markFired(r, now)
+                    else ReminderStore.markMissed(r)
+                    ReminderStore.advance(r, now)
+                    val next = ReminderStore.byId(r.id)
+                    if (next != null) ReminderScheduler.schedule(context, next)
+                }
             }
-            ReminderStore.advance(r, now)
-            val next = ReminderStore.byId(r.id)   // once 已被 advance 删掉 → null
-            if (next != null) ReminderScheduler.schedule(context, next)
         }
     }
 
@@ -240,10 +260,16 @@ class ReminderReceiver : BroadcastReceiver() {
 /** 开机重排：AlarmManager 的闹钟不跨重启，把未来时刻的那批重新排上。 */
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        ReminderStore.init(context)
-        val now = System.currentTimeMillis()
-        ReminderStore.list().filter { it.at > now }.forEach {
-            ReminderScheduler.schedule(context, it)
+        synchronized(Prefs) {
+            synchronized(ReminderStore) {
+                ReminderStore.init(context)
+                val expectedOwner = Prefs.persistedReminderOwner(context)
+                if (expectedOwner.isNullOrBlank() || ReminderStore.activeOwner() != expectedOwner) return
+                val now = System.currentTimeMillis()
+                ReminderStore.list(expectedOwner).filter { it.at > now }.forEach {
+                    ReminderScheduler.schedule(context, it)
+                }
+            }
         }
     }
 }

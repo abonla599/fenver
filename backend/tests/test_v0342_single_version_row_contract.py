@@ -251,13 +251,13 @@ def test_the_silent_check_runs_once_per_visit_and_is_cached():
         "静默检查落进了某一行（SetRow）的动作槽：那它就是被点出来的，不是静默的"
     assert "private const val REFRESH_MS = 30L * 60L * 1000L" in up, \
         "静默检查没有 30 分钟缓存闸：每次开设置都会打一趟网络"
-    assert "if (asking || now - lastAskAt < REFRESH_MS) return" in up, \
+    assert "if (asking != null || !updateMayAsk(lastAsk, identity, now, REFRESH_MS)) return" in up, \
         "在途守卫与缓存闸不再一起挡在 offer() 的第一行"
     assert "var asking by mutableStateOf(false)" not in up, \
         "asking 变成了 Compose 状态：它一旦驱动重组，「版本」那一行就会先画一帧检查中"
-    assert "@Volatile private var asking = false" in up, "asking 不再是纯线程标记"
+    assert "private var asking: UpdateAttempt<HttpURLConnection>? = null" in up, "asking 不再是纯线程标记"
     # 没新版 / 没问到 时 available 必须归 null：按钮的唯一挂载条件就是它非空
-    assert "available = if (d.kind == ReleasePlan.Kind.AVAILABLE) d.version else null" in up, \
+    assert "get() = decision?.takeIf { it.kind == ReleasePlan.Kind.AVAILABLE }?.version" in up, \
         "available 不再只在 AVAILABLE 时才有值：没新版时按钮也会露出来"
 
 
@@ -277,9 +277,11 @@ def test_no_up_to_date_banner_and_no_failure_banner_by_default():
     # 静默那一路：offer() 的回包只落状态，不回调、不报错
     offer = _slice(up, "fun offer()", "fun attemptDownload(")
     assert "onDone" not in offer, "静默检查带上了回调：它有了一条能弹提示的路"
-    assert "decision = d" in offer and "available = if" in offer, "静默检查的回包没落进状态"
+    assert "requestInfo(identity, now, null)" in offer
+    assert "scopedDecision = ScopedDecision(identity, d)" in up
+    assert "if (!attempt.current(Prefs.requestIdentity())) return@post" in up
     # 人主动点按钮那一路才允许说话，且话是 Updater 给的（不是设置页的第二种文案）
-    assert "Updater.attemptDownload(appCtx) { err -> err?.let { onNote(it, true) } }" in ui, \
+    assert "Updater.attemptDownload(appCtx, accountIdentity) { err ->" in ui and "if (accountCurrent()) err?.let { onNote(it, true) }" in ui, \
         "点按钮之后没有把失败理由交给顶部 note：下载中途断掉会变成一声不响"
 
 
@@ -320,7 +322,7 @@ def test_the_download_path_reports_human_reasons():
     校验不过各有各的说法；② 什么都不说就 return 的静默失败路径全部消失。
     """
     up = _updater()
-    assert "fun attemptDownload(app: Context, onDone: (String?) -> Unit)" in up, \
+    assert "fun attemptDownload(app: Context, identity: RenewalIdentity, onDone: (String?) -> Unit)" in up, \
         "一步下载的入口（attemptDownload）不在了"
     for human in ("网络断了", "更新服务这边正忙", "对不上", "已经是最新版本了"):
         assert human in up, f"下载失败链路上少了这句人话：{human}"
@@ -333,7 +335,7 @@ def test_the_download_and_install_sheets_still_mount():
     """下载/安装：沿用既有两张瞬态弹层，挂载不许被顺手删掉。"""
     ui = _ui()
     assert "if (Updater.downloading) {" in ui, "下载进度弹层的挂载条件没了"
-    assert "UpdateProgressDialog(onCancel = { Updater.cancelDownload() })" in ui, \
+    assert "UpdateProgressDialog(onCancel = {" in ui and "Updater.cancelDownload(downloadId)" in ui, \
         "下载进度弹层不再挂"
     assert "if (Updater.installGuideVersion != null) {" in ui, "授权引导弹层的挂载条件没了"
     assert "InstallGuideDialog(" in ui, "授权引导弹层不再挂"

@@ -143,19 +143,14 @@ def test_the_reminder_receiver_books_both_branches_and_always_advances():
     end = tail.index("\n    }", tail.index("for (r in due)"))
     loop = tail[:end]
 
-    branch = re.search(r"if \(granted\) \{(.*?)\} else \{(.*?)\}", loop, re.S)
-    assert branch, "两支的骨架不在了：提醒的记账形状需要从 if (granted) / else 里读"
-    fired, missed = branch.group(1), branch.group(2)
-    assert "notify(manager" in fired and "markFired" in fired, \
-        f"授权那一支不发通知或不记账：{fired}"
-    assert "markMissed" in missed and "notify(manager" not in missed, \
-        f"没授权那一支不发出去却不记 missed，或者反过来真发了：{missed}"
-    # 两支之外：推进与重排各一次，位置在 if/else 之后。挪进任何一支都会让另一支变孤儿。
-    after = loop[branch.end():]
-    assert after.count("ReminderStore.advance(r, now)") == 1, "advance 不再对两支共用"
-    assert "ReminderScheduler.schedule(context, next)" in after, \
-        "重排不在共用段里：daily/weekly 会重新变成孤儿轮次"
-    assert "byId(r.id)" in after, "推进后没有回查 once 是否已被删：重排会对不存在的记录开火"
+    assert "val delivered = granted && runCatching {" in loop
+    assert "notify(checkNotNull(manager), context, r)" in loop
+    assert "if (delivered) ReminderStore.markFired(r, now)" in loop
+    assert "else ReminderStore.markMissed(r)" in loop
+    after = loop[loop.index("else ReminderStore.markMissed(r)"):]
+    assert after.count("ReminderStore.advance(r, now)") == 1
+    assert "ReminderScheduler.schedule(context, next)" in after
+    assert "byId(r.id)" in after
 
 
 def test_the_notification_gate_asks_the_master_switch_too():
@@ -190,14 +185,11 @@ def test_the_notification_gate_asks_the_master_switch_too():
     assert "< 33" in body, "不再按 SDK_INT 分岔：API < 33 上问 POST_NOTIFICATIONS 会恒判失败"
 
     ret = body[body.index("return"):]
-    assert "&&" in ret, "两份判据不再用 && 合并：任一边为真就发，等于另一白问"
-    assert "||" not in ret, "return 里用了 ||：总开关关了也放行，谎报的那一幕就回来了"
-    assert "areNotificationsEnabled" in ret, \
-        f"总开关那一半被挪出 return：{ret}"
-    # 读到 null 时默认放行（= 修之前的行为）这件事必须写在字面上：默认不发和默认发
-    # 是两种事故，而 getSystemService 在这里几乎不可能为 null，谁也不想靠回忆选边。
-    assert "?: true" in ret, "总开关读不到时的默认值漂了：默认放行还是默认不发，得写明"
-    assert "== null" not in ret, "把「开关读不到」当成结论：那是另一种静默放行"
+    assert "areNotificationsEnabled() ?: false" in ret
+    assert "getNotificationChannel(ID)" in body and "IMPORTANCE_NONE" in body
+    assert "reminderNotificationAllowed(permission," in ret
+    policy = _code(NATIVE_PKG / "ReminderPolicy.kt")
+    assert "runtimeGranted && managerEnabled && channelEnabled" in policy
 
     receiver = src[src.index("class ReminderReceiver"):]
     assert "checkSelfPermission" not in receiver, \

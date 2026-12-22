@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
         )
         Prefs.init(applicationContext)
         ReminderStore.init(applicationContext)
+        ReminderStore.setOwner(if (Prefs.isAuthed) Prefs.currentEntry()?.userId.orEmpty() else "")
         ReminderChannels.ensure(applicationContext)
         // 扫私有下载目录要读磁盘、逐条比版本，不该和首帧抢主线程：交给后台线程，
         // 删包结果不影响启动路径上的任何状态。
@@ -124,8 +125,14 @@ private fun AppRoot() {
                 onRequireAuth = { mode -> authMode = mode; showAuth = true },
                 onLoggedOut = {
                     // 切换账号/收编令牌：静默换人重建聊天壳；真退出才落回登录页
-                    if (reenterRequested) { reenterRequested = false; bootTick++ }
-                    else { authed = false; showAuth = true; authMode = "login" }
+                    if (reenterRequested) {
+                        reenterRequested = false
+                        ReminderStore.setOwner(Prefs.currentEntry()?.userId.orEmpty())
+                        bootTick++
+                    } else {
+                        ReminderStore.setOwner("")
+                        authed = false; showAuth = true; authMode = "login"
+                    }
                 },
                 onOpenUrl = { u ->
                     runCatching {

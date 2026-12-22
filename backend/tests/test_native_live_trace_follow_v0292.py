@@ -103,9 +103,9 @@ def test_the_follow_effect_wakes_up_when_the_panel_grows():
     keys = _settle_effect_keys(code)
     assert "streamActive" in keys, \
         "streamActive 没进落定效果 key：落定那一拍（空→有→null）无从触发"
-    assert "streamTrace.size" in keys, \
+    assert "streamTraceStats.size" in keys, \
         "面板步数没进 key：新增一步（工具/搜索）不会把列表带到底部"
-    assert re.search(r"streamTrace\w*Chars", keys), \
+    assert "streamTraceStats.chars" in keys, \
         "思考总字数没进 key：连续思考并进末步时列表身份不变，等于没修"
     body = _follow_loop_body(code)
     assert "delay(STREAM_FOLLOW_MS)" in body, \
@@ -117,11 +117,12 @@ def test_the_follow_effect_wakes_up_when_the_panel_grows():
 def test_the_trace_char_signal_is_a_real_derivation_not_a_constant():
     """那个变化量必须是从 streamTrace 现算出来的，不许是颗永远不变的常量。"""
     code = _code()
-    m = re.search(r"val\s+(streamTrace\w*)\s*=\s*streamTrace\.sumOf\s*\{([^}]*)\}", code)
-    assert m, "找不到 streamTrace.sumOf { … } 这条派生：跟随的信号是假的"
-    assert re.search(r"\.text\.length", m.group(2)), \
-        f"派生没在量思考文本长度：{m.group(2).strip()}"
-    assert m.group(1) in _settle_effect_keys(code), "算出来的信号没被挂进 LaunchedEffect 的 key"
+    vm = _strip_kotlin_comments(CHAT_UI.with_name("StreamUiViewModel.kt").read_text(encoding="utf-8"))
+    assert "val streamTraceStats by streamUi.traceStatsState" in code
+    assert "val traceStatsState: State<TraceStats> = derivedStateOf(structuralEqualityPolicy())" in vm
+    assert "TraceStats(trace.value.size, trace.value.sumOf { it.text.length })" in vm
+    keys = _settle_effect_keys(code)
+    assert "streamTraceStats.size" in keys and "streamTraceStats.chars" in keys
 
 
 def test_the_generate_branch_still_only_follows_when_near_bottom():

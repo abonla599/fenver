@@ -74,7 +74,7 @@ def test_java_public_key_is_the_same_key():
 
 def test_updater_requires_the_signature():
     text = UPDATER.read_text(encoding="utf-8")
-    assert "ReleasePlan.decide(BuildConfig.VERSION_NAME, fetchInfo(), Prefs.baseUrl, true)" in text
+    assert "ReleasePlan.decide(BuildConfig.VERSION_NAME, fetchInfo(attempt), identity.server, true)" in text
 
 
 def test_synthesized_release_passes_the_signature_through():

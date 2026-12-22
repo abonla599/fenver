@@ -355,7 +355,9 @@ def test_renewal_and_retry_are_bound_to_captured_identity_and_origin():
     assert prefs.count("identityGeneration++") >= 3
     api = _code("Api.kt")
     call = api.split("private suspend fun call(path:", 1)[1].split("private suspend inline fun", 1)[0]
-    assert call.index("val requestCapture = Prefs.requestCapture()") < call.index("withContext(Dispatchers.IO)")
+    assert call.index("val requestCapture = if (expectedIdentity != null && tokenOverride != null)") < call.index("withContext(Dispatchers.IO)")
+    assert 'RenewalScope(expectedIdentity, "") else Prefs.requestCapture()' in call
+    assert "tokenOverride == null && requestCapture.token.isEmpty()" in call
     assert "Prefs.renewalCurrent(captured)" in call
     assert "Prefs.latestRenewalScope(it.identity) ?: changed()" in call
     assert "SessionRenew.reauthOnce(authScope)" in call

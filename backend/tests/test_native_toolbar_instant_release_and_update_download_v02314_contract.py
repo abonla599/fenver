@@ -117,14 +117,14 @@ def test_update_download_timeout_and_redirect_traps_fixed():
     # 默认跟 302 跳到手机够不着的 github.com 挂死在 0 KB
     assert "APK_CONNECT_MS = 15_000" in UPD and "APK_READ_MS = 60_000" in UPD, \
         "APK 超时单列一档，不再蹭信息接口的 8s/12s"
-    apk = re.search(r"fun openApkConnection\(url: String\)[\s\S]*?\n        \}", UPD)
+    apk = re.search(r"fun openApkConnection\(url: String, attempt: UpdateAttempt<HttpURLConnection>\)[\s\S]*?\n        \}", UPD)
     body = apk.group(0)
     assert "connectTimeout = APK_CONNECT_MS" in body and "readTimeout = APK_READ_MS" in body, \
         "新档只上 APK 这条路；信息接口那路不许被顺带动到"
     assert "instanceFollowRedirects = false" in body, \
         "不跟 302：跳 github.com 在国内网络就是 0 KB 挂死"
-    assert UPD.count("instanceFollowRedirects = true") == 1, \
-        "全文只剩 fetchInfo 一处跟跳（/v1/update/info 是本域小 JSON，无此坑）"
+    assert UPD.count("instanceFollowRedirects = false") == 2 and "instanceFollowRedirects = true" not in UPD, \
+        "更新信息和包体均不得跟随重定向至其他来源"
     # 2026-11：这一步从"两颗按钮里的第二步"变成"点一颗按钮就直接下载"，失败时屏幕上
     # 只有这一句话解释，所以 friendlyDownloadError 从两路 if 长成按失败类分的 when。
     # 判据守的东西没变：302 不许把「服务回 HTTP 302」这种机器话甩到脸上。
@@ -134,7 +134,7 @@ def test_update_download_timeout_and_redirect_traps_fixed():
 
 def test_stale_apk_swept_on_boot_with_version_gate():
     # 「新版本的安装包要直接自动删除掉」+ 不拆正在装的那次升级
-    assert re.search(r"Prefs\.init\(applicationContext\)[\s\S]{0,300}sweepStaleApks\(applicationContext\)", MAIN), \
+    assert re.search(r'Prefs\.init\(applicationContext\)[\s\S]*?thread\(name = "apk-sweep"\) \{ sweepStaleApks\(applicationContext\) \}', MAIN.split("setContent {", 1)[0]), \
         "冷启动就扫包，不等用户手动清"
     # v0.24 换品牌名之后这里必须是 APK_PREFIXES（新名 + 过渡期旧名）：这台机器上
     # 躺着的大概率还是 0.23.x 那次下载留下的 ai-assistant-native-*，只扫新名等于

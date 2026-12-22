@@ -171,7 +171,7 @@ def test_native_ring_and_panel_compose():
 def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
     assert "if (busy) {" in send and "relayQueue.enqueue(" in send, "忙时发送没入队"
     assert "relayQueue.pause(" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
@@ -199,7 +199,7 @@ def test_native_relay_queue_data_shape_and_limits():
 
 def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
     busy_branch = _block(send, "if (busy) {")
     assert "relayQueue.enqueue(" in busy_branch and "接力队列已满" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
@@ -238,7 +238,7 @@ def test_native_relay_relay_and_force_next():
 
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send and "current(capture) && sentText == text(capture.value).trim()" in _c("ui/ComposerDraftState.kt"), "没判正文是否就是输入框内容"
     assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"

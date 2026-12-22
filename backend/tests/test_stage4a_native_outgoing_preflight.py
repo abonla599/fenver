@@ -25,7 +25,7 @@ def assert_preflight_contract(chat, state):
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in accepted
     assert "val draftCapture = composer.capture()" in send
     assert "if (queuedItem == null)" in accepted
-    assert "replyDraftScope === replyScope" in accepted and "awaitingReplySync = true" in accepted
+    assert "replyLease?.let(composerVm.reply::clear)" in accepted and "awaitingReplySync = true" in accepted
     assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
     assert "if (!accepted) {" in send and "retainUnsentQueue()" in send
     assert "relayQueueVm.restore(claim)" in send

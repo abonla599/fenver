@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -19,9 +20,11 @@ import xyz.fenever.assistant.core.ApkDownloader
 import xyz.fenever.assistant.core.ReleasePlan
 import xyz.fenever.assistant.nativeapp.BuildConfig
 import xyz.fenever.assistant.nativeapp.Prefs
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
+import java.io.FilterInputStream
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -67,120 +70,114 @@ object Updater {
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** 上一份决定。startDownload 读它（校验值、版本号都在里面）；null = 这个进程还没问到。 */
-    var decision by mutableStateOf<ReleasePlan.Decision?>(null)
-        private set
-    /** 非 null = 通道里有一个比已装版新的版本，值是它的版本号；「版本」行只在这种时候
-     *  多挂一颗「发现新版本 vX.Y」。没有新版、没问过、问不到——一律 null，那一行就只有
-     *  已装的那一个号。这是全页唯一一处"可安装的是哪一版"，不许再开第二个来源。 */
-    var available by mutableStateOf<String?>(null)
-        private set
+    private data class ScopedDecision(val identity: RenewalIdentity, val value: ReleasePlan.Decision)
+    private var scopedDecision by mutableStateOf<ScopedDecision?>(null)
+    val decision: ReleasePlan.Decision?
+        get() = scopedDecision?.takeIf { it.identity == Prefs.requestIdentity() }?.value
+    val available: String?
+        get() = decision?.takeIf { it.kind == ReleasePlan.Kind.AVAILABLE }?.version
+    private var activeDownload by mutableStateOf<UpdateAttempt<HttpURLConnection>?>(null)
+    val downloadId: Long?
+        get() = activeDownload?.takeIf { it.identity == Prefs.requestIdentity() }?.id
+    val downloading: Boolean get() = downloadId != null
     /** 下载进度：downloading 时 percent/doneBytes/totalBytes 供进度对话框读。 */
-    var downloading by mutableStateOf(false)
-        private set
     var percent by mutableStateOf(0)
         private set
     var doneBytes by mutableStateOf(0L)
         private set
     var totalBytes by mutableStateOf(-1L)
         private set
-    /** 非 null = 弹出「装不了：vX.Y → 去设置」的授权引导对话框（T1.7 的授权引导）。 */
-    var installGuideVersion by mutableStateOf<String?>(null)
-        private set
+    private var guide by mutableStateOf<Pair<RenewalIdentity, String>?>(null)
+    val installGuideVersion: String?
+        get() = guide?.takeIf { it.first == Prefs.requestIdentity() }?.second
 
-    @Volatile private var activeConn: HttpURLConnection? = null
-    /** 静默检查的在途标记。刻意不是 Compose 状态：它不许驱动任何一帧——「版本」值槽
-     *  一挂出来就必须已经是终态（只有一个号，或版本号 + 发现新版本），没有第三种样子。 */
-    @Volatile private var asking = false
-    /** 上一条检查（静默的或补问的）的发起时刻，elapsedRealtime 口径，只管 REFRESH_MS 那道闸。 */
-    @Volatile private var lastAskAt = 0L
+    // Main-dispatcher request identities; worker holds its own resource lease.
+    private var asking: UpdateAttempt<HttpURLConnection>? = null
+    private var lastAsk: UpdateAskStamp? = null
+    private fun infoUrl(origin: String) = origin.trimEnd('/') + "/v1/update/info"
+    private fun apkUrl(origin: String) = origin.trimEnd('/') + ReleasePlan.SELF_APK_PATH
 
-    private fun infoUrl() = Prefs.baseUrl.trimEnd('/') + "/v1/update/info"
+    private fun alignScope(identity: RenewalIdentity) {
+        if (scopedDecision?.identity != identity) scopedDecision = null
+        if (guide?.first != identity) guide = null
+        asking?.takeIf { it.identity != identity }?.let { it.cancel(); asking = null }
+        // Keep ownership of the target/temp until the old worker has cleaned up.
+        activeDownload?.takeIf { it.identity != identity }?.cancel()
+    }
 
-    /** 字节出口与旧壳/官网按钮同一个：baseUrl + ReleasePlan.SELF_APK_PATH（同源纪律）。 */
-    private fun apkUrl() = Prefs.baseUrl.trimEnd('/') + ReleasePlan.SELF_APK_PATH
-
-    /** 静默问一次：只有 AVAILABLE 才把版本号放上 available，其余一律什么也不说。
-     *
-     *  唯一调用点是设置页「版本」行的一次性副作用，不是按钮——"有没有更新"不再是一个
-     *  用户要按的动作。REFRESH_MS 内不重问：反复进出设置不许每次都打一趟网络。
-     *  问不到不抛、不报错、不常驻：失败态只在人主动点了按钮之后才由 attemptDownload 说出。 */
+    /** Silent check has no download callback. Cache and in-flight result are
+     * both bound to the same original identity/origin. */
     fun offer() {
         if (preview) return
+        val identity = Prefs.requestIdentity()
+        alignScope(identity)
         val now = SystemClock.elapsedRealtime()
-        if (asking || now - lastAskAt < REFRESH_MS) return
-        asking = true
-        lastAskAt = now
-        io.launch {
-            val d = try {
-                ReleasePlan.decide(BuildConfig.VERSION_NAME, fetchInfo(), Prefs.baseUrl, true)
-            } catch (e: Exception) {
-                // 连不上/超时/被网关改了：说清是哪一种，绝不当成"已经是最新版"。
-                // 静默那一路不显示这句话；谁主动点了按钮，谁在 attemptDownload 里读到它。
-                ReleasePlan.unusable("连不上更新服务（" + e.javaClass.simpleName + "）")
-            }
-            main.post {
-                asking = false
-                decision = d
-                available = if (d.kind == ReleasePlan.Kind.AVAILABLE) d.version else null
-            }
-        }
+        if (asking != null || !updateMayAsk(lastAsk, identity, now, REFRESH_MS)) return
+        requestInfo(identity, now, null)
     }
 
-    /** 「发现新版本 vX.Y」按下去了：一步走完"确认这一版还在 + 开始下载"。
-     *
-     *  正常情况下按钮露出来就是因为上一拍已经问到了，这里直接进下载——不许再等一次
-     *  网络，否则点下去半天没反应。只有手里真没有那份 AVAILABLE 决定时（进程刚起、
-     *  缓存被清、上一次问失败）才补问一次；补问的失败理由这时才交给 onDone。
-     *  这就是「检查失败只在用户主动触发时提示」的那一半：静默那一路从不说话。 */
-    fun attemptDownload(app: Context, onDone: (String?) -> Unit) {
+    fun attemptDownload(app: Context, identity: RenewalIdentity, onDone: (String?) -> Unit) {
         if (preview) { onDone("本机是独立预览版，不安装正式更新"); return }
+        if (Prefs.requestIdentity() != identity) return
+        alignScope(identity)
         val asked = decision
         if (asked != null && asked.kind == ReleasePlan.Kind.AVAILABLE) {
-            startDownload(app, onDone)       // 失败理由（含"没带校验值"）由 startDownload 按人话报回
+            startDownload(app, identity, onDone)
             return
         }
-        if (asking) return                    // 同一时刻只许有一条检查在途
-        asking = true
-        lastAskAt = SystemClock.elapsedRealtime()
-        io.launch {
-            val d = try {
-                ReleasePlan.decide(BuildConfig.VERSION_NAME, fetchInfo(), Prefs.baseUrl, true)
-            } catch (e: Exception) {
-                ReleasePlan.unusable("连不上更新服务（" + e.javaClass.simpleName + "）")
-            }
-            main.post {
-                asking = false
-                decision = d
-                available = if (d.kind == ReleasePlan.Kind.AVAILABLE) d.version else null
-                when (d.kind) {
-                    ReleasePlan.Kind.AVAILABLE -> startDownload(app, onDone)
-                    ReleasePlan.Kind.UP_TO_DATE ->
-                        onDone("已经是最新版本了，不用再装")
-                    else -> onDone(d.reason ?: "没问到这一版能不能装")
-                }
+        if (asking != null) return
+        requestInfo(identity, SystemClock.elapsedRealtime()) { d ->
+            when (d.kind) {
+                ReleasePlan.Kind.AVAILABLE -> startDownload(app, identity, onDone)
+                ReleasePlan.Kind.UP_TO_DATE -> onDone("已经是最新版本了，不用再装")
+                else -> onDone(d.reason ?: "没问到这一版能不能装")
             }
         }
     }
 
-    /** 只有非 200 一种事实要处理：后端把"问不到 GitHub"回成 502 带理由，这里不解读理由。 */
-    private fun fetchInfo(): String {
-        val conn = (URL(infoUrl()).openConnection() as HttpURLConnection).apply {
+    private fun requestInfo(identity: RenewalIdentity, now: Long, done: ((ReleasePlan.Decision) -> Unit)?) {
+        val attempt = UpdateAttempt<HttpURLConnection>(identity) { it.disconnect() }
+        asking = attempt
+        lastAsk = UpdateAskStamp(identity, now)
+        io.launch {
+            val d = try {
+                ReleasePlan.decide(BuildConfig.VERSION_NAME, fetchInfo(attempt), identity.server, true)
+            } catch (ce: CancellationException) {
+                main.post { if (asking === attempt) asking = null }
+                throw ce
+            } catch (e: Exception) {
+                ReleasePlan.unusable("连不上更新服务（" + e.javaClass.simpleName + "）")
+            }
+            main.post {
+                if (asking !== attempt) return@post
+                asking = null
+                if (!attempt.current(Prefs.requestIdentity())) return@post
+                scopedDecision = ScopedDecision(identity, d)
+                done?.invoke(d)
+            }
+        }
+    }
+
+    private fun fetchInfo(attempt: UpdateAttempt<HttpURLConnection>): String {
+        attempt.requireCurrent(Prefs.requestIdentity())
+        val conn = (URL(infoUrl(attempt.identity.server)).openConnection() as HttpURLConnection).apply {
             connectTimeout = INFO_CONNECT_MS
             readTimeout = INFO_READ_MS
-            instanceFollowRedirects = true
+            instanceFollowRedirects = false
             setRequestProperty("User-Agent", "ai-assistant-native/" + BuildConfig.VERSION_NAME)
         }
+        if (!attempt.attach(conn, Prefs.requestIdentity())) throw IOException("更新检查已取消")
         try {
-            if (conn.responseCode != HttpURLConnection.HTTP_OK) {
-                throw IOException("HTTP " + conn.responseCode)
-            }
+            attempt.requireCurrent(Prefs.requestIdentity())
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) throw IOException("HTTP " + conn.responseCode)
             conn.inputStream.use { input ->
                 val buf = ByteArrayOutputStream(8 * 1024)
                 val chunk = ByteArray(8 * 1024)
                 var total = 0
                 while (true) {
+                    attempt.requireCurrent(Prefs.requestIdentity())
                     val read = input.read(chunk)
+                    attempt.requireCurrent(Prefs.requestIdentity())
                     if (read <= 0) break
                     total += read
                     if (total > INFO_MAX_BYTES) throw IOException("返回体积异常")
@@ -188,22 +185,17 @@ object Updater {
                 }
                 return buf.toString("UTF-8")
             }
-        } finally {
-            conn.disconnect()
-        }
+        } finally { attempt.release(conn) }
     }
 
-    /**
-     * 开始下载。onDone(失败理由 | null) 在主线程回调——成功那一刻已经顺带拉起安装页。
-     * 没带可信校验值不下第一字节（R5：残包事故的原样就是"先下下来再说"）。
-     */
-    fun startDownload(app: Context, onDone: (String?) -> Unit) {
+    /** Explicit install action only. The single download lease protects both
+     * connection handoff and completion, including cancel before attach. */
+    private fun startDownload(app: Context, identity: RenewalIdentity, onDone: (String?) -> Unit) {
         if (preview) { onDone("本机是独立预览版，不安装正式更新"); return }
-        if (downloading) return
+        if (Prefs.requestIdentity() != identity) return
+        if (activeDownload != null) { onDone("上一轮下载正在结束，请稍后再试"); return }
         val d = decision
         if (d == null || d.kind != ReleasePlan.Kind.AVAILABLE) {
-            // 走到这里只可能是"手里真没有那一版"（进程刚起/缓存刚被清）：说一句人话，
-            // 不许像从前那样静默 return —— 一颗点了没反应的按钮比没有按钮更糟。
             onDone("还没问到这一版能不能装，稍后再点一次")
             return
         }
@@ -223,22 +215,36 @@ object Updater {
             onDone("上一次的文件删不掉，先重启手机再试一次")
             return
         }
-        if (temp.isFile) temp.delete()   // 半截的 .part 只是浪费磁盘，删不掉也继续
-        downloading = true
+        if (temp.isFile) temp.delete()
+        val attempt = UpdateAttempt<HttpURLConnection>(identity) { it.disconnect() }
+        activeDownload = attempt
         percent = 0; doneBytes = 0; totalBytes = -1
         io.launch {
-            val result = ApkDownloader.download(apkUrl(), temp, target, APK_MAX_BYTES,
+            val result = ApkDownloader.download(apkUrl(identity.server), temp, target, APK_MAX_BYTES,
                 d.sha256,
-                ApkDownloader.Connector { url -> openApkConnection(url) },
+                ApkDownloader.Connector { url -> openApkConnection(url, attempt) },
                 ApkDownloader.Progress { p, done, total ->
-                    // IO 线程只许经这里回主线程写快照，一次/百分点，量级无害
-                    main.post { percent = p; doneBytes = done; totalBytes = total }
+                    main.post {
+                        if (activeDownload === attempt && attempt.current(Prefs.requestIdentity())) {
+                            percent = p; doneBytes = done; totalBytes = total
+                        }
+                    }
                 })
             main.post {
-                downloading = false
+                if (activeDownload !== attempt) return@post
+                if (!attempt.current(Prefs.requestIdentity())) {
+                    // This lease still exclusively owns these files. No installer
+                    // or old-account callback after cancellation or scope change.
+                    runCatching { temp.delete(); target.delete() }
+                    activeDownload = null
+                    return@post
+                }
+                activeDownload = null
                 if (result.error == null) {
-                    launchInstaller(app, name, d.version, onDone)
+                    // Guard again inside the actual launch boundary.
+                    launchInstaller(app, name, d.version, attempt, onDone)
                 } else {
+                    runCatching { temp.delete() }
                     onDone(friendlyDownloadError(result.error))
                 }
             }
@@ -257,32 +263,47 @@ object Updater {
         else -> e
     }
 
-    /** 取消 = 掐断那条连接；ApkDownloader 的失败路径会把 .part 就地清掉，不留残渣。 */
-    fun cancelDownload() {
-        runCatching { activeConn?.disconnect() }
+    fun cancelDownload(id: Long) {
+        val attempt = activeDownload ?: return
+        if (attempt.id == id && attempt.identity == Prefs.requestIdentity()) attempt.cancel()
     }
 
-    private fun openApkConnection(url: String): ApkDownloader.Opened {
+    private fun openApkConnection(url: String, attempt: UpdateAttempt<HttpURLConnection>): ApkDownloader.Opened {
+        attempt.requireCurrent(Prefs.requestIdentity())
+        if (url != apkUrl(attempt.identity.server)) throw IOException("安装包地址已变化")
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = APK_CONNECT_MS
             readTimeout = APK_READ_MS
-            // 第 15 轮第二道坑：服务端抢不到单飞槽/上游抽风时把 /site/android.apk
-            // 302 回 GitHub 发布页—— HttpURLConnection 默认跟着跳，手机直连
-            // github.com 在国内网络就是挂死在 0 KB。不跟跳，让它停在 3xx，
-            // ApkDownloader 会原样回「服务回 HTTP 302」，由下面换成人话。
             instanceFollowRedirects = false
             setRequestProperty("User-Agent", "ai-assistant-native/" + BuildConfig.VERSION_NAME)
         }
-        activeConn = conn
-        val status = conn.responseCode
-        return object : ApkDownloader.Opened {
-            override fun status() = status
-            override fun contentLength() = conn.contentLength.toLong()
-            override fun body() = conn.inputStream
-            override fun closeQuietly() {
-                activeConn = null
-                conn.disconnect()
+        if (!attempt.attach(conn, Prefs.requestIdentity())) throw IOException("下载已取消")
+        try {
+            attempt.requireCurrent(Prefs.requestIdentity())
+            val status = conn.responseCode
+            attempt.requireCurrent(Prefs.requestIdentity())
+            return object : ApkDownloader.Opened {
+                override fun status() = status
+                override fun contentLength() = conn.contentLength.toLong()
+                override fun body() = object : FilterInputStream(conn.inputStream) {
+                    override fun read(): Int {
+                        attempt.requireCurrent(Prefs.requestIdentity())
+                        val n = super.read()
+                        attempt.requireCurrent(Prefs.requestIdentity())
+                        return n
+                    }
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        attempt.requireCurrent(Prefs.requestIdentity())
+                        val n = super.read(b, off, len)
+                        attempt.requireCurrent(Prefs.requestIdentity())
+                        return n
+                    }
+                }
+                override fun closeQuietly() { attempt.release(conn) }
             }
+        } catch (e: Exception) {
+            attempt.release(conn)
+            throw e
         }
     }
 
@@ -294,8 +315,14 @@ object Updater {
      * 抛异常 ≈ 这台手机还没允许本应用"安装未知应用"——那是引导的入口，不是失败的终点。
      */
     private fun launchInstaller(app: Context, fileName: String, version: String,
-                                onDone: (String?) -> Unit) {
-        if (!File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName).isFile) {
+                                attempt: UpdateAttempt<HttpURLConnection>, onDone: (String?) -> Unit) {
+        if (preview) return
+        val apk = File(app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS), fileName)
+        if (!attempt.current(Prefs.requestIdentity())) {
+            runCatching { apk.delete() }
+            return
+        }
+        if (!apk.isFile) {
             onDone("下载完成了，但找不到那个文件")
             return
         }
@@ -303,25 +330,34 @@ object Updater {
             setDataAndType(ApkFileProvider.uriForFile(app, fileName), ApkFileProvider.APK_MIME)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        try {
-            app.startActivity(install)
-            onDone(null)
-        } catch (e: Exception) {
-            onDone(null)                  // 包已就位——先把"要授权"说清楚，别混成下载失败
-            installGuideVersion = version
+        synchronized(Prefs) {
+            if (!attempt.current(Prefs.requestIdentity())) {
+                runCatching { apk.delete() }
+                return
+            }
+            try {
+                app.startActivity(install)
+                onDone(null)
+            } catch (e: Exception) {
+                onDone(null)
+                if (attempt.current(Prefs.requestIdentity())) guide = attempt.identity to version
+            }
         }
     }
 
     /** 「去设置」：优先直达本应用的"安装未知应用"开关页，个别 ROM 没那页就退到应用详情。 */
     fun openInstallPermissionSettings(app: Context) {
         if (preview) return
-        installGuideVersion = null
+        val identity = Prefs.requestIdentity()
+        if (guide?.first != identity) return
+        guide = null
         val pkg = Uri.parse("package:" + app.packageName)
         val pages = listOf(
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, pkg),
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg),
         )
         for (page in pages) {
+            if (Prefs.requestIdentity() != identity) return
             try {
                 page.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 app.startActivity(page)
@@ -330,10 +366,10 @@ object Updater {
                 // 下一档；两档都没有时下面兜底
             }
         }
-        installGuideVersion = "NO-PAGE"   // UI 读到它只能显示"系统没给出那个页面"
+        if (Prefs.requestIdentity() == identity) guide = identity to "NO-PAGE"
     }
 
     fun dismissInstallGuide() {
-        installGuideVersion = null
+        if (guide?.first == Prefs.requestIdentity()) guide = null
     }
 }

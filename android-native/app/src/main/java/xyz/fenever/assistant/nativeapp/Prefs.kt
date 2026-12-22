@@ -334,6 +334,13 @@ object Prefs {
         tokenMemory.remove(userId)
     }
 
+    /** Broadcast receivers must not call init/currentEntry (would mutate
+     * generation/fallback). Read the raw persisted selector, never credentials. */
+    @Synchronized
+    internal fun persistedReminderOwner(ctx: Context): String? =
+        ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getString("current_id", "")?.takeIf { it.isNotBlank() }
+
     /** Also captures anonymous and explicit-token override requests: switching
      * accounts or same-origin re-entry must invalidate them even without a token. */
     @Synchronized
