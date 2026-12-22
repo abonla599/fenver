@@ -13,10 +13,10 @@ import uuid
 import threading
 import time
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 import uvicorn
 
@@ -74,11 +74,13 @@ except ImportError as e:
 
 try:
     from app.agents.orchestrator import Orchestrator
+    from app import task_center
     # 不给 Orchestrator 传模型名：留空 = 每次调用现走 setDefault 的 provider。
     # 在这里刻一个服务商名，等于把用户在设置页里换默认模型的权力没收。
     orchestrator = Orchestrator()
 except ImportError as e:
     orchestrator = None
+    task_center = None
     print(f"⚠️ 编排器不可用，/v1/agent/orchestrate 等端点将返回 503: {e}")
 
 try:
@@ -163,6 +165,10 @@ async def lifespan(app: FastAPI):
     yield
     # 关闭时执行（如果需要清理资源）
     print("服务正在关闭...")
+    if task_center is not None:
+        # 先等已经受理的后台写入结束，再交还数据根。
+        import asyncio
+        await asyncio.to_thread(task_center.pool.shutdown)
     # v0.37.5 T6：先停 MCP stdio 子进程（幂等；桥接注销由 supervisor 回调处理），
     # 再把 state 上的引用摘掉，后续读口不会拿到一个已关闭的实例。
     if _mcp_supervisor is not None:
@@ -400,6 +406,22 @@ class OrchestrateRequest(BaseModel):
     # 这一格不进日志、不进游标：答案只在续跑的那一次调用里过手，落盘的是**断点**，
     # 不是用户填的那个值。
     user_answer: Optional[str] = None
+    # 新客户端原样回传详情中的 waiting_since，旧客户端仍可按原协议续跑。
+    expected_waiting_since: Optional[str] = Field(None, min_length=1, max_length=64)
+
+class BackgroundTaskRequest(BaseModel):
+    goal: str = Field(..., min_length=1, max_length=MAX_MESSAGE_CHARS)
+    request_id: uuid.UUID
+    provider_id: Optional[str] = Field(None, max_length=128)
+    expected_user_id: Optional[str] = Field(None, min_length=1, max_length=256)
+
+
+class ResumeTaskRequest(BaseModel):
+    approval_decision: Optional[Literal["allow", "reject"]] = None
+    checkpoint_id: Optional[str] = Field(None, min_length=1, max_length=64)
+    expected_waiting_since: Optional[str] = Field(None, min_length=1, max_length=64)
+    user_answer: Optional[str] = Field(None, max_length=MAX_MESSAGE_CHARS)
+
 
 # ---------- 会话存储 ----------
 from app.session.session_store import SessionLimitError, SessionStore
@@ -2244,6 +2266,7 @@ def orchestrate_task(request: OrchestrateRequest, http: Request,
         # 这一格不写进日志、不写进游标（里面可能是验证码），也不参与归属判断——
         # 归属在 orchestrator.run 开头那道"是不是你的任务"里已经判完了。
         user_answer=request.user_answer,
+        expected_waiting_since=request.expected_waiting_since,
         # ⭐ 工单 #38：付费额度在这里交出去，由编排器决定"哪一刻才真的该记"。
         # 不在端点里提前记账：那会把"没跑、没花钱"的拒绝也记成一笔。
         charge_upstream=lambda: throttle_paid_upstream(http, principal),
@@ -2265,14 +2288,51 @@ def _task_for_principal(task_id: str, user_id: str, is_admin: bool):
     return task
 
 
+@app.post("/v1/tasks", status_code=202)
+def start_background_task(request: BackgroundTaskRequest, http: Request,
+                          principal: Principal = CurrentPrincipal):
+    if orchestrator is None:
+        raise HTTPException(503, "编排器模块尚未就绪")
+    throttle_orchestrate_attempt(http, principal)
+    if request.expected_user_id is not None and request.expected_user_id != principal.user_id:
+        raise HTTPException(409, "登录账号已变更，请刷新任务后重新提交。")
+    return task_center.pool.start(
+        orchestrator, principal.user_id, str(request.request_id), request.goal,
+        resolve=lambda: _resolve_agent_provider(principal, request.provider_id)["id"],
+        charge=lambda: throttle_paid_upstream(http, principal), provider_id=request.provider_id)
+
+
+@app.post("/v1/tasks/{task_id}/resume", status_code=202)
+def resume_background_task(task_id: str, request: ResumeTaskRequest, http: Request,
+                           principal: Principal = CurrentPrincipal):
+    if orchestrator is None:
+        raise HTTPException(503, "编排器模块尚未就绪")
+    throttle_orchestrate_attempt(http, principal)
+    return task_center.pool.resume(
+        orchestrator, principal.user_id, task_id, request,
+        resolve=lambda provider_id: _resolve_agent_provider(principal, provider_id),
+        charge=lambda: throttle_paid_upstream(http, principal))
+
+
 @app.get("/v1/tasks/{task_id}")
-async def get_task_status(task_id: str, principal: Principal = CurrentPrincipal):
+def get_task_status(task_id: str, principal: Principal = CurrentPrincipal):
     if get_task is None:
         raise HTTPException(status_code=503, detail="任务存储模块尚未就绪")
     task = _task_for_principal(task_id, principal.user_id,
                                principal.role == "admin")
+    if task_center is not None:
+        task = task_center.snapshot(task)
+    own = task.user_id == principal.user_id
     response = {
         "task_id": task.task_id,
+        "background": bool(task.request_id),
+        "interrupted_by_restart": task.interrupted_by_restart,
+        "phase": task.phase,
+        "stop_requested": task.stop_requested,
+        "checkpoint_id": task_center.recovery_key(task) if own and task_center else None,
+        "step_results": task.results if own else None,
+        "task_usage": task.task_usage if own else None,
+        "approval": task_center.approval_view(task) if own and task_center else None,
         "user_id": task.user_id,
         "legacy": bool(getattr(task, "legacy", False)),
         "goal": task.goal,
@@ -2300,9 +2360,7 @@ async def get_task_status(task_id: str, principal: Principal = CurrentPrincipal)
     }
     # ⭐ v0.35 A5：还要不要人回来，得答得出三个数——挂了多久 / 窗口多长 / 哪一刻作废
     # （`waiting_expires_at` 为 None = 运维没开作废窗口，永不做废，这是默认形态）。
-    # 这一格是**纯计算**：详情端点是 async def，往里加一次落盘就是往事件循环上放阻塞
-    # I/O，那正是 tests/test_event_loop_not_blocked.py 文件头那次线上 524 的形状。
-    # 超时停点的作废因此只挂在同步 def 的 /v1/agent/orchestrate 上（惰性清扫）。
+    # 这一格是纯计算。客户端轮询不触发写盘，超时的判断与作废发生在执行入口。
     # 键仍然是"只增"：模块未就绪时（上面那个 except ImportError）干脆不出现这些键。
     if waiting_timeout_info is not None:
         response.update(waiting_timeout_info(task))
@@ -2315,16 +2373,31 @@ async def get_task_status(task_id: str, principal: Principal = CurrentPrincipal)
     return response
 
 @app.get("/v1/tasks")
-async def list_all_tasks(principal: Principal = CurrentPrincipal):
+def list_all_tasks(principal: Principal = CurrentPrincipal, mine: bool = False,
+                   status: Optional[str] = None, offset: int = Query(0, ge=0),
+                   limit: Optional[int] = Query(None, ge=1, le=100)):
     if task_store is None:
         return {"total": 0, "tasks": []}
     is_admin = principal.role == "admin"
     # 非属主过滤走 task_store 自己的 tasks_of（那里是数据层唯一的"属于谁"口径），
     # 不在端点里再抄一份列表推导——抄的那份迟早和 getter 漂移。
-    tasks = (list(task_store.values()) if is_admin
-             else tasks_of(principal.user_id))
+    if task_center is not None:
+        tasks = task_center.list_snapshot(None if is_admin and not mine else principal.user_id)
+    else:
+        tasks = (list(task_store.values()) if is_admin and not mine
+                 else tasks_of(principal.user_id))
+    waiting_total = sum(t.status == TaskStatus.WAITING_USER for t in tasks)
+    if status == "interrupted":
+        tasks = [t for t in tasks if t.interrupted_by_restart]
+    elif status:
+        tasks = [t for t in tasks if t.status == status and not t.interrupted_by_restart]
+    total = len(tasks)
+    if mine or limit is not None:
+        tasks.sort(key=lambda t: t.created_at, reverse=True)
+        tasks.sort(key=lambda t: t.status != TaskStatus.WAITING_USER)
+    tasks = tasks[offset:offset + limit if limit is not None else None]
     body = {
-        "total": len(tasks),
+        "total": total,
         "tasks": [
             {
                 "task_id": t.task_id,
@@ -2333,7 +2406,11 @@ async def list_all_tasks(principal: Principal = CurrentPrincipal):
                 "user_id": t.user_id,
                 "legacy": bool(getattr(t, "legacy", False)),
                 "progress": f"{t.current_subtask}/{len(t.subtasks)}",
-                "created_at": t.created_at
+                "created_at": t.created_at,
+                "background": bool(t.request_id),
+                "awaiting_approval": bool(task_center and task_center.is_approval(t)),
+                "interrupted_by_restart": t.interrupted_by_restart,
+                "stop_requested": t.stop_requested,
             }
             for t in tasks
         ]
@@ -2348,12 +2425,14 @@ async def list_all_tasks(principal: Principal = CurrentPrincipal):
     # 同一个 404"同一口径；普通用户的 total 仍然只是他自己看得见的那几行。
     # 刻意不进 /health：那是"进程齐不齐"的检查清单（每项还要登记 _SEVERITY），
     # 而这是一个随使用量增长、本身不代表故障的运维读数。
-    if is_admin:
+    if mine and limit is not None:
+        body["waiting_total"] = waiting_total
+    if is_admin and not mine:
         body["stored_total"] = len(task_store)
     return body
 
 @app.post("/v1/tasks/{task_id}/cancel")
-async def cancel_task(task_id: str, principal: Principal = CurrentPrincipal):
+def cancel_task(task_id: str, principal: Principal = CurrentPrincipal):
     task = _task_for_principal(task_id, principal.user_id,
                                principal.role == "admin")
     if cancel_task_atomic is None:
@@ -2361,8 +2440,12 @@ async def cancel_task(task_id: str, principal: Principal = CurrentPrincipal):
     # ⭐ 工单 #34：判"有没有人正占着它跑"与写取消状态是 task_store 里的**同一跳**
     # （同一把锁）。以前这里只看终态名单然后 mark_cancelled()，两步之间编排器可以
     # 刚好认领并把用户的答案递进工具——取消落下后那枚答案就被静悄悄丢掉了。
-    # 三格结论与端点三种回答一一对应，端点不再自己重判：
-    outcome = cancel_task_atomic(task)
+    try:
+        outcome = cancel_task_atomic(task)
+    except OSError as exc:
+        raise HTTPException(503, "停止请求未能保存，请刷新后重试。") from exc
+    if outcome == "stopping":
+        return {"status": "stopping", "task_id": task_id, "message": "当前步骤结束后将停止。"}
     if outcome == "executing":
         # 落败的取消拿到一句可判的话，而不是 200 里藏一个"其实没取消"。
         # 用 409：请求本身合法，只是与任务此刻的状态冲突（正在被另一趟占着）。
@@ -2383,9 +2466,16 @@ async def cancel_task(task_id: str, principal: Principal = CurrentPrincipal):
     }
 
 @app.delete("/v1/tasks/{task_id}")
-async def delete_task(task_id: str, principal: Principal = CurrentPrincipal):
-    _task_for_principal(task_id, principal.user_id, principal.role == "admin")
-    del task_store[task_id]
+def delete_task(task_id: str, principal: Principal = CurrentPrincipal):
+    from app.agents.task_store import _lock, is_executing
+    with _lock:
+        _task_for_principal(task_id, principal.user_id, principal.role == "admin")
+        if is_executing(task_id):
+            raise HTTPException(409, "任务正在执行，请等它停止后再删除。")
+        try:
+            del task_store[task_id]
+        except OSError as exc:
+            raise HTTPException(503, "未能删除任务，请刷新后重试。") from exc
     return {"status": "deleted", "task_id": task_id}
 
 # ---------- 官网 ----------

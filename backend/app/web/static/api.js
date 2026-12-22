@@ -804,10 +804,22 @@ const API = (() => {
      * goal 原样带回去——留空串也能过校验，但那会把"这一枪在续哪件事"从服务端的日志与
      * Task 记录里抹掉，而它恰好是排查重复付费时唯一想看的那一行。
      */
-    listTasks: () => request("/v1/tasks"),
+    listTasks: (page) => {
+      if (!page || !Number.isInteger(page.offset)) return request("/v1/tasks");
+      const status = page.status ? "&status=" + encodeURIComponent(page.status) : "";
+      return request("/v1/tasks?mine=true&limit=20&offset=" + page.offset + status);
+    },
+    startTask: (goal, requestId, providerId, owner) => request("/v1/tasks", {
+      method: "POST", body: { goal, request_id: requestId, provider_id: providerId || null,
+                              expected_user_id: owner },
+    }),
+    resumeTask: (id, body) =>
+      request("/v1/tasks/" + encodeURIComponent(id) + "/resume", { method: "POST", body }),
+    stopTask: (id) => request("/v1/tasks/" + encodeURIComponent(id) + "/cancel", { method: "POST" }),
     getTask: (taskId) => request("/v1/tasks/" + encodeURIComponent(taskId)),
-    answerTask: (goal, taskId, userAnswer) =>
+    answerTask: (goal, taskId, userAnswer, waitingSince) =>
       request("/v1/agent/orchestrate", { method: "POST",
-        body: { goal, task_id: taskId, user_answer: userAnswer } }),
+        body: { goal, task_id: taskId, user_answer: userAnswer,
+                expected_waiting_since: waitingSince } }),
   };
 })();

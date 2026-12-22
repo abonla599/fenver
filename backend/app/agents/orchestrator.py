@@ -5,7 +5,7 @@
 """
 from typing import List, Optional, Dict, Any, Tuple
 from .task_store import (IllegalTaskTransition, Task, TaskStatus, can_transition,
-                         claim_execution, expire_parked_task, is_executing,
+                         checkpoint, claim_execution, expire_parked_task, is_executing,
                          is_waiting_timed_out, release_execution, save,
                          sweep_timed_out_parks, waiting_timeout_info, task_store)
 # 认领那一跳要用的锁就是那份存储自己那把（改表与落盘同锁，见 `task_store.save()`
@@ -20,7 +20,9 @@ from .task_store import _EXECUTING as _EXECUTING  # noqa: F401
 from .planner import Planner
 from .executor import Executor
 from .task_agent import TaskNeedsUser
+from .task_approval import ApprovalNeeded, TaskApproval
 from ..core.llm_client import get_llm_response
+from ..core.pathmask import hide_paths
 from ..core.providers import scrub_secrets
 from app.tools.executor import execute_tool_detailed, _can_resume
 from app.tools.registry import tools_registry
@@ -155,7 +157,8 @@ class Orchestrator:
             user_id: Optional[str] = None,
             provider_id: Optional[str] = None,
             user_answer: Optional[str] = None,
-            charge_upstream=None) -> Dict[str, Any]:
+            charge_upstream=None, *,
+            expected_waiting_since: Optional[str] = None) -> Dict[str, Any]:
         """
         执行任务的主方法
         Args:
@@ -176,6 +179,8 @@ class Orchestrator:
                 两条答案一起进来时，赢的那条从断点接上，输的那条拿到
                 `{"accepted": False, "reason": …}` 与任务此刻真实的状态——它不重跑子任务、
                 不叫模型、不花一分钱，也不许看到另一条路给出的那个终态。
+            expected_waiting_since: 详情返回的等待时刻原文。指定后只接受该次等待的回答，
+                不允许回退到新建任务。未携带时沿用旧客户端的行为。
             charge_upstream: ⭐ 工单 #38。这一次"真的要开工"时给调用方的一次记账机会
                 （`POST /v1/agent/orchestrate` 传进来的是 `throttle_paid_upstream`）。
                 只在**会花上游钱**的那一刻调用，至多一次：
@@ -217,9 +222,18 @@ class Orchestrator:
         # 所以"是不是你的"必须由真正要跑它的人来判，不能指望每个调用方记得判。
         # 不是自己的就当不存在——不报错、不解释：一句"这任务不是你的"就把任务表
         # 变成了 uuid 探测器。落到新建分支后 Task 会因空 user_id 拒收，fail-closed。
-        if task_id and task_id in task_store and \
-                task_store[task_id].user_id == (user_id or "").strip():
-            task = task_store[task_id]
+        candidate = task_store.get(task_id) if task_id else None
+        if candidate is not None and candidate.user_id == (user_id or "").strip():
+            task = candidate
+            # 带等待时间的请求只允许回答指定问题。先挡住已推进的任务，认领时再核对。
+            if expected_waiting_since is not None and (
+                    task.status is not TaskStatus.WAITING_USER
+                    or task.waiting_since != expected_waiting_since):
+                return self._answer_not_accepted(task, "breakpoint_taken")
+            # 后台任务的重试必须带执行编号，不能从旧入口把不确定的工具操作重放。
+            if task.request_id and task.status not in (TaskStatus.COMPLETED, TaskStatus.CANCELLED):
+                return {"task_id": task.task_id, "status": task.status, "accepted": False,
+                        "reason": "background_task", "message": "请在任务中心刷新后继续。"}
             # 恢复的是那条任务自己记的 provider：发起人事后换了默认模型，
             # 不该让半途续跑的调用改花在一个没点头的人/配置上
             provider_id = task.provider_id or provider_id
@@ -322,6 +336,10 @@ class Orchestrator:
                           f"第 {task.current_subtask + 1} 步的那个工具")
             else:
                 print(f"[Orchestrator] 恢复任务: {task.task_id}, 进度: {task.current_subtask}/{len(task.subtasks)}")
+        elif expected_waiting_since is not None:
+            # 删除、换账号和不存在给同一个响应。过期表单不能触发新一轮付费规划。
+            return {"task_id": None, "status": "failed", "accepted": False,
+                    "reason": "task_unavailable", "message": "任务已不可用，请刷新列表。"}
         else:
             # 创建新任务。计划这一步也是真金白银的调用：出网按发起人的池子走
             # （user_id/provider_id 往下传），配不成人话错误由端点层兜在
@@ -369,23 +387,42 @@ class Orchestrator:
             # 因为"#33 之后 failed 也是一枚断点"就顺着接走一条它从没判过的 failed 记录
             # （那条游标可能已经被别人消费过了，再递一次就是第二次副作用）。
             breakpoint_status=breakpoint_status,
+            expected_waiting_since=expected_waiting_since,
             # ⭐ 工单 #38：恢复/续跑这一族没有"规划前"那一处，钱在**认领成功之后**记。
             charge=_charge_once)
         if refused is not None:
             return refused          # 一个字节都没改、一次调用都没发、一分钱都没花
 
+        return self.execute_claimed(task, pending_resume)
+
+    def execute_claimed(self, task: Task, pending_resume=None) -> Dict[str, Any]:
+        """同步和后台入口共用同一个执行循环，调用前必须已经占住执行权。"""
         try:
+            if task.phase == "plan":
+                plan = self.planner.plan(task.goal, user_id=task.user_id,
+                                         provider_id=task.provider_id)
+                if not (isinstance(plan, list) and 1 <= len(plan) <= 5
+                        and all(isinstance(step, str) and step.strip() for step in plan)):
+                    raise ValueError("没有得到可执行的计划，请重试或把目标写得更具体。")
+                checkpoint(task, subtasks=plan, phase="step")
+
             # --- 2.5 ⭐ v0.35 A3：从工具断点接上（只在带着用户答案回来时发生）---
             # 答案只递给**同一个工具、同一份参数快照**：参数取游标里服务端记的那一份，
             # 这里不重新采纳调用方回传的任何东西（与审批那条同一条纪律）。"能不能接、
             # 怎么算不合法"的判据一处在执行器（`_resume_refusal`），这里不复制第二份。
             resumed_tool = None
-            if pending_resume is not None:
+            if isinstance(pending_resume, TaskApproval):
+                resumed_tool = pending_resume.execute(task.user_id)
+            elif pending_resume is not None:
                 suspension, answer = pending_resume
                 outcome = execute_tool_detailed(
                     suspension["tool_name"], suspension["arguments"],
                     user_id=task.user_id,
                     resume={"state": suspension["resume_state"], "answer": answer})
+                if task.request_id and not outcome.tool_ran and not outcome.suspended:
+                    # 工具没有收到回答，保留提问。旧表单必须重新读新停点才能再答。
+                    task.wait_for_user(suspension["question"], task.resume_cursor)
+                    return {"task_id": task.task_id, "status": "waiting_user"}
                 if outcome.suspended:
                     # 接上去又差一个答案（先要验证码、再要收货地址）：再挂一次，
                     # 断点换成新的那一份。running → waiting_user 是跳转表里的合法边。
@@ -427,7 +464,7 @@ class Orchestrator:
             # --- 3. 逐步执行子任务 ---
             while task.current_subtask < len(task.subtasks):
                 # ⭐⭐⭐ 每个子任务执行前检查取消标志 ⭐⭐⭐
-                if task.cancelled:
+                if task.cancelled or task.stop_requested:
                     task.mark_cancelled()
                     print(f"[Orchestrator] 任务 {task.task_id} 在第 {task.current_subtask} 步被取消")
                     return {
@@ -466,13 +503,24 @@ class Orchestrator:
                     result = self.executor.execute_task(subtask, user_id=task.user_id,
                                                         provider_id=task.provider_id,
                                                         **_seed)
+                except ApprovalNeeded as request:
+                    with _store_lock:
+                        if task.stop_requested:
+                            task.mark_cancelled()
+                            return {"task_id": task.task_id, "status": "cancelled"}
+                        return request.park(task)
                 except TaskNeedsUser as need:
                     return self._park_suspension(task, need.suspension, idx)
                 resumed_tool = None          # 种子只喂第一步（就是它续跑的那一步）
 
-                # 保存结果
-                task.results.append(result)
-                task.current_subtask += 1
+                # 先写结果、再开始下一步。即使最后一步完成后汇总失败，也只需要重做汇总。
+                with _store_lock:
+                    next_index = idx + 1
+                    checkpoint(task, results=[*task.results, result], current_subtask=next_index,
+                               phase="summary" if next_index == len(task.subtasks) else "step")
+                    if task.stop_requested:
+                        task.mark_cancelled()
+                        return {"task_id": task.task_id, "status": "cancelled"}
 
             # --- 4. 所有子任务完成，生成最终汇总 ---
 
@@ -491,8 +539,8 @@ class Orchestrator:
             )
 
             # 保存最终答案
-            task.final_answer = final_answer
-            task.set_status(TaskStatus.COMPLETED)
+            with _store_lock:
+                task.set_status(TaskStatus.COMPLETED, final_answer=final_answer)
 
             print(f"[Orchestrator] 任务 {task.task_id} 完成！")
 
@@ -510,7 +558,15 @@ class Orchestrator:
             # 出口与落盘共用同一句 scrub 过的话：底层异常原文可能带着上游回显的
             # Authorization，而这个 dict 会直接进 HTTP 响应体（约束：错误出口
             # 不许原文回显）。
-            error_msg = scrub_secrets(f"{type(e).__name__}: {e}")
+            error_msg = hide_paths(scrub_secrets(f"{type(e).__name__}: {e}"))
+            if isinstance(pending_resume, TaskApproval):
+                error_msg = "授权后的处理未完成，请核对工具结果。"
+            elif pending_resume is not None and task.request_id:
+                # 工具异常可能回显用户输入，不把这一段写进日志或任务记录。
+                error_msg = "回答后的处理未完成，请核对工具结果。"
+            if task.stop_requested:
+                task.mark_cancelled()
+                return {"task_id": task.task_id, "status": "cancelled"}
             print(f"[Orchestrator] 任务执行出错: {error_msg}")
 
             # ⭐ 这一句原来不是一个方法，而是两行裸写：`task.error = error_msg` +
@@ -553,7 +609,8 @@ class Orchestrator:
     def _claim_execution(self, task: Task,
                          claims_breakpoint: bool = False,
                          breakpoint_status: Optional[TaskStatus] = None,
-                         charge=None
+                         charge=None, *,
+                         expected_waiting_since: Optional[str] = None
                          ) -> Optional[Dict[str, Any]]:
         """原子地占住这条任务的执行权。占到回 `None`；占不到回的就是要给调用方的那一格。
 
@@ -597,6 +654,12 @@ class Orchestrator:
         with _store_lock:
             if is_executing(task.task_id):
                 return self._answer_not_accepted(task, "already_in_flight")
+            # 另一台设备可能已答完并再次挂起，此时状态字仍相同。核对必须早于占位和扣费。
+            if expected_waiting_since is not None and (
+                    task_store.get(task.task_id) is not task
+                    or task.status is not TaskStatus.WAITING_USER
+                    or task.waiting_since != expected_waiting_since):
+                return self._answer_not_accepted(task, "breakpoint_taken")
             if claims_breakpoint:
                 # 只认**这一趟在锁外读到的那一个**断点态。#33 之后带可信游标的 failed 也
                 # 是一枚等着被接走的断点，但"failed 也算断点态"绝不许放宽成"两种都算"：
@@ -961,6 +1024,13 @@ class Orchestrator:
 
         两处调用：TaskAgent 抛上来的那一次、以及带答案续跑后**又**差一个答案的那一次。
         """
+        with _store_lock:
+            if task.stop_requested:
+                task.mark_cancelled()
+                return {"task_id": task.task_id, "status": "cancelled"}
+            return self._save_suspension(task, suspension, subtask_index)
+
+    def _save_suspension(self, task, suspension, subtask_index):
         question = str(suspension.get("prompt") or "").strip()
         tool_name = str(suspension.get("tool_name") or "")
         if not suspension.get("can_resume"):

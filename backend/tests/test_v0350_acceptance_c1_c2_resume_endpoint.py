@@ -3,7 +3,8 @@
 这条文件只走**现网那两个 HTTP 面**（网页/PWA 的 #133 用的就是它们）：
 
 - 任务入口与回答入口是同一个 `POST /v1/agent/orchestrate`，回答那一枪带
-  `{"goal", "task_id", "user_answer"}`（网页端 `api.js` 的 `answerTask`，
+  `{"goal", "task_id", "user_answer"}`，可选回传 `expected_waiting_since`
+  （网页端 `api.js` 的 `answerTask`，
   `main.py` 的 `orchestrate_task` 路由）；
 - 读侧是 `GET /v1/tasks/{task_id}`（`main.py` 的 `get_task_status` 路由）。
 
@@ -95,6 +96,67 @@ def _answer(client, headers, task_id: str, answer: str) -> dict:
                       headers=headers)
     assert res.status_code == 200, res.text
     return res.json()
+
+
+def test_conditional_answer_checks_question_before_charging(
+        client, enforced, isolated_schedule, monkeypatch):
+    calls, charges = [], []
+    _install_fake_llm(monkeypatch, calls)
+    headers = enforced("核对问题")
+    tid = _park(client, headers)["task_id"]
+    detail = client.get(f"/v1/tasks/{tid}", headers=headers).json()
+    calls.clear()
+    monkeypatch.setattr("app.main.throttle_paid_upstream", lambda *_: charges.append(1))
+
+    def reply(task_id, since, auth=headers):
+        res = client.post("/v1/agent/orchestrate", headers=auth, json={
+            "goal": _GOAL, "task_id": task_id, "user_answer": _ANSWER,
+            "expected_waiting_since": since})
+        assert res.status_code == 200, res.text
+        return res.json()
+
+    since = detail["waiting_since"]
+    stale = reply(tid, "2020-01-01T00:00:00")
+    assert stale["accepted"] is False and stale["reason"] == "breakpoint_taken"
+    missing = reply("deleted", since)
+    assert missing["accepted"] is False and missing["task_id"] is None
+    assert missing["status"] == "failed" and missing["reason"] == "task_unavailable"
+    assert missing == reply(tid, since, enforced("另一个用户"))
+    assert list(ts.task_store) == [tid]
+    assert not calls and not charges
+    assert ts.restore() == 1
+    assert reply(tid, since)["status"] == "completed"
+    assert reply(tid, since)["accepted"] is False
+    assert charges == [1]
+
+
+def test_new_wait_between_read_and_claim_rejects_old_answer(
+        client, enforced, isolated_schedule, monkeypatch):
+    calls, charges = [], []
+    _install_fake_llm(monkeypatch, calls)
+    headers = enforced("两处同时回答")
+    tid = _park(client, headers)["task_id"]
+    task = ts.get_task(tid)
+    original = task.waiting_since
+    calls.clear()
+    monkeypatch.setattr("app.main.throttle_paid_upstream", lambda *_: charges.append(1))
+
+    # 在读出工具参数后、抢占执行权前，模拟另一台设备答完并遇到下一道问题。
+    def advance(self, current_task_id):
+        assert current_task_id == tid
+        task.set_status(ts.TaskStatus.RUNNING)
+        task.wait_for_user("新的问题")
+        assert task.waiting_since != original
+
+    monkeypatch.setattr("app.agents.orchestrator.Orchestrator._sweep_timed_out_parks", advance)
+    res = client.post("/v1/agent/orchestrate", headers=headers, json={
+        "goal": _GOAL, "task_id": tid, "user_answer": _ANSWER,
+        "expected_waiting_since": original})
+    assert res.status_code == 200, res.text
+    assert res.json()["reason"] == "breakpoint_taken"
+    assert task.status is ts.TaskStatus.WAITING_USER
+    assert task.resume_cursor["question"] == "新的问题"
+    assert not calls and not charges and not ts.is_executing(tid)
 
 
 def test_c1_suspend_then_answer_through_endpoints_reaches_completed(

@@ -13,7 +13,7 @@
    JS 问一格 HTML 里没有 = 静默的 `null.textContent`。两侧都判，读法从 UI 语料现解析。
 4. **非属主 404 是一句话，不是一次断网**。服务端把"不存在"和"不是你的"收成同一句 404
    （那是归属探测的闸），前端要说成"读不到"。说成断网，人就守着一颗刷新键反复敲一条
-   永远不会有的记录——这一页没有任何自动重试，也没有一个自己的定时器。
+   永远不会有的记录——错误不触发自动重试，正常刷新只在前台跟进有活动的任务。
 5. **换身份要把任务面清干净**。答案框里常是短信验证码，换人后旧输入、旧错误条、在途
    标记一个都不许留在 DOM 里；换号之后任何在途请求（列表、详情、提交后的重读）回来
    都不许写进新那个人的页面——epoch 从发请求带到落地前，不符就整段丢掉。
@@ -67,7 +67,7 @@ TASK_API_FUNCS = ("listTasks", "getTask", "answerTask")
 # 下面那张表只用来判"列名函数在 onEvent 体里的直接调用 name("；别名 / forEach 传递 /
 # 表外新增的函数都不在射程（见文件头「仍漏清单」）。
 TASK_FACE_FUNCS = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "taskStatusLine",
-                   "taskCardView", "paintTaskCard", "taskErrorLine", "renderTaskList",
+                   "taskCardView", "paintTaskCard", "taskErrorLine", "taskBelongsToMe", "renderTaskList",
                    "paintTasks", "openTaskDetail", "loadTasks", "submitTaskAnswer")
 
 # 换身份那条路上，切片必须端出来的函数（任务模块那一组由 _task_module_source() 单源带上）。
@@ -75,7 +75,8 @@ TASK_FACE_FUNCS = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "tas
 # 双向核对：这里多了没人调用不红（只是白搭一段），少了立刻红（node 抛 ReferenceError，
 # 三条用例一起炸在 harness 的 assert out["ok"]）。Task 5 漏了 resetQueuesForIdentity、
 # Task 9 漏了 renderQueueStrip，两次都是这个形状。
-IDENTITY_SLICE_FUNCS = ("renderTaskList", "setTaskError", "resetViewForIdentity",
+IDENTITY_SLICE_FUNCS = ("taskBelongsToMe", "paintTaskInfo", "watchTasks", "renderTaskList",
+                        "setTaskError", "resetViewForIdentity",
                         "resetQueuesForIdentity", "renderQueueStrip", "queueFor", "queueKey")
 
 
@@ -223,6 +224,7 @@ function __node(tag) {
     get() { return this._html; },
     set(v) {
       this._html = String(v);
+      this._children = [];
       const m = String(v).match(/<img\b[^>]*>/i);
       if (m) { const img = __node("img"); img._html = m[0]; this._imgs.push(img); }
     },
@@ -240,8 +242,8 @@ function __el(id) { if (!__els[id]) __els[id] = __node("div"); return __els[id];
 var document = { createElement: (tag) => __node(tag) };
 var $ = (id) => __el(id);
 var state = { messages: [], sessions: [], pending: [], memoryQuery: "", filter: "",
-              tasks: [], taskDetail: null, taskOpenId: "", taskAnswering: false,
-              taskEpoch: 0 };
+              tasks: [], taskDetail: null, taskOpenId: "",
+              taskPending: new Set(), taskEpoch: 0 };
 var renderMessages = () => {};
 var renderSessions = () => {};
 var NetMinder = { note: () => {} };
@@ -365,7 +367,9 @@ def test_the_three_task_wrappers_are_exported_and_hit_the_agreed_endpoints():
       };
       const kinds = SC.TASK_NAMES.map((n) => typeof API[n]);
       for (const n of SC.TASK_NAMES) await API[n]("t-1", "买票", "123456");
-      return { kinds, seen };
+      await API.answerTask("买票", "t-1", "123456", "2026-12-01T09:00:00.001234");
+      const guarded = seen.pop();
+      return { kinds, seen, guarded };
     """, {"TASK_NAMES": list(TASK_API_FUNCS)})
     assert out["kinds"] == ["function"] * 3, \
         f"这三个名字在 api.js 的导出对象里不齐：{dict(zip(TASK_API_FUNCS, out['kinds']))}"
@@ -376,12 +380,15 @@ def test_the_three_task_wrappers_are_exported_and_hit_the_agreed_endpoints():
     assert [s["credentials"] for s in out["seen"]] == ["same-origin"] * 3
     assert [s["csrf"] for s in out["seen"]] == [False, False, True], "POST 必须带 X-CSRF"
     assert set(out["seen"][2]["json"]) == {"goal", "task_id", "user_answer"}, out["seen"][2]
+    assert out["guarded"]["json"] == {
+        "goal": "买票", "task_id": "t-1", "user_answer": "123456",
+        "expected_waiting_since": "2026-12-01T09:00:00.001234"}
 
 
 def test_the_answer_request_shape_matches_the_endpoint_model():
-    """answerTask 发的三键必须正好落在 OrchestrateRequest 的字段上，而 goal 那一格缺席不了。
+    """answerTask 支持旧请求及新增的等待时间校验，goal 仍是必填字段。
 
-    这几格的权威是 main.py 里那条模型（本票禁改后端，正好逼前端只用现有键）：`goal` 是
+    这几格的权威是 main.py 里那条模型：`goal` 是
     必填 str（可带 max_length，`Field(..., ...)` 头一个 `...` 就是必填），续跑判定认的
     却是 task_id。所以带出去的必须是**任务自己那条 goal**——空串也过校验，却把"这一枪
     在续哪件事"从服务端日志里抹掉，而那是排查重复付费时唯一想看的一行。
@@ -390,7 +397,8 @@ def test_the_answer_request_shape_matches_the_endpoint_model():
     block = re.search(r"class OrchestrateRequest\(BaseModel\):\n((?:[ \t].*\n)*)", src)
     assert block, "main.py 里找不到 OrchestrateRequest——那条模型改名了，这把锁得跟着改读法"
     lines = dict(re.findall(r"^    (\w+)\s*:\s*([^\n]+)$", block.group(1), flags=re.M))
-    assert set(lines) == {"goal", "task_id", "user_answer"}, sorted(lines)
+    assert set(lines) == {"goal", "task_id", "user_answer", "expected_waiting_since"}, sorted(lines)
+    assert lines["expected_waiting_since"].startswith("Optional[str]")
     goal = lines["goal"].strip()
     # goal 的必填语义在 Field 头一个 `...` 里；上限必须一起钉住——只认 `str` 的话，
     # 有人把 max_length 删了这条照样绿。
@@ -405,9 +413,10 @@ def test_the_answer_request_shape_matches_the_endpoint_model():
     shape = re.search(r"answerTask:\s*\(([^)]*)\)\s*=>\s*request\(\s*\"/v1/agent/orchestrate\""
                       r"\s*,\s*\{\s*method:\s*\"POST\",\s*body:\s*\{([^}]*)\}", api_src)
     assert shape, "api.js 里 answerTask 的形状变了：它必须是 request + POST /v1/agent/orchestrate"
-    assert [p.strip() for p in shape.group(1).split(",")] == ["goal", "taskId", "userAnswer"]
+    assert [p.strip() for p in shape.group(1).split(",")] == [
+        "goal", "taskId", "userAnswer", "waitingSince"]
     sent = shape.group(2)
-    for key in ("goal", "task_id", "user_answer"):
+    for key in lines:
         assert re.search(rf"\b{key}\b", sent), f"这一格没发出去：{key} -> {sent!r}"
     assert re.search(r"goal,\s*task_id:", sent), f"goal 不是原样带出去的那一形：{sent!r}"
 
@@ -821,8 +830,7 @@ def test_a_404_is_not_a_network_error_and_nothing_retries_it():
     """非属主与不存在的 id 是同一句 404：说成"这条打不开"，不弹断网卡片，也不重试。
 
     下面几件一起做：① `taskErrorLine` 在 404 与"请求根本没出设备"（fetch 抛 TypeError）上给
-    两句不同的话；② 任务面每一处 `NetMinder.note(e)` 都被 404 挡在前面；③ 这一页没有定时
-    器、没有递归重打——断网那句话由 api.js 的 NetMinder 说一次，剩下的都等人再点一次。
+    两句不同的话；② 任务面每一处 `NetMinder.note(e)` 都被 404 挡在前面；③ 这三个函数不自行定时、没有递归重打——断网那句话由 api.js 的 NetMinder 说一次，剩下的都等人再点一次。
     最后真跑一次 api.js：404 必须带着 status 抛出来，否则上面那句"说成读不到"没有输入。
     """
     gone = _js_const(_app_source(), "TASK_GONE_TEXT")
@@ -960,7 +968,7 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
                            resume_cursor: { question: "上一个人的问题",
                                             subtask_index: 1, subtask_total: 2 } };
       state.taskOpenId = "T-A";
-      state.taskAnswering = true;
+      state.taskPending.add("T-A");
       state.taskEpoch = 7;
       __el("taskAnswerInput").value = SC.secret;
       __el("taskAnswerInput").disabled = true;
@@ -980,7 +988,7 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
         input_disabled: __el("taskAnswerInput").disabled,
         err: __el("taskError").textContent,
         err_hidden: __el("taskError").classList.contains("hidden"),
-        answering: state.taskAnswering,
+        answering: state.taskPending.size > 0,
         epoch: state.taskEpoch,
         card_hidden: card.classList.contains("hidden"),
         card_busy: card.classList.contains("busy"),
@@ -1013,6 +1021,8 @@ def test_an_answer_in_flight_cannot_write_into_the_new_identity_page():
       API.listTasks = async () => { calls.push("listTasks"); return { tasks: [] }; };
       state.taskDetail = { task_id: "T-A", goal: "买票", status: "waiting_user", can_resume: true,
                            resume_cursor: { question: "验证码", subtask_index: 0, subtask_total: 1 } };
+      state.taskOpenId = "T-A";
+      state.taskDetail.user_id = pref.userId;
       state.taskEpoch = 3;
       __el("taskAnswerInput").value = "123456";
       const run = submitTaskAnswer();
@@ -1021,7 +1031,7 @@ def test_an_answer_in_flight_cannot_write_into_the_new_identity_page():
       await run;
       return { err: __el("taskError").textContent,
                err_hidden: __el("taskError").classList.contains("hidden"),
-               answering: state.taskAnswering, calls,
+               answering: state.taskPending.size > 0, calls,
                input: __el("taskAnswerInput").value,
                card_busy: __el("paneTasks").querySelector(".msg-task").classList.contains("busy") };
     """
@@ -1033,6 +1043,284 @@ def test_an_answer_in_flight_cannot_write_into_the_new_identity_page():
     assert out["calls"] == [], f"换人后旧请求还去重读了任务：{out['calls']}"
     assert out["answering"] is False and out["card_busy"] is False, out
     assert out["input"] == "", out
+
+
+def _run_tasks(driver):
+    source = _identity_source() + "\n" + "\n".join(
+        _js_function(_app_source(), n) for n in
+        ("paintTasks", "openTaskDetail", "loadTasks", "submitTaskAnswer",
+         "taskRequestId", "startBackgroundTask", "changeBackgroundTask", "changeTaskPage"))
+    return _run_node(source, r"""
+      const wait = id => ({task_id: id, goal: id, user_id: "u1", status: "waiting_user",
+                           can_resume: true, resume_cursor: {question: "回答 " + id}});
+      const gate = () => {
+        let resolve, reject;
+        const p = new Promise((yes, no) => { resolve = yes; reject = no; });
+        return { p, resolve, reject };
+      };
+      state.me = {user_id: "u1"};
+      const input = $("taskAnswerInput"), btn = $("taskAnswerBtn");
+      const sent = [];
+      API.answerTask = async (_, id, text) => sent.push([id, text]);
+      API.getTask = async id => wait(id);
+      API.listTasks = async () => ({tasks: [wait("A"), wait("B")]});
+    """ + driver)
+
+
+def test_background_calls_use_the_authenticated_api_and_conditional_resume():
+    out = _run_node(_api_source(), r"""
+      const requests = [];
+      globalThis.fetch = async (path, init) => {
+        requests.push([path, init.method || "GET", !!init.headers["X-CSRF"],
+                       init.credentials, init.body ? JSON.parse(init.body) : null]);
+        return { ok: true, status: 202, headers: {get: () => null}, json: async () => ({}) };
+      };
+      await API.listTasks({offset: 20, status: "running"});
+      await API.startTask("写简报", "req", "model", "u1");
+      await API.resumeTask("a/b", {checkpoint_id: "attempt"});
+      await API.stopTask("a/b");
+      return requests;
+    """)
+    assert out == [
+        ["/v1/tasks?mine=true&limit=20&offset=20&status=running", "GET", False, "same-origin", None],
+        ["/v1/tasks", "POST", True, "same-origin",
+         {"goal": "写简报", "request_id": "req", "provider_id": "model", "expected_user_id": "u1"}],
+        ["/v1/tasks/a%2Fb/resume", "POST", True, "same-origin", {"checkpoint_id": "attempt"}],
+        ["/v1/tasks/a%2Fb/cancel", "POST", True, "same-origin", None],
+    ]
+
+
+def test_background_submit_keeps_its_key_on_connection_loss_and_ignores_double_click():
+    out = _run_tasks(r"""
+      let seq = 0;
+      Object.defineProperty(globalThis, "crypto", { value: { randomUUID: () => "key-" + ++seq } });
+      const first = gate(), goal = $("taskGoal");
+      pref.provider = "p1";
+      API.startTask = (...args) => { sent.push(args); return first.p; };
+      goal.value = "  新建  ";
+      const start = startBackgroundTask();
+      await startBackgroundTask();
+      first.reject(new TypeError("network"));
+      await start;
+      const afterLoss = [goal.value, goal.disabled, $("taskStart").disabled];
+      API.startTask = async (...args) => { sent.push(args); return {task_id:"C"}; };
+      await startBackgroundTask();
+      const accepted = [goal.value, state.taskOpenId, state.taskDraft];
+      goal.value = "新建";
+      await startBackgroundTask();
+      return [sent, afterLoss, accepted];
+    """)
+    assert out == [[["新建", "key-1", "p1", "u1"], ["新建", "key-1", "p1", "u1"], ["新建", "key-2", "p1", "u1"]],
+                   ["  新建  ", False, False], ["", "C", None]]
+
+
+def test_background_answer_recovery_and_stop_are_distinct_actions():
+    out = _run_tasks(r"""
+      const waiting = {...wait("A"), background: true, waiting_since:"specific"};
+      let current = waiting;
+      API.getTask = async () => current;
+      API.resumeTask = async (id, payload) => { sent.push([id, payload]); };
+      API.stopTask = async id => { sent.push([id, "stop"]); };
+      await loadTasks();
+      input.value = "下周六";
+      current = {...waiting, can_resume:false, status:"failed", checkpoint_id:"attempt"};
+      await submitTaskAnswer();
+      current = {...waiting, can_resume:false, status:"running", phase:"step"};
+      await changeBackgroundTask("resume");
+      globalThis.confirm = () => false;
+      await changeBackgroundTask("stop");
+      globalThis.confirm = () => true;
+      await changeBackgroundTask("stop");
+      return [sent, state.taskPending.size];
+    """)
+    assert out == [[["A", {"user_answer": "下周六", "expected_waiting_since": "specific"}],
+                    ["A", {"checkpoint_id": "attempt"}], ["A", "stop"]], 0]
+
+
+def test_task_approval_requires_an_explicit_decision_for_the_current_question():
+    out = _run_tasks(r"""
+      const approval = {pending:true, plan_summary:"<img src=example>", expires_at:2000000000};
+      API.getTask = async id => ({...wait(id), background:true, waiting_since:"current", approval});
+      API.resumeTask = async (id, body) => sent.push([id, body]);
+      await loadTasks();
+      input.value = "允许";
+      await submitTaskAnswer();
+      globalThis.confirm = () => false;
+      await changeBackgroundTask("allow");
+      globalThis.confirm = () => true;
+      await changeBackgroundTask("allow");
+      approval.pending = false;
+      await loadTasks();
+      await changeBackgroundTask("allow");
+      return [sent, btn.disabled, $("taskAllow").disabled, __findImgs().length];
+    """)
+    assert out == [[["A", {"expected_waiting_since": "current", "approval_decision": "allow"}]],
+                   True, True, 0]
+
+
+def test_task_results_stay_expanded_on_refresh_and_never_become_markup():
+    out = _run_tasks(r"""
+      const content = "<img src=x onerror=alert(1)>";
+      const steps = $("taskSteps");
+      steps.querySelectorAll = () => steps._children.flatMap(item => item._children);
+      const first = () => steps.querySelectorAll()[0];
+      API.getTask = async id => ({...wait(id), status:"completed", can_resume:false,
+        subtasks:[content], current_subtask:1, step_results:[content], final_answer:content,
+        task_usage:{calls:2, total_tokens:45, credits:0.5}});
+      await loadTasks();
+      first().open = true;
+      await loadTasks();
+      const same = [first().open, first()._children[1].textContent, $("taskOutcome").textContent,
+                    $("taskCost").textContent, __findImgs().length];
+      await openTaskDetail("B");
+      return [same, first().open];
+    """)
+    raw = "<img src=x onerror=alert(1)>"
+    assert out == [[True, raw, raw, "2 次模型调用 · 45 token · 约 0.5 积分", 0], False]
+
+
+def test_task_poll_only_reads_in_the_foreground_and_keeps_the_current_running_task():
+    out = _run_tasks(r"""
+      const timers = [], read = [];
+      globalThis.tasksPageOpen = () => true;
+      globalThis.setTimeout = (callback, ms) => { timers.push({callback, ms}); return timers.length; };
+      globalThis.clearTimeout = () => {};
+      document.visibilityState = "visible";
+      const active = {...wait("A"), status:"running", can_resume:false, background:true};
+      API.getTask = async id => { read.push(id); return id==="A" ? active : wait(id); };
+      API.listTasks = async () => ({tasks:[active]});
+      await loadTasks();
+      document.visibilityState = "hidden";
+      timers[0].callback();
+      const hidden = read.length;
+      document.visibilityState = "visible";
+      API.listTasks = async () => ({total: 21, tasks: Array.from({length:20}, (_,i) => wait("w"+i))});
+      await loadTasks(false, true);
+      return [timers.map(t => t.ms), hidden, read, state.taskOpenId, sent];
+    """)
+    assert out == [[3000, 3000], 1, ["A", "A"], "A", []]
+
+
+def test_task_selection_ignores_late_success_and_failure_even_after_reselect():
+    out = _run_tasks(r"""
+      const a = gate(), b = gate();
+      API.getTask = id => id === "A" ? a.p : b.p;
+      const first = openTaskDetail("A"), second = openTaskDetail("B");
+      API.getTask = async id => ({...wait(id), goal: "最新"});
+      await openTaskDetail("A");
+      a.resolve(wait("A"));
+      await first;
+      b.reject({status: 404});
+      await second;
+      return [state.taskOpenId, state.taskDetail?.goal, $("taskError").textContent];
+    """)
+    assert out == ["A", "最新", ""]
+
+
+def test_answer_never_follows_selection_or_a_changed_question():
+    out = _run_tasks(r"""
+      await openTaskDetail("A");
+      input.value = "旧验证码";
+      const b = gate();
+      API.getTask = () => b.p;
+      const reading = openTaskDetail("B");
+      const during = [state.taskDetail, input.value, btn.disabled];
+      await submitTaskAnswer();
+      b.resolve(wait("B"));
+      await reading;
+      input.value = "第二个答案";
+      API.getTask = async id => ({...wait(id), waiting_since: "later"});
+      await openTaskDetail("B");
+      return [during, input.value, sent];
+    """)
+    assert out == [[None, "", True], "", []]
+
+
+def test_unavailable_task_cannot_be_answered_even_by_form_submission():
+    out = _run_tasks(r"""
+      const disabled = [];
+      for (const patch of [{can_resume: false}, {can_resume: "false"},
+                           {status: "completed"}, {task_id: "B"}, {user_id: "u2"}]) {
+        API.getTask = async () => ({...wait("A"), ...patch});
+        await openTaskDetail("A");
+        disabled.push(btn.disabled && input.disabled);
+        input.value = "禁止提交";
+        await submitTaskAnswer();
+      }
+      return [disabled, sent];
+    """)
+    assert out == [[True] * 5, []]
+
+
+def test_answer_completion_leaves_other_task_and_draft_alone():
+    out = _run_tasks(r"""
+      await loadTasks();
+      const a = gate();
+      API.answerTask = (_, id, text) => { sent.push([id, text]); return a.p; };
+      input.value = "甲";
+      const posting = submitTaskAnswer();
+      await submitTaskAnswer();
+      await openTaskDetail("B");
+      const ready = !btn.disabled && !input.disabled;
+      input.value = "乙";
+      a.reject({status: 429, message: "甲的错误"});
+      await posting;
+      return [ready, sent, state.taskOpenId, input.value, $("taskError").textContent];
+    """)
+    assert out == [True, [["A", "甲"]], "B", "乙", ""]
+
+
+def test_list_refresh_cannot_steal_selection_or_erase_current_draft():
+    out = _run_tasks(r"""
+      await loadTasks();
+      const list = gate();
+      API.listTasks = () => list.p;
+      const refresh = loadTasks();
+      await openTaskDetail("B");
+      input.value = "草稿";
+      list.resolve({tasks: [wait("A"), wait("B")]});
+      await refresh;
+      await openTaskDetail("B");
+      return [state.taskOpenId, state.taskDetail.task_id, input.value, btn.disabled];
+    """)
+    assert out == ["B", "B", "草稿", False]
+
+
+def test_stale_answer_displays_refusal_and_reads_the_new_question_once():
+    out = _run_tasks(r"""
+      let reads = 0;
+      API.getTask = async id => ({...wait(id), waiting_since: "time" + ++reads});
+      API.answerTask = async (_, id, text, since) => {
+        sent.push([id, text, since]);
+        return {accepted: false, reason: "breakpoint_taken"};
+      };
+      await loadTasks();
+      input.value = "甲";
+      await submitTaskAnswer();
+      return [sent, state.taskDetail.waiting_since, reads, input.value, $("taskError").textContent];
+    """)
+    assert out[:4] == [[["A", "甲", "time1"]], "time2", 2, ""]
+    assert "未采用" in out[4]
+
+
+def test_task_refresh_prefers_own_waiting_rows_and_drops_deleted_selection():
+    out = _run_tasks(r"""
+      const stale = gate();
+      API.listTasks = () => stale.p;
+      const old = loadTasks();
+      API.listTasks = async () => ({tasks: [
+        {...wait("C"), status: "completed"}, {...wait("D"), user_id: "u2"},
+        wait("B"), wait("A")]});
+      await loadTasks();
+      stale.resolve({tasks: [wait("old")]});
+      await old;
+      const initial = [state.taskOpenId, state.tasks.map(t => t.task_id),
+                       $("taskWaitingCount").textContent];
+      API.listTasks = async () => ({tasks: [wait("A")]});
+      await loadTasks();
+      return [initial, state.taskOpenId];
+    """)
+    assert out == [["B", ["B", "A", "C"], "2 条待回复"], "A"]
 
 
 def test_no_in_flight_reply_can_land_on_the_new_identity_page():
@@ -1062,6 +1350,8 @@ def test_no_in_flight_reply_can_land_on_the_new_identity_page():
       API.getTask = (id) => { calls.push("get:" + id); return reread.p; };
       API.listTasks = async () => { calls.push("list"); return { tasks: [] }; };
       state.taskDetail = SC.detail;
+      state.taskOpenId = SC.detail.task_id;
+      state.taskDetail.user_id = pref.userId;
       __el("taskAnswerInput").value = "123456";
       paintTaskCard(__el("paneTasks"), taskCardView(state.taskDetail, {}));
       const run = submitTaskAnswer();

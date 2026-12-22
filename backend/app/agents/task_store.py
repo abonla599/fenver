@@ -5,13 +5,8 @@
 的判据是"关掉服务器再开起来，昨天的任务还在，且属于正确的人"，所以这一步不引 Redis、
 不加队列：与 sessions/providers 同一份写法就够了，将来真要换存储，换的是这个文件。
 
-一处诚实的边界：**落盘的时机是"任务被放进存储"、"经由删除/取消接口改动"，以及
-（v0.35 A1 起）"状态经 `Task.set_status()` / `wait_for_user()` / `mark_cancelled()`
-改动"**。编排循环里对 `task.status` / `results` 的**字段级**改动仍然不经过这里，
-因此不会每一步都写盘（那条路径 v0.25 R1 起对登录用户开放，步级落盘与续跑是后面
-几版的事，这里刻意不提前做）。v0.35 A1 补上的是承重的那一格——`waiting_user` 若只
-活在内存里，判据 2"重启后仍在"就无从谈起，补法正是文件头原先承诺的那一条：
-让状态变更走一个显式的 `save(task)`，而不是在 getter 里藏写盘。
+任务入库、状态跳转和每个完成的子任务都显式落盘。后台任务还保存本次执行编号和阶段，
+让服务重启后能区分“可以继续计算”和“工具可能已产生外部影响”。不保存用户的回答。
 
 v0.35 A5 在这份存储里加的是**读侧的秒数**与一条作废跳转（文件中部那一族
 `is_waiting_timed_out` / `expire_parked_task` / `sweep_timed_out_parks`）：默认窗口
@@ -87,12 +82,15 @@ class IllegalTaskTransition(ValueError):
 #   cancelled    →（无出口，终态）
 #
 # ⭐ 工单 #33 在这张表上**一条边都没动**，但有一句要说清，因为下一个读表的人一定会问：
-# `failed → running` 这条既有边今天由谁走。答案是"只有拿着**可信工具断点**的那一趟续跑"
+# `failed → running` 这条既有边在旧同步接口由谁走。答案是"只有拿着**可信工具断点**的那一趟续跑"
 # （`orchestrator._trusted_failed_breakpoint` 判完才走，判据见那份方法）。表答的是
 # "能不能跳"，从来不该被读成"可以从第 1 步重烧"——改动前 FAILED 分支正是把这两问混成了
 # 一问：它一眼不看游标就进通用续跑，于是已经付过钱的第 1~3 步再花一遍（查店、加购、
 # 再发一次验证码）。现在没有可信断点的 `failed` 记录**一句实话拒掉**并要求一次刻意的
 # 重新开始，而不是悄悄再烧一遍。表里的边留着，是因为那条断点续跑真的需要它。
+#
+# 任务中心还允许持有本次执行编号的本人重做尚未完成的计算（见 task_center.recovery_key）。
+# 已交给工具的步骤仍禁止重放。
 #
 # 三处刻意的决定：
 # - `pending → waiting_user` **不走**。任务一步都没跑，没有"停在哪儿"可记，放进去只会
@@ -193,6 +191,12 @@ class Task:
         # 绝不自动续跑——编排上下文（模型、中间结果）早没了，假装续跑比明说
         # "被打断过"更坑人。
         self.interrupted_by_restart = False
+        # 按用户和 request_id 去重。每次执行更换 attempt_id，跨端恢复只能认领看到的那一次。
+        self.request_id = None
+        self.attempt_id = None
+        self.phase = None
+        self.stop_requested = False
+        self.task_usage = {}
         # ⭐ v0.35 A1：waiting_user 的配套三件（默认值就是"老库迁移"的答案——
         # 现网那份 tasks.json 里没有任何一条有这些键，缺省必须正好是"没在等人"）
         self.resume_cursor = None                       # 断点位置 + 已收集参数
@@ -215,8 +219,7 @@ class Task:
         ⚠️ 工单 #34：本方法**不看执行权**——直接调它取消一条正在被接答案的任务，
         正是这张票要挡的丢答案形状。凡是从任务面外部发起的取消，走 `cancel_task`。
         """
-        self.cancelled = True
-        self.set_status(TaskStatus.CANCELLED)
+        self.set_status(TaskStatus.CANCELLED, cancelled=True)
 
     def set_status(self, new_status, persist: bool = True, **fields) -> TaskStatus:
         """状态机的唯一出口：跳转不合法就抛，合法才改，改完（默认）落盘。
@@ -230,8 +233,18 @@ class Task:
         不合法的跳转，self 一格都不改。
 
         落盘走 `save()`，于是复用既有的"改表与落盘同一把锁"（__setitem__）与原子替换
-        （_write_unlocked → core/atomic_write），这里不自己写文件、不自己加锁。
+        （_write_unlocked → core/atomic_write）。失败时退回原状态，下一次读不能
+        看到一条只在内存中完成、实际上没有保存的任务。
         """
+        with _lock:
+            previous = vars(self).copy()
+            try:
+                return self._apply_status(new_status, persist, fields)
+            except Exception:
+                vars(self).update(previous)
+                raise
+
+    def _apply_status(self, new_status, persist, fields):
         target = _as_status(new_status)
         current = _as_status(self.status)
         if target not in ALLOWED_TRANSITIONS[current]:
@@ -246,6 +259,9 @@ class Task:
                 raise AttributeError(f"Task 没有这个字段：{name}")
             setattr(self, name, value)
         self.status = target
+        self.interrupted_by_restart = False
+        if target is not TaskStatus.RUNNING:
+            self.stop_requested = False
         # 不变式：can_resume 为真 ⟺ 正在等用户。离开 waiting_user 时游标留着
         # （它就是"上次停在哪儿"），但"能续"这件事此刻不成立；等待时刻同理清掉。
         self.can_resume = target is TaskStatus.WAITING_USER
@@ -314,6 +330,10 @@ class Task:
         # `end_reason: null` 就是把那句判据改掉，而那条锁守的正是"下一次落盘不许丢历史数据"。
         # 缺键 = 没有原因，本来就是这条记录的真话（`from_dict` 那侧读不到就回 None，
         # 与 resume_cursor/waiting_since 同一口径）。
+        if self.request_id:
+            record.update(request_id=self.request_id, attempt_id=self.attempt_id,
+                          phase=self.phase, stop_requested=self.stop_requested,
+                          task_usage=dict(self.task_usage))
         if self.end_reason is not None:
             record["end_reason"] = self.end_reason
         return record
@@ -336,6 +356,13 @@ class Task:
         # 错误，走 __init__ 的默认（None/False/None，语义是"没在等任何人"）；形状不对
         # 才是错误，单独说一句再按缺省跑——与 config_store.credit_benchmark() 的逐键
         # 消毒同纪律：坏的那一键退回默认，同一条记录里其余的好键不许被它带走。
+        if isinstance(data.get("request_id"), str) and data["request_id"]:
+            task.request_id = data["request_id"]
+            task.attempt_id = data.get("attempt_id")
+            task.phase = data.get("phase")
+            task.stop_requested = data.get("stop_requested") is True
+            if isinstance(data.get("task_usage"), dict):
+                task.task_usage = data["task_usage"]
         cursor = data.get("resume_cursor", None)
         if cursor is not None and not isinstance(cursor, dict):
             print(f"⚠️ 任务 {task.task_id} 的 resume_cursor 不是一张 dict"
@@ -393,13 +420,26 @@ class _TaskStore(dict):
         # 就能撞上 dictionary changed size during iteration。锁是 RLock，
         # _flush 再进一次不成问题。
         with _lock:
+            old = self.get(key)
             super().__setitem__(key, value)
-            _flush()
+            try:
+                _flush()
+            except Exception:
+                if old is None:
+                    super().__delitem__(key)
+                else:
+                    super().__setitem__(key, old)
+                raise
 
     def __delitem__(self, key):
         with _lock:
+            old = self[key]
             super().__delitem__(key)
-            _flush()
+            try:
+                _flush()
+            except Exception:
+                super().__setitem__(key, old)
+                raise
 
 
 task_store = _TaskStore()
@@ -415,9 +455,22 @@ def save(task: "Task") -> "Task":
     任务还没进存储时**不落盘**：那时候 `task_store[id] = task` 等于把一个半成品当成
     新条目插进表里（并触发一次全量写盘），而调用方接下来还会再放一次。
     """
-    if task.task_id in task_store:
-        task_store[task.task_id] = task
+    with _lock:
+        if task_store.get(task.task_id) is task:
+            task_store[task.task_id] = task
     return task
+
+
+def checkpoint(task: Task, **fields) -> None:
+    """同一笔原子替换保存步骤结果和下一步位置。写失败不许进入下一步。"""
+    with _lock:
+        previous = {key: getattr(task, key) for key in fields}
+        try:
+            vars(task).update(fields)
+            save(task)
+        except Exception:
+            vars(task).update(previous)
+            raise
 
 
 # ---------- ⭐⭐ 工单 #34：执行权是公共状态，/cancel 与编排器看同一张表 ----------
@@ -846,7 +899,10 @@ def restore(path: str = None) -> int:
         interrupted = 0
         for t in task_store.values():
             if t.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
-                t.interrupted_by_restart = True
+                if t.stop_requested:
+                    t.set_status(TaskStatus.CANCELLED, persist=False, cancelled=True)
+                else:
+                    t.interrupted_by_restart = True
                 interrupted += 1
         if interrupted or backfilled:
             _write_unlocked()
@@ -862,10 +918,9 @@ def get_task(task_id: str) -> Optional[Task]:
 
 
 def tasks_of(user_id: str) -> List[Task]:
-    """属于某个人的任务。按创建时间排，不按 dict 顺序——那会变，而列表顺序一变
-    界面上就会看到"昨天的任务跑到中间去了"。"""
-    return [t for t in task_store.values()
-            if t.user_id == user_id]
+    """返回本人记录。遍历时不能与后台线程的增删交错，展示顺序由列表端点决定。"""
+    with _lock:
+        return [t for t in task_store.values() if t.user_id == user_id]
 
 
 def delete_task(task_id: str) -> bool:
@@ -881,12 +936,13 @@ def delete_task(task_id: str) -> bool:
 def cancel_task(task: "Task") -> str:
     """原子地尝试取消一条任务，返回端点该读的那个结论。
 
-    三个取值都是机器可读的，调用方不再自己重判一遍：
+    返回值都是机器可读的，调用方不再自己重判一遍：
     - ``"cancelled"``：这一跳落了盘（状态 → cancelled、`cancelled` 标志置位）；
     - ``"terminal"``：它已经在终态（completed / failed / cancelled），无需取消——
       与改动前 `/cancel` 那句"已处于终态"名单**同一个口径**（failed 也算终态），
       只是判据从端点挪进了这把锁；
-    - ``"executing"``：本进程正有一趟执行占着它（工单 #34）。这一格**一格不改**，
+    - ``"stopping"``：后台任务将在当前步骤完成时停下，不中断已经交给工具的回答；
+    - ``"executing"``：同步执行、接收回答或汇总期间（工单 #34）。这一格**一格不改**，
       调用方回 409。
 
     ⭐ 为什么必须同锁：改动前的顺序是"端点判终态 → `mark_cancelled()`"，两步之间
@@ -904,6 +960,11 @@ def cancel_task(task: "Task") -> str:
                                 TaskStatus.CANCELLED):
             return "terminal"
         if task.task_id in _EXECUTING:
+            if task.request_id and task.status is TaskStatus.RUNNING and task.phase in (
+                    "plan", "step", "tool"):
+                if not task.stop_requested:
+                    checkpoint(task, stop_requested=True)
+                return "stopping"
             return "executing"
         task.mark_cancelled()
         return "cancelled"

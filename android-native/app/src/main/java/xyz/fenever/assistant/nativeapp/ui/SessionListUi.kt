@@ -59,7 +59,7 @@ import xyz.fenever.assistant.nativeapp.SessionSummary
 @Composable
 fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSummary>,
                   onNewChat: () -> Unit, onOpen: (String) -> Unit,
-                  onMemory: () -> Unit, onSettings: () -> Unit,
+                  onMemory: () -> Unit, onTasks: () -> Unit, onSettings: () -> Unit,
                   onModelService: () -> Unit, onDeleted: (String) -> Unit,
                   onRefreshSessions: suspend () -> String?, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
@@ -128,6 +128,7 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
             DrawerNav(FenverIcon.Plus, "新对话", onNewChat)
             DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
             DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
+            DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
 
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(12.dp))

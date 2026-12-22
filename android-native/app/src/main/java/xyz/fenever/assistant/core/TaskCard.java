@@ -43,6 +43,8 @@ public final class TaskCard {
     public static final class View {
         public final boolean visible;
         public final String taskId;
+        public final String owner;
+        public final String waitingSince;
         public final String goal;
         public final String question;
         public final String progress;
@@ -50,10 +52,13 @@ public final class TaskCard {
         public final String state;
         public final boolean canAnswer;
 
-        private View(boolean visible, String taskId, String goal, String question,
+        private View(boolean visible, String taskId, String owner, String waitingSince,
+                     String goal, String question,
                      String progress, String waiting, String state, boolean canAnswer) {
             this.visible = visible;
             this.taskId = taskId;
+            this.owner = owner;
+            this.waitingSince = waitingSince;
             this.goal = goal;
             this.question = question;
             this.progress = progress;
@@ -63,7 +68,13 @@ public final class TaskCard {
         }
 
         private static View empty() {
-            return new View(false, "", "", "", "", "", "", false);
+            return new View(false, "", "", "", "", "", "", "", "", false);
+        }
+
+        public boolean sameQuestion(View other) {
+            return visible && other != null && other.visible && !waitingSince.isEmpty()
+                    && waitingSince.equals(other.waitingSince) && taskId.equals(other.taskId)
+                    && owner.equals(other.owner) && question.equals(other.question);
         }
     }
 
@@ -76,17 +87,30 @@ public final class TaskCard {
         Map<?, ?> detail = obj(detailJson);
         if (detail == null) return View.empty();
         String taskId = str(detail.get("task_id"));
+        String owner = str(detail.get("user_id"));
+        // 原样回传，格式化为毫秒会丢掉服务端时间的微秒位。
+        String since = str(detail.get("waiting_since"));
         String goal = str(detail.get("goal"));
         String status = str(detail.get("status"));
         String state = stateLine(detail, busy);
-        if (!STATUS_WAITING_USER.equals(status)) {
-            return new View(false, taskId, goal, "", "", "", state, false);
+        if (!STATUS_WAITING_USER.equals(status) || detail.get("approval") != null) {
+            return new View(false, taskId, owner, since, goal, "", "", "", state, false);
         }
         Map<?, ?> cursor = asMap(detail.get("resume_cursor"));
         String question = cursor == null ? "" : str(cursor.get("question"));
-        return new View(true, taskId, goal, question, progressLine(cursor),
+        return new View(true, taskId, owner, since, goal, question, progressLine(cursor),
                 waitingLine(str(detail.get("waiting_expires_at")), nowMs),
                 state, bool(detail.get("can_resume")) && !busy);
+    }
+
+    public static boolean isBackground(String detailJson) {
+        Map<?, ?> detail = obj(detailJson);
+        return detail != null && bool(detail.get("background"));
+    }
+
+    public static boolean answerRefused(String response) {
+        Map<?, ?> result = obj(response);
+        return result != null && Boolean.FALSE.equals(result.get("accepted"));
     }
 
     /**
@@ -107,6 +131,8 @@ public final class TaskCard {
             Map<?, ?> task = asMap(row);
             if (task == null) continue;
             if (!STATUS_WAITING_USER.equals(str(task.get("status")))) continue;
+            // 授权只能在任务中心点按钮，聊天区的文本回答不能代替这次确认。
+            if (bool(task.get("awaiting_approval"))) continue;
             if (!want.isEmpty() && !want.equals(str(task.get("user_id")))) continue;
             String id = str(task.get("task_id"));
             if (!id.isEmpty()) return id;

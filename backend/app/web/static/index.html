@@ -607,14 +607,58 @@
         <section class="set-page hidden" data-page="tasks" id="paneTasks">
           <div class="task-panel">
             <div class="task-head">
-              <h3 class="sched-h1">任务</h3>
+              <h3 class="sched-h1">我的任务</h3>
+              <span class="task-meta-line" id="taskWaitingCount" role="status"></span>
               <button class="btn btn-ghost" id="taskRefresh" type="button">刷新状态</button>
             </div>
+            <form id="taskCreate" class="task-compose">
+              <textarea id="taskGoal" rows="2" maxlength="32000" required aria-label="新任务目标"
+                        placeholder="想让助手分几步做什么？" autocomplete="off"></textarea>
+              <div class="task-tools">
+                <span class="task-meta-line">离开后仍会执行，消耗模型额度</span>
+                <button class="btn btn-primary" id="taskStart" type="submit">后台执行</button>
+              </div>
+            </form>
             <p class="errbar hidden" id="taskError" role="alert"></p>
-            <div class="empty hidden" id="taskEmpty">
-              <span class="big">◍</span>这里还没有编排任务<br>助手分步骤办的事，会记在这里
+            <div class="task-tools">
+              <select id="taskFilter" aria-label="按任务状态筛选">
+                <option value="">全部任务</option>
+                <option value="waiting_user">待回复</option>
+                <option value="running">执行中</option>
+                <option value="interrupted">已中断</option>
+                <option value="completed">已完成</option>
+                <option value="failed">未完成</option>
+                <option value="cancelled">已停止</option>
+              </select>
+              <span class="task-meta-line" id="taskTotal"></span>
+              <div class="task-pager hidden" id="taskPager">
+                <button type="button" class="set-mini" id="taskPrev">上一页</button>
+                <button type="button" class="set-mini" id="taskNext">下一页</button>
+              </div>
             </div>
-            <ul class="task-list" id="taskList"></ul>
+            <div class="empty hidden" id="taskEmpty">还没有任务。写下目标，交给助手分步处理。</div>
+            <ul class="task-list" id="taskList" aria-label="任务列表"></ul>
+            <section class="task-details hidden" id="taskInfo" aria-label="任务详情">
+              <h4 id="taskTitle"></h4>
+              <p class="task-meta-line" id="taskSummary" role="status"></p>
+              <ol class="task-steps" id="taskSteps"></ol>
+              <p class="task-outcome" id="taskOutcome"></p>
+              <p class="task-issue" id="taskIssue"></p>
+              <p class="task-meta-line" id="taskCost"></p>
+              <section class="task-approval hidden" id="taskApproval" aria-label="待授权操作">
+                <strong>需要你授权</strong>
+                <p id="taskApprovalPlan"></p>
+                <p class="task-meta-line" id="taskApprovalTime"></p>
+                <div class="task-controls">
+                  <button type="button" class="btn btn-secondary" id="taskReject">拒绝</button>
+                  <button type="button" class="btn btn-primary" id="taskAllow">允许</button>
+                </div>
+              </section>
+              <div class="task-controls">
+                <button type="button" class="btn btn-primary hidden" id="taskResume">从断点继续</button>
+                <button type="button" class="btn btn-ghost hidden" id="taskStop">停止任务</button>
+              </div>
+            </section>
             <!-- 「需要你输入」卡片：形状照 v0.31 的审批卡片（一行标题 + 正文 + 动作），
                  差别是本质性的：它由 GET 现读而不是流里的帧画，所以服务重启后它照旧
                  在；它的动作是一句话而不是「允许/拒绝」，因为等的是内容不是授权。
@@ -624,7 +668,7 @@
               <div class="task-question" id="taskQuestion"></div>
               <div class="task-meta"><span class="task-progress" id="taskProgress"></span><span class="task-waiting" id="taskWaiting"></span></div>
               <form class="task-answer" id="taskAnswerForm">
-                <input id="taskAnswerInput" type="text" placeholder="照它问的那句回答" autocomplete="off">
+                <input id="taskAnswerInput" type="text" aria-labelledby="taskQuestion" placeholder="照它问的那句回答" autocomplete="off">
                 <button class="btn btn-primary" id="taskAnswerBtn" type="submit">发送</button>
               </form>
               <p class="task-state hidden" id="taskState"></p>

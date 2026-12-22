@@ -507,15 +507,45 @@ a.trace-result-title:hover { text-decoration: underline; }
 /* 面板骨架：标题行 + 列表 + 卡片。列表条目按整行可点做（手机上按不准一行的右半截），
    选中那条只加一层淡底，不用彩色描边——这一页的信息重心是卡片，不是清单。 */
 .task-panel { display: flex; flex-direction: column; gap: 8px; }
-.task-head { display: flex; align-items: center; justify-content: space-between; }
+.task-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.task-head .btn { margin-left: auto; }
 .task-list { list-style: none; margin: 0; padding: 0; display: flex;
-             flex-direction: column; gap: 4px; }
+             flex-direction: column; gap: 4px; max-height: 36vh; overflow-y: auto; }
 .task-item { margin: 0; }
 .task-pick { display: flex; flex-direction: column; gap: 2px; width: 100%; text-align: left;
              padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--fv-radius-xs);
              background: transparent; color: var(--text); font-size: 13px; cursor: pointer; }
-.task-pick.on { background: var(--bg-hover); }
-.task-goal { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-pick.on { background: var(--bg-hover); border-color: var(--accent); }
+.task-panel .sched-h1 { margin: 0; }
+.task-panel .task-list { max-height: min(24vh, 230px); }
+.task-tools, .task-controls, .task-pager { display: flex; gap: 8px; align-items: center; }
+.task-tools { justify-content: space-between; flex-wrap: wrap; }
+.task-controls { flex-wrap: wrap; }
+.task-compose, .task-details { border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px; background: var(--surface); min-width: 0; }
+.task-compose textarea { display: block; width: 100%; margin: 0 0 8px; padding: 4px; resize: vertical;
+  min-height: 48px; font: inherit; font-size: 15px; color: var(--text); background: transparent; border: 0; }
+.task-compose .task-meta-line { flex: 1; min-width: 125px; }
+.task-tools select { background: var(--surface); border: 1px solid var(--line); border-radius: var(--fv-radius-xs);
+  color: var(--text); padding: 8px; font: inherit; font-size: 13px; }
+.task-details { overflow-wrap: anywhere; font-size: 14px; line-height: 1.55; }
+.task-details h4 { font-size: 15px; margin: 0; }
+.task-details p { margin: 6px 0 0; }
+.task-details p:empty, .task-steps:empty { display: none; }
+.task-steps { margin: 10px 0; padding-left: 24px; color: var(--text-2); }
+.task-steps li { padding: 4px 0; }
+.task-steps li.current, .task-steps li.done::marker { color: var(--accent); }
+.task-steps summary { cursor: pointer; }
+.task-steps p, .task-outcome, .task-issue { white-space: pre-wrap; }
+.task-steps p { padding: 8px; color: var(--text); background: var(--bg);
+  border-radius: var(--fv-radius-xs); }
+.task-issue { color: var(--danger); }
+.task-approval { margin-top: 12px; padding: 12px; background: var(--bg);
+  border-radius: var(--fv-radius-xs); }
+#taskApprovalPlan { white-space: pre-wrap; }
+.task-controls .btn { margin-top: 10px; }
+#taskStop { color: var(--danger); }
+.task-goal { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-meta-line { color: var(--text-2); font-size: 12px; }
 
 .empty-state { max-width: 640px; margin: 9vh auto 0; text-align: center; color: var(--text-2); }

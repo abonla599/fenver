@@ -108,6 +108,8 @@ class ApprovalTicket:
     # 客户端只能靠猜。显式一格，默认 False：老记录（盘上那份没有这个键）读回来就是
     # False，形状只增不改。
     suspended: bool = False
+    # 任务票据还绑定发起它的任务和执行轮次。明文 ticket_id 不写入任务记录或交给客户端。
+    task_ref: Optional[str] = None
 
 
 # ---------- 全局票据存储 ----------
@@ -153,6 +155,8 @@ def _to_record(ticket: ApprovalTicket) -> dict:
     """
     record = asdict(ticket)
     record.pop("ticket_id", None)
+    if not ticket.task_ref:
+        record.pop("task_ref", None)
     return record
 
 
@@ -175,7 +179,11 @@ def _from_record(record: dict) -> Optional[ApprovalTicket]:
     except (KeyError, TypeError, ValueError):
         return None
     arguments = record.get("arguments")
+    if "task_ref" in record and (not isinstance(record["task_ref"], str)
+                                 or not record["task_ref"] or not isinstance(arguments, dict)):
+        return None
     return ApprovalTicket(
+        task_ref=record.get("task_ref"),
         ticket_id="",                       # 明文不落盘；调用点按呈现的 id 回填
         tool_name=str(record["tool_name"]),
         arguments=arguments if isinstance(arguments, dict) else {},
@@ -254,8 +262,8 @@ def is_granted(ticket: Optional[ApprovalTicket], tool_name: str,
     所以 confirm 端点最多为一张票据执行一次。这里再查一次会把正常路径全堵死。
 
     v0.35 A2 之后这句话仍然成立，包括跨重启那一半：盘上读回来的那一张带着
-    consumed=True 回来，而这张表上唯一的执行入口（POST /v1/approval/confirm）必须先
-    过一次 consume_ticket，那里第二次直接 None。少绕这一道就没有"执行"这回事。
+    consumed=True 回来，聊天确认与后台任务确认都要先过 consume_ticket，第二次直接
+    返回 None。两种票据不能混用。
     """
     if ticket is None:
         return False
@@ -312,7 +320,7 @@ def generate_plan_summary(tool_name: str, arguments: dict) -> str:
 
 
 def create_approval_request(tool_name: str, arguments: dict,
-                            user_id: str) -> Dict:
+                            user_id: str, *, task_ref: str = None) -> Dict:
     """创建一条审批请求。返回给客户端的确认卡片数据。
 
     票据是服务端的凭据，客户端只拿到 ticket_id；v0.35 A2 起它**随建即落盘**，
@@ -334,6 +342,7 @@ def create_approval_request(tool_name: str, arguments: dict,
         user_id=user_id,
         created_at=now,
         expires_at=now + ttl,
+        task_ref=task_ref,
     )
     with _lock:
         _tickets[hash_ticket(ticket_id)] = ticket
@@ -373,8 +382,25 @@ def fuse_round(user_id: str, tool_name: str) -> None:
         _round_fused[(user_id, tool_name)] = time.time() + 300
 
 
-def consume_ticket(ticket_id: str, decision: str,
-                   requester_user_id: str) -> Optional[ApprovalTicket]:
+def _task_ticket_locked(task_ref, user_id, tool_name):
+    # 仅由服务端从本人当前断点取 task_ref。缺失、同一轮有歧义或工具不符都不能放行。
+    if not task_ref or not user_id or not tool_name:
+        return None
+    matches = [t for t in _tickets.values() if t.task_ref == task_ref and t.user_id == user_id]
+    if len(matches) == 1 and matches[0].tool_name == tool_name:
+        return matches[0]
+    return None
+
+
+def task_ticket_pending(task_ref: str, user_id: str, tool_name: str) -> bool:
+    """只读预检。真正消费时在同一把锁下重验用户、时限与一次性。"""
+    with _lock:
+        ticket = _task_ticket_locked(task_ref, user_id, tool_name)
+        return bool(ticket and not ticket.consumed and time.time() <= ticket.expires_at)
+
+
+def consume_ticket(ticket_id: Optional[str], decision: str, requester_user_id: str, *,
+                   task_ref: str = None, task_tool: str = None) -> Optional[ApprovalTicket]:
     """消费一张票据。返回票据（含完整参数）或 None。
 
     判据：
@@ -394,8 +420,13 @@ def consume_ticket(ticket_id: str, decision: str,
         # 每个入口都扫：见 _sweep_locked 那段——落盘之后"只在建票时扫"会留过期记录在文件里
         dirty = bool(_sweep_locked(now))
         try:
-            ticket = _present(hash_ticket(ticket_id), ticket_id)
-            if ticket is None:
+            if task_ref is not None and ticket_id is None:
+                ticket = _task_ticket_locked(task_ref, requester_user_id, task_tool)
+            elif ticket_id and task_ref is None:
+                ticket = _present(hash_ticket(ticket_id), ticket_id)
+            else:
+                return None
+            if ticket is None or ticket.task_ref != task_ref:
                 return None
             if ticket.consumed:
                 return None
@@ -436,8 +467,8 @@ def get_ticket(ticket_id: str) -> Optional[ApprovalTicket]:
         return ticket
 
 
-def record_execution(ticket_id: str, result: str, ok: bool,
-                     *, suspended: bool = False) -> None:
+def record_execution(ticket_id: Optional[str], result: str, ok: bool,
+                     *, suspended: bool = False, task_ticket: ApprovalTicket = None) -> None:
     """回填"批准后真的执行了"的结果，供客户端轮询 GET /v1/approval/{id}。
 
     为什么结果存在票据上而不是返回值里：confirm 端点是 POST/响应即走，真正要给用户
@@ -459,7 +490,13 @@ def record_execution(ticket_id: str, result: str, ok: bool,
     """
     with _lock:
         dirty = bool(_sweep_locked(time.time()))
-        ticket = _present(hash_ticket(ticket_id), ticket_id)
+        if task_ticket is not None:
+            # 重启后明文 id 已不存在。只允许回填刚才消费的同一个票据对象。
+            ticket = _task_ticket_locked(task_ticket.task_ref, task_ticket.user_id, task_ticket.tool_name)
+            if ticket is not task_ticket or not ticket.consumed or ticket.decision != "allow":
+                ticket = None
+        else:
+            ticket = _present(hash_ticket(ticket_id), ticket_id)
         if ticket is not None:
             ticket.result = result
             ticket.ok = bool(ok)

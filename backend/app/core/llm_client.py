@@ -10,7 +10,7 @@ streaming 里的那份重复且互不同步，是"界面模型与实际调用不
 """
 from typing import List, Dict, Optional, Any
 
-from app.core import usage
+from app.core import task_progress, usage
 from app.core.providers import store, build_client, thinking_kwargs_for
 
 
@@ -73,3 +73,4 @@ def get_llm_response(
                           provider_id=provider["id"],
                           paid_by=provider.get("paid_by") or "operator",
                           ok=ok, **billed)
+        task_progress.record_model_call(provider, billed)

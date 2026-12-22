@@ -260,11 +260,19 @@ const state = {
   // 由 outbound 挂在 persona 之后发出去。换身份时与 contextDropBySession 一起清。
   contextSummaryBySession: {},
   // 任务面（v0.35 #133）：tasks 是列表那一屏，taskDetail 是**唯一**的卡片真相（GET 读回来
-  // 的那一份），taskOpenId 记着这一页开的是哪一条，taskAnswering 是那一枪长阻塞在途。
+  // 的那一份）。列表和详情分别标记最新请求，同一账号 A → B → A 也能丢弃旧回复。
   tasks: [],
   taskDetail: null,
   taskOpenId: "",
-  taskAnswering: false,
+  taskPending: new Set(),
+  taskOffset: 0,
+  taskTotal: 0,
+  taskWaitingTotal: 0,
+  taskDraft: null,         // 仅在本页保留提交编号，断网重试沿用
+  taskCreating: false,
+  taskRefreshTimer: null,
+  taskListRead: null,
+  taskDetailRead: null,
   taskEpoch: 0,           // 换身份 +1：在途那一枪回来时认不认这个页面，看它还是不是出发时那一个
   // v0.39.x 驾驶舱（Task 4）：环与账本的两张按会话表，都是内存态、随换身份清空。
   // contextDropBySession 是"轻量整理后本轮发送从最早切掉几条"（只影响发送，不动历史原文）；
@@ -1291,7 +1299,7 @@ function hideAuth() { clearAuthPending(); $("authModal").classList.add("hidden")
 function tasksPageOpen() {
   const page = document.querySelector('.set-page[data-page="tasks"]');
   return !!page && !$("settings").classList.contains("hidden")
-    && !page.classList.contains("hidden");
+    && !$("setPages").classList.contains("hidden") && !page.classList.contains("hidden");
 }
 
 /** 拿到令牌之后的固定动作：明文当场收编成 httpOnly Cookie、落地人名册、重取身份
@@ -3153,9 +3161,8 @@ function startApprovalExpiry(holder, node) {
  * 的提示——stream_runs 的缓冲随进程没，只有"读"才让「服务重启后这张卡片还在」成为用户
  * 自己验得了的事（他关掉页面再回来，按同一个 id 问一次就看见它）。
  *
- * 回答是一次**长阻塞** POST：/v1/agent/orchestrate 在服务端是同步 def，跑完（或再次挂回
- * 断点）才回话。断连时服务端照跑，所以提交之后先落「执行中」这一句、再靠读状态推进，
- * 绝不靠"这条连接还活着"来推断事情办没办。
+ * 后台任务受理后即返回编号。历史任务仍走原有的同步回答接口。
+ * 只有任务中心在前台且有活动任务时才刷新，写请求永远不自动重发。
  *
  * 下面几个 task* 函数是纯的（不读 $、不读 API、不读 state），沿用 accumulateTrace /
  * reminderStatusCard 的规矩：渲染判据要能在 node 里真跑一遍才算数。
@@ -3226,6 +3233,7 @@ function taskCardView(detail, opts) {
   if (!detail) return view;
   if (String(detail.status || "") !== "waiting_user") return view;
   const cursor = detail.resume_cursor || {};
+  if (detail.approval) return view;
   view.visible = true;
   view.title = TASK_CARD_TITLE;
   view.question = String(cursor.question || "");
@@ -3234,7 +3242,7 @@ function taskCardView(detail, opts) {
   // can_resume 是布尔字段、不是状态字面量（服务端 A1 的不变式：它 ⟺ waiting_user）。
   // 这里照读它，因为"这一态"与"这一步真能接住一句话"是两件事，游标种类认不认得只有
   // 服务端判得准——读侧不许替它猜一个能按的键。
-  view.canAnswer = !!detail.can_resume && !o.busy;
+  view.canAnswer = detail.can_resume === true && !o.busy;
   return view;
 }
 
@@ -3272,13 +3280,32 @@ function setTaskError(text) {
   el.classList.toggle("hidden", !text);
 }
 
+// 管理员在个人任务页也只能回复自己的任务。全量记录仍可在管理页只读查看。
+function taskBelongsToMe(row) {
+  const owner = (state.me && state.me.user_id) || pref.userId;
+  return !!owner && !!row && row.user_id === owner && !!row.task_id;
+}
+
 function renderTaskList() {
   const box = $("taskList");
   if (!box) return;
   box.innerHTML = "";
   const list = Array.isArray(state.tasks) ? state.tasks : [];
+  const count = state.taskWaitingTotal ?? list.filter(row => row.status === "waiting_user").length;
+  const offset = state.taskOffset || 0;
+  const total = state.taskTotal ?? list.length;
+  $("taskTotal").textContent = total ? (offset + 1) + "–" + (offset + list.length) + " / " + total : "";
+  $("taskPager").classList.toggle("hidden", total <= 20 && !offset);
+  $("taskPrev").disabled = offset === 0;
+  $("taskNext").disabled = offset + list.length >= total;
+  const badge = $("taskWaitingCount");
+  if (badge) badge.textContent = count ? count + " 条待回复" : "";
   const empty = $("taskEmpty");
-  if (empty) empty.classList.toggle("hidden", list.length > 0);
+  if (empty) {
+    empty.classList.toggle("hidden", list.length > 0);
+    empty.textContent = $("taskFilter").value || offset ? "这里暂时没有符合条件的任务。"
+      : "还没有任务。写下目标，交给助手分步处理。";
+  }
   list.forEach((row) => {
     const id = String(row.task_id || "");
     const li = document.createElement("li");
@@ -3293,7 +3320,9 @@ function renderTaskList() {
     const meta = document.createElement("span");
     meta.className = "task-meta-line";
     // 列表端的进度是服务端拼好的 "已完成/总数"，照原样带出来；这一页不自己算步数。
-    meta.textContent = [taskStatusText(row.status), String(row.progress || "")]
+    const label = row.interrupted_by_restart ? "已中断"
+      : row.awaiting_approval ? "等待授权" : row.stop_requested ? "正在停止" : taskStatusText(row.status);
+    meta.textContent = [label, row.progress === "0/0" ? "" : String(row.progress || "")]
       .filter(Boolean).join(" · ");
     btn.appendChild(goal);
     btn.appendChild(meta);
@@ -3303,33 +3332,123 @@ function renderTaskList() {
   });
 }
 
-function paintTasks(opts) {
-  renderTaskList();
-  paintTaskCard($("paneTasks"), taskCardView(state.taskDetail, opts));
+function paintTaskInfo(detail) {
+  $("taskInfo").classList.toggle("hidden", !detail);
+  const d = detail || {};
+  const active = d.status === "running" && !d.interrupted_by_restart;
+  const busy = state.taskPending.has(d.task_id);
+  const steps = Array.isArray(d.subtasks) ? d.subtasks : [];
+  const results = d.step_results || d.results || [];
+  const done = Number(d.current_subtask || 0);
+  const phases = { plan: "正在规划", summary: "正在汇总", answer: "正在处理回答" };
+  const approval = d.background && d.status === "waiting_user" && d.approval;
+  const label = d.interrupted_by_restart ? "服务重启，任务已中断"
+    : approval ? (approval.pending ? "等待授权" : "授权已失效")
+    : d.stop_requested ? "当前步骤结束后停止"
+    : active && phases[d.phase] || taskStatusLine(detail, false);
+  $("taskTitle").textContent = String(d.goal || "");
+  $("taskSummary").textContent = label + (steps.length ? " · 已完成 " + done + " / " + steps.length + " 步" : "");
+  $("taskOutcome").textContent = String(d.final_answer || "");
+  const uncertain = (d.interrupted_by_restart || d.status === "failed") && !d.checkpoint_id
+    && (d.phase === "tool" || d.phase === "answer");
+  $("taskIssue").textContent = [d.error,
+    uncertain ? "工具可能已经执行，请先核对结果，避免重复操作。" : "",
+    d.checkpoint_id ? "继续时只重试未完成的部分，可能产生新的模型用量。" : ""]
+    .filter(Boolean).join("\n");
+  const u = d.task_usage;
+  $("taskCost").textContent = u && u.calls
+    ? u.calls + " 次模型调用 · " + (u.unknown_usage ? "已知 " : "") + u.total_tokens
+      + " token · " + (u.unknown_usage ? "部分用量未知" : u.credits == null
+        ? "积分未知" : "约 " + u.credits + " 积分") : "";
+  const box = $("taskSteps");
+  // 同一条任务刷新时保留展开的结果，切换任务时清空。
+  const expanded = new Set(box.taskId === d.task_id && box.querySelectorAll
+    ? Array.from(box.querySelectorAll("details")).filter(el => el.open).map(el => el.stepIndex) : []);
+  box.taskId = d.task_id;
+  box.innerHTML = "";
+  steps.forEach((step, i) => {
+    const item = document.createElement("li");
+    const current = i === done && (active || d.status === "waiting_user");
+    item.className = i < done ? "done" : current ? "current" : "";
+    const title = (i < done ? "已完成" : current ? label : "未完成") + " · " + step;
+    if (i < done && results[i]) {
+      const part = document.createElement("details");
+      part.stepIndex = i;
+      part.open = expanded.has(i);
+      const summary = document.createElement("summary");
+      summary.textContent = title;
+      part.appendChild(summary);
+      const result = document.createElement("p");
+      result.textContent = String(results[i]);
+      part.appendChild(result);
+      item.appendChild(part);
+    } else item.textContent = title;
+    box.appendChild(item);
+  });
+  const stop = d.status === "waiting_user" || d.interrupted_by_restart || d.status === "pending"
+    || (active && d.background && d.phase !== "summary" && d.phase !== "answer");
+  const canDecide = approval && approval.pending === true && d.waiting_since && approval.plan_summary;
+  $("taskApproval").classList.toggle("hidden", !approval);
+  $("taskApprovalPlan").textContent = approval ? String(approval.plan_summary || "") : "";
+  $("taskApprovalTime").textContent = !approval ? "" : canDecide
+    ? "仅授权这一次操作，截止 " + new Date(approval.expires_at * 1000).toLocaleTimeString()
+    : "此次授权已失效，不会自动执行。请停止任务后重新发起。";
+  $("taskAllow").disabled = $("taskReject").disabled = busy || !canDecide;
+  $("taskResume").classList.toggle("hidden", !d.checkpoint_id);
+  $("taskResume").disabled = busy || !d.checkpoint_id;
+  $("taskStop").classList.toggle("hidden", !stop || !!d.stop_requested);
+  $("taskStop").disabled = busy || !stop || !!d.stop_requested;
 }
 
-async function openTaskDetail(taskId) {
+function paintTasks() {
+  paintTaskInfo(state.taskDetail);
+  const view = taskCardView(state.taskDetail, { busy: state.taskPending.has(state.taskOpenId) });
+  paintTaskCard($("paneTasks"), view);
+  $("taskAnswerBtn").disabled = !view.canAnswer;
+  $("taskAnswerInput").disabled = !view.canAnswer;
+}
+
+async function openTaskDetail(taskId, quiet = false) {
   const id = String(taskId || "");
   // 换身份会把 taskEpoch +1。这个函数自己也要从头记一次、落地前再比一次：await 可以被
   // 任何一次 reset 插进来，而"上一层的收尾比过了"不代表这一枪回来时页面还是同一个人的。
   // 对不上就整段丢掉：不写 state、不画 DOM、不动错误条与输入框。
   const epoch = state.taskEpoch;
+  const read = state.taskDetailRead = Symbol();
+  const previous = state.taskDetail;
+  const input = $("taskAnswerInput");
+  if (state.taskOpenId !== id) input.value = "";
   state.taskOpenId = id;
+  if (!quiet || !id || !previous || previous.task_id !== id) {
+    state.taskDetail = null;
+    setTaskError("");
+    paintTasks();
+  }
+  renderTaskList();
   if (!id) return;
   try {
     const detail = await API.getTask(id);
-    if (epoch !== state.taskEpoch) return;
+    if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
+    if (!taskBelongsToMe(detail) || detail.task_id !== id) {
+      throw Object.assign(new Error(TASK_GONE_TEXT), { status: 404 });
+    }
+    // 同一任务也可能已经走到下一道问题。只有原来的停点才保留未发出的草稿。
+    if (!previous || previous.task_id !== id || !taskCardView(detail).canAnswer
+        || previous.waiting_since !== detail.waiting_since
+        || JSON.stringify(previous.resume_cursor) !== JSON.stringify(detail.resume_cursor)) {
+      input.value = "";
+    }
     state.taskDetail = detail;
-    setTaskError("");
   } catch (e) {
-    if (epoch !== state.taskEpoch) return;
+    if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
     state.taskDetail = null;
+    input.value = "";
     setTaskError(taskErrorLine(e));
     // 404 是服务端好好回的一句话，不是"请求根本没出设备"，不该弹断网卡片；
     // 401 由 needsAuth 落登录页，也不该在这里再说一句读不到。
     if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
   }
-  paintTasks({ busy: state.taskAnswering });
+  paintTasks();
 }
 
 /** 错误怎么说法：404 有自己那句话（归属的事），其余照服务端给的原因说，
@@ -3342,37 +3461,62 @@ function taskErrorLine(e) {
   return String(e.message || "任务状态没读到。");
 }
 
-async function loadTasks(openId) {
-  // 同 openTaskDetail：进函数记一次 epoch，列表回来先比再落地。reset 之后旧清单连
-  // "挑一条去打开"都不许做——那一步会发出新请求并把结果画进新那个人的页面。
+function watchTasks() {
+  clearTimeout(state.taskRefreshTimer);
+  const visible = state.taskDetail ? state.tasks.concat(state.taskDetail) : state.tasks;
+  const running = visible.some(t => !t.interrupted_by_restart
+    && (t.status === "running" || t.status === "pending"));
+  if ((!running && !visible.some(t => t.status === "waiting_user"))
+      || document.visibilityState !== "visible" || !tasksPageOpen()) return;
   const epoch = state.taskEpoch;
+  state.taskRefreshTimer = setTimeout(() => {
+    if (epoch !== state.taskEpoch || document.visibilityState !== "visible" || !tasksPageOpen()) return;
+    if (state.taskPending.size || state.taskCreating) watchTasks();
+    else loadTasks(false, true);
+  }, running ? 3000 : 10000);
+}
+
+async function loadTasks(listOnly = false, quiet = false) {
+  clearTimeout(state.taskRefreshTimer);
+  const epoch = state.taskEpoch;
+  const read = state.taskListRead = Symbol();
+  const selection = state.taskDetailRead;
   try {
-    const out = await API.listTasks();
-    if (epoch !== state.taskEpoch) return;
-    state.tasks = (out && Array.isArray(out.tasks)) ? out.tasks : [];
-    setTaskError("");
+    const out = await API.listTasks({ offset: state.taskOffset || 0, status: $("taskFilter").value });
+    if (epoch !== state.taskEpoch || read !== state.taskListRead) return;
+    const rows = (out && Array.isArray(out.tasks)) ? out.tasks.filter(taskBelongsToMe) : [];
+    state.taskTotal = Number.isInteger(out.total) ? out.total : rows.length;
+    state.taskWaitingTotal = Number.isInteger(out.waiting_total)
+      ? out.waiting_total : rows.filter(t => t.status === "waiting_user").length;
+    state.tasks = rows.filter(t => t.status === "waiting_user")
+      .concat(rows.filter(t => t.status !== "waiting_user"));
   } catch (e) {
-    if (epoch !== state.taskEpoch) return;
-    state.tasks = [];
+    if (epoch !== state.taskEpoch || read !== state.taskListRead
+        || selection !== state.taskDetailRead || listOnly) return;
     setTaskError(taskErrorLine(e));
     if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
-  }
-  // 落在哪一条：显式点过的 > 第一条等人的 > 第一条。没有可开的那条就画空壳。
-  const waiting = state.tasks.find((t) => String(t.status || "") === "waiting_user");
-  const want = String(openId || state.taskOpenId
-    || (waiting && waiting.task_id) || (state.tasks[0] && state.tasks[0].task_id) || "");
-  if (!want) {
-    state.taskOpenId = "";
-    state.taskDetail = null;
-    paintTasks();
     return;
   }
-  await openTaskDetail(want);
+  // 刷新期间用户已点过别的任务，或提交后只需更新列表时，不动正在看的问题。
+  if (listOnly || selection !== state.taskDetailRead) {
+    renderTaskList();
+    watchTasks();
+    return;
+  }
+  if (!quiet) setTaskError("");
+  // 待回复的任务会移到首屏，已经选中的任务可能因此落在下一页。轮询只刷新它，
+  // 不替用户换选择。手动刷新也不要在读取同一条记录时先销毁已展开的步骤。
+  const chosen = state.tasks.find(t => t.task_id === state.taskOpenId)
+    || (quiet && state.taskDetail) || state.tasks[0];
+  await openTaskDetail(chosen && chosen.task_id, true);
+  if (epoch === state.taskEpoch && read === state.taskListRead && state.taskDetail) watchTasks();
 }
 
 async function submitTaskAnswer() {
   const detail = state.taskDetail;
-  if (!detail || state.taskAnswering) return;
+  const id = state.taskOpenId;
+  if (!taskBelongsToMe(detail) || detail.task_id !== id || state.taskPending.has(id)
+      || !taskCardView(detail).canAnswer) return;
   const input = $("taskAnswerInput");
   const text = String((input && input.value) || "").trim();
   if (!text) return;
@@ -3381,31 +3525,132 @@ async function submitTaskAnswer() {
   const epoch = state.taskEpoch;
   // 同一枚断点只许一个答案接走（服务端 _claim_execution 的闸），所以这一格在途时按键：
   // 双击送出的是两枪，后到的那一枪只会拿到一句"没接住"，白等一次长阻塞。
-  state.taskAnswering = true;
-  const btn = $("taskAnswerBtn");
-  if (btn) btn.disabled = true;
-  if (input) input.disabled = true;
-  paintTaskCard($("paneTasks"), taskCardView(detail, { busy: true }));
+  state.taskPending.add(id);
+  input.value = "";
+  setTaskError("");
+  paintTasks();
+  let failure = "";
   try {
-    await API.answerTask(String(detail.goal || ""), String(detail.task_id), text);
+    const result = detail.background
+      ? await API.resumeTask(id, { user_answer: text, expected_waiting_since: detail.waiting_since })
+      : await API.answerTask(String(detail.goal || ""), id, text, detail.waiting_since);
+    if (result && result.accepted === false) {
+      failure = result.reason === "breakpoint_taken"
+        ? "任务已更新，刚才的回答未采用。请查看最新状态。"
+        : String(result.message || "这次回答未采用，请查看最新状态。");
+    }
   } catch (e) {
-    if (epoch === state.taskEpoch) {
-      setTaskError(taskErrorLine(e));
+    if (epoch === state.taskEpoch && state.taskOpenId === id) {
+      failure = taskErrorLine(e);
       if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
     }
   } finally {
     if (epoch === state.taskEpoch) {
-      state.taskAnswering = false;
-      if (btn) btn.disabled = false;
-      if (input) { input.disabled = false; input.value = ""; }
-      // 回没回话都再读一次：这一枪可能因为断连根本没回来，而服务端照样在跑，
-      // 此刻唯一说得出"挂在哪一步"的地方还是 GET。
-      await openTaskDetail(String(detail.task_id));
-      // 这一次 await 又跨过一次可能的换人：openTaskDetail 自己会丢掉落地，但这里若不再
-      // 比一次，下一句会拿 A 的 task_id 去打 B 的清单——B 的页面会收到 A 那条任务的 404。
-      if (epoch === state.taskEpoch) await loadTasks(String(detail.task_id));
+      state.taskPending.delete(id);
+      // 即使连接中断，服务端也可能已推进。只重读当前卡片，不能把人拉回旧任务。
+      if (state.taskOpenId === id) {
+        const refresh = openTaskDetail(id);
+        const read = state.taskDetailRead;
+        await refresh;
+        if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
+            && state.taskDetail) setTaskError(failure);
+      }
+      if (epoch === state.taskEpoch) await loadTasks(true);
     }
   }
+}
+
+function taskRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // 局域网 HTTP 也能使用 getRandomValues，重试同一请求时复用这枚编号。
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+async function startBackgroundTask() {
+  const input = $("taskGoal");
+  const goal = input.value.trim();
+  const owner = (state.me && state.me.user_id) || pref.userId;
+  if (!goal || !owner || state.taskCreating) return;
+  const epoch = state.taskEpoch;
+  const selection = state.taskDetailRead;
+  state.taskCreating = true;
+  input.disabled = $("taskStart").disabled = true;
+  setTaskError("");
+  try {
+    if (!state.taskDraft || state.taskDraft.goal !== goal) {
+      state.taskDraft = { goal, id: taskRequestId(), provider: pref.provider };
+    }
+    const result = await API.startTask(goal, state.taskDraft.id, state.taskDraft.provider, owner);
+    if (epoch !== state.taskEpoch) return;
+    input.value = "";
+    state.taskDraft = null;
+    if (selection === state.taskDetailRead) {
+      $("taskFilter").value = "";
+      state.taskOffset = 0;
+      await openTaskDetail(result.task_id);
+    }
+    if (epoch === state.taskEpoch) await loadTasks(true);
+  } catch (e) {
+    if (epoch !== state.taskEpoch) return;
+    if (!needsAuth(e)) setTaskError(e.status === 405 || e.status === 404
+      ? "当前服务端尚不支持后台任务，请先更新服务端。"
+      : e.status ? taskErrorLine(e) : "尚未收到受理结果。可刷新列表，或保持原目标再提交一次。");
+  } finally {
+    if (epoch === state.taskEpoch) {
+      state.taskCreating = false;
+      input.disabled = $("taskStart").disabled = false;
+    }
+  }
+}
+
+async function changeBackgroundTask(action) {
+  const d = state.taskDetail;
+  const id = state.taskOpenId;
+  const stop = action === "stop";
+  const decision = action === "allow" || action === "reject";
+  if (!taskBelongsToMe(d) || d.task_id !== id || state.taskPending.has(id)) return;
+  if (stop ? $("taskStop").disabled : decision ? $("taskAllow").disabled
+      : action !== "resume" || !d.checkpoint_id) return;
+  if (action === "allow" && !confirm("仅允许本次操作？\n" + d.approval.plan_summary)) return;
+  if (stop && !confirm("确定停止这条任务？已完成的步骤会保留，正在执行的步骤可能仍会完成。")) return;
+  const epoch = state.taskEpoch;
+  state.taskPending.add(id);
+  setTaskError("");
+  paintTasks();
+  let failure = "";
+  try {
+    if (stop) await API.stopTask(id);
+    else if (decision) await API.resumeTask(id, {
+      expected_waiting_since: d.waiting_since, approval_decision: action
+    });
+    else await API.resumeTask(id, { checkpoint_id: d.checkpoint_id });
+  } catch (e) {
+    if (epoch === state.taskEpoch && !needsAuth(e)) failure = taskErrorLine(e);
+  } finally {
+    if (epoch === state.taskEpoch) {
+      state.taskPending.delete(id);
+      if (state.taskOpenId === id) {
+        const refresh = openTaskDetail(id);
+        const read = state.taskDetailRead;
+        await refresh;
+        if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
+            && state.taskDetail) setTaskError(failure);
+      }
+      if (epoch === state.taskEpoch) await loadTasks(true);
+    }
+  }
+}
+
+function changeTaskPage(offset) {
+  state.taskOffset = Math.max(0, offset);
+  state.tasks = [];
+  state.taskTotal = 0;
+  openTaskDetail("");
+  loadTasks();
 }
 
 function messageNode(m, index) {
@@ -4794,7 +5039,18 @@ function resetViewForIdentity() {
   // 答案框里常是短信验证码，所以输入串、错误条、在途标记一起复位；不能等旧请求回头
   // 再清（它可能一直不回来，而新那个人已经在看这一页了）。
   state.taskEpoch += 1;
-  state.taskAnswering = false;
+  clearTimeout(state.taskRefreshTimer);
+  state.taskOffset = 0;
+  state.taskTotal = 0;
+  state.taskWaitingTotal = 0;
+  state.taskCreating = false;
+  state.taskDraft = null;
+  $("taskGoal").value = $("taskFilter").value = "";
+  $("taskStart").disabled = $("taskGoal").disabled = false;
+  state.taskPending.clear();
+  paintTaskInfo(null);
+  state.taskListRead = null;
+  state.taskDetailRead = null;
   state.tasks = [];
   state.taskDetail = null;
   state.taskOpenId = "";
@@ -5743,9 +5999,20 @@ function bind() {
   $("calPrevMonth").onclick = () => schedMoveMonth(-1);
   $("calNextMonth").onclick = () => schedMoveMonth(1);
   $("calNextYear").onclick = () => schedMoveMonth(12);
-  /* 任务面（v0.35 #133）：这颗键不做任何"猜状态"的事，它就是再去问一次 GET。
-     答案表单也不 fetch：submitTaskAnswer 打的是那次长阻塞 POST，回话之后仍由读推进。 */
+  // 刷新只读。后台任务的提交与续跑先返回受理结果，后续进度仍由 GET 推进。
   $("taskRefresh").onclick = () => loadTasks();
+  $("taskCreate").onsubmit = (e) => { e.preventDefault(); startBackgroundTask(); };
+  $("taskResume").onclick = () => changeBackgroundTask("resume");
+  $("taskStop").onclick = () => changeBackgroundTask("stop");
+  $("taskAllow").onclick = () => changeBackgroundTask("allow");
+  $("taskReject").onclick = () => changeBackgroundTask("reject");
+  $("taskPrev").onclick = () => changeTaskPage(state.taskOffset - 20);
+  $("taskNext").onclick = () => changeTaskPage(state.taskOffset + 20);
+  $("taskFilter").onchange = () => changeTaskPage(0);
+  document.addEventListener("visibilitychange", () => {
+    clearTimeout(state.taskRefreshTimer);
+    if (document.visibilityState === "visible" && tasksPageOpen()) loadTasks(false, true);
+  });
   $("taskAnswerForm").onsubmit = (e) => { e.preventDefault(); submitTaskAnswer(); };
   const calWeeks = $("schedCalWeeks");
   SCHED_WEEK_HEAD.forEach((w) => {

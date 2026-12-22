@@ -180,7 +180,7 @@ private object SettingsCache {
 private val SET_PAGES = mapOf(
     "providers" to "模型服务", "accounts" to "账户", "persona" to "角色设定",
     "memory" to "长期记忆", "reminders" to "提醒", "schedule" to "日程",
-    "feedback" to "反馈",
+    "feedback" to "反馈", "tasks" to "任务中心",
 )
 
 /* v0.24 T4.1（D16 保留项）：「关于」页对外的三句话在这里只写一遍，网页侧
@@ -311,6 +311,7 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 "memory" -> MemoryPage(onCountChanged = { memoryCount = it;
                         SettingsCache.setMemoryCount(cacheOwner, it) },
                     onNote = { setStatus(it, true) })
+                "tasks" -> TaskCenterPage(onRequireAuth)
                 "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
                     onRequireAuth = onRequireAuth,
                     onValChanged = { scheduleVal = it
@@ -691,6 +692,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
 
     // —— 日程 ——
     SetGroup("日程")
+    SetRow(FenverIcon.StepDone, "任务中心", divider = true) { onOpenPage("tasks") }
     SetRow(FenverIcon.Schedule, "日程", divider = false, valSlot = { SetValText(scheduleVal) }) {
         onOpenPage("schedule")
     }

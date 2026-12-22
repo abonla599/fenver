@@ -604,14 +604,15 @@ def test_a_failed_void_leaves_the_park_alive_instead_of_500_the_endpoint(
             raise OSError("盘满了")          # 只有作废那一跳落不了盘
         if value == "running":
             # 下一次落盘就在还原之后：游标还在 = 那次失败的作废真的把内存还回去了
-            probe.append(getattr(task, "resume_cursor", None) is not None)
+            probe.append((task.current_subtask, getattr(task, "resume_cursor", None) is not None))
         return real_save(task)
 
     monkeypatch.setattr(ts, "save", flaky_save)
     body = _answer(client, headers, tid, "8888")   # 那句 assert 200 本身就是判据
     out = capsys.readouterr().out
     assert "落不了盘" in out, f"作废没写成却静悄悄：{out!r}"
-    assert probe == [True], f"那次失败的作废把内存里的游标带走了：{probe}"
+    # 认领时和唯一一步完成时各保存一次，两个时刻都要看得到游标。
+    assert probe == [(0, True), (1, True)], f"作废失败后游标或进度不对：{probe}"
     # 内存一格未还 → 读侧还认得出断点 → 答案照旧从第 4 步接上，而不是从第 1 步重跑
     assert body["status"] == "completed", body
     assert len(ledger["resumed"]) == 1, ledger["resumed"]

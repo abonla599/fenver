@@ -512,6 +512,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // v0.35 #99 任务卡片：当前在 waiting_user 的那一条（由 GET /v1/tasks 找到、详情由
     // GET /v1/tasks/{id} 现读）。流上的挂起前缀只触发"去读一次"，从不当卡片状态用。
     var taskCard by remember(identityId) { mutableStateOf<TaskCardUi?>(null) }
+    var taskReadVersion by remember(identityId) { mutableIntStateOf(0) }
     /* v0.39.x 驾驶舱 Task 6 的三张表（都随身份 remember——换账号不能把上一个人的
      * 用量/整理画到新会话头上，网页 resetViewForIdentity 的本机对位）：
      * - lastUsageByKey / lastClientKByKey：done.usage 落账与校准锚点，键「会话:模型」；
@@ -673,20 +674,23 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         else TaskCard.NETWORK_ERROR_TEXT
 
     suspend fun refreshTaskCard() {
+        val version = ++taskReadVersion
         val owner = Prefs.currentEntry()?.userId.orEmpty()
+        fun stale() = version != taskReadVersion || Prefs.currentEntry()?.userId.orEmpty() != owner
         if (owner.isEmpty()) { taskCard = null; return }
         val listRaw = try {
             Api.listTasks()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (stale()) return
             if (logoutIf401(e)) { taskCard = null; return }
             // 列表没读到：已经显示着的那份不动（它仍是最后一次读到的真相），只把
             // 读不到这件事落在卡片上；没有卡片时不凭空造一张错误卡。
             taskCard = taskCard?.copy(error = taskReadError(e))
             return
         }
-        if (Prefs.currentEntry()?.userId.orEmpty() != owner) return
+        if (stale()) return
         val id = TaskCard.waitingTaskId(listRaw, owner)
         if (id.isEmpty()) { taskCard = null; return }
         val detailRaw = try {
@@ -694,20 +698,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (stale()) return
             if (logoutIf401(e)) { taskCard = null; return }
             val cur = taskCard
             if (cur != null && cur.owner == owner && cur.taskId == id)
                 taskCard = cur.copy(error = taskReadError(e))
             return
         }
-        if (Prefs.currentEntry()?.userId.orEmpty() != owner) return
+        if (stale()) return
         val view = TaskCard.view(detailRaw, false)
-        taskCard = if (!view.visible) null else {
-            // 同一条任务的草稿和在途标记跨刷新留着（用户可能刚打一半/刚按提交，
-            // 一次并发读回来的旧忙碌态不该把按钮重新点亮）；换了一条就从空框开始，
-            // 绝不把上一条的答案带进下一条。
+        taskCard = if (!view.visible || view.taskId != id || view.owner != owner) null else {
+            // 在途标记跟任务走，草稿只跟同一道问题走。
             val cur = taskCard?.takeIf { it.owner == owner && it.taskId == id }
-            TaskCardUi(owner, id, detailRaw, draft = cur?.draft.orEmpty(),
+            val draft = cur?.takeIf { view.sameQuestion(TaskCard.view(it.detailJson, false)) }?.draft
+            TaskCardUi(owner, id, detailRaw, draft = draft.orEmpty(),
                 busy = cur?.busy ?: false)
         }
     }
@@ -718,14 +722,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val text = cur.draft.trim()
         if (text.isEmpty()) return
         val view = TaskCard.view(cur.detailJson, false)
-        if (!view.canAnswer) return
+        if (!view.canAnswer || view.taskId != cur.taskId || view.owner != cur.owner ||
+            Prefs.currentEntry()?.userId != cur.owner) return
         val owner = cur.owner
         taskCard = cur.copy(busy = true, error = "")
         scope.launch {
             var loggedOut = false
             var cancelled = false
+            var failure = ""
             try {
-                Api.answerTask(view.goal, view.taskId, text)
+                val response = Api.answerTask(view.goal, view.taskId, text, view.waitingSince,
+                    background = TaskCard.isBackground(cur.detailJson))
+                if (TaskCard.answerRefused(response)) failure = "回答未采用，请查看最新任务状态。"
             } catch (e: CancellationException) {
                 cancelled = true
                 throw e
@@ -734,10 +742,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     loggedOut = true
                     taskCard = null
                 } else if (Prefs.currentEntry()?.userId.orEmpty() == owner) {
-                    val now = taskCard
-                    // 这一枪出发之后卡片可能已换成另一条任务：错误只落回它自己那一条。
-                    if (now != null && now.owner == owner && now.taskId == view.taskId)
-                        taskCard = now.copy(error = taskReadError(e))
+                    failure = taskReadError(e)
                 }
             } finally {
                 if (!loggedOut && Prefs.currentEntry()?.userId.orEmpty() == owner) {
@@ -748,7 +753,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         taskCard = now.copy(busy = false,
                             draft = if (cancelled) now.draft else "")
                     }
-                    if (!cancelled) refreshTaskCard()
+                    if (!cancelled) {
+                        refreshTaskCard()
+                        val latest = taskCard
+                        if (failure.isNotEmpty() && latest != null && latest.owner == owner &&
+                            latest.taskId == view.taskId && latest.error.isEmpty() && !latest.busy &&
+                            Prefs.currentEntry()?.userId == owner) {
+                            taskCard = latest.copy(error = failure)
+                        }
+                    }
                 }
             }
         }
@@ -885,6 +898,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     fun refreshSessions() {
         scope.launch { refreshSessionsNow() }
+    }
+    // 离开任务中心后重读聊天里的问题，避免另一处仍保留已经答过的卡片。
+    var inTaskCenter by remember(identityId) { mutableStateOf(false) }
+    LaunchedEffect(settingsPage, identityId) {
+        val wasOpen = inTaskCenter
+        inTaskCenter = settingsPage == "tasks"
+        if (wasOpen && !inTaskCenter) refreshTaskCard()
     }
     LaunchedEffect(Unit) {
         // 三路互不依赖：各发各的，谁先回来谁先落，不让任务卡读接口把模型清单挡住。
@@ -1983,6 +2003,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 },
                 onOpen = { id -> openSession(id); closeDrawer() },
                 onMemory = { settingsPage = "memory"; closeDrawer() },
+                onTasks = { settingsPage = "tasks"; closeDrawer() },
                 onSettings = { settingsPage = ""; closeDrawer() },
                 onModelService = { settingsPage = "providers"; closeDrawer() },
                 onDeleted = { id ->
@@ -4201,11 +4222,11 @@ private fun ApprovalCard(state: ApprovalState,
  * 置灰——同一枚断点只许一个答案接走（服务端 _claim_execution 的闸），双击送出的
  * 第二枪只会拿到一句"没接住"，白等一次长阻塞。 */
 @Composable
-private fun TaskWaitingCard(view: TaskCard.View, draft: String, busy: Boolean,
+internal fun TaskWaitingCard(view: TaskCard.View, draft: String, busy: Boolean,
                             error: String, onDraft: (String) -> Unit,
                             onSubmit: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val canSubmit = !busy && draft.trim().isNotEmpty()
+    val canSubmit = view.canAnswer && !busy && draft.trim().isNotEmpty()
     FenverCard(
         modifier = Modifier.fillMaxWidth(),
         color = scheme.surfaceVariant,

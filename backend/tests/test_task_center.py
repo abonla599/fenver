@@ -1,0 +1,440 @@
+"""第二阶段：真实 ASGI 路由、工作线程与磁盘，用确定性的模型替身。"""
+import json
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app import main, task_center
+from app.agents import task_store as ts
+from app.core import llm_client, task_progress
+from tests.test_v0350_acceptance_c1_c2_resume_endpoint import _install_fake_llm
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    path = tmp_path / "tasks.json"
+    monkeypatch.setenv("TASKS_DB_PATH", str(path))
+    ts.restore()
+    pool = task_center.TaskPool()
+    monkeypatch.setattr(task_center, "pool", pool)
+    yield path
+    pool.shutdown()
+    assert not pool._active and not ts._EXECUTING
+    ts.task_store.clear()
+
+
+@pytest.fixture
+def owner(enforced):
+    return enforced("后台任务甲")
+
+
+@pytest.fixture
+def charges(monkeypatch):
+    calls = []
+    monkeypatch.setattr(main, "throttle_paid_upstream", lambda _, p: calls.append(p.user_id))
+    return calls
+
+
+def create(client, headers, **kwargs):
+    response = client.post("/v1/tasks", headers=headers, json={
+        "goal": "形成简报", "request_id": str(uuid.uuid4()), **kwargs})
+    assert response.status_code == 202, response.text
+    return response.json()["task_id"]
+
+
+def read(client, headers, tid):
+    response = client.get(f"/v1/tasks/{tid}", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_returns_before_planning_duplicate_safe_even_if_response_lost(
+        client, owner, monkeypatch, isolated, charges):
+    entered, unblock = threading.Event(), threading.Event()
+
+    def slow_plan(*args, **kwargs):
+        entered.set()
+        assert unblock.wait(10)
+        return ["第一步", "第二步"]
+
+    monkeypatch.setattr(main.orchestrator.planner, "plan", slow_plan)
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", lambda step, **kw: step + "结果")
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", lambda **kw: "简报已完成")
+    key = str(uuid.uuid4())
+    try:
+        tid = create(client, owner, request_id=key)
+        assert entered.wait(5)
+        assert json.loads(isolated.read_text("utf-8"))["tasks"][tid]["phase"] == "plan"
+        assert read(client, owner, tid)["status"] == "running"
+        assert create(client, owner, request_id=key) == tid
+        assert client.post("/v1/tasks", headers=owner, json={
+            "goal": "不同目标", "request_id": key}).status_code == 409
+        assert client.delete(f"/v1/tasks/{tid}", headers=owner).status_code == 409
+    finally:
+        unblock.set()
+        task_center.pool.shutdown()
+    ts.restore()
+    detail = read(client, owner, tid)
+    assert detail["final_answer"] == "简报已完成"
+    assert detail["step_results"] == detail["results"] == ["第一步结果", "第二步结果"]
+    assert create(client, owner, request_id=key) == tid
+    assert len(charges) == 1
+
+
+def test_restart_uses_last_saved_step_and_only_one_device_can_resume(
+        client, owner, enforced, monkeypatch, isolated, charges):
+    calls, saved = [], []
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **k: ["资料", "分析"])
+
+    def execute(step, **kw):
+        calls.append(step)
+        if calls == ["资料", "分析"]:
+            saved.append(isolated.read_bytes())  # 此刻第二步尚未交回结果，等价于进程中断。
+            raise RuntimeError("无法生成分析")
+        return step + "结果"
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", execute)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", lambda **kw: "完成")
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    assert read(client, owner, tid)["status"] == "failed"
+    isolated.write_bytes(saved[0])
+    ts.restore()
+    paused = read(client, owner, tid)
+    assert paused["interrupted_by_restart"] and paused["checkpoint_id"]
+    assert paused["current_subtask"] == 1 and paused["step_results"] == ["资料结果"]
+    url = f"/v1/tasks/{tid}/resume"
+    data = {"checkpoint_id": paused["checkpoint_id"]}
+    for viewer in (enforced("看不到别人的任务"), {"Authorization": "Bearer boot-token"}):
+        unseen = client.post(url, headers=viewer, json=data)
+        missing = client.post("/v1/tasks/missing/resume", headers=viewer, json=data)
+        assert unseen.status_code == missing.status_code == 404 and unseen.content == missing.content
+    assert client.post(url, headers=owner, json={"checkpoint_id": "old"}).status_code == 409
+    assert client.post("/v1/agent/orchestrate", json={"goal": "旧客户端", "task_id": tid},
+                       headers=owner).json()["accepted"] is False
+    with ThreadPoolExecutor(max_workers=2) as devices:
+        codes = list(devices.map(lambda _: client.post(url, headers=owner, json=data).status_code,
+                                 range(2)))
+    task_center.pool.shutdown()
+    assert sorted(codes) == [202, 409]
+    assert calls == ["资料", "分析", "分析"] and len(charges) == 2
+    complete = read(client, owner, tid)
+    assert complete["status"] == "completed" and not complete["interrupted_by_restart"]
+    assert not complete["error"] and not complete["checkpoint_id"]
+
+
+@pytest.mark.parametrize("when", ["plan", "summary"])
+def test_retry_is_scoped_to_failed_phase(client, owner, monkeypatch, when):
+    calls = []
+
+    def call(phase, result):
+        calls.append(phase)
+        if phase == when and calls.count(phase) == 1:
+            raise RuntimeError("上游暂时不可用")
+        return result
+
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **k: call("plan", ["草拟"]))
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", lambda *a, **k: call("step", "内容"))
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", lambda **kw: call("summary", "完成"))
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    ts.restore()
+    failed = read(client, owner, tid)
+    assert failed["status"] == "failed" and failed["phase"] == when
+    assert failed["error"] and failed["checkpoint_id"]
+    assert client.post(f"/v1/tasks/{tid}/resume", headers=owner,
+                       json={"checkpoint_id": failed["checkpoint_id"]}).status_code == 202
+    task_center.pool.shutdown()
+    assert read(client, owner, tid)["final_answer"] == "完成"
+    assert calls.count("step") == 1 and calls.count(when) == 2
+
+
+def test_waiting_survives_restart_and_stale_answer_cannot_be_applied(
+        client, owner, monkeypatch, isolated_schedule, charges, isolated):
+    calls = []
+    _install_fake_llm(monkeypatch, calls)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    ts.restore()
+    detail = read(client, owner, tid)
+    assert detail["status"] == "waiting_user" and detail["can_resume"]
+    assert "哪一天" in detail["resume_cursor"]["question"]
+    url = f"/v1/tasks/{tid}/resume"
+    data = {"expected_waiting_since": detail["waiting_since"], "user_answer": "下周六"}
+    assert client.post(url, headers=owner, json=dict(data, expected_waiting_since="old")).status_code == 409
+    assert client.post(url, headers=owner, json=data).status_code == 202
+    task_center.pool.shutdown()
+    assert client.post(url, headers=owner, json=data).status_code == 409
+    assert read(client, owner, tid)["status"] == "completed"
+    assert calls == ["plan", "task", "task", "summary"] and len(charges) == 2
+    assert "下周六" not in isolated.read_text("utf-8")
+
+
+def test_uncertain_tool_cannot_be_replayed(client, owner, monkeypatch, isolated):
+    seen = []
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **k: ["执行一步"])
+
+    def tool(*a, **kw):
+        task_progress.before_tool()
+        seen.append(json.loads(isolated.read_text("utf-8"))["tasks"])
+        raise RuntimeError("工具未确认")
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", tool)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    assert seen[0][tid]["phase"] == "tool"
+    assert not read(client, owner, tid)["checkpoint_id"]
+    isolated.write_text(json.dumps({"tasks": seen[0]}), "utf-8")
+    ts.restore()
+    detail = read(client, owner, tid)
+    assert detail["interrupted_by_restart"] and not detail["checkpoint_id"]
+    assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+        "checkpoint_id": seen[0][tid]["attempt_id"]}).status_code == 409
+    assert len(seen) == 1
+
+
+def test_bounded_per_user_and_stop_at_step_boundary(client, owner, monkeypatch, charges):
+    entered, unblock = threading.Event(), threading.Event()
+    monkeypatch.setattr(task_center.pool, "per_user", 1)
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["第一步", "不能执行"])
+    calls = []
+
+    def slow_step(step, **kw):
+        calls.append(step)
+        entered.set()
+        assert unblock.wait(10)
+        return "结果"
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", slow_step)
+    try:
+        tid = create(client, owner)
+        assert entered.wait(5)
+        res = client.post("/v1/tasks", headers=owner,
+                          json={"goal": "超限", "request_id": str(uuid.uuid4())})
+        assert res.status_code == 429 and len(charges) == 1 and len(ts.task_store) == 1
+        res = client.post(f"/v1/tasks/{tid}/cancel", headers=owner)
+        assert res.json()["status"] == "stopping"
+        assert read(client, owner, tid)["stop_requested"]
+    finally:
+        unblock.set()
+        task_center.pool.shutdown()
+    assert calls == ["第一步"]
+    assert read(client, owner, tid)["status"] == "cancelled"
+
+
+def test_no_phantom_task_when_quota_rejects_or_disk_fails(client, owner, monkeypatch):
+    def reject(*args):
+        raise HTTPException(429, "超限")
+
+    request = {"goal": "任务", "request_id": str(uuid.uuid4())}
+    assert client.post("/v1/tasks", headers=owner, json=dict(
+        request, expected_user_id="changed-account")).status_code == 409
+    with monkeypatch.context() as patch:
+        patch.setattr(main, "throttle_paid_upstream", reject)
+        assert client.post("/v1/tasks", headers=owner, json=request).status_code == 429
+    assert not ts.task_store and not ts._EXECUTING
+    with monkeypatch.context() as patch:
+        patch.setattr(ts, "_write_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        response = client.post("/v1/tasks", headers=owner, json=request)
+        assert response.status_code == 503 and "disk full" not in response.text
+    assert not ts.task_store and not ts._EXECUTING
+
+
+def test_owner_filter_and_usage_do_not_mix_in_concurrent_jobs(
+        client, owner, enforced, monkeypatch):
+    other = enforced("后台任务乙")
+    key = str(uuid.uuid4())
+
+    def create_response(**kw):
+        count = 10 if "技术" in str(kw["messages"]) else 5
+        response = SimpleNamespace(usage=SimpleNamespace(total_tokens=count, prompt_tokens=count-1,
+                                                        completion_tokens=1),
+                                   choices=[SimpleNamespace(message=SimpleNamespace(content="形成简报"))])
+        return response
+
+    monkeypatch.setattr(llm_client, "build_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_response))))
+    first = create(client, owner, request_id=key, goal="技术")
+    second = create(client, other, request_id=key)
+    assert first != second
+    task_center.pool.shutdown()
+    for headers, tid, total in ((owner, first, 25), (other, second, 15)):
+        info = read(client, headers, tid)
+        assert info["task_usage"] == {"calls": 3, "total_tokens": total,
+                                     "credits": None, "unknown_usage": 0}
+        page = client.get("/v1/tasks?mine=true&status=completed&limit=1", headers=headers).json()
+        assert page["total"] == 1 and page["tasks"][0]["task_id"] == tid
+    admin = {"Authorization": "Bearer boot-token"}
+    assert client.get("/v1/tasks?mine=true", headers=admin).json() == {"total": 0, "tasks": []}
+    assert not read(client, admin, first)["step_results"]
+    assert client.get("/v1/tasks?limit=0", headers=owner).status_code == 422
+
+
+@pytest.fixture
+def confirmation(monkeypatch, tmp_path):
+    """用现有的审批工具跑通派发，仅用函数替身记录参数，不启动沙箱。"""
+    from app.core import approval
+    from app.tools.registry import tools_registry
+    path = tmp_path / "approvals.json"
+    monkeypatch.setenv("APPROVALS_DB_PATH", str(path))
+    monkeypatch.setattr(approval, "_tickets", {})
+    monkeypatch.setattr(approval, "_round_fused", {})
+    calls = []
+    info = tools_registry["execute_code"]
+    monkeypatch.setitem(info, "function", lambda code: calls.append(code) or "42")
+    monkeypatch.setitem(info, "available", lambda: True)
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["计算"])
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", lambda **kw: "计算完成")
+
+    def propose(model, messages, **kwargs):
+        if any(str(m["content"]).startswith("工具执行结果") for m in messages):
+            return "答案是 42"
+        return '<tool_call>{"name":"execute_code","arguments":{"code":"print(42)"}}</tool_call>'
+
+    monkeypatch.setattr("app.agents.task_agent.get_llm_response", propose)
+    return calls, path
+
+
+def test_approval_is_owner_only_and_cannot_be_replaced_by_an_answer_or_chat_ticket(
+        client, owner, enforced, isolated, confirmation, charges):
+    from app.core import approval
+    calls, approval_path = confirmation
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    parked = read(client, owner, tid)
+    assert parked["approval"]["pending"] and "print(42)" in parked["approval"]["plan_summary"]
+    assert not calls
+    ticket = next(iter(approval._tickets.values()))
+    raw_id = ticket.ticket_id
+    assert raw_id and raw_id not in approval_path.read_text("utf-8") + isolated.read_text("utf-8")
+    assert raw_id not in json.dumps(parked)
+    assert "arguments" not in parked["resume_cursor"]
+    assert approval.consume_ticket(raw_id, "allow", parked["user_id"]) is None
+    # 两份落盘都恢复，再从同一任务的确认入口接，不依赖明文 id。
+    ts.restore()
+    assert approval.restore() == 1
+    url = f"/v1/tasks/{tid}/resume"
+    body = {"expected_waiting_since": parked["waiting_since"], "approval_decision": "allow"}
+    for other in (enforced("不能代为授权"), {"Authorization": "Bearer boot-token"}):
+        assert client.post(url, headers=other, json=body).status_code == 404
+    assert client.post(url, headers=owner, json=dict(body, expected_waiting_since="old")).status_code == 409
+    assert client.post(url, headers=owner, json=dict(body, user_answer="混用")).status_code == 422
+    assert client.post(url, headers=owner, json={"user_answer": "允许",
+                       "expected_waiting_since": parked["waiting_since"]}).status_code == 409
+    assert not calls and len(charges) == 1
+    with ThreadPoolExecutor(max_workers=2) as devices:
+        codes = list(devices.map(lambda _: client.post(url, headers=owner, json=body).status_code,
+                                 range(2)))
+    task_center.pool.shutdown()
+    assert sorted(codes) == [202, 409]
+    assert calls == ["print(42)"] and len(charges) == 2
+    assert read(client, owner, tid)["status"] == "completed"
+    assert approval.restore() == 1
+    receipt = next(iter(approval._tickets.values()))
+    assert receipt.executed and receipt.consumed and receipt.decision == "allow"
+
+
+@pytest.mark.parametrize("how", ["reject", "expired", "stop", "wrong_link"])
+def test_closed_approval_never_executes_or_charges(client, owner, confirmation, charges, how):
+    from app.core import approval
+    calls, _ = confirmation
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    parked = read(client, owner, tid)
+    url = f"/v1/tasks/{tid}/resume"
+    body = {"expected_waiting_since": parked["waiting_since"], "approval_decision": "allow"}
+    ticket = next(iter(approval._tickets.values()))
+    if how == "reject":
+        assert client.post(url, headers=owner, json=dict(body, approval_decision="reject")).json()[
+            "status"] == "cancelled"
+        assert ticket.consumed and ticket.decision == "reject"
+    elif how == "stop":
+        assert client.post(f"/v1/tasks/{tid}/cancel", headers=owner).status_code == 200
+    else:
+        if how == "expired":
+            ticket.expires_at = 0
+        else:
+            ticket.task_ref = "other"
+        assert not read(client, owner, tid)["approval"]["pending"]
+    assert client.post(url, headers=owner, json=body).status_code == 409
+    assert not calls and not ticket.executed and len(charges) == 1
+
+
+def test_no_tool_and_no_ghost_success_on_failed_checkpoints(client, owner, monkeypatch):
+    calls = []
+    actual_write = ts._write_unlocked
+
+    def disk_error():
+        if any(t.phase == "tool" for t in ts.task_store.values()):
+            raise OSError("disk full")
+        actual_write()
+
+    _install_fake_llm(monkeypatch, calls)
+    monkeypatch.setattr(ts, "_write_unlocked", disk_error)
+    monkeypatch.setattr("app.agents.task_agent.execute_tool_detailed",
+                        lambda *args, **kwargs: calls.append("unexpected tool"))
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    ts.restore()
+    detail = read(client, owner, tid)
+    assert detail["status"] == "failed" and detail["phase"] == "step"
+    assert detail["checkpoint_id"] and "阻止" in detail["error"]
+    assert calls == ["plan", "task"]
+
+
+def test_failed_write_and_worker_submission_keep_the_original_question(
+        client, owner, monkeypatch, isolated, charges):
+    calls = []
+    _install_fake_llm(monkeypatch, calls)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    parked = read(client, owner, tid)
+    url = f"/v1/tasks/{tid}"
+    body = {"expected_waiting_since": parked["waiting_since"], "user_answer": "下周六"}
+    original = isolated.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(ts, "_write_unlocked", lambda: (_ for _ in ()).throw(OSError("disk full")))
+        assert client.post(url + "/resume", headers=owner, json=body).status_code == 503
+        assert client.post(url + "/cancel", headers=owner).status_code == 503
+        assert client.delete(url, headers=owner).status_code == 503
+    task_center.pool.shutdown()
+    with monkeypatch.context() as patch:
+        def unavailable(*a, **kw):
+            raise RuntimeError("cannot start new thread")
+        patch.setattr(ThreadPoolExecutor, "submit", unavailable)
+        assert client.post(url + "/resume", headers=owner, json=body).status_code == 503
+    assert isolated.read_bytes() == original
+    restored = read(client, owner, tid)
+    assert restored["status"] == "waiting_user" and not restored["cancelled"]
+    assert restored["waiting_since"] == parked["waiting_since"] and calls == ["plan", "task"]
+
+
+def test_limit_offset_and_status_use_the_same_owner_snapshot(client, owner, enforced):
+    user = client.get("/v1/auth/me", headers=owner).json()["user_id"]
+    for i in range(23):
+        task = ts.Task(f"任务 {i}", user_id=user)
+        task.created_at = f"2026-11-11T00:00:{i:02d}"
+        task.set_status(ts.TaskStatus.RUNNING)
+        if i < 2:
+            task.wait_for_user("哪个日期？")
+        if i == 2:
+            task.interrupted_by_restart = True
+        ts.task_store[task.task_id] = task
+    foreign = ts.Task("他人的任务", user_id="other")
+    ts.task_store[foreign.task_id] = foreign
+
+    def page(query):
+        return client.get("/v1/tasks?mine=true&limit=20&" + query, headers=owner).json()
+
+    first, last = page("offset=0"), page("offset=20")
+    assert first["waiting_total"] == last["waiting_total"] == 2
+    assert first["total"] == last["total"] == 23
+    assert [t["goal"] for t in first["tasks"][:3]] == ["任务 1", "任务 0", "任务 22"]
+    assert len({r["task_id"] for r in first["tasks"] + last["tasks"]}) == 23
+    assert page("status=running")["total"] == 20 and page("status=interrupted")["total"] == 1
+    assert client.post("/v1/tasks", json={"goal": "匿名", "request_id": str(uuid.uuid4())}).status_code == 401
+    assert client.post(f"/v1/tasks/{task.task_id}/resume", json={}).status_code == 401

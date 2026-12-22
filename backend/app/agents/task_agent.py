@@ -7,6 +7,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))  # backend 目录
 
 import json
+from app.agents.task_approval import ApprovalNeeded, check_tool
+from app.core import task_progress
 from app.core.guardrails import RoundGuard
 from app.core.llm_client import get_llm_response
 from app.tools.executor import execute_tool_detailed
@@ -175,6 +177,10 @@ class TaskAgent:
                     # 失败，而失败退避两次就熔断（`guardrails.record_outcome` 里
                     # `fails >= fail_threshold` 那一支）——挂起的任务
                     # 于是永远续不上。结构化那一格（outcome.suspended）才是判据。
+                    current = task_progress.current_task()
+                    if current is not None:
+                        check_tool(current, tool_name, tool_args)
+                        task_progress.before_tool()
                     outcome = execute_tool_detailed(tool_name, tool_args,
                                                     user_id=self.user_id)
                     # 护栏：挂起这一格**照旧记这一轮**（轮次是真花掉的，不记就是给
@@ -199,6 +205,8 @@ class TaskAgent:
                     
                     if self.verbose:
                         print(f"    [{self.name}] 结果: {result[:100]}...")
+                except (ApprovalNeeded, task_progress.ProgressWriteError):
+                    raise
                 except TaskNeedsUser:
                     # ⭐ v0.35 A3 的生死线，位置就是判据：必须排在下面那条兜底 except
                     # **之前**。删掉这两行，挂起会被兜底那句折成"工具调用解析错误: …，
@@ -213,4 +221,6 @@ class TaskAgent:
                 # 没有工具调用，视为最终答案
                 return response.strip()
 
+        if task_progress.current_task() is not None:
+            raise RuntimeError("已达到工具调用次数上限，当前步骤未完成。")
         return "达到最大循环次数，任务未完成。"

@@ -631,13 +631,40 @@ object Api {
      * core/TaskCard.java 里，台架（tools/shell_jvm_tests.py）能把每条判据真跑一遍。 */
     suspend fun listTasks(): String = call("/v1/tasks")
 
+    suspend fun taskPage(offset: Int, status: String): String {
+        val size = xyz.fenever.assistant.core.TaskCenter.PAGE_SIZE
+        val filter = if (status.isEmpty()) "" else "&status=" + enc(status)
+        return call("/v1/tasks?mine=true&limit=$size&offset=$offset$filter")
+    }
+
+    suspend fun startTask(goal: String, requestId: String, providerId: String, owner: String): String =
+        call("/v1/tasks", "POST", obj(listOf(
+            "goal" to s(goal), "request_id" to s(requestId), "expected_user_id" to s(owner),
+            "provider_id" to s(providerId.takeIf { it.isNotBlank() }))))
+
+    suspend fun resumeTask(taskId: String, checkpoint: String): String =
+        call("/v1/tasks/" + enc(taskId) + "/resume", "POST",
+            obj(listOf("checkpoint_id" to s(checkpoint))))
+
+    suspend fun decideTask(taskId: String, waitingSince: String, allow: Boolean): String =
+        call("/v1/tasks/" + enc(taskId) + "/resume", "POST", obj(listOf(
+            "approval_decision" to s(if (allow) "allow" else "reject"),
+            "expected_waiting_since" to s(waitingSince))))
+
+    suspend fun stopTask(taskId: String): String =
+        call("/v1/tasks/" + enc(taskId) + "/cancel", "POST")
+
     suspend fun getTask(taskId: String): String = call("/v1/tasks/" + enc(taskId))
 
-    suspend fun answerTask(goal: String, taskId: String, userAnswer: String): String =
-        call("/v1/agent/orchestrate", "POST", obj(listOf(
+    suspend fun answerTask(goal: String, taskId: String, userAnswer: String,
+                           waitingSince: String, background: Boolean = false): String =
+        if (background) call("/v1/tasks/" + enc(taskId) + "/resume", "POST", obj(listOf(
+            "user_answer" to s(userAnswer), "expected_waiting_since" to s(waitingSince))))
+        else call("/v1/agent/orchestrate", "POST", obj(listOf(
             "goal" to JsonPrimitive(goal),
             "task_id" to s(taskId),
-            "user_answer" to s(userAnswer))))
+            "user_answer" to s(userAnswer),
+            "expected_waiting_since" to s(waitingSince.takeIf { it.isNotBlank() }))))
 
     /* 续播内核的一次游标累加（v0.25 安卓 · T2.4/T2.8）。这几个状态跨多次重开存活：
        run_id 给"停止"当目标、lastEventId 给续播当凭据、resumable 一旦被 cannot_resume 置

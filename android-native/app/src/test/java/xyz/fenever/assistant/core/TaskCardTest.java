@@ -30,6 +30,28 @@ public class TaskCardTest {
     }
 
     @Test
+    public void draftBelongsToOneQuestionAndKeepsMicroseconds() {
+        String stamp = "2030-01-01T09:00:00.123456";
+        String json = "{\"user_id\":\"u1\",\"waiting_since\":\"" + stamp + "\","
+                + waitingDetail().substring(1);
+        TaskCard.View card = TaskCard.view(json, false, T0);
+        assertEquals(stamp, card.waitingSince);
+        assertEquals("u1", card.owner);
+        assertTrue(card.sameQuestion(TaskCard.view(json, true, T0)));
+        assertFalse(card.sameQuestion(TaskCard.view(json.replace("123456", "123457"), false, T0)));
+        assertFalse(card.sameQuestion(TaskCard.view(json.replace("T1", "T2"), false, T0)));
+        assertFalse(card.sameQuestion(TaskCard.view(json.replace("u1", "u2"), false, T0)));
+        assertFalse(card.sameQuestion(TaskCard.view(waitingDetail(), false, T0)));
+    }
+
+    @Test
+    public void rejectedAnswerIsRecognizedEvenOnHttpSuccess() {
+        assertTrue(TaskCard.answerRefused("{\"accepted\":false}"));
+        assertFalse(TaskCard.answerRefused("{\"status\":\"completed\"}"));
+        assertFalse(TaskCard.answerRefused("{\"accepted\":true}"));
+    }
+
+    @Test
     public void waitingDetailCarriesQuestionProgressAndAnswerPermission() {
         TaskCard.View v = TaskCard.view(waitingDetail(), false, T0);
         assertTrue(v.visible);
