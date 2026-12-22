@@ -6,7 +6,7 @@ UI = ROOT / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui
 def test_provider_catalog_scope_is_noncredential_and_read_is_ticketed():
     s = (UI / "SettingsUi.kt").read_text(encoding="utf-8")
     p = (UI / "ProviderSettingsState.kt").read_text(encoding="utf-8")
-    scope = s[s.index("private fun currentProviderScope"):s.index("private val providerCache")]
+    scope = s[s.index("internal fun currentProviderScope"):s.index("private val providerCache")]
     assert "Prefs.requestIdentity()" in scope and "identity.generation" in scope
     assert "Prefs.readIdentities()" in scope and "role" in scope
     assert "tokenFor" not in scope and "SecretStore" not in scope

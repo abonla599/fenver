@@ -39,8 +39,9 @@ def test_chat_screen_first_frame_comes_from_the_snapshot():
     assert "val bootSnapshot = remember(bootOwner) { Prefs.snapshot(bootOwner) }" in chat
     assert "var sessions by remember { mutableStateOf(bootSnapshot.sessions) }" in chat, \
         "会话列表首帧要来自快照；退回空表就是这次要修的「空一拍」"
-    assert "var providers by remember { mutableStateOf(bootSnapshot.models) }" in chat
-    assert "var serverDefault by remember { mutableStateOf(bootSnapshot.serverDefault) }" in chat
+    assert "var providers by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.models else emptyList()) }" in chat
+    assert "canWarmProviderSnapshot(bootSnapshot.owner, bootSnapshot.modelsOrigin," in chat
+    assert "var serverDefault by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.serverDefault else null) }" in chat
     assert "listOf<SessionSummary>()" not in chat, \
         "会话首帧不许再退回空表（那正是用户反馈的现象）"
 
@@ -51,6 +52,9 @@ def test_snapshot_is_written_only_on_success():
     body = chat[chat.index("fun persistStartupSnapshot()"):]
     body = body[:body.index("\n    }")]
     assert "Prefs.saveSnapshot(" in body
+    assert "proof == currentProviderScope() && proof.owner == bootOwner" in body
+    assert "modelsOrigin = proof.server, modelsAdmin = proof.admin" in body
+    assert "old.copy(owner = bootOwner, sessions = sessions)" in body
     # 写入点必须在成功分支：数一遍调用位置，且都不在 onFailure 里
     calls = [m.start() for m in re.finditer(r"persistStartupSnapshot\(\)", chat)]
     assert len(calls) >= 3, "至少：定义 1 处 + 两处成功写入"

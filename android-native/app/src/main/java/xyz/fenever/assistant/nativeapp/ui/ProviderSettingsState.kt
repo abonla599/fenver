@@ -47,3 +47,14 @@ internal class ScopedProviderCatalog<R : Any, P : Any> {
         ticket = null; return true
     }
 }
+
+/** Disk proof is origin/owner/role; fresh mount mints its own process generation.
+ * Missing legacy proof makes only the warm model list unavailable, never deletes data. */
+internal fun canWarmProviderSnapshot(storedOwner: String, storedOrigin: String, storedAdmin: Boolean?,
+                                     current: ProviderScopeKey?): Boolean =
+    current != null && storedOwner.isNotBlank() && storedOwner == current.owner &&
+        storedOrigin.isNotBlank() && storedOrigin == current.server && storedAdmin == current.admin
+
+/** A mounted host may learn a changed role, never a changed account/origin/generation. */
+internal fun ProviderScopeKey.sameMountAs(mount: ProviderScopeKey?): Boolean =
+    mount != null && owner == mount.owner && server == mount.server && generation == mount.generation

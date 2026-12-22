@@ -32,14 +32,15 @@ def test_settings_sheet_starts_from_the_cached_provider_list():
         "SettingsSheet 不再接收 ChatScreen 已加载的模型清单：首帧又要从空列表起算"
     assert "var providers by remember(providerScope) { mutableStateOf(warmProviders) }" in src, \
         "providers 没有用缓存清单做初值：点设置会先闪「读取中」"
-    assert "var modelsLoaded by remember(providerScope) { mutableStateOf(warmProviders.isNotEmpty()) }" in src, \
+    assert "var modelsLoaded by remember(providerScope) { mutableStateOf(warmValid) }" in src, \
         "modelsLoaded 没跟着缓存初始化：有缓存也会先挂「正在读取模型清单」"
-    assert "providerScope != null && providerScope == startingProviderScope" in src
+    assert "providerScope != null && cachedProviderScope == providerScope" in src
     assert "cachedProviders else emptyList()" in src
     assert "listOf<ModelInfo>()" not in src, \
         "SettingsUi 里又出现空模型列表初值：首帧等待态会回来"
 
 
 def test_chat_screen_passes_its_loaded_models_into_settings():
+    assert "cachedProviderScope = providerProvenance" in _chat()
     assert "cachedProviders = providers" in _chat(), \
         "ChatScreen 没把已经拉到的 providers 传给 SettingsSheet：缓存接线断了"

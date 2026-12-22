@@ -39,6 +39,12 @@ def test_stale_startup_read_cannot_update_global_prefs():
     load = section("suspend fun loadModelsNow(", "fun saveModelCapabilities(")
     assert load.index("if (!hostCurrent()) return") < load.index("Api.models()")
     assert load.index("Api.models()") < load.rindex("if (!hostCurrent()) return") < load.index("Prefs.defaultProviderId =")
+    assert "it.sameMountAs(bootProviderScope)" in load
+    assert load.index("if (providerProvenance != null && providerProvenance != requestModelScope)") < load.index("Api.models()")
+    assert load.index("providerProvenance = null") < load.index("Api.models()")
+    assert load.index("val requestModelScope") < load.index("Api.models()")
+    assert load.index("Api.models()") < load.index("if (requestModelScope != currentProviderScope()) return") < load.index("providers = r.models")
+    assert "providerProvenance = requestModelScope" in load
     refresh = section("suspend fun refreshSessionsNow()", "fun refreshSessions()")
     assert refresh.index("if (!hostCurrent()) return null") < refresh.index("Api.listSessions()")
     assert refresh.index("Api.listSessions()") < refresh.index("if (!hostCurrent()) return null", refresh.index("Api.listSessions()")) < refresh.index("sessions = fresh")

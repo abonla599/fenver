@@ -516,8 +516,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var historyAwaitingLoad by navigation.historyAwaitingLoad
     val reactionsPending = remember(identityId, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
     // 同一份快照也给模型清单：顶栏模型芯片与设置页首帧都不再空一拍。
-    var providers by remember { mutableStateOf(bootSnapshot.models) }
-    var serverDefault by remember { mutableStateOf(bootSnapshot.serverDefault) }
+    val bootProviderScope = remember(identityId, navigationServer) { currentProviderScope() }
+    val bootModelsValid = canWarmProviderSnapshot(bootSnapshot.owner, bootSnapshot.modelsOrigin,
+        bootSnapshot.modelsAdmin, bootProviderScope)
+    var providers by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.models else emptyList()) }
+    var serverDefault by remember(bootProviderScope) { mutableStateOf(if (bootModelsValid) bootSnapshot.serverDefault else null) }
+    var providerProvenance by remember(bootProviderScope) { mutableStateOf(bootProviderScope.takeIf { bootModelsValid }) }
     var pending by remember { mutableStateOf(listOf<AttItem>()) }
     var status by remember { mutableStateOf("") }
     var statusErr by remember { mutableStateOf(false) }
@@ -886,37 +890,59 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * loadModelsNow 与 refreshSessionsNow 的成功分支——失败时不覆盖旧快照，
      * 否则一次断网就会把上次的真值擦成空表（那正是要避免的"冷启动空白"）。 */
     fun persistStartupSnapshot() {
-        if (bootOwner.isEmpty() || !hostCurrent()) return
-        Prefs.saveSnapshot(Prefs.StartupSnapshot(
-            owner = bootOwner, sessions = sessions, models = providers,
-            serverDefault = serverDefault))
+        synchronized(Prefs) {
+            if (bootOwner.isEmpty() || !hostCurrent()) return
+            val proof = providerProvenance
+            val next = if (proof != null && proof == currentProviderScope() && proof.owner == bootOwner)
+                Prefs.StartupSnapshot(owner = bootOwner, sessions = sessions, models = providers,
+                    serverDefault = serverDefault, modelsOrigin = proof.server, modelsAdmin = proof.admin)
+            else {
+                val old = Prefs.snapshot(bootOwner)
+                old.copy(owner = bootOwner, sessions = sessions)
+            }
+            Prefs.saveSnapshot(next)
+        }
     }
 
     // ---------- 冷启动：模型清单 + 会话列表（网页 boot 的 loadModels/loadSessions） ----------
     suspend fun loadModelsNow(stillCurrent: (() -> Boolean)? = null) {
         if (!hostCurrent()) return
         if (stillCurrent?.invoke() == false) return
+        val requestModelScope = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return
+        synchronized(Prefs) {
+            if (requestModelScope != currentProviderScope() || !hostCurrent()) return
+            if (providerProvenance != null && providerProvenance != requestModelScope) {
+                providers = emptyList()
+                serverDefault = null
+                providerProvenance = null
+            }
+        }
         runCatching { Api.models() }.onSuccess { r ->
-            if (!hostCurrent()) return
-            if (stillCurrent?.invoke() == false) return
-            providers = r.models
-            serverDefault = r.default
-            if (providers.none { it.id == Prefs.defaultProviderId && it.usable })
-                serverDefaultProvider()?.let { Prefs.defaultProviderId = it.id }
-            // 预算迁移的挂点：清单回来才真正确定「那一位默认模型」——旧全局滑杆键
-            // 只在这一刻被搬进按模型存的 map（map 已存在时是 no-op，见 Prefs）。
-            Prefs.migrateContextBudget()
-            // 清单到手即核对一次：服务端把某条上限调小过，本机预算跟着夹下来并说一声
-            val clampedNow = reconcileBudgetCap(currentProvider()?.id ?: "", modelCapK())
-            // 修复轮 I-2：这句清状态**不能无条件**。上一版这里是"同帧两次写"——
-            // 上面 reconcileBudgetCap 刚把「上限降到了…」写进状态条，这里立刻写回空串，
-            // 只有最后一次可见，那句提示等于从没说过。本轮它说过话就让它留在屏上
-            // （状态条自己 6 秒收，见上面那条 LaunchedEffect(status)）。
-            if (providers.any { it.usable } && !clampedNow) setStatus("")
-            persistStartupSnapshot()
+            synchronized(Prefs) {
+                if (!hostCurrent()) return
+                if (requestModelScope != currentProviderScope()) return
+                if (stillCurrent?.invoke() == false) return
+                providers = r.models
+                serverDefault = r.default
+                providerProvenance = requestModelScope
+                if (providers.none { it.id == Prefs.defaultProviderId && it.usable })
+                    serverDefaultProvider()?.let { Prefs.defaultProviderId = it.id }
+                // 预算迁移的挂点：清单回来才真正确定「那一位默认模型」——旧全局滑杆键
+                // 只在这一刻被搬进按模型存的 map（map 已存在时是 no-op，见 Prefs）。
+                Prefs.migrateContextBudget()
+                // 清单到手即核对一次：服务端把某条上限调小过，本机预算跟着夹下来并说一声
+                val clampedNow = reconcileBudgetCap(currentProvider()?.id ?: "", modelCapK())
+                // 修复轮 I-2：这句清状态**不能无条件**。上一版这里是"同帧两次写"——
+                // 上面 reconcileBudgetCap 刚把「上限降到了…」写进状态条，这里立刻写回空串，
+                // 只有最后一次可见，那句提示等于从没说过。本轮它说过话就让它留在屏上
+                // （状态条自己 6 秒收，见上面那条 LaunchedEffect(status)）。
+                if (providers.any { it.usable } && !clampedNow) setStatus("")
+                persistStartupSnapshot()
+            }
         }.onFailure {
             if (it is CancellationException) throw it
-            if (hostCurrent() && stillCurrent?.invoke() != false && !logoutIf401(it))
+            if (hostCurrent() && requestModelScope == currentProviderScope() &&
+                stillCurrent?.invoke() != false && !logoutIf401(it))
                 setStatus(it.message ?: "", true)
         }
     }
@@ -3207,6 +3233,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     SettingsSheet(
                         page = settingsPage ?: "",
                         cachedProviders = providers,
+                        cachedProviderScope = providerProvenance,
                         onOpenPage = { settingsPage = it },
                         onRequireAuth = { mode -> settingsPage = null; onRequireAuth(mode) },
                         onOpenUrl = onOpenUrl,

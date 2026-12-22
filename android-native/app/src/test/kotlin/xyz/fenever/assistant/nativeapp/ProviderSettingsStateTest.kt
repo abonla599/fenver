@@ -55,4 +55,22 @@ class ProviderSettingsStateTest {
         assertThrows(IllegalStateException::class.java){Run{repo.read(fail){cycle.current(it,a)}}.value()}
         assertTrue(cache.snapshot(a).loaded); assertEquals(listOf("preset-fake"),cache.snapshot(a).presets)
     }
+    @Test fun warmSnapshotRequiresOriginOwnerRoleButRetagsCurrentGeneration() {
+        assertTrue(canWarmProviderSnapshot(a.owner,a.server,a.admin,a))
+        assertTrue(canWarmProviderSnapshot(a.owner,a.server,a.admin,newA))
+        assertFalse(canWarmProviderSnapshot(a.owner,"",a.admin,a))
+        assertFalse(canWarmProviderSnapshot(a.owner,a.server,null,a))
+        assertFalse(canWarmProviderSnapshot(a.owner,"https://two.invalid",a.admin,a))
+        assertFalse(canWarmProviderSnapshot("b",a.server,a.admin,a))
+        assertFalse(canWarmProviderSnapshot(a.owner,a.server,true,a))
+        assertFalse(canWarmProviderSnapshot(a.owner,a.server,a.admin,null))
+        assertNotEquals(a,newA)
+    }
+    @Test fun roleChangeCanRefreshWithinMountButNeverRebindOldGenerationOrOrigin() {
+        assertTrue(a.copy(admin = true).sameMountAs(a))
+        assertFalse(newA.sameMountAs(a))
+        assertFalse(a.copy(server = "https://two.invalid").sameMountAs(a))
+        assertFalse(a.copy(owner = "b").sameMountAs(a))
+        assertFalse(a.sameMountAs(null))
+    }
 }

@@ -145,7 +145,7 @@ private object SettingsCache {
     @Volatile var cacheBytes = -1L
 }
 
-private fun currentProviderScope(): ProviderScopeKey? = synchronized(Prefs) {
+internal fun currentProviderScope(): ProviderScopeKey? = synchronized(Prefs) {
     val identity = Prefs.requestIdentity()
     if (identity.owner.isBlank()) return@synchronized null
     val role = Prefs.readIdentities().firstOrNull { it.userId == identity.owner }?.role
@@ -183,7 +183,8 @@ private const val ABOUT_REPO_URL = "https://github.com/abonla599/fenver"
 private const val ABOUT_LICENSE = "Apache-2.0"
 
 @Composable
-fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
+internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
+                  cachedProviderScope: ProviderScopeKey?,
                   onOpenPage: (String?) -> Unit,
                   onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                   onModelsChanged: () -> Unit, onLoggedOut: () -> Unit,
@@ -208,9 +209,8 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     // 这里直接用它当首帧，后台刷新照旧。
     val providerScope = currentProviderScope()
     providerCache.adopt(providerScope)
-    val startingProviderScope = remember { providerScope }
-    val warmProviders = if (providerScope != null && providerScope == startingProviderScope)
-        cachedProviders else emptyList()
+    val warmValid = providerScope != null && cachedProviderScope == providerScope
+    val warmProviders = if (warmValid) cachedProviders else emptyList()
     var providers by remember(providerScope) { mutableStateOf(warmProviders) }
     var serverDefault by remember(providerScope) { mutableStateOf<String?>(null) }
     val modelReads = remember(providerScope) { ProviderReadCycle(providerScope) }
@@ -238,7 +238,7 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     /* 首拉有没有回来过：缓存为空时 providers 也是空的，那不等于"服务端没有模型"。
      * v0.28.2 真机反馈 2 的第二半——把"还没读到"说成「服务端还没有可用的模型」，
      * 人会去添加重复的模型服务；读取中就说读取中。有缓存时直接算已加载。 */
-    var modelsLoaded by remember(providerScope) { mutableStateOf(warmProviders.isNotEmpty()) }
+    var modelsLoaded by remember(providerScope) { mutableStateOf(warmValid) }
     fun reloadProviders(notifyParent: Boolean = true) {
         val ticket = modelReads.begin(currentProviderScope()) ?: return
         scope.launch {
