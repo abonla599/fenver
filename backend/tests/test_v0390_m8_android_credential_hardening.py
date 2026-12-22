@@ -47,8 +47,8 @@ def test_evicted_identities_are_logged_out_server_side():
     # 两个调用点都拿这份清单去调服务端 logout
     assert "val evicted = Prefs.addIdentity(res)" in auth
     assert "Api.logout(dead, accepted)" in auth and "Prefs.requestIdentity() != accepted" in auth
-    assert "val evicted = Prefs.addIdentity(AuthResult(" in settings
-    assert "evicted.forEach { runCatching { Api.logout(it) } }" in settings
+    assert "val dead = Prefs.addIdentity(AuthResult(" in settings
+    assert "Api.logout(dead, accepted)" in settings and "intent.cleanupAllowed(adopted, currentProviderScope())" in settings
     # 退出/删除账号也不再读条目里那个已搬走的 token 字段
     assert "Prefs.tokenFor(ref.userId)" in settings
     assert "Api.logout(tok, accountIdentity)" in settings

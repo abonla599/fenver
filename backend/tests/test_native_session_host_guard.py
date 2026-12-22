@@ -37,13 +37,13 @@ def test_old_persist_result_does_not_reset_active_session():
 
 def test_stale_startup_read_cannot_update_global_prefs():
     load = section("suspend fun loadModelsNow(", "fun saveModelCapabilities(")
-    assert load.index("if (!hostCurrent()) return") < load.index("Api.models()")
-    assert load.index("Api.models()") < load.rindex("if (!hostCurrent()) return") < load.index("Prefs.defaultProviderId =")
+    assert load.index("if (!hostCurrent()) return") < load.index("Api.models(identity)")
+    assert load.index("Api.models(identity)") < load.rindex("if (!hostCurrent()) return") < load.index("Prefs.defaultProviderId =")
     assert "it.sameMountAs(bootProviderScope)" in load
-    assert load.index("if (providerProvenance != null && providerProvenance != requestModelScope)") < load.index("Api.models()")
-    assert load.index("providerProvenance = null") < load.index("Api.models()")
-    assert load.index("val requestModelScope") < load.index("Api.models()")
-    assert load.index("Api.models()") < load.index("if (requestModelScope != currentProviderScope()) return") < load.index("providers = r.models")
+    assert load.index("if (providerProvenance != null && providerProvenance != requestModelScope)") < load.index("Api.models(identity)")
+    assert load.index("providerProvenance = null") < load.index("Api.models(identity)")
+    assert load.index("val requestModelScope") < load.index("Api.models(identity)")
+    assert load.index("Api.models(identity)") < load.index("if (requestModelScope != currentProviderScope()) return") < load.index("providers = r.models")
     assert "providerProvenance = requestModelScope" in load
     refresh = section("suspend fun refreshSessionsNow()", "fun refreshSessions()")
     assert refresh.index("if (!hostCurrent()) return null") < refresh.index("Api.listSessions(ticket.identity)")

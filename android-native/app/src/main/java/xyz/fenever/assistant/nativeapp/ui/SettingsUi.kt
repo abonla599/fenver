@@ -78,6 +78,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -99,6 +100,7 @@ import xyz.fenever.assistant.nativeapp.export.ExportTracker
 import xyz.fenever.assistant.nativeapp.export.ExportIntent
 import xyz.fenever.assistant.nativeapp.export.SessionDownloads
 import xyz.fenever.assistant.nativeapp.ModelInfo
+import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderChannels
@@ -153,6 +155,11 @@ internal fun currentProviderScope(): ProviderScopeKey? = synchronized(Prefs) {
     val role = Prefs.readIdentities().firstOrNull { it.userId == identity.owner }?.role
         ?: return@synchronized null
     ProviderScopeKey(identity.owner, identity.server, identity.generation, role == "admin")
+}
+private fun captureProviderDefault(scope: ProviderScopeKey): MessageScope? = synchronized(Prefs) {
+    if (currentProviderScope() != scope) return@synchronized null
+    val identity = RenewalIdentity(scope.owner, scope.server, scope.generation)
+    Prefs.latestRenewalScope(identity)?.let { MessageScope(scope.owner, scope.server, it) }
 }
 private val providerCache = ScopedProviderCatalog<ProvRow, Preset>()
 private val providerRepository = ProviderReadRepository { Api.myProviders() }
@@ -319,7 +326,10 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 end = if (page.isEmpty()) 0.dp else 16.dp,
                 top = 4.dp, bottom = 22.dp)) {
             when (page) {
-                "providers" -> key(providerScope) { ProvidersPage(providerScope, onChanged = { reloadProviders() }) }
+                "providers" -> key(providerScope) {
+                    ProvidersPage(providerScope, onChanged = { reloadProviders() },
+                        onAdopted = { reenterRequested = true; onLoggedOut() })
+                }
                 "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
                     onTick = { identityTick++ },
                     onRequireAuth = onRequireAuth,
@@ -342,7 +352,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 "reminders" -> RemindersPage(onNote = { t, err -> setStatus(t, err) })
                 else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
                     accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
-                    providers = providers, memoryCount = memoryCount,
+                    providerScope = providerScope, providers = providers, memoryCount = memoryCount,
                     scheduleVal = scheduleVal,
                     identityTick = identityTick,
                     modelsLoading = !modelsLoaded,
@@ -537,7 +547,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
                          onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                          onLoggedOut: () -> Unit,
                          accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
-                         providers: List<ModelInfo>, memoryCount: String,
+                         providerScope: ProviderScopeKey?, providers: List<ModelInfo>, memoryCount: String,
                          scheduleVal: String,
                          identityTick: Int,
                          modelsLoading: Boolean,
@@ -549,6 +559,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     val accountActions = remember(accountIdentity) { AccountPageAuthority(accountIdentity) }
     DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
     fun accountCurrent() = accountHostCurrent() && accountActions.current(Prefs.requestIdentity())
+
+    val defaultActions = remember(providerScope) { ProviderReadCycle(providerScope) }
+    DisposableEffect(defaultActions) { onDispose { defaultActions.dispose() } }
 
     // ---------- 导出（T2.5）：一次点击汇到 startExport ----------
     // 落点是 App 私有外部目录（M-8 第 5 条）：公共 Downloads 里的整段对话对
@@ -692,16 +705,27 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // —— 模型 ——
     SetGroup("模型")
     ModelPickRow(providers, current, identityTick, modelsLoading) { id, p ->
-        // 网页 renderModelSelect 的 select：选不可用的 → 一句红字 + 弹回原值
+        if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
         if (!p.usable) {
             onNote(if (admin) "这个模型还没配密钥，先去「设置 → 模型服务」补上"
             else "这个模型还没配密钥，找管理员处理", true)
             return@ModelPickRow
         }
+        val (ticket, credential) = synchronized(Prefs) {
+            if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
+            if (id == Prefs.defaultProviderId) { onNote("", false); return@ModelPickRow }
+            val action = defaultActions.begin(currentProviderScope()) ?: return@ModelPickRow
+            val captured = captureProviderDefault(action.scope)
+            Prefs.defaultProviderId = id
+            action to captured
+        }
         onNote("", false)
-        if (id == Prefs.defaultProviderId) return@ModelPickRow
-        Prefs.defaultProviderId = id
-        scope.launch { runCatching { Api.setMyDefaultProvider(id) } }
+        if (credential != null) scope.launch {
+            if (!defaultActions.current(ticket, currentProviderScope()) || !credential.current()) return@launch
+            try { Api.setMyDefaultProvider(id, credential) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* local fallback */ }
+        }
         onModelsChanged()
         onTick()
     }
@@ -1472,7 +1496,8 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     val scope = rememberCoroutineScope()
     val admin = providerScope.admin
     val reads = remember(providerScope) { ProviderReadCycle(providerScope) }
-    DisposableEffect(reads) { onDispose { reads.dispose() } }
+    val formIntents = remember(providerScope) { ProviderFormIntents() }
+    DisposableEffect(reads, formIntents) { onDispose { reads.dispose(); formIntents.dispose() } }
     val cached = providerCache.snapshot(providerScope)
     var catalog by remember(providerScope) { mutableStateOf(cached) }
     val shared = catalog.shared
@@ -1501,8 +1526,9 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     var fVision by remember { mutableStateOf(false) }
     var keyPh by remember { mutableStateOf("填入 API Key") }
     var result by remember { mutableStateOf("") }
-    var confirmDel by remember { mutableStateOf<ProvRow?>(null) }
-    var delScope by remember { mutableStateOf("mine") }
+    data class DeleteCandidate(val row: ProvRow, val adminTarget: Boolean)
+    var confirmDel by remember { mutableStateOf<DeleteCandidate?>(null) }
+    var deleteBusy by remember { mutableStateOf(false) }
     var tokenInput by remember { mutableStateOf("") }
     var tokenBusy by remember { mutableStateOf(false) }
 
@@ -1553,7 +1579,10 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         put("supports_vision", fVision); put("is_default", false)
     }
     fun testBox(t: String) { result = t }
+    fun changedForm() { formIntents.changed(); result = "" }
     fun openForm(p: ProvRow?, scopeName: String) {
+        if (!mounted() || (scopeName == "admin" && !admin)) return
+        changedForm()
         editingId = p?.id ?: ""
         formScope = scopeName
         fLabel = p?.label ?: ""; fBase = p?.baseUrl ?: ""
@@ -1566,24 +1595,77 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
             "已设置（${p.keyMasked}），留空则不修改" else "填入 API Key"
         result = ""; formOpen = true
     }
+    fun resultText(r: JsonObject): String {
+        val ok = r["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+        return (if (ok) "✅ " else "❌ ") + (r["detail"]?.jsonPrimitive?.contentOrNull ?: "")
+    }
     fun runTest(id: String, adminFirst: Boolean) {
+        if (!mounted() || (adminFirst && !admin)) return
+        val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
+        val ticket = formIntents.beginTest() ?: return
+        testBox("测试中…")
         scope.launch {
-            testBox("测试中…")
-            runCatching {
-                if (adminFirst) Api.testProvider(id) else Api.testMyProvider(id)
-            }.onSuccess { r ->
-                val ok = r["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-                testBox((if (ok) "✅ " else "❌ ") +
-                    (r["detail"]?.jsonPrimitive?.contentOrNull ?: ""))
-            }.onFailure { testBox("❌ " + (it.message ?: "")) }
+            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket)
+            if (!current()) return@launch
+            try {
+                val r = if (adminFirst) Api.testProvider(id, credential) else Api.testMyProvider(id, credential)
+                if (current()) testBox(resultText(r))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (current()) testBox("❌ " + (e.message ?: "")) }
+        }
+    }
+    fun runDraftTest() {
+        val adminTarget = formScope == "admin"
+        if (!mounted() || (adminTarget && !admin)) return
+        val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
+        val body = draft()
+        val ticket = formIntents.beginTest() ?: return
+        testBox("测试中…")
+        scope.launch {
+            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket)
+            if (!current()) return@launch
+            try {
+                val r = if (adminTarget) Api.testProviderDraft(body, credential) else Api.testMyProviderDraft(body, credential)
+                if (current()) testBox(resultText(r))
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { if (current()) testBox("❌ " + (e.message ?: "")) }
+        }
+    }
+    fun saveDraft() {
+        val adminTarget = formScope == "admin"
+        if (!mounted() || (adminTarget && !admin)) return
+        val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
+        val id = editingId
+        val body = draft()
+        val ticket = formIntents.beginSave() ?: return
+        scope.launch {
+            try {
+                if (!mounted() || !credential.current() || !formIntents.currentSave(ticket)) return@launch
+                if (id.isNotEmpty()) {
+                    if (adminTarget) Api.updateProvider(id, body, credential)
+                    else Api.updateMyProvider(id, body, credential)
+                } else if (adminTarget) Api.addProvider(body, credential)
+                else Api.addMyProvider(body, credential)
+                if (!mounted() || !credential.current()) return@launch
+                if (formIntents.currentSave(ticket)) {
+                    formOpen = false; editingId = ""; fKey = ""
+                    changedForm(); testBox("✅ 已保存")
+                }
+                reload(); onChanged()
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (mounted() && credential.current() && formIntents.currentSave(ticket) && formIntents.currentResult(ticket))
+                    testBox("❌ " + (e.message ?: ""))
+            } finally { formIntents.finishSave(ticket) }
         }
     }
     fun setMyDefault(id: String) {
         if (!mounted()) return
         val intent = ++defaultIntent
+        val credential = captureProviderDefault(providerScope)
         scope.launch {
             if (!mounted() || intent != defaultIntent) return@launch
-            try { Api.setMyDefaultProvider(id) }
+            try { if (credential != null && credential.current()) Api.setMyDefaultProvider(id, credential) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Preserve the manual local fallback. */ }
             synchronized(Prefs) {
@@ -1615,15 +1697,16 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
                 onTest = { id -> runTest(id, admin) },
                 onMyDefault = { id -> setMyDefault(id) },
                 onSiteDefault = if (admin) ({ id ->
+                    val credential = captureProviderDefault(providerScope)
                     scope.launch {
                         if (!mounted()) return@launch
-                        try { Api.setDefaultProvider(id) }
+                        try { if (credential != null && credential.current()) Api.setDefaultProvider(id, credential) }
                         catch (e: CancellationException) { throw e }
                         catch (_: Exception) { /* Keep the existing refresh-on-failure behavior. */ }
                         if (mounted()) { reload(); onChanged() }
                     }
                 }) else null,
-                onDelete = { row -> confirmDel = row; delScope = "admin" })
+                onDelete = { row -> if (mounted() && admin && !deleteBusy) confirmDel = DeleteCandidate(row, true) })
         }
     }
     if (admin) {
@@ -1640,7 +1723,7 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
                 onTest = { id -> runTest(id, false) },
                 onMyDefault = { id -> setMyDefault(id) },
                 onSiteDefault = null,
-                onDelete = { row -> confirmDel = row; delScope = "mine" })
+                onDelete = { row -> if (mounted() && !deleteBusy) confirmDel = DeleteCandidate(row, false) })
         }
     }
     Spacer(Modifier.height(8.dp))
@@ -1658,6 +1741,8 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
                         Box(Modifier.clip(CircleShape)
                             .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
                             .clickable {
+                                if (!mounted()) return@clickable
+                                changedForm()
                                 if (editingId.isEmpty()) fLabel = ps.label
                                 fBase = ps.baseUrl; fModel = ps.model
                                 // 预置自带的上限只在这一次进草稿（新建才发；编辑态点开也发不出去）
@@ -1680,10 +1765,10 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
                         modifier = Modifier.padding(bottom = 10.dp))
                 }
             }
-            Field("显示名称", "例如 DeepSeek Chat", fLabel, { fLabel = it })
-            Field("Base URL", "https://api.deepseek.com/v1", fBase, { fBase = it })
-            Field("API Key", keyPh, fKey, { fKey = it }, password = true)
-            Field("模型名", "deepseek-flash / qwen-vl-max", fModel, { fModel = it })
+            Field("显示名称", "例如 DeepSeek Chat", fLabel, { changedForm(); fLabel = it })
+            Field("Base URL", "https://api.deepseek.com/v1", fBase, { changedForm(); fBase = it })
+            Field("API Key", keyPh, fKey, { changedForm(); fKey = it }, password = true)
+            Field("模型名", "deepseek-flash / qwen-vl-max", fModel, { changedForm(); fModel = it })
             // v0.39.x Task 10：这里原来是 Field("上下文上限（K token）"…)——上限的输入项
             // 撤到模型卡（两处都能改 = 两个真相），这一页只留连接配置。
             Text("模型上限与思考能力在「选择模型」里管理；这一页只放连接配置。",
@@ -1691,41 +1776,15 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
                 modifier = Modifier.padding(bottom = 12.dp))
             Row(verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(bottom = 14.dp)) {
-                Checkbox(fVision, { fVision = it })
+                Checkbox(fVision, { changedForm(); fVision = it })
                 Text("该模型支持图片输入（视觉）", fontSize = 14.sp,
                     color = MaterialTheme.colorScheme.onSurface)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                SetMini("测试连通") {
-                    scope.launch {
-                        testBox("测试中…")
-                        runCatching {
-                            if (formScope != "admin") Api.testMyProviderDraft(draft())
-                            else Api.testProviderDraft(draft())
-                        }.onSuccess { r ->
-                            val ok = r["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-                            testBox((if (ok) "✅ " else "❌ ") +
-                                (r["detail"]?.jsonPrimitive?.contentOrNull ?: ""))
-                        }.onFailure { testBox("❌ " + (it.message ?: "")) }
-                    }
-                }
-                SetMiniPrimary("保存") {
-                    scope.launch {
-                        runCatching {
-                            if (editingId.isNotEmpty()) {
-                                if (formScope != "admin") Api.updateMyProvider(editingId, draft())
-                                else Api.updateProvider(editingId, draft())
-                            } else if (formScope != "admin") Api.addMyProvider(draft())
-                            else Api.addProvider(draft())
-                        }.onSuccess {
-                            testBox("✅ 已保存")
-                            formOpen = false; editingId = ""
-                            reload(); onChanged()
-                        }.onFailure { testBox("❌ " + (it.message ?: "")) }
-                    }
-                }
-                SetMini("取消") { formOpen = false; editingId = ""; result = "" }
+                SetMini("测试连通") { runDraftTest() }
+                SetMiniPrimary("保存") { saveDraft() }
+                SetMini("取消") { changedForm(); formOpen = false; editingId = ""; fKey = "" }
             }
             if (result.isNotEmpty()) {
                 Text(result, fontSize = 13.sp,
@@ -1740,21 +1799,40 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     if (admin) {
         Spacer(Modifier.height(16.dp))
         FormRow("访问令牌", tokenInput, { tokenInput = it }, "保存") {
-            if (tokenBusy) return@FormRow
+            if (tokenBusy || !mounted() || !admin) return@FormRow
             val t = tokenInput.trim()
             if (t.isEmpty()) { testBox("令牌那一格还是空的"); return@FormRow }
+            val origin = RenewalIdentity(providerScope.owner, providerScope.server, providerScope.generation)
+            val intent = ProviderAdoptionIntent(providerScope)
+            fun currentAdoption() = mounted() && intent.current(currentProviderScope()) &&
+                Prefs.requestIdentity() == origin
             tokenBusy = true
             scope.launch {
-                runCatching { Api.adopt(t) }.onSuccess { info ->
-                    tokenInput = ""; tokenBusy = false; result = ""
-                    // 本机收编这个人（明文令牌只活过这一次请求头，之后进 Keystore 加密区）
-                    val evicted = Prefs.addIdentity(AuthResult(token = t, user_id = info.user_id,
-                        username = info.username, role = info.role))
-                    if (evicted.isNotEmpty()) scope.launch {
-                        evicted.forEach { runCatching { Api.logout(it) } }
+                try {
+                    if (!currentAdoption()) return@launch
+                    val info = Api.adopt(t, origin)
+                    val (evicted, adopted) = synchronized(Prefs) {
+                        if (!currentAdoption()) return@launch
+                        require(info.user_id.isNotBlank()) { "身份响应不完整" }
+                        val dead = Prefs.addIdentity(AuthResult(token = t, user_id = info.user_id,
+                            username = info.username, role = info.role))
+                        dead to currentProviderScope()
                     }
+                    tokenInput = ""; result = ""
                     onAdopted()
-                }.onFailure { tokenBusy = false; testBox("这枚凭据没被认：" + (it.message ?: "")) }
+                    if (adopted != null && evicted.isNotEmpty()) withContext(NonCancellable) {
+                        val accepted = RenewalIdentity(adopted.owner, adopted.server, adopted.generation)
+                        for (dead in evicted) {
+                            if (!intent.cleanupAllowed(adopted, currentProviderScope())) break
+                            try { Api.logout(dead, accepted) }
+                            catch (ce: CancellationException) { throw ce }
+                            catch (_: Exception) { /* one best-effort attempt; no replay */ }
+                        }
+                    }
+                } catch (ce: CancellationException) { throw ce }
+                catch (e: Exception) {
+                    if (currentAdoption()) testBox("这枚凭据没被认：" + (e.message ?: ""))
+                } finally { if (currentAdoption()) tokenBusy = false }
             }
         }
         if (result.isNotEmpty()) {
@@ -1765,22 +1843,29 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         }
     }
 
-    confirmDel?.let { row ->
-        AlertDialog(onDismissRequest = { confirmDel = null },
-            title = { Text("删除「${row.label}」？") },
+    confirmDel?.let { candidate ->
+        AlertDialog(onDismissRequest = { if (confirmDel === candidate) confirmDel = null },
+            title = { Text("删除「${candidate.row.label}」？") },
             confirmButton = {
                 TextButton(onClick = {
-                    val r = row; val sc = delScope; confirmDel = null
+                    if (!mounted() || deleteBusy || confirmDel !== candidate || (candidate.adminTarget && !admin)) return@TextButton
+                    val credential = captureProviderDefault(providerScope)
+                    confirmDel = null
+                    if (credential == null) { testBox("❌ 请重新登录"); return@TextButton }
+                    deleteBusy = true
                     scope.launch {
-                        runCatching {
-                            if (sc == "admin") Api.deleteProvider(r.id)
-                            else Api.deleteMyProvider(r.id)
-                        }
-                        reload(); onChanged()
+                        try {
+                            if (!mounted() || !credential.current()) return@launch
+                            if (candidate.adminTarget) Api.deleteProvider(candidate.row.id, credential)
+                            else Api.deleteMyProvider(candidate.row.id, credential)
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* refresh on failure */ }
+                        finally { deleteBusy = false }
+                        if (mounted() && credential.current()) { reload(); onChanged() }
                     }
                 }) { Text("删除", color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { confirmDel = null }) { Text("取消") } })
+            dismissButton = { TextButton(onClick = { if (confirmDel === candidate) confirmDel = null }) { Text("取消") } })
     }
 }
 

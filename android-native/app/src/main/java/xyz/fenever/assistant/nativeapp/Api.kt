@@ -470,6 +470,9 @@ object Api {
     suspend fun adopt(token: String): MeResult =
         json.decodeFromString<MeResult>(call("/v1/auth/adopt", "POST", null, token))
 
+    internal suspend fun adopt(token: String, expectedIdentity: RenewalIdentity): MeResult =
+        json.decodeFromString<MeResult>(call("/v1/auth/adopt", "POST", null, token, expectedIdentity))
+
     /** 撤销指定那一枚令牌（删掉清单里某个人时用它自己的令牌，不当场切换身份）。 */
     suspend fun logout(tokenOverride: String) {
         call("/v1/auth/logout", "POST", "{}", tokenOverride)
@@ -641,30 +644,76 @@ object Api {
     }
     suspend fun deleteProvider(id: String) { call("/v1/providers/" + enc(id), "DELETE") }
 
-    // ---------- 附件 ----------
-    suspend fun upload(bytes: ByteArray, filename: String, mime: String): UploadInfo =
-        withContext(Dispatchers.IO) {
-            val part = MultipartBody.Part.createFormData("file", filename,
-                bytes.toRequestBody(mime.ifBlank { "application/octet-stream" }.toMediaType()))
-            val body = MultipartBody.Builder().setType(MultipartBody.FORM).addPart(part).build()
-            val rb = request("/v1/uploads").post(body)
-            client.newCall(rb.build()).execute().use { res ->
-                val text = res.body?.string() ?: ""
-                if (!res.isSuccessful) throw ApiException(res.code, failDetail(text, res.code))
-                json.decodeFromString<UploadInfo>(text)
-            }
-        }
-
-    /* 消息气泡里的图片缩略图：网页端是 fetch(...)/file → blob URL；
-       原生侧取同一端点的字节自己解码，取不到就退化成 📄 文件名（同一降级语义）。 */
-    suspend fun uploadBytes(id: String): ByteArray = withContext(Dispatchers.IO) {
-        val rb = request("/v1/uploads/" + enc(id) + "/file")
-        client.newCall(rb.build()).execute().use { res ->
-            val text = if (res.isSuccessful) null else res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw ApiException(res.code, failDetail(text.orEmpty(), res.code))
-            res.body?.bytes() ?: ByteArray(0)
-        }
+    internal suspend fun models(identity: RenewalIdentity): ModelsResult =
+        json.decodeFromString(call("/v1/models", expectedIdentity = identity))
+    internal suspend fun myProviders(identity: RenewalIdentity): JsonObject =
+        json.parseToJsonElement(call("/v1/me/providers", expectedIdentity = identity)).jsonObject
+    internal suspend fun setMyDefaultProvider(id: String, scope: MessageScope) {
+        messageRequest("/v1/me/providers/default", obj(listOf("provider_id" to s(id))), "POST", scope)
     }
+    internal suspend fun setDefaultProvider(id: String, scope: MessageScope) {
+        messageRequest("/v1/providers/" + enc(id) + "/default", null, "POST", scope)
+    }
+    internal suspend fun addMyProvider(rec: JsonObject, scope: MessageScope) {
+        messageRequest("/v1/me/providers", rec.toString(), "POST", scope)
+    }
+    internal suspend fun updateMyProvider(id: String, rec: JsonObject, scope: MessageScope) {
+        messageRequest("/v1/me/providers/" + enc(id), rec.toString(), "PUT", scope)
+    }
+    internal suspend fun deleteMyProvider(id: String, scope: MessageScope) {
+        messageRequest("/v1/me/providers/" + enc(id), null, "DELETE", scope)
+    }
+    internal suspend fun testMyProvider(id: String, scope: MessageScope): JsonObject =
+        json.parseToJsonElement(messageRequest("/v1/me/providers/" + enc(id) + "/test", null, "POST", scope)).jsonObject
+    internal suspend fun testMyProviderDraft(rec: JsonObject, scope: MessageScope): JsonObject =
+        json.parseToJsonElement(messageRequest("/v1/me/providers/test", rec.toString(), "POST", scope)).jsonObject
+    internal suspend fun addProvider(rec: JsonObject, scope: MessageScope) {
+        messageRequest("/v1/providers", rec.toString(), "POST", scope)
+    }
+    internal suspend fun updateProvider(id: String, rec: JsonObject, scope: MessageScope) {
+        messageRequest("/v1/providers/" + enc(id), rec.toString(), "PUT", scope)
+    }
+    internal suspend fun deleteProvider(id: String, scope: MessageScope) {
+        messageRequest("/v1/providers/" + enc(id), null, "DELETE", scope)
+    }
+    internal suspend fun testProvider(id: String, scope: MessageScope): JsonObject =
+        json.parseToJsonElement(messageRequest("/v1/providers/" + enc(id) + "/test", null, "POST", scope)).jsonObject
+    internal suspend fun testProviderDraft(rec: JsonObject, scope: MessageScope): JsonObject =
+        json.parseToJsonElement(messageRequest("/v1/providers/test", rec.toString(), "POST", scope)).jsonObject
+
+    // ---------- 附件 ----------
+    private val attachmentTransport = AttachmentTransport(client)
+
+    private suspend fun attachmentRequest(path: String, body: okhttp3.RequestBody?, scope: MessageScope): ByteArray {
+        if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
+        val response = try {
+            withContext(Dispatchers.IO) {
+                attachmentTransport.exchange(path, body, scope.server, scope.token, scope::current)
+            }
+        } catch (_: AttachmentScopeChanged) {
+            throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
+        }
+        if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
+        if (response.code !in 200..299)
+            throw ApiException(response.code, failDetail(response.bytes.decodeToString(), response.code))
+        return response.bytes
+    }
+
+    suspend fun upload(bytes: ByteArray, filename: String, mime: String): UploadInfo =
+        upload(bytes, filename, mime, messageScope(Prefs.currentEntry()?.userId.orEmpty(), Prefs.baseUrl))
+
+    internal suspend fun upload(bytes: ByteArray, filename: String, mime: String, scope: MessageScope): UploadInfo {
+        val part = MultipartBody.Part.createFormData("file", filename,
+            bytes.toRequestBody(mime.ifBlank { "application/octet-stream" }.toMediaType()))
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM).addPart(part).build()
+        return json.decodeFromString(attachmentRequest("/v1/uploads", body, scope).decodeToString())
+    }
+
+    suspend fun uploadBytes(id: String): ByteArray =
+        uploadBytes(id, messageScope(Prefs.currentEntry()?.userId.orEmpty(), Prefs.baseUrl))
+
+    internal suspend fun uploadBytes(id: String, scope: MessageScope): ByteArray =
+        attachmentRequest("/v1/uploads/" + enc(id) + "/file", null, scope)
 
     // ---------- 对话 ----------
     /* token 估算与截断逐行照抄 app.js 的 estimateTokens/truncateWithin：
@@ -827,6 +876,8 @@ object Api {
      * 返回原样 JSON 而不是在这儿 decode：取值与"缺键给什么"的判断收在纯 JVM 的
      * core/TaskCard.java 里，台架（tools/shell_jvm_tests.py）能把每条判据真跑一遍。 */
     suspend fun listTasks(): String = call("/v1/tasks")
+    internal suspend fun listTasks(identity: RenewalIdentity): String =
+        call("/v1/tasks", expectedIdentity = identity)
 
     suspend fun taskPage(offset: Int, status: String): String {
         val size = xyz.fenever.assistant.core.TaskCenter.PAGE_SIZE
@@ -882,6 +933,8 @@ object Api {
         taskWrite("/v1/tasks/" + enc(taskId) + "/cancel", null, owner, server)
 
     suspend fun getTask(taskId: String): String = call("/v1/tasks/" + enc(taskId))
+    internal suspend fun getTask(taskId: String, identity: RenewalIdentity): String =
+        call("/v1/tasks/" + enc(taskId), expectedIdentity = identity)
 
     suspend fun answerTask(goal: String, taskId: String, userAnswer: String,
                            waitingSince: String, owner: String, server: String,

@@ -94,6 +94,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -221,6 +222,8 @@ data class QueuedMsg(val id: String, val text: String,
 /** 插话请求：「就现在发这一条」连同出发时的会话坐标——流收尾时对不上号就把它
  *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
 private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
+private data class AttachmentLaunch(val navigation: SessionReadTicket, val scope: MessageScope)
+private data class AttachmentPayload(val bytes: ByteArray, val name: String, val mime: String)
 
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
 private const val QUEUE_DRAFT_KEY = "__draft__"
@@ -271,21 +274,6 @@ data class ApprovalState(
     val resolved: Boolean = false,
     val decision: String = "",  // "allow" / "reject" / "timeout" / "unknown"
     val submitting: Boolean = false,
-)
-
-/* v0.35 #99「需要你输入」卡片的本机状态。detailJson 是 GET /v1/tasks/{id} 的原样回包：
- * 卡片上每个字都由 core.TaskCard 从这一份 JSON 现算，不把服务端文本拆成多个字段再拼。
- * 状态住在 ChatScreen 这一层（LazyColumn 条目滚出视口会销毁组合，记在条目里会丢），
- * 并随身份一起 remember：换账号时旧卡片（常是验证码）一个字节都不留。
- * owner 是抓取时的那一个 user_id；任何一枪回来先比它，对不上就整段丢掉。 */
-private data class TaskCardUi(
-    val owner: String,
-    val server: String,
-    val taskId: String,
-    val detailJson: String,
-    val draft: String = "",
-    val busy: Boolean = false,
-    val error: String = "",
 )
 
 /* 落盘步 → UI 步：全量读法（缺键给空值），认不出的 kind 不猜形状、只把能给的字留下。 */
@@ -547,8 +535,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var streamApproval by remember { mutableStateOf<ApprovalState?>(null) }
     // v0.35 #99 任务卡片：当前在 waiting_user 的那一条（由 GET /v1/tasks 找到、详情由
     // GET /v1/tasks/{id} 现读）。流上的挂起前缀只触发"去读一次"，从不当卡片状态用。
-    var taskCard by remember(identityId) { mutableStateOf<TaskCardUi?>(null) }
-    var taskReadVersion by remember(identityId) { mutableIntStateOf(0) }
+    val taskCardVm = remember(navigationStore) { InlineTaskCardViewModel.obtain(navigationStore, Prefs.requestIdentity()) }
+    val taskCards = taskCardVm.cards
+    val taskCard by taskCardVm.cardState
     /* v0.39.x 驾驶舱 Task 6 的三张表（都随身份 remember——换账号不能把上一个人的
      * 用量/整理画到新会话头上，网页 resetViewForIdentity 的本机对位）：
      * - lastUsageByKey / lastClientKByKey：done.usage 落账与校准锚点，键「会话:模型」；
@@ -604,7 +593,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * - budgetClamped：上限被调小后把本机预算夹下来的那一笔（id/夹前/夹后），
      *   模型卡据此说一句人话；弹单关掉即消化（网页是渲染一次即清，Compose 不许在
      *   组合期写状态，所以收口点放在 onClose——差在哪已写进 Task 10 报告）。 */
-    var providerRecords by remember(identityId) { mutableStateOf(mapOf<String, JsonObject>()) }
+    val modelRecords = remember(navigationStore) { ModelRecordAuthority(bootProviderScope) }
+    val modelListReads = remember(navigationStore) { ModelRecordAuthority(bootProviderScope) }
+    DisposableEffect(modelRecords, modelListReads) {
+        onDispose { modelRecords.dispose(); modelListReads.dispose() }
+    }
+    var providerRecords by remember(navigationStore) { mutableStateOf(mapOf<String, JsonObject>()) }
+    fun invalidateProviderRecords() { modelRecords.invalidate(); providerRecords = emptyMap() }
+    var modelMenuGeneration by remember { mutableIntStateOf(0) }
+    var modelDefaultIntent by remember { mutableIntStateOf(0) }
     var modelCardOpen by remember { mutableStateOf("") }
     var modelManage by remember { mutableStateOf(false) }
     var modelSaving by remember { mutableStateOf(false) }
@@ -618,6 +615,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 清的都是本机快照态，不写 SharedPreferences，所以组合外调用是安全的。 */
     fun closeModelMenu() {
         modelMenuOpen = false
+        modelMenuGeneration++
         modelCardOpen = ""
         budgetClamped = null
         modelSaved = null
@@ -707,7 +705,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (!hostCurrent()) return true // Consume stale 401; never forget the newly active identity.
             // 任务卡片里常是短信验证码/收货地址：落登录页这一刻就要让它消失，
             // 不等下一次重组或下一次读列表。
-            taskCard = null
+            taskCards.clear()
             Prefs.forgetCurrent(); onLoggedOut(); return true
         }
         return false
@@ -726,52 +724,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         else TaskCard.NETWORK_ERROR_TEXT
 
     suspend fun refreshTaskCard() {
-        val version = ++taskReadVersion
-        val owner = Prefs.currentEntry()?.userId.orEmpty()
-        val server = Prefs.baseUrl
-        fun stale() = version != taskReadVersion || Prefs.currentEntry()?.userId.orEmpty() != owner ||
-                Prefs.baseUrl != server
-        if (owner.isEmpty()) { taskCard = null; return }
-        val listRaw = try {
-            Api.listTasks()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (stale()) return
-            if (logoutIf401(e)) { taskCard = null; return }
-            // 列表没读到：已经显示着的那份不动（它仍是最后一次读到的真相），只把
-            // 读不到这件事落在卡片上；没有卡片时不凭空造一张错误卡。
-            taskCard = taskCard?.copy(error = taskReadError(e))
-            return
-        }
-        if (stale()) return
-        val id = TaskCard.waitingTaskId(listRaw, owner)
-        if (id.isEmpty()) { taskCard = null; return }
-        val detailRaw = try {
-            Api.getTask(id)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (stale()) return
-            if (logoutIf401(e)) { taskCard = null; return }
-            val cur = taskCard
-            if (cur != null && cur.owner == owner && cur.taskId == id)
-                taskCard = cur.copy(error = taskReadError(e))
-            return
-        }
-        if (stale()) return
-        val view = TaskCard.view(detailRaw, false)
-        taskCard = if (!view.visible || view.taskId != id || view.owner != owner) null else {
-            // 在途标记跟任务走，草稿只跟同一道问题走。
-            val cur = taskCard?.takeIf { it.owner == owner && it.server == server && it.taskId == id }
-            val draft = cur?.takeIf { view.sameQuestion(TaskCard.view(it.detailJson, false)) }?.draft
-            TaskCardUi(owner, server, id, detailRaw, draft = draft.orEmpty(),
-                busy = cur?.busy ?: false)
-        }
+        if (!hostCurrent()) return
+        taskCards.refresh(
+            now = Prefs::requestIdentity,
+            listRaw = { Api.listTasks(taskCardVm.identity) },
+            detailRaw = { Api.getTask(it, taskCardVm.identity) },
+            handleAuthFailure = ::logoutIf401,
+            errorText = ::taskReadError,
+        )
     }
 
-    fun submitTaskAnswer() {
-        val cur = taskCard ?: return
+    fun submitTaskAnswer(rendered: TaskCardUi) {
+        val cur = taskCards.rendered(rendered, Prefs.requestIdentity()) ?: return
         if (cur.busy) return                      // 双击/连点：第二下直接丢，不送第二枪
         val text = cur.draft.trim()
         if (text.isEmpty()) return
@@ -780,8 +744,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             (Prefs.currentEntry()?.userId != cur.owner || Prefs.baseUrl != cur.server)) return
         val owner = cur.owner
         val server = cur.server
-        fun current() = Prefs.currentEntry()?.userId == owner && Prefs.baseUrl == server
-        taskCard = cur.copy(busy = true, error = "")
+        fun current() = hostCurrent() && taskCards.current(Prefs.requestIdentity())
+        if (!taskCards.replaceAnswerCard(cur, cur.copy(busy = true, error = ""), Prefs.requestIdentity())) return
         scope.launch {
             var loggedOut = false
             var cancelled = false
@@ -799,26 +763,27 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 if (!current()) return@launch
                 if (logoutIf401(e)) {
                     loggedOut = true
-                    taskCard = null
+                    taskCards.clear()
                 } else if (current()) {
                     failure = taskReadError(e)
                 }
             } finally {
                 if (!loggedOut && current()) {
-                    val now = taskCard
+                    val now = taskCards.card
                     if (now != null && now.owner == owner && now.server == server && now.taskId == view.taskId) {
                         // 取消（整壳被换掉）也要把在途标记收回；只有真跑完的那一枪才
                         // 需要再去 GET 一次——取消之后界面已经不归这一次组合管了。
-                        taskCard = now.copy(busy = false,
-                            draft = if (cancelled || failure.isNotEmpty()) now.draft else "")
+                        taskCards.replaceAnswerCard(now, now.copy(busy = false,
+                            draft = if (cancelled || failure.isNotEmpty() || now.questionLease !== cur.questionLease)
+                                now.draft else ""), Prefs.requestIdentity())
                     }
                     if (!cancelled) {
                         refreshTaskCard()
-                        val latest = taskCard
+                        val latest = taskCards.card
                         if (failure.isNotEmpty() && latest != null && latest.owner == owner && latest.server == server &&
-                            latest.taskId == view.taskId && latest.error.isEmpty() && !latest.busy &&
+                            latest.questionLease === cur.questionLease && latest.error.isEmpty() && !latest.busy &&
                             current()) {
-                            taskCard = latest.copy(error = failure)
+                            taskCards.replaceAnswerCard(latest, latest.copy(error = failure), Prefs.requestIdentity())
                         }
                     }
                 }
@@ -867,7 +832,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* 全量 PUT 的原料：/v1/me/providers 的 shared + mine 两段按 id 建一份缓存。
      * 只在需要编辑时读一次（缓存为空才发这一枪），读不到就让保存键禁用并在卡上明说。 */
     suspend fun loadProviderRecordsNow() {
-        runCatching { Api.myProviders() }.onSuccess { data ->
+        if (!hostCurrent()) return
+        val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return
+        if (!modelRecords.provenFor(active) && providerRecords.isNotEmpty()) invalidateProviderRecords()
+        val ticket = modelRecords.begin(active) ?: return
+        val identity = RenewalIdentity(active.owner, active.server, active.generation)
+        runCatching { Api.myProviders(identity) }.onSuccess { data ->
+            if (!hostCurrent() || !modelRecords.current(ticket, currentProviderScope())) return
             val out = mutableMapOf<String, JsonObject>()
             for (section in listOf("shared", "mine")) {
                 ((data[section] as? JsonArray) ?: JsonArray(emptyList())).forEach { el ->
@@ -876,8 +847,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     if (rid.isNotEmpty()) out[rid] = o
                 }
             }
-            providerRecords = out
-        }
+            if (hostCurrent() && modelRecords.publish(ticket, currentProviderScope())) providerRecords = out
+        }.onFailure { if (it is CancellationException) throw it }
     }
     fun loadProviderRecords() { scope.launch { loadProviderRecordsNow() } }
 
@@ -911,13 +882,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 providers = emptyList()
                 serverDefault = null
                 providerProvenance = null
+                invalidateProviderRecords()
             }
         }
-        runCatching { Api.models() }.onSuccess { r ->
+        val ticket = modelListReads.begin(requestModelScope) ?: return
+        val identity = RenewalIdentity(requestModelScope.owner, requestModelScope.server, requestModelScope.generation)
+        runCatching { Api.models(identity) }.onSuccess { r ->
             synchronized(Prefs) {
                 if (!hostCurrent()) return
                 if (requestModelScope != currentProviderScope()) return
                 if (stillCurrent?.invoke() == false) return
+                if (!modelListReads.publish(ticket, currentProviderScope())) return
                 providers = r.models
                 serverDefault = r.default
                 providerProvenance = requestModelScope
@@ -938,6 +913,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }.onFailure {
             if (it is CancellationException) throw it
             if (hostCurrent() && requestModelScope == currentProviderScope() &&
+                modelListReads.current(ticket, currentProviderScope()) &&
                 stillCurrent?.invoke() != false && !logoutIf401(it))
                 setStatus(it.message ?: "", true)
         }
@@ -949,31 +925,48 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 只读、服务端仍二次校验，两边都不许省。
      * 成功后按「先记录、后清单」重读：反过来的话卡片会在新缓存落地之前自己再发一枪。 */
     fun saveModelCapabilities(id: String, patch: JsonObject) {
-        val rec = providerRecords[id]
+        val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return
+        if (!hostCurrent() || providerProvenance != active || !modelMenuOpen || !modelManage || modelCardOpen != id || modelSaving) return
+        val item = providers.firstOrNull { it.id == id && it.can_edit } ?: return
+        if (item.shared) return // #228: no native administrator reauthentication yet.
+        val rec = providerRecords[id].takeIf { modelRecords.provenFor(active) }
         if (rec == null) {
-            modelCardError = "没拿到这条模型的完整记录，保存已禁用：模型目录里没有 base_url，" +
-                "拿它 PUT 等于把上游地址洗掉。请先开一次「设置 → 模型服务」再回来。"
+            modelCardError = "没拿到这条模型的完整记录，保存已禁用：模型目录里没有 base_url，拿它 PUT 等于把上游地址洗掉。请先开一次「设置 → 模型服务」再回来。"
             return
         }
+        val adminTarget = providerCapabilityScope(rec) == "admin"
+        if (adminTarget != item.shared) return
+        val body = runCatching { capabilityBody(rec, patch) }.getOrElse {
+            modelCardError = it.message ?: "保存失败：模型记录不完整"; return
+        }
+        val expected = RenewalIdentity(active.owner, active.server, active.generation)
+        val credential = Prefs.latestRenewalScope(expected)?.let { MessageScope(active.owner, active.server, it) }
+        if (credential == null || currentProviderScope() != active) { modelCardError = "登录状态已变化，请刷新后重试。"; return }
+        val menu = modelMenuGeneration
+        fun currentSave() = hostCurrent() && currentProviderScope() == active
+        fun sameMenu() = modelMenuOpen && menu == modelMenuGeneration
         modelSaving = true
         scope.launch {
-            runCatching {
-                val body = capabilityBody(rec, patch)
-                if (providerCapabilityScope(rec) == "admin") Api.updateProvider(id, body)
-                else Api.updateMyProvider(id, body)
-            }.onSuccess {
-                modelCardError = ""
-                val label = rec["label"]?.jsonPrimitive?.contentOrNull ?: "这条模型"
-                modelSaved = id to "$label 的能力已保存"
+            try {
+                if (!currentSave() || !credential.current() || !modelRecords.provenFor(active) || providerRecords[id] != rec) return@launch
+                if (adminTarget) Api.updateProvider(id, body, credential) else Api.updateMyProvider(id, body, credential)
+                if (!currentSave()) return@launch
+                invalidateProviderRecords()
+                if (sameMenu()) {
+                    if (modelCardOpen == id) modelCardError = ""
+                    val label = rec["label"]?.jsonPrimitive?.contentOrNull ?: "这条模型"
+                    modelSaved = id to "$label 的能力已保存"
+                }
                 loadProviderRecordsNow()
-                loadModelsNow()
-                reconcileBudgetCap(id, providers.firstOrNull { it.id == id }?.max_context_k ?: 0)
-            }.onFailure {
-                // 服务端那句人话原样落在卡上（428 二次验证的 detail 也走这一条：
-                // 原生设置页今天就是把 ApiException.message 直接显示出来，卡片不另起一套）
-                modelCardError = it.message ?: "保存失败：服务端没给理由"
-            }
-            modelSaving = false
+                loadModelsNow(stillCurrent = { currentSave() })
+                if (currentSave()) reconcileBudgetCap(id, providers.firstOrNull { it.id == id }?.max_context_k ?: 0)
+            } catch (ce: CancellationException) { throw ce }
+            catch (e: Exception) {
+                if (currentSave()) {
+                    invalidateProviderRecords()
+                    if (sameMenu() && modelCardOpen == id) modelCardError = e.message ?: "保存失败：服务端没给理由"
+                }
+            } finally { modelSaving = false }
         }
     }
     fun currentCatalog(ticket: SessionCatalogTicket) =
@@ -1216,33 +1209,64 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (copyTip == tip) copyTip = null
     }
 
-    // ---------- 附件（＋菜单三格：相机 / 图片 / 文件） ----------
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
+    // Result is scoped at launch, not when the external picker returns.
+    val attachmentIdentity = remember(navigationStore) { Prefs.requestIdentity() }
+    val pickerSlot = remember(navigationStore) { ExternalInputSlot<AttachmentLaunch>() }
+    val cameraSlot = remember(navigationStore) { ExternalInputSlot<AttachmentLaunch>() }
+    DisposableEffect(pickerSlot, cameraSlot) {
+        onDispose { pickerSlot.dispose(); cameraSlot.dispose() }
+    }
+    fun attachmentCurrent(ticket: AttachmentLaunch) =
+        navigation.current(ticket.navigation, ::identityCurrent) &&
+            ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()
+    fun beginAttachment(slot: ExternalInputSlot<AttachmentLaunch>, launch: () -> Unit) {
+        val ticket = AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer))
+        if (!attachmentCurrent(ticket) || !slot.begin(ticket)) return
+        try { launch() } catch (e: Exception) {
+            slot.cancel(ticket)
+            if (attachmentCurrent(ticket)) setStatus("无法打开附件选择：" + e.message, true)
+        }
+    }
+    fun uploadPicked(ticket: AttachmentLaunch, failure: String, read: () -> AttachmentPayload) {
+        if (!attachmentCurrent(ticket)) return
         scope.launch {
-            runCatching {
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    if (!ticket.scope.current()) throw CancellationException("attachment scope changed")
+                    read()
+                }
+                if (!attachmentCurrent(ticket)) return@launch
+                val u = Api.upload(payload.bytes, payload.name, payload.mime, ticket.scope)
+                if (attachmentCurrent(ticket)) pending = pending + AttItem(u.id, u.name, u.kind, u.size)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (attachmentCurrent(ticket)) setStatus(failure + e.message, true)
+            }
+        }
+    }
+    val picker = key(navigationStore) {
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            val ticket = pickerSlot.consume()
+            if (uri != null && ticket != null) uploadPicked(ticket, "附件上传失败：") {
                 val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                     ?: throw Exception("读取附件失败")
                 var name = "file.bin"
                 ctx.contentResolver.query(uri,
                     arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
                     ?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
-                val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
-                Api.upload(bytes, name, mime)
-            }.onSuccess { u ->
-                pending = pending + AttItem(u.id, u.name, u.kind, u.size)
-            }.onFailure { setStatus("附件上传失败：" + it.message, true) }
+                AttachmentPayload(bytes, name, ctx.contentResolver.getType(uri) ?: "application/octet-stream")
+            }
         }
     }
-    val camera = rememberLauncherForActivityResult(
-        ActivityResultContracts.TakePicturePreview()) { bmp ->
-        if (bmp == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val out = java.io.ByteArrayOutputStream()
-            bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
-            runCatching { Api.upload(out.toByteArray(), "camera.jpg", "image/jpeg") }
-                .onSuccess { u -> pending = pending + AttItem(u.id, u.name, u.kind, u.size) }
-                .onFailure { setStatus("拍照上传失败：" + it.message, true) }
+    val camera = key(navigationStore) {
+        rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { bmp ->
+            val ticket = cameraSlot.consume()
+            if (bmp != null && ticket != null) uploadPicked(ticket, "拍照上传失败：") {
+                val out = java.io.ByteArrayOutputStream()
+                if (!bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)) throw Exception("读取照片失败")
+                AttachmentPayload(out.toByteArray(), "camera.jpg", "image/jpeg")
+            }
         }
     }
 
@@ -2484,7 +2508,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* 任务卡片的可画字段只在"详情/在途"变了才重算：打字只改 draft，不该每次都把
      * 那份 JSON 再解析一遍。visible 为假就整块不挂——一条不在等人的任务不该占位。 */
-    val taskUi = taskCard
+    val taskUi = taskCard.takeIf { taskCards.current(Prefs.requestIdentity()) }
     val taskView = remember(taskUi?.detailJson, taskUi?.busy) {
         taskUi?.let { TaskCard.view(it.detailJson, it.busy) }
     }
@@ -2660,7 +2684,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             FenverChip(
                                 text = modelName,
                                 modifier = Modifier.semantics { contentDescription = "切换模型：$modelName" },
-                                onClick = { modelMenuOpen = true; attachOpen = false },
+                                onClick = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
                                 trailing = {
                                     FenverIcon(FenverIcon.ChevronDown,
                                         MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2968,8 +2992,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         draft = tc.draft,
                                         busy = tc.busy,
                                         error = tc.error,
-                                        onDraft = { t -> taskCard = taskCard?.copy(draft = t) },
-                                        onSubmit = { submitTaskAnswer() },
+                                        onDraft = { t -> taskCards.edit(tc, t, Prefs.requestIdentity()) },
+                                        onSubmit = { submitTaskAnswer(tc) },
                                     )
                                 }
                             }
@@ -3064,7 +3088,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         status = status, statusErr = statusErr, busy = busy,
                         chipModel = currentProvider()?.name ?: "选择模型",
                         chipVisible = providers.any { it.usable },
-                        onToggleChip = { modelMenuOpen = true; attachOpen = false },
+                        onToggleChip = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
                         ringPct = ringInfo.pct, ringUsedK = ringInfo.usedK,
                         ringBudgetK = ringInfo.budgetK,
                         onRingClick = { contextPanelOpen = true },
@@ -3203,9 +3227,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             Row(Modifier.fillMaxWidth().padding(10.dp),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                 val tileInk = MaterialTheme.colorScheme.onSurfaceVariant
-                                AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") { attachOpen = false; camera.launch(null) }
-                                AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") { attachOpen = false; picker.launch("image/*") }
-                                AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") { attachOpen = false; picker.launch("*/*") }
+                                AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") { attachOpen = false; beginAttachment(cameraSlot) { camera.launch(null) } }
+                                AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("image/*") } }
+                                AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("*/*") } }
                             }
                         }
                     }
@@ -3250,8 +3274,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             // 切出去看一眼再回来，"已保存"不该凭空消失）。错误那句切卡就清。
                             modelCardError = ""
                             val hit = providers.firstOrNull { it.id == next }
-                            if (hit != null && hit.can_edit && providerRecords.isEmpty())
-                                loadProviderRecords()
+                            val active = currentProviderScope()
+                            if (!modelRecords.provenFor(active) && providerRecords.isNotEmpty()) invalidateProviderRecords()
+                            if (hit != null && hit.can_edit && !modelRecords.provenFor(active)) loadProviderRecords()
                         }
                     },
                     onToggleManage = { on -> modelManage = on },
@@ -3269,10 +3294,23 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // 修复轮 Minor 1：换模型走**同一套**收尾。旧代码这里只关了
                         // modelMenuOpen ⇒ 换个模型再打开，还是那张卡展开着、
                         // 还可能重印上一轮那句「已保存/夹小了/失败」。
-                        closeModelMenu()
-                        // switchModel：选择即生效；服务端「我的默认」写失败不反悔
-                        Prefs.defaultProviderId = id
-                        scope.launch { runCatching { Api.setMyDefaultProvider(id) } }
+                        val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return@ModelPickerScreen
+                        val expected = RenewalIdentity(active.owner, active.server, active.generation)
+                        val credential = synchronized(Prefs) {
+                            if (!hostCurrent() || currentProviderScope() != active || providerProvenance != active ||
+                                providers.none { it.id == id && it.usable }) return@ModelPickerScreen
+                            val captured = Prefs.latestRenewalScope(expected)?.let { MessageScope(active.owner, active.server, it) }
+                            closeModelMenu()
+                            Prefs.defaultProviderId = id
+                            captured
+                        }
+                        val intent = ++modelDefaultIntent
+                        if (credential != null) scope.launch {
+                            if (intent != modelDefaultIntent || !hostCurrent() || currentProviderScope() != active || !credential.current()) return@launch
+                            try { Api.setMyDefaultProvider(id, credential) }
+                            catch (ce: CancellationException) { throw ce }
+                            catch (_: Exception) { /* preserve local selection */ }
+                        }
                         setStatus("")
                     },
                 )
@@ -3386,7 +3424,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         onOpenPage = { settingsPage = it },
                         onRequireAuth = { mode -> settingsPage = null; onRequireAuth(mode) },
                         onOpenUrl = onOpenUrl,
-                        onModelsChanged = { scope.launch { loadModelsNow() } },
+                        onModelsChanged = {
+                            invalidateProviderRecords()
+                            modelListReads.invalidate()
+                            scope.launch { loadModelsNow() }
+                        },
                         onLoggedOut = { settingsPage = null; onLoggedOut() },
                         // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
                         canExport = messages.any { !it.transient },

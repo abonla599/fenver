@@ -49,4 +49,4 @@ def test_top_model_entry_preserves_shared_chip_and_real_callback():
     header = UI.split("FenverTopBar(", 1)[1].split("// ---------- v0.36.1", 1)[0]
     assert "FenverChip(" in header
     assert 'contentDescription = "切换模型：$modelName"' in header
-    assert "onClick = { modelMenuOpen = true; attachOpen = false }" in header
+    assert "onClick = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }" in header

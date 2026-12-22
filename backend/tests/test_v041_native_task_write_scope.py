@@ -43,5 +43,8 @@ def test_task_ui_carries_the_displayed_identity_and_origin():
     assert "Api.resumeTask(task.row.id, task.checkpoint, owner, server)" in center
     assert "Api.decideTask(task.row.id, task.card.waitingSince, allow, owner, server)" in center
     assert "task.card.waitingSince, owner, server, task.row.background" in center
-    assert "TaskCardUi(owner, server, id, detailRaw," in chat
+    card = (NATIVE / "ui/InlineTaskCardState.kt").read_text(encoding="utf-8")
+    assert "TaskCardUi(identity.owner, identity.server, id, detail," in card
+    assert "TaskCard.waitingTaskId(list, identity.owner)" in card
+    assert "view.owner != identity.owner" in card
     assert "Api.answerTask(view.goal, view.taskId, text, view.waitingSince, owner, server," in chat
