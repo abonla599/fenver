@@ -1,16 +1,17 @@
 """Native home recommendation interaction source wiring; real touch/IME needs a device."""
 from pathlib import Path
+import pytest
 
 UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
 
 
 def test_home_requires_current_empty_and_unobstructed_chat():
-    gate = UI.split("val showHome =", 1)[1].split("fun chooseHomeSuggestion", 1)[0]
+    gate = UI.split("val homeContentReady =", 1)[1].split("fun chooseHomeSuggestion", 1)[0]
     for check in ("messages.isEmpty()", "!sessionLoading", "!busy", "!streamVisible",
                   "!keyboardUp", "input.text.isEmpty()", "pending.isEmpty()", "replyDraft == null",
                   "!voice.listening", "!historyWritesBlocked()", "taskView?.visible != true"):
         assert check in gate
-    assert "remember(identityId, homeServer, sessionId, homeEpoch, showHome)" in gate
+    assert "remember(identityId, homeServer, sessionId, homeEpoch, renderHome)" in gate
     assert "rememberUpdatedState(showHome)" in gate
     assert "homeEpoch == sessionEpoch" in gate
     assert "identityId == Prefs.currentEntry()?.userId.orEmpty()" in gate
@@ -21,7 +22,7 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     message_area = UI.split("val areaListState", 1)[1].split("// ---------- .composer", 1)[0]
     composer = UI.split("// ---------- .composer", 1)[1].split("InputCard(", 1)[0]
     assert 'if (card.loading) item {' in message_area
-    assert 'if (live && showHome && !card.loading) {' in message_area
+    assert 'if (live && renderHome && !card.loading) {' in message_area
     assert 'item(key = "home-recommendation-deck")' not in message_area
     assert 'EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,' in message_area
     assert 'FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,' in composer
@@ -30,7 +31,7 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     assert 'BackHandler(enabled = showHome && (homeExpanded || homeDeckVisible)' in UI
     hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
-    assert '.verticalScroll(scroll, enabled = fullyReady)' in hero
+    assert '.verticalScroll(scroll, enabled = fullyReady && interactive)' in hero
     assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
     assert '.graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }' in hero
@@ -86,9 +87,9 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
 
 def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     hero = UI.split("internal fun EmptyHero(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
-    assert "detectVerticalDragGestures(" in hero
-    assert "onDragCancel = { latestCancel() }" in hero
-    assert "latestDrag(amount, dragRange)" in hero
+    assert "awaitEachGesture {" in hero
+    assert "if (claimed) latestCancel()" in hero
+    assert "latestDrag(change.position.y - change.previousPosition.y, dragRange)" in hero
     assert "tracker.calculateVelocity().y" in hero
     assert "change.consume()" in hero
     assert 'Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }' in hero
@@ -104,7 +105,7 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert "homeExpanded = homeDeckSettleExpanded" in UI
     assert "animationSpec = spring(" in UI
     assert "if (animScaleOff) homeProgress.floatValue = target" in UI
-    assert "if (!showHome || homeDragging) return@LaunchedEffect" in UI
+    assert "if (!renderHome || homeDragging) return@LaunchedEffect" in UI
 
 
 def test_suggestion_select_only_fills_existing_composer():
@@ -129,3 +130,41 @@ def test_upper_recommendations_distinct_from_four_quick_suggestions():
     prompts = pool.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Exactly three", 1)[0]
     assert prompts.count('"') >= 48
     assert all(title not in prompts for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"))
+
+
+def assert_full_home_viewport_drag(source):
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded)" in hero
+    assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")\n        .then(if (!expanded) gesture else Modifier).padding(horizontal = 12.dp))' in hero
+    assert '.testTag("home-deck-handle")\n                .then(if (expanded) gesture else Modifier)' in hero
+    # Root and expanded handle are mutually exclusive; neither changes owner during drag.
+    assert hero.count("gesture else Modifier") == 2
+    assert ".then(gesture)" not in hero and "pointerInput" not in hero.split("BoxWithConstraints", 1)[1]
+    assert "awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)" in hero
+    assert "awaitPointerEvent(PointerEventPass.Initial)" in hero
+    assert "val slop = viewConfiguration.touchSlop" in hero
+    assert "if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) break" in hero
+    assert "if (kotlin.math.abs(dy) <= slop) continue" in hero
+    assert "if (if (expanded) dy < 0f else dy > 0f) break" in hero
+    assert "event.changes.any { it.id != down.id && it.pressed } || change.isConsumed" in hero
+    assert hero.index("claimed = true") < hero.index("change.consume()", hero.index("claimed = true"))
+    assert "if (claimed) latestCancel()" in hero
+    assert "verticalScroll(scroll, enabled = fullyReady && interactive)" in hero
+
+
+def test_full_viewport_drag_is_directional_and_exclusive():
+    assert_full_home_viewport_drag(UI)
+    for before, after in (
+        (".then(if (!expanded) gesture else Modifier)", ".then(Modifier)"),
+        (".then(if (expanded) gesture else Modifier)", ".then(gesture)"),
+        ("if (interactive) Modifier.pointerInput", "if (true) Modifier.pointerInput"),
+        ("PointerEventPass.Initial)", "PointerEventPass.Main)"),
+        ("if (kotlin.math.abs(dy) <= slop) continue", "if (false) continue"),
+        ("if (if (expanded) dy < 0f else dy > 0f) break", "if (false) break"),
+        ("flingThreshold, expanded)", "flingThreshold, expanded, dragging)"),
+    ):
+        assert before in UI
+        with pytest.raises(AssertionError):
+            # Restrict mutations to EmptyHero, not another pointer observer.
+            prefix, hero = UI.split("internal fun EmptyHero(", 1)
+            assert_full_home_viewport_drag(prefix + "internal fun EmptyHero(" + hero.replace(before, after, 1))

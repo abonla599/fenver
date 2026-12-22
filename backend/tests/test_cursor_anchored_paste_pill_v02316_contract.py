@@ -20,6 +20,7 @@ inverseSurface 深色圆角卡片＋投影，直接弹在文本框递来的光�
 ⑤ 版本 39/0.23.16，更新日志三段式简版。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -94,8 +95,8 @@ def test_keyboard_signal_round16_suite_not_regressed():
     assert "if (!oiv.isAlive)" in VOICE, "僵尸观察者自愈保持"
     assert re.search(r"while \(true\) \{\s*\n\s*delay\(250\)\s*\n\s*polled\[0\]\?\.invoke\(\)", VOICE), \
         "250ms 轮询兜底保持"
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "占位符判据保持"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"
 
 
 def test_version_bumped_and_release_notes_brief():

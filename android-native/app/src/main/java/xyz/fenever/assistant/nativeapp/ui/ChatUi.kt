@@ -47,7 +47,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -2142,25 +2141,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val taskView = remember(taskUi?.detailJson, taskUi?.busy) {
         taskUi?.let { TaskCard.view(it.detailJson, it.busy) }
     }
-    // The deck lives in the message scroll area; quick suggestions are bounded above the composer.
-    val showHome = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
-        !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
-        !voice.listening && !historyWritesBlocked() && taskView?.visible != true &&
-        queues[queueKeyOf(sessionId)].isNullOrEmpty()
+    // 录音只接管输入区域；上方既有空态仍绘制，手势/推荐写入闸单独判断。
+    val homeContentReady = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
+        !historyWritesBlocked() && taskView?.visible != true && queues[queueKeyOf(sessionId)].isNullOrEmpty()
+    val homeInputReady = !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null
+    val renderHome = homeContentReady && (voice.listening || homeInputReady)
+    val showHome = homeContentReady && homeInputReady && !voice.listening
     val currentHomeAllowed by rememberUpdatedState(showHome)
     val homeEpoch = sessionEpoch
     val homeServer = Prefs.baseUrl
-    var homeExpanded by remember(identityId, homeServer, sessionId, homeEpoch, showHome) {
+    var homeExpanded by remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
         mutableStateOf(false)
     }
-    val homeProgress = remember(identityId, homeServer, sessionId, homeEpoch, showHome) {
+    val homeProgress = remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
         mutableFloatStateOf(0f)
     }
     val homeDeckVisible by remember(homeProgress) { derivedStateOf { homeProgress.floatValue > 0.02f } }
-    var homeDragging by remember(identityId, homeServer, sessionId, homeEpoch, showHome) {
+    var homeDragging by remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
         mutableStateOf(false)
     }
-    var homeDragStart by remember(identityId, homeServer, sessionId, homeEpoch, showHome) {
+    var homeDragStart by remember(identityId, homeServer, sessionId, homeEpoch, renderHome) {
         mutableStateOf(0f)
     }
     val quickPrompts = remember(identityId, homeServer, sessionId, homeEpoch) {
@@ -2229,8 +2229,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         input = TextFieldValue(text, selection = TextRange(text.length))
         runCatching { inputFocus.requestFocus() }
     }
-    LaunchedEffect(showHome, homeExpanded, homeDragging, homeEpoch, homeServer) {
-        if (!showHome || homeDragging) return@LaunchedEffect
+    // 第二根手指若在拖叠卡时开始录音，只结束拖拽，保留原展开目标。
+    LaunchedEffect(voice.listening) {
+        if (voice.listening && homeDragging) homeDragging = false
+    }
+    LaunchedEffect(renderHome, homeExpanded, homeDragging, homeEpoch, homeServer) {
+        if (!renderHome || homeDragging) return@LaunchedEffect
         val target = if (homeExpanded) 1f else 0f
         if (animScaleOff) homeProgress.floatValue = target
         else animate(initialValue = homeProgress.floatValue, targetValue = target,
@@ -2402,11 +2406,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 判据、悬浮箭头都钉在它上面）；旧卡拿一次性 state——220ms 的
                     // 退场不再关心滚动位置。
                     val areaListState = if (live) listState else rememberLazyListState()
-                    Box(Modifier.fillMaxSize().zIndex(if (live) 1f else 0f)) {
+                    // 只禁消息区的误触；录音手势锚点在下面独立 composer，不会被拦截。
+                    Box(Modifier.fillMaxSize().zIndex(if (live) 1f else 0f)
+                        .blockRecordingHistoryTouches(voice.listening)) {
                         // ---------- .messages：padding 14/12/6，条目间 gap 22 ----------
                         LazyColumn(Modifier.fillMaxWidth().imePadding()
                             .padding(horizontal = 12.dp),
                             state = areaListState,
+                            userScrollEnabled = !voice.listening,
                             contentPadding = PaddingValues(top = 14.dp, bottom = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(22.dp)) {
                             if (card.msgs.isEmpty() && (!live || (!busy && !streamVisible))) {
@@ -2429,7 +2436,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     !m.transient && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked()
                                 MessageRow(
                                     m = m,
-                                    active = live,
+                                    active = live && !voice.listening,
                                     isLastAssistant = m.role == "assistant" &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
                                     editing = live && m.role == "user" && editingIndex == index,
@@ -2556,12 +2563,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     onFeedback = { if (currentRow() && m.role == "assistant") sendFeedback(index, it) },
                                     onToggleTrace = {
                                         // 人点过就尊重人的选择（落定时的"自动折叠"只没被碰过的面板）
-                                        if (live) messages = messages.mapIndexed { i, x ->
+                                        if (live && !voice.listening) messages = messages.mapIndexed { i, x ->
                                             if (i == index)
                                                 x.copy(traceExpanded = !x.traceExpanded) else x
                                         }
                                     },
-                                    onOpenUrl = onOpenUrl,
+                                    onOpenUrl = { url -> if (!voice.listening) onOpenUrl(url) },
                                 )
                             }
                             // v0.39 性能 A 包：挂载条件吃派生量 streamVisible（组合期
@@ -2612,8 +2619,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         }
                         // Home is a fixed sibling viewport, not a variable-height lazy item.
-                        if (live && showHome && !card.loading) {
+                        if (live && renderHome && !card.loading) {
                             EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,
+                                interactive = showHome,
                                 onExpandedChange = { expanded ->
                                     if (card.sid == sessionId && homeStillCurrent()) homeExpanded = expanded
                                 },
@@ -3049,6 +3057,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 }
 
+// 仅挂消息区，不挂根层/输入区：不截获原语音持有手指的事件路径。
+private fun Modifier.blockRecordingHistoryTouches(recording: Boolean): Modifier =
+    if (recording) pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+        }
+    } else this
+
 /* Fixed home viewport. Progress changes only layer transforms/opacity. The normal
  * conversation list and measured composer never participate in the animation. */
 @Composable
@@ -3056,7 +3072,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                       quickPrompts: List<String>, onExpandedChange: (Boolean) -> Unit,
                       onDragStart: () -> Unit, onDrag: (Float, Float) -> Unit,
                       onDragEnd: (Float, Float) -> Unit, onDragCancel: () -> Unit,
-                      onSuggestion: (String) -> Unit) {
+                      interactive: Boolean = true, onSuggestion: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val compactReady by remember(progress, dragging, expanded) {
         derivedStateOf { !expanded && !dragging && progress.floatValue <= 0.001f }
@@ -3071,24 +3087,57 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
     val latestCancel by rememberUpdatedState(onDragCancel)
     val dragRange = with(LocalDensity.current) { 180.dp.toPx() }
     val flingThreshold = with(LocalDensity.current) { 850.dp.toPx() }
-    val gesture = Modifier.pointerInput(dragRange, flingThreshold) {
-        var tracker = VelocityTracker()
-        detectVerticalDragGestures(
-            onDragStart = { tracker = VelocityTracker(); latestStart() },
-            onDragCancel = { latestCancel() },
-            onDragEnd = { latestEnd(tracker.calculateVelocity().y, flingThreshold) },
-            onVerticalDrag = { change, amount ->
-                change.consume()
-                tracker.addPosition(change.uptimeMillis, change.position)
-                latestDrag(amount, dragRange)
+    // Claim an intentional vertical swipe before child scrolling can consume it.
+    // Until touch slop and direction are established, taps/sideways swipes remain untouched.
+    // The owner stays mounted throughout the drag; expanded changes only when settling.
+    val gesture = if (interactive) Modifier.pointerInput(dragRange, flingThreshold, expanded) {
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val tracker = VelocityTracker()
+            tracker.addPosition(down.uptimeMillis, down.position)
+            val slop = viewConfiguration.touchSlop
+            var claimed = false
+            try {
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (event.changes.any { it.id != down.id && it.pressed } || change.isConsumed) break
+                    if (!change.pressed) {
+                        if (claimed) {
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            change.consume()
+                            claimed = false
+                            latestEnd(tracker.calculateVelocity().y, flingThreshold)
+                        }
+                        break
+                    }
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    val dy = change.position.y - down.position.y
+                    val dx = change.position.x - down.position.x
+                    if (!claimed) {
+                        if (kotlin.math.abs(dx) > slop && kotlin.math.abs(dx) >= kotlin.math.abs(dy)) break
+                        if (kotlin.math.abs(dy) <= slop) continue
+                        if (if (expanded) dy < 0f else dy > 0f) break
+                        claimed = true
+                        latestStart()
+                        change.consume()
+                        latestDrag(dy - if (dy > 0f) slop else -slop, dragRange)
+                    } else {
+                        change.consume()
+                        latestDrag(change.position.y - change.previousPosition.y, dragRange)
+                    }
+                }
+            } finally {
+                if (claimed) latestCancel()
             }
-        )
-    }
+        }
+    } else Modifier
     val weekdayGreeting = remember {
         val day = java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK)
         "星期" + listOf("日", "一", "二", "三", "四", "五", "六")[day - 1] + "愉快"
     }
-    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().padding(horizontal = 12.dp)) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds().testTag("home-deck-viewport")
+        .then(if (!expanded) gesture else Modifier).padding(horizontal = 12.dp)) {
         // Reserve room visually for independent quick questions, without measuring the
         // composer differently. The centre and all final card endpoints stay fixed.
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
@@ -3101,12 +3150,13 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         LaunchedEffect(expanded) {
             if (!expanded && scroll.value != 0) scroll.scrollTo(0)
         }
-        Column(Modifier.fillMaxSize().verticalScroll(scroll, enabled = fullyReady)
+        Column(Modifier.fillMaxSize().verticalScroll(scroll, enabled = fullyReady && interactive)
             .padding(top = 14.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            // Outer gesture anchor is stable while the title is translated.
-            Box(Modifier.fillMaxWidth().testTag("home-deck-handle").then(gesture)) {
+            // Only the expanded title handles a downward close; the list owns other scrolling.
+            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")
+                .then(if (expanded) gesture else Modifier)) {
                 Column(Modifier.fillMaxWidth().graphicsLayer {
                     translationY = liftPx * (1f - progress.floatValue)
                 }, horizontalAlignment = Alignment.CenterHorizontally,
@@ -3117,8 +3167,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                         color = scheme.onSurface, textAlign = TextAlign.Center)
                 }
             }
-            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()
-                .then(if (!expanded || dragging) gesture else Modifier)) {
+            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
                 // Two static measurement passes establish one common natural height.
                 // Crucially, progress is NOT read in measurement or placement; only
                 // layer properties observe it, so drag frames never remeasure the cards.
@@ -3137,7 +3186,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                     val cards = subcompose("equal-card-content") {
                         HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
                             HomeRecommendationCard(recommendation,
-                                modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady,
+                                modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady && interactive,
                                 onClick = { onSuggestion(recommendation.prompt) })
                         }
                     }.map { it.measure(Constraints.fixed(width, cardHeight)) }
@@ -3166,7 +3215,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                             translationY = liftPx * (1f - p)
                             alpha = 1f - p
                         },
-                        enabled = compactReady,
+                        enabled = compactReady && interactive,
                         onOpen = { latestChange(true) })
                 }
             }
@@ -3175,7 +3224,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
             Box(Modifier.align(Alignment.TopStart).size(48.dp).testTag("home-deck-close").graphicsLayer {
                 alpha = progress.floatValue
             }.clip(CircleShape)
-                .then(if (expanded) Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }
+                .then(if (expanded && interactive) Modifier.clickable(onClickLabel = "收起推荐") { latestChange(false) }
                     else Modifier.clearAndSetSemantics {}),
                 contentAlignment = Alignment.Center) {
                 FenverIcon(FenverIcon.Close, scheme.onSurfaceVariant, Modifier.size(20.dp))
@@ -3183,7 +3232,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         }
         // Quick questions are a bottom-aligned overlay in the same fixed viewport.
         // They never alter composerPx or the deck's available height during a gesture.
-        if (!fullyReady && quickHeight >= 48f) {
+        if (interactive && !fullyReady && quickHeight >= 48f) {
             HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,
                 modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")
                     .graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) },
@@ -3541,6 +3590,8 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     val expanded = keyboardUp || input.text.isNotEmpty() || busy
     // 语音闸门在位就不挂文本框（第 10 轮零键盘闪机制原样保留）：没框就没焦点可抢。
     val gateOn = voiceMode || voiceArmed || voiceLive
+    // 用户要求收起、展开文字输入都用简短品牌占位，长按说明只留在可访问语义。
+    val inputPlaceholder = "问问 Fenver"
     val pasteGuardMod = Modifier.pasteBackstop(
         toolbar = nativeToolbar,
         // 「键盘起 + 空框 + 语音闸门不在位」三条件原样保留（只在键盘竖着、文本框真的
@@ -3578,7 +3629,10 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     }
                 }
                 Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)
-                    .then(pasteGuardMod),
+                    .then(pasteGuardMod)
+                    .then(if (gateOn && !voiceLive) Modifier.semantics {
+                        contentDescription = if (voiceMode) "按住说话" else "$inputPlaceholder，点击输入文字，长按语音"
+                    } else Modifier),
                     contentAlignment = if (gateOn) Alignment.Center else Alignment.TopStart) {
                     if (gateOn) {
                         if (voiceMode) Row(horizontalArrangement = Arrangement.Center,
@@ -3589,10 +3643,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                 fontWeight = FontWeight.SemiBold,
                                 color = scheme.onSurfaceVariant)
                         }
-                        // 第 19 轮（可发现性）：能长按说话时的提示写得直白点——用户
-                        // 找不到入口时，最该看见的就是「按住这里说话」这五个字。
-                        else Text(if (voiceLive) "正在听你说…" else if (keyboardUp) "发消息或按住说话…"
-                                  else "点一下打字，按住说话…",
+                        else Text(if (voiceLive) "正在听你说…" else inputPlaceholder,
                             fontSize = 15.sp, color = text3Color())
                     } else {
                         CompositionLocalProvider(
@@ -3614,7 +3665,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                             decorationBox = { inner ->
                                 Box {
                                     if (input.text.isEmpty())
-                                        Text(if (keyboardUp) "发消息…" else "发消息或按住说话…",
+                                        Text(inputPlaceholder,
                                             fontSize = 15.sp, color = text3Color(),
                                             modifier = Modifier.padding(
                                                 horizontal = 6.dp, vertical = 7.dp))

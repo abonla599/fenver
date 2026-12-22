@@ -12,6 +12,7 @@
    第 9 轮用户钦定「粘贴我说过我不要」，空壳回位但只许罩输入框一层。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -70,5 +71,5 @@ def test_round4_gates_do_not_regress():
         "长按必出菜单（第 11 轮第四次改判的口径）：第 15 轮起菜单壳换成系统 PopupMenu；" \
         "第 9 轮的空壳覆写与 Compose 自绘气泡都不许回来"
     assert re.search(r"LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)", CHAT)
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)
     assert '"按住说话"' in CHAT and "(voiceMode || (input.text.isEmpty() && !keyboardUp))" in CHAT

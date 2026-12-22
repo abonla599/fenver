@@ -14,6 +14,7 @@
 ④ 第 4/5/6 轮判据不许回退（点名开麦、引擎死亡路由、手动备用通路、无 emoji）。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -77,4 +78,4 @@ def test_earlier_rounds_do_not_regress():
     assert "换个语音引擎" in CHAT and "选一个语音识别引擎" in CHAT
     # 第 4 轮：状态条自收 + 占位符随键盘
     assert re.search(r"LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)", CHAT)
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)

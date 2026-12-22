@@ -27,6 +27,7 @@
    焦点代理（第 14 轮旧药）不许借尸回来。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -98,8 +99,8 @@ def test_keyboard_up_still_gates_voice_and_placeholder():
     # 空的，长按仍归语音；框里有字才归文本选择（系统粘贴菜单）。
     assert "(voiceMode || (input.text.isEmpty() && !keyboardUp))" in CHAT, \
         "活门控原样在位：空框长按归语音、有字归文本选择"
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "占位符判据原样在位：键盘一起只写『发消息…』"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"
     assert "fieldFocused" not in CHAT and "onFieldFocus" not in CHAT, \
         "焦点代理（收键盘不收焦点→卡死）不许借尸回来"
     assert "PopupTextToolbar" in CHAT and CHAT.count("LocalTextToolbar provides") == 2, \

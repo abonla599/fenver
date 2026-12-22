@@ -24,6 +24,7 @@
    ai-assistant-native-*.apk(.part)——比当前新的包是用户正在装的那次升级，不许动。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -145,8 +146,8 @@ def test_stale_apk_swept_on_boot_with_version_gate():
 
 
 def test_earlier_rounds_do_not_regress():
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "第 13 轮占位符判据：键盘起着只写『发消息…』"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"
     assert re.search(r"VoiceScreen\(voice\.heard, voice\.level, voiceCancel,\s*"
                      r"Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
         "第 13 轮贴底卡片不回退"

@@ -19,7 +19,7 @@ def test_assistant_messages_cannot_edit_or_delete():
 
 
 def test_completed_message_menu_and_text_selection():
-    assert "active = live," in UI
+    assert "active = live && !voice.listening," in UI
     row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     gesture = row.split("val messageGesture =", 1)[1].split("else Modifier", 1)[0]
     assert "if (active && !editing)" in gesture

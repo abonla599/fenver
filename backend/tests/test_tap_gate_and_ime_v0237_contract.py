@@ -11,6 +11,7 @@
 ④ 第 3~7 轮判据不许回退（键盘实测、门控在位、6 秒自收、SETTLE_MS、语音模式显式）。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -64,7 +65,7 @@ def test_earlier_rounds_do_not_regress():
     # 第 4 轮：键盘实测可见区 + 状态条 6 秒自收 + 占位符随键盘
     assert "getWindowVisibleDisplayFrame" in VOICE and "rememberKeyboardVisible()" in CHAT
     assert re.search(r"LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)", CHAT)
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)
     # 第 4 轮：拒录音直达入口；第 7 轮：语音模式字样在位
     assert '"按住说话"' in CHAT and "(voiceMode || (input.text.isEmpty() && !keyboardUp))" in CHAT
     assert "去开语音服务权限" in CHAT

@@ -24,6 +24,7 @@
    不许再出现「验证方法/注意/怎么修的」这类解释性段落。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -62,13 +63,13 @@ def test_voice_takeover_is_bottom_card():
 def test_doubao_three_state_input_card():
     assert re.search(r"val expanded = keyboardUp \|\| input\.text\.isNotEmpty\(\) \|\| busy", CHAT), \
         "三态判据（对标图 1→2）：键盘起/有字/生成中才展开成两行，收起是单胶囊"
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "第 13 轮改判：键盘起着只写「发消息…」，不再提示长按语音（语音只在键盘收起时）"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"
     # v0.36.1 图标语言批：声纹钮改走统一入口（锚点跟着调用改读，判据不变）
     assert "FenverIcon(FenverIcon.VoiceWave" in CHAT, "声纹钮（图 1/2 左侧 ·)) 图标）：语音模式开关"
     assert "GhostCircleButton(onClick = onCamera)" not in CHAT, \
         "相机钮从输入条退役（图 1 里没有它）；＋面板的相机 tile 照旧"
-    assert '"发消息或按住说话…"' in CHAT and '"按住说话"' in CHAT
+    assert assert_brand_input_placeholder(CHAT) and '"按住说话"' in CHAT
 
 
 def test_model_button_opens_fullscreen_picker():

@@ -23,6 +23,7 @@
    更新日志简版三段式。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -100,8 +101,8 @@ def test_voice_screen_is_compact_bottom_card():
 
 
 def test_keyboard_up_placeholder_says_send_only():
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "键盘起着只写『发消息…』：长按语音只在键盘收起时可用（第 13 轮对标图）"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"
     assert '"按住说话"' in CHAT, "语音模式仍给『按住说话』字样"
 
 

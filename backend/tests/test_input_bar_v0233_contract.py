@@ -11,6 +11,7 @@
 ⑤ 输入栏对齐参考图：占位符随键盘切换（发消息或按住说话… / 发消息…）。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -66,5 +67,5 @@ def test_voice_mode_is_explicit_and_service_hint_reachable():
 
 
 def test_placeholder_follows_keyboard_like_the_reference():
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT), \
-        "占位符随键盘切换（第 13 轮改判：键盘起着只写「发消息…」）：键盘没起才提示可以长按说话"
+    assert assert_brand_input_placeholder(CHAT), \
+        "收起和展开文字输入都使用简短品牌占位"

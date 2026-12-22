@@ -20,6 +20,7 @@
    语音模式无条件接管。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -85,7 +86,7 @@ def test_earlier_rounds_do_not_regress():
     assert "import androidx.compose.runtime.rememberUpdatedState" in VOICE
     assert "if (!enabledRef.value()) return@awaitEachGesture" in VOICE
     # 第 4/7 轮：占位符随键盘、6 秒自收、松手超时闹钟、胶囊文案
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)
     assert re.search(r"LaunchedEffect\(status\)[\s\S]{0,200}delay\(6000\)", CHAT)
     assert "SETTLE_MS" not in VOICE and "const val MAX_SESSION_MS = 60_000L" in VOICE, \
         "第 15 轮改判：松手即收尾，等包闹钟退役，防挂死靠 60s 硬顶"

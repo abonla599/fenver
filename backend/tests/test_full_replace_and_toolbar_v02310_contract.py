@@ -19,6 +19,7 @@
    坐标差检测、点名开麦/换引擎）。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 from tests.test_native_trace_polish_and_icon_v0300_contract import _body, _strip_kotlin_comments
@@ -123,6 +124,6 @@ def test_earlier_rounds_do_not_regress():
     # 第 12 轮：胶囊 token（26dp/珊瑚/呼吸点）随行内 VoiceBar 退役，录音态文案
     # 换成全屏两态「松手发送，上移取消 / 松手取消」（判据在 v02311 契约）
     assert '"正在听你说…"' in CHAT, "录音中锚点位的提示还在输入卡上"
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)
     assert '"按住说话"' in CHAT and "换个语音引擎" in CHAT
     assert "ACTION_RECOGNIZE_SPEECH" not in CHAT

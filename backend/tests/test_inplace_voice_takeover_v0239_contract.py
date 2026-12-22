@@ -23,6 +23,7 @@
    点名开麦、换引擎入口）。
 """
 import re
+from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -108,7 +109,7 @@ def test_earlier_rounds_do_not_regress():
         "第 15 轮改判：松手即收尾，等包闹钟退役，防挂死靠 60s 硬顶"
     # 第 11 轮第四次改判：长按必出菜单；第 15 轮起菜单壳换成系统 PopupMenu（v02314 契约）
     assert "PopupTextToolbar" in CHAT and "NoopTextToolbar" not in CHAT
-    assert re.search(r'if \(keyboardUp\) "发消息…" else "发消息或按住说话…"', CHAT)
+    assert assert_brand_input_placeholder(CHAT)
     assert '"按住说话"' in CHAT and "去开语音服务权限" in CHAT
     assert "换个语音引擎" in CHAT and "ENGINE_DEAD_CODES" in VOICE
     assert "ACTION_RECOGNIZE_SPEECH" not in CHAT

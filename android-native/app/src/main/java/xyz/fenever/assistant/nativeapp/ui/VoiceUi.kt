@@ -22,11 +22,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -638,20 +640,24 @@ fun VoiceScreen(heard: String, level: Float, cancelling: Boolean,
     val waveInk = if (cancelling) scheme.error else scheme.primary
     // v0.41：壳底用页面底色而不是 surface。录音卡贴在屏幕底部，底下那条导轨是窗口底色，
     // 两者同色才不会在卡片下沿露出一道「没铺满」的缝（见 FenverSheet 的 color 参数）。
-    FenverSheet(onDismiss = { /* 录音卡不吃点击，没有点外面关掉这一路 */ },
-        modifier = modifier, inline = true,
-        color = MaterialTheme.colorScheme.background) {
-        Column(Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(if (cancelling) "松手取消" else "松手发送，上移取消",
-                style = MaterialTheme.typography.labelLarge, color = ink)
-            Spacer(Modifier.height(8.dp))
-            WaveBars(level, waveInk, bars = 24)
-            if (heard.isNotEmpty()) {
+    // 以实际父布局可用高度为准，不让长转写/字体放大把对话区整个盖掉。
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        val panelMaxHeight = minOf(176.dp, maxHeight * 0.36f)
+        FenverSheet(onDismiss = { /* 录音卡不吃点击，没有点外面关掉这一路 */ },
+            modifier = Modifier.heightIn(max = panelMaxHeight), inline = true,
+            color = MaterialTheme.colorScheme.background) {
+            Column(Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(if (cancelling) "松手取消" else "松手发送，上移取消",
+                    style = MaterialTheme.typography.labelLarge, color = ink)
                 Spacer(Modifier.height(8.dp))
-                Text(heard, style = MaterialTheme.typography.bodyLarge, color = ink,
-                    maxLines = 2, overflow = TextOverflow.Ellipsis,
-                    textAlign = TextAlign.Center)
+                WaveBars(level, waveInk, bars = 24)
+                if (heard.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(heard, style = MaterialTheme.typography.bodyLarge, color = ink,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center)
+                }
             }
         }
     }
