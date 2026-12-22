@@ -10,6 +10,8 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.view.View
 import android.view.ViewTreeObserver
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.RepeatMode
@@ -515,7 +517,11 @@ fun rememberKeyboardVisible(): Boolean {
             else if (h > maxH) maxH = h
             if (w != lastFBW) { lastFBW = w; maxFB = frame.bottom }
             else if (frame.bottom > maxFB) maxFB = frame.bottom
-            visible = (loc[1] + root.height) - frame.bottom > root.height / 5 ||
+            // The full edge-to-edge root now includes the system navigation bar. A
+            // visible system bar alone must never be misclassified as a keyboard.
+            val systemBottom = ViewCompat.getRootWindowInsets(root)
+                ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
+            visible = (loc[1] + root.height) - frame.bottom - systemBottom > root.height / 5 ||
                 (maxH - h > maxH / 5) ||
                 (maxFB - frame.bottom > maxFB / 5)
         }

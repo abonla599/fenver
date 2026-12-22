@@ -89,7 +89,7 @@ def test_both_call_sites_upgraded_colors_and_view_hoist_kept():
 
 def test_keyboard_signal_round16_suite_not_regressed():
     # 「这次改的不错，保持」——第 16 轮四件套一个字不动
-    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom > root\.height / 5", VOICE), \
+    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom - systemBottom > root\.height / 5", VOICE), \
         "减法翻正路保持"
     assert re.search(r"maxFB - frame\.bottom > maxFB / 5", VOICE), "maxFB 自校准路保持"
     assert "if (!oiv.isAlive)" in VOICE, "僵尸观察者自愈保持"

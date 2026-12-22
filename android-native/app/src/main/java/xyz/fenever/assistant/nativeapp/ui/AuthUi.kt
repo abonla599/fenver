@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -218,7 +219,7 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
     val canGoBack = onBack != null || (recovering && initialMode != "recover")
     if (canGoBack) BackHandler(enabled = true) { goBack() }
 
-    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
         if (canGoBack) {
             Box(Modifier.align(Alignment.TopEnd).size(44.dp).clip(CircleShape)
                 .clickable(onClick = { goBack() }),

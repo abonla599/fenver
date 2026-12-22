@@ -13,8 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -114,9 +113,10 @@ fun SessionDrawer(tick: Int, currentId: String, initialSessions: List<SessionSum
         shape = drawerShape,
         contentPadding = PaddingValues(0.dp),
     ) {
-        // 底部账户不参加滚动，短屏/IME 起时也不会被固定导航行顶出视口。
-        // 现有非 edge-to-edge 系统已让位时，两项 insets 都为 0，不再人为加底垫。
-        Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding()) {
+        // Only interactive content avoids status/navigation bars, cutouts and IME.
+        // The surface and its rounded corners still fill the actual window behind them.
+        // The footer stays outside the weighted list and above navigation/keyboard.
+        Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             Row(Modifier.fillMaxWidth().heightIn(min = 64.dp)
                 .padding(start = 18.dp, end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically) {

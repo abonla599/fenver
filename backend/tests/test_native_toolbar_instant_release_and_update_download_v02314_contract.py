@@ -80,7 +80,7 @@ def test_keyboard_up_is_window_height_shrink():
     assert re.search(r"maxH - h > maxH / 5", VOICE), "现高矮过基线 1/5 判键盘在"
     assert re.search(r"if \(w != lastW\) \{ lastW = w; maxH = h \}", VOICE), \
         "宽度变化（旋转/分屏）重立基线，别把换窗当起键盘"
-    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom > root\.height / 5 \|\|", VOICE), \
+    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom - systemBottom > root\.height / 5 \|\|", VOICE), \
         "第 16 轮翻正减法方向：全屏窗 + IME 悬浮下窗底−可见区底=键盘高；" \
         "旧式 frame.bottom−窗底 在这台 ROM 恒为负，键盘开着也判不出（真机铁证）"
 

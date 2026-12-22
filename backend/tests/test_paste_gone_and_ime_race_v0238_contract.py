@@ -53,7 +53,7 @@ def test_tap_timing_gear_retired():
 def test_keyboard_detection_works_under_adjust_resize():
     assert "getLocationOnScreen" in VOICE, \
         "adjustResize 下 root.height 和可见区一起缩，必须拿屏幕坐标比底边差"
-    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom > root\.height / 5", VOICE), \
+    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom - systemBottom > root\.height / 5", VOICE), \
         "第 16 轮方向改判：这台 ROM 全屏窗 + IME 悬浮，旧式 frame.bottom−窗底 算出来是负的\
 ——真机证据：键盘全开着占位符照写「或按住说话」（「我再说一遍…为什么还有按住说话」）。\
 翻正成 窗底−可见区底边=键盘高，顶扁式机型上该差≈0 不误报"

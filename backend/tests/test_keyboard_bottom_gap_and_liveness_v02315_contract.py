@@ -47,7 +47,7 @@ VOICE = _read(UI / "ui" / "VoiceUi.kt")
 def test_frame_gap_subtraction_flipped_to_positive():
     kb = re.search(r"fun rememberKeyboardVisible\(\)[\s\S]*?\n\}", VOICE)
     body = kb.group(0)
-    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom > root\.height / 5", body), \
+    assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom - systemBottom > root\.height / 5", body), \
         "第 16 轮翻正：窗底−frame.bottom 才是键盘高（悬浮窗机型上旧式算出来是负的）"
     assert "frame.bottom - (loc[1]" not in body, \
         "旧负方向公式（frame.bottom − 窗底）在悬浮窗上恒为负、永远哑火，不许复活"

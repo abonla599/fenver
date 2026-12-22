@@ -1,9 +1,12 @@
 package xyz.fenever.assistant.nativeapp
 
+import android.graphics.Color
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -25,6 +28,15 @@ import kotlin.concurrent.thread
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Draw the drawer surface/scrim behind both visible system bars. The palette is
+        // always dark; keep light system icons and Android's three-button contrast scrim.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(
+                lightScrim = Color.BLACK, darkScrim = Color.TRANSPARENT,
+                detectDarkMode = { true },
+            ),
+        )
         Prefs.init(applicationContext)
         ReminderStore.init(applicationContext)
         ReminderChannels.ensure(applicationContext)

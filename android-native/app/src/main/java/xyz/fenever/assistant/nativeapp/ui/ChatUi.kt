@@ -66,6 +66,7 @@ import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
@@ -2324,7 +2325,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             )
         },
     ) {
-        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        // Paint the whole window, then emulate the old system-fitted viewport inside
+        // the chat branch only. Safe drawing includes the IME; child ime/status modifiers
+        // consume only remaining insets, so composer/list/voice retain one shared viewport.
+        // Keep the ModalNavigationDrawer itself outside this padding so its surface and
+        // dimming scrim reach both physical screen edges.
+        Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
             Column(Modifier.fillMaxSize()) {
                 // ---------- 顶栏：56dp，菜单 44dp 可点区，右侧模型胶囊 ----------
                 FenverTopBar(

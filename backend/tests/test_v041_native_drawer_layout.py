@@ -1,5 +1,6 @@
 """Source contracts for a bottom-anchored, border-free session drawer."""
 import re
+import pytest
 from pathlib import Path
 
 UI = Path(__file__).resolve().parents[2] / (
@@ -34,7 +35,7 @@ def test_drawer_has_soft_outer_shape_and_no_full_or_horizontal_rule():
 
 
 def test_footer_is_outside_weighted_scroll_and_uses_system_insets():
-    assert "Column(Modifier.fillMaxSize().navigationBarsPadding().imePadding())" in DRAWER
+    assert "Column(Modifier.fillMaxSize().safeDrawingPadding())" in DRAWER
     lazy = DRAWER.index("LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = true)")
     end = block_end(DRAWER.index("{", lazy))
     assert DRAWER.index('item(key = "drawer-navigation")') < end
@@ -74,3 +75,56 @@ def test_drawer_uses_original_color_roles_not_desaturated_new_palette():
     assert "FenverIcon(FenverIcon.Settings, xyz.fenever.assistant.nativeapp.theme.text3Color()" in footer
     row = DRAWER.split("private fun SessionDrawerRow(", 1)[1]
     assert ".then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)" in row
+
+
+def assert_edge_to_edge(activity, chat, drawer, auth, voice, manifest):
+    # Enable system-managed transparent bars, not a fake strip above the drawer.
+    assert "enableEdgeToEdge(" in activity
+    assert activity.index("enableEdgeToEdge(") < activity.index("setContent {")
+    assert "SystemBarStyle.dark(Color.TRANSPARENT)" in activity
+    assert "navigationBarStyle = SystemBarStyle.auto(" in activity
+    assert "darkScrim = Color.TRANSPARENT" in activity and "detectDarkMode = { true }" in activity
+    assert "isNavigationBarContrastEnforced = false" not in activity
+    assert 'android:windowSoftInputMode="adjustResize"' in manifest
+    # Modal surface is full-window, safe area belongs only to the inner content.
+    modal = chat.split("ModalNavigationDrawer(", 1)[1].split("// ---------- 顶栏", 1)[0]
+    drawer_part, main = modal.split("    ) {", 1)
+    assert "safeDrawingPadding()" not in drawer_part
+    assert "gesturesEnabled = !voice.listening" in drawer_part
+    safe_box = "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding())"
+    assert safe_box in main and safe_box in auth
+    assert main.count("safeDrawingPadding()") == 1 and chat.count("safeDrawingPadding()") == 1
+    outer = drawer.split("val drawerShape =", 1)[1].split("Column(Modifier.fillMaxSize()", 1)[0]
+    assert "fillMaxHeight()" in outer and "shape = drawerShape" in outer
+    assert "safeDrawingPadding()" not in outer and "navigationBarsPadding()" not in outer
+    assert "Column(Modifier.fillMaxSize().safeDrawingPadding())" in drawer
+    assert drawer.count("safeDrawingPadding()") == 1
+    assert "WindowInsets.ime.getBottom(density) > 0 || frameKeyboardUp" in chat
+    assert "?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0" in voice
+    assert "(loc[1] + root.height) - frame.bottom - systemBottom > root.height / 5" in voice
+
+
+def test_edge_to_edge_keeps_activity_bars_visible_and_content_safe():
+    activity = (UI.parent / "MainActivity.kt").read_text()
+    auth = (UI / "AuthUi.kt").read_text()
+    voice = (UI / "VoiceUi.kt").read_text()
+    manifest = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/AndroidManifest.xml").read_text()
+    args = (activity, CHAT, DRAWER, auth, voice, manifest)
+    assert_edge_to_edge(*args)
+    for index, before, after in (
+        (0, "enableEdgeToEdge(", "notEdgeToEdge("),
+        (0, "SystemBarStyle.auto(", "SystemBarStyle.dark("),
+        (0, "darkScrim = Color.TRANSPARENT", "darkScrim = Color.BLACK"),
+        (1, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "safeDrawingPadding().background(MaterialTheme.colorScheme.background)"),
+        (1, "ModalNavigationDrawer(", "ModalNavigationDrawer(modifier = Modifier.safeDrawingPadding(),"),
+        (2, "fillMaxHeight().shadow", "fillMaxHeight().safeDrawingPadding().shadow"),
+        (2, "Column(Modifier.fillMaxSize().safeDrawingPadding())", "Column(Modifier.fillMaxSize())"),
+        (3, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "background(MaterialTheme.colorScheme.background)"),
+        (4, "frame.bottom - systemBottom >", "frame.bottom >"),
+        (5, 'android:windowSoftInputMode="adjustResize"', 'android:windowSoftInputMode="adjustPan"'),
+    ):
+        broken = list(args)
+        assert before in broken[index]
+        broken[index] = broken[index].replace(before, after, 1)
+        with pytest.raises(AssertionError):
+            assert_edge_to_edge(*broken)
