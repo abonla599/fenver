@@ -111,6 +111,7 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity,
 
     val busy: Boolean get() = active != null
     val phase: TurnPhase? get() = active?.phase
+    val activeTicket: TurnTicket? get() = active?.ticket
 
     private fun validIdentity(scope: TurnScope): Boolean =
         mounted && scope.identity == identity && identity.owner.isNotBlank() && identity.server.isNotBlank()
@@ -169,6 +170,15 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity,
         return true
     }
 
+    /** A whole-history PUT under this preparation did not settle locally.
+     * Keep only the original session locked across navigation epochs. */
+    fun lockHistoryAfterMutation(ticket: TurnTicket): Boolean {
+        val turn = owned(ticket) ?: return false
+        if (turn.phase != TurnPhase.PREPARING || ticket.scope.sessionId.isBlank()) return false
+        blockedHistory.add(ticket.scope.sessionId)
+        return true
+    }
+
     /** Only release a held preflight, never a newer or potentially paid turn. */
     fun abandonPreparation(ticket: TurnTicket): Boolean {
         val turn = owned(ticket) ?: return false
@@ -192,9 +202,10 @@ internal class StreamTurnLifecycle(private val identity: TurnIdentity,
 
     /** Legacy runtime remains the sole terminal policy. Keep its exact ticket
      * through reconciliation, and prove transport never opened before release. */
-    fun markLegacyTransportStarted(ticket: TurnTicket): Boolean {
+    fun markLegacyTransportStarted(ticket: TurnTicket, accept: () -> Boolean = { true }): Boolean {
         val turn = owned(ticket) ?: return false
         if (turn.phase != TurnPhase.OPENING_OR_STREAMING || turn.legacyStarted || turn.outcome != null) return false
+        if (!accept()) return false
         turn.legacyStarted = true
         return true
     }

@@ -11,7 +11,7 @@ def assert_contract(chat):
     assert "streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)" in stream
     assert "if (runScope.identityCurrent()) streamControls.observeRun(control, it)" in stream
     assert "if (control.observeApproval(ev.ticketId)) streamApproval = ApprovalState(" in stream
-    assert stream.index("streamControls.release(control)") < stream.index("streamJob = null")
+    assert stream.rindex("streamControls.release(control)") < stream.rindex("streamJob = null")
     assert "!control.stopClaimed" in stream
     stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
     assert "val owner = streamControls.active ?: return" in stop
@@ -43,7 +43,7 @@ def assert_contract(chat):
     assert "val resolved = state.resolved || state.submitting" in chat
     assert "审批结果未确认，请勿重复提交" in chat
     forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert forced.index("if (busy && streamJob != null && forceNext != null)") < forced.index("relayQueue.take(key, item)")
+    assert forced.index("if (streamJob == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))") < forced.index("relayQueueVm.claim(item, origin, head = false)")
 
 
 def test_exact_rendered_ticket_and_run_own_one_shot_writes():
@@ -58,7 +58,7 @@ def test_exact_rendered_ticket_and_run_own_one_shot_writes():
         ("!owner.scope.current() || !owner.claimApproval(cur.ticketId)", "!owner.scope.current()"),
         ("Api.confirmApproval(cur.ticketId, decision, owner.scope)", "Api.confirmApproval(cur.ticketId, decision)"),
         ('if (confirmed && owner.scope.current()) decision else "unknown"', "decision"),
-        ("if (busy && streamJob != null && forceNext != null)", "if (false)"),
+        ("if (streamJob == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):

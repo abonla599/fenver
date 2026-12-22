@@ -28,8 +28,8 @@ def assert_preflight_contract(chat, state):
     assert "replyDraftScope === replyScope" in accepted and "awaitingReplySync = true" in accepted
     assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
     assert "if (!accepted) {" in send and "retainUnsentQueue()" in send
-    assert "relayQueue.retain(originalQueueKey, item)" in send
-    assert "relayQueue.retain(originalQueueKey, item)" in send
+    assert "relayQueueVm.restore(claim)" in send
+    assert "relayQueueVm.restore(claim)" in send
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
     assert stream.index("navigation.capture()") < stream.index("outgoingPreflight.beginOpening(operation, turnScope())")
     assert stream.index("outgoingPreflight.beginOpening(operation, turnScope())") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
@@ -44,9 +44,9 @@ def assert_preflight_contract(chat, state):
     assert ensure.index("navigation.current(ticket, ::identityCurrent)") < ensure.index("onCreatedForSend(created.session_id)") < ensure.index("sessionId = created.session_id")
     relay = chat.split("fun maybeRelay(", 1)[1].split("/* 立即插话", 1)[0]
     assert "busy || preparingSend" in relay
-    assert "sendNow(item.text, reply = null, queuedItem = item)" in relay
+    assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in relay
     assert "pending = item.attachments" not in chat and "pending = fn.item.attachments" not in chat
-    assert "sendNow(fn.item.text, reply = null, queuedItem = fn.item)" in chat
+    assert "sendNow(promoted.item.text, reply = null, queuedDispatch = promoted)" in chat
     assert "OutgoingIntent(text, attachments.toList(), replyRef)" in state
     assert "fun handoffPreparation(" in state and "fun abandonPreparation(" in state
 
@@ -61,11 +61,11 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("outgoingPreflight.bindCreatedSession(previous, turnScope(), created)", "previous"),
         ("val draftCapture = composer.capture()", "val draftCapture = composer.captureLater()"),
         ("composer.accepted(draftCapture, intent.text, intent.attachments)", "composer.accepted(draftCapture, intent.text, emptyList())"),
-        ("relayQueue.retain(originalQueueKey, item)", "relayQueue.retain(queueKeyOf(sessionId), item)"),
+        ("relayQueueVm.restore(claim)", "relayQueue.retain(queueKeyOf(sessionId), claim.item)"),
         ("outgoingPreflight.beginOpening(operation, turnScope())", "true"),
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
         ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
-        ("sendNow(fn.item.text, reply = null, queuedItem = fn.item)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
+        ("sendNow(promoted.item.text, reply = null, queuedDispatch = promoted)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
@@ -81,7 +81,7 @@ def assert_generation_scope(chat):
     assert send.index("val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)") < send.index("outgoingPreflight.reserve(")
     assert "sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(" in send
     assert "ensureSession(requestCurrent = { sameRequest() && runScope.current() }" in send
-    assert "requestIdentity = requestIdentity, runScope = runScope, onAccepted = {" in send
+    assert "requestIdentity = requestIdentity, runScope = runScope, queuedDispatch = queuedDispatch, onAccepted = {" in send
     assert "if (queuedItem == null && sameRequest() && navigation.current(originNavigation" in send
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
     assert stream.index("requestIdentity != Prefs.requestIdentity() || !runScope.current()") < stream.index("outgoingPreflight.beginOpening(operation, turnScope())")
@@ -98,10 +98,12 @@ def assert_generation_scope(chat):
     assert "requestCurrent() && navigation.current(createdTicket, ::identityCurrent)" in create
     for begin, end in (("onSaveEdit = {", "reactionPending ="), ("onRegen = {", "onFeedback =")):
         action = chat.split(begin, 1)[1].split(end, 1)[0]
-        assert action.index("val requestIdentity = Prefs.requestIdentity()") < action.index("persist(")
-        assert "streamInto(requestIdentity = requestIdentity, runScope = runScope)" in action
+        assert action.index("val requestIdentity = Prefs.requestIdentity()") < action.index("applyHistoryMutation(")
         assert action.count("Prefs.requestIdentity()") >= 2
         assert "runScope.current()" in action
+    mutation = chat.split("suspend fun applyHistoryMutation(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert mutation.index("outgoingPreflight.reserve(turnScope()") < mutation.index("persist(next, runScope)")
+    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
 
 
 def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
@@ -110,7 +112,7 @@ def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
         ("requestIdentity == Prefs.requestIdentity() && hostCurrent()", "hostCurrent()"),
         ("sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(", "hostCurrent() && outgoingPreflight.canPublish("),
         ("ensureSession(requestCurrent = { sameRequest() && runScope.current() }", "ensureSession(requestCurrent = { true }"),
-        ("requestIdentity = requestIdentity, runScope = runScope, onAccepted = {", "onAccepted = {"),
+        ("requestIdentity = requestIdentity, runScope = runScope, queuedDispatch = queuedDispatch, onAccepted = {", "onAccepted = {"),
         ("messageScope = runScope,", "messageScope = replyScope,"),
         ("runScope.identityCurrent() && hostCurrent()", "hostCurrent()"),
         ("settledScope.renewal?.identity == requestIdentity && settledScope.current()", "settledScope.current()"),

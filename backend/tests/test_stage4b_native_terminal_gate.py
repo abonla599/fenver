@@ -27,8 +27,8 @@ def assert_terminal_gate(chat):
     assert stream.index("withContext(NonCancellable)") < stream.index("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") < stream.index("afterStreamEnd(sidAtSend")
     assert stream.count("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") == 1
     forced = chat.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
-    assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked() && verifiedTerminal" in forced
-    assert "relayQueue.retain(fk, fn.item)" in forced
+    assert "navigation.current(origin.ticket, ::identityCurrent) && !historyWritesBlocked() && verifiedTerminal" in forced
+    assert "relayQueue.retain(origin.key, claim.item)" in forced
     stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
     assert "val owner = streamControls.active ?: return" in stop
     assert "val stoppingJob = owner.job" in stop

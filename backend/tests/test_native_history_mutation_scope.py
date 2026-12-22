@@ -1,0 +1,33 @@
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
+CHAT = (ROOT / "ui/ChatUi.kt").read_text()
+API = (ROOT / "Api.kt").read_text()
+LIFE = (ROOT / "ui/StreamTurnLifecycle.kt").read_text()
+
+
+def test_manual_history_write_uses_existing_preparation_and_scoped_transport():
+    mutation = CHAT.split("suspend fun applyHistoryMutation(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert "runScope.renewal?.identity != requestIdentity" in mutation
+    assert mutation.index("outgoingPreflight.reserve(turnScope()") < mutation.index("persist(next, runScope)")
+    assert mutation.index("persist(next, runScope)") < mutation.index("outgoingPreflight.canPublish", mutation.index("persist(next, runScope)")) < mutation.index("publish()")
+    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
+    assert "if (attempted && !published && outgoingPreflight.lockHistoryAfterMutation(operation))" in mutation
+    assert mutation.index("lockHistoryAfterMutation(operation)") < mutation.index("outgoingPreflight.abandonPreparation(operation)")
+    assert "relayQueue.pause(queueKeyOf(operation.scope.sessionId))" in mutation
+    assert "persist(next)" not in CHAT
+    put = API.split("internal suspend fun replaceMessages(", 1)[1].split("/* 导出", 1)[0]
+    assert "scope: MessageScope)" in put and 'messageRequest(path, body, "PUT", scope)' in put
+    assert 'call(path, "PUT", body)' not in put
+
+
+def test_explicit_canonical_reload_only_after_mutation_release():
+    reopen = CHAT.split("fun openSession(id: String)", 1)[1].split("// 抽屉拉开", 1)[0]
+    assert reopen.index("val mayResolveMutationLock = !busy && !preparingSend") < reopen.index("navigation.beginRead(id)")
+    assert "Api.getSession(request.sessionId, catalogIdentity)" in reopen
+    assert "navigation.load(ticket, repository, ::drawerCurrent)" in reopen
+    assert reopen.index("SessionReadOutcome.Applied") < reopen.index("if (mayResolveMutationLock && drawerCurrent()") < reopen.index("outgoingPreflight.resolveHistory")
+    assert "outgoingPreflight.historyLocked(turnScope())" in CHAT
+    lock = LIFE.split("fun lockHistoryAfterMutation(", 1)[1].split("fun abandonPreparation", 1)[0]
+    assert "owned(ticket) ?: return false" in lock
+    assert "blockedHistory.add(ticket.scope.sessionId)" in lock

@@ -171,7 +171,7 @@ def test_native_ring_and_panel_compose():
 def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
     assert "if (busy) {" in send and "relayQueue.enqueue(" in send, "忙时发送没入队"
     assert "relayQueue.pause(" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
@@ -199,7 +199,7 @@ def test_native_relay_queue_data_shape_and_limits():
 
 def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
     busy_branch = _block(send, "if (busy) {")
     assert "relayQueue.enqueue(" in busy_branch and "接力队列已满" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
@@ -207,11 +207,11 @@ def test_native_relay_queue_enqueue_stop_and_normal_gates():
     st = _block(c, "fun stopNow() {")
     assert "relayQueue.pause(queueKeyOf(owner.sessionId))" in st, "停止没暂停本会话队列"
     # streamInto 末尾经 afterStreamEnd 触发接力；normal 必须排除停止/失败/取回
-    assert "var afterStreamEnd: (String, Int, Boolean, Boolean) -> Unit" in c
+    assert "var afterStreamEnd: (String, Int, Boolean, Boolean, TurnTicket) -> Unit" in c
     assert c.index("var afterStreamEnd") < c.index("fun streamInto("), \
         "局部变量不能前向引用：afterStreamEnd 必须声明在 streamInto 之前"
     rs = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
-    assert "afterStreamEnd(sidAtSend, epochAtSend, normal, verifiedTerminal)" in rs
+    assert "afterStreamEnd(sidAtSend, epochAtSend, normal, verifiedTerminal, operation)" in rs
     n_at = rs.index("normal = suggestionHistoryReady")
     n_line = rs[n_at:rs.index("\n", n_at)]
     assert "!failed" in n_line and "!stopped" in n_line and "!needHistory" in n_line, \
@@ -223,22 +223,22 @@ def test_native_relay_relay_and_force_next():
     mr = _block(c, "fun maybeRelay(")
     assert "canRelay(" in mr, "maybeRelay 没走那条纯函数"
     assert "delay(300)" in mr
-    assert "sendingQueueId" in mr and "supports_vision" in mr
+    assert "relayDispatch.active" in mr and "supports_vision" in mr
     assert "relayImageBlocked(" in mr, "队首带图没先过视觉闸"
     assert "currentProvider() != null" in mr, "接力前没同步确认有可用模型"
     # 立即插话：对不上号的那一条要回队首并暂停，不能丢
-    assert "ForceNext(" in c
-    assert "queueKeyOf(fn.sid)" in c
-    assert "relayQueue.retain(fk, fn.item)" in c and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
+    assert "relayQueueVm.reserveInterrupt(item, origin, turn)" in c
+    assert "QueueOrigin(confirmation.identity, confirmation.ticket, key)" in c
+    assert "relayQueue.retain(origin.key, claim.item)" in c and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
     # 插话前已存在的旧 forceNext 覆盖语义：先占位后停流
-    fn_at = c.index("forceNext = ForceNext(")
+    fn_at = c.index("relayQueueVm.reserveInterrupt(item, origin, turn)")
     stop_at = c.index("stopNow()", fn_at)
     assert fn_at < stop_at, "forceNext 必须在 stopNow 之前落位，否则收尾读不到"
 
 
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft,")
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send and "current(capture) && sentText == text(capture.value).trim()" in _c("ui/ComposerDraftState.kt"), "没判正文是否就是输入框内容"
     assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"
@@ -571,12 +571,12 @@ def test_c1_force_next_send_requires_current_session_coordinates():
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
     # 对号支路：被停流的坐标（与靶同源、恒真）+ 当前屏幕坐标（真判据）缺一不可
-    for needle in ("fn.sid == sid", "fn.epoch == epoch",
-                   "fn.sid == sessionId", "fn.epoch == sessionEpoch"):
+    for needle in ("origin.ticket.sessionId == sid", "origin.ticket.epoch == epoch",
+                   "navigation.current(origin.ticket, ::identityCurrent)", "origin.identity == Prefs.requestIdentity()"):
         assert needle in ae, f"插话放行的对号支路缺条件：{needle}"
     # 对不上当前坐标时必须仍走回队支路：放回**原会话**队列头并暂停
-    assert "queueKeyOf(fn.sid)" in ae
-    assert "relayQueue.retain(fk, fn.item)" in ae and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队支路不再 unshift 原会话队列"
+    assert "relayDispatch.takeInterrupt(operation)" in ae
+    assert "relayQueue.retain(origin.key, claim.item)" in ae and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队支路不再 unshift 原会话队列"
 
 
 def test_i1_ring_remember_keys_use_values_not_sizes():
@@ -595,18 +595,18 @@ def test_i1_ring_remember_keys_use_values_not_sizes():
 
 def test_m2_relay_gate_cleared_only_at_stream_end():
     """M-2：sendingQueueId 第二道闸的清除从 sendNow 后挪到每轮收尾入口。
-    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text, reply = null, queuedItem = item) 之后
+    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text, reply = null, queuedDispatch = claim) 之后
     → tail 断言红；删掉同步段的 sessions.any → 第二条断言红。"""
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
-    assert "sendingQueueId = null" in ae, "收尾入口没统一清防重入闸"
+    assert "relayDispatch.takeInterrupt(operation)" in ae and "relayDispatch.finish(queuedDispatch)" in c, "收尾入口没统一清防重入闸"
     mr = _block(c, "fun maybeRelay(")
     # 同步段加纯内存判据：保证 sendNow 里 ensureSession() 立即返回 true，
     # 不在「闸已清、busy 未置真」的窗口里挂起
     assert "sessions.any { it.session_id == sessionId }" in mr, \
         "同步段没确保证 ensureSession 直回：可能走进新建会话的挂起路径"
-    tail = mr[mr.index("sendNow(item.text, reply = null, queuedItem = item)"):]
-    assert "sendingQueueId = null" not in tail, \
+    tail = mr[mr.index("sendNow(item.text, reply = null, queuedDispatch = claim)"):]
+    assert "relayDispatch.finish(" not in tail, \
         "清闸挪回 sendNow 之后：busy 置真前的窗口又敞开了"
 
 

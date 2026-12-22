@@ -30,7 +30,7 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     guard = UI.split("fun historyWritesBlocked()", 1)[1].split("fun allowHistoryWrite()", 1)[0]
     assert "metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)" in guard
     persist = UI.split("suspend fun persist(", 1)[1].split("suspend fun refreshMessageMetadata(", 1)[0]
-    assert persist.index("if (messageScope?.current() == false || !allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
+    assert persist.index("if (!messageScope.current() || !allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
     send = UI.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
     assert send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("if (busy)")
     assert send.index("if (!stillPreparing()) return@launch", send.index("ensureSession(")) < send.index("composer.accepted(draftCapture, intent.text, intent.attachments)", send.index("ensureSession("))
@@ -38,22 +38,29 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
     regen = UI.split("onRegen = {", 1)[1].split("onFeedback =", 1)[0]
     assert "if (!allowHistoryWrite()) return@launch" in regen
-    assert "if (!persist(keep, runScope)) return@launch" in regen
+    assert "applyHistoryMutation(keep, requestIdentity, runScope, ::stillHere" in regen
+    mutation = UI.split("suspend fun applyHistoryMutation(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert "if (!persist(next, runScope)) return false" in mutation
+    assert "outgoingPreflight.lockHistoryAfterMutation(operation)" in mutation
 
 
 def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue():
     reopen = UI.split("fun openSession(id: String)", 1)[1].split("// 抽屉拉开", 1)[0]
     nav = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/SessionNavigation.kt").read_text()
-    assert reopen.index("navigation.beginRead(id)") < reopen.index("Api.getSession(request.sessionId)")
+    assert reopen.index("navigation.beginRead(id)") < reopen.index("Api.getSession(request.sessionId, catalogIdentity)")
     assert "loading = true, historyAwaitingLoad = id to next" in nav
     assert nav.index("if (detail.sessionId != ticket.sessionId)") < nav.index("historyAwaitingLoad = null")
     failed = nav.split("catch (e: Exception)", 1)[1].split("if (detail.sessionId", 1)[0]
     assert "historyAwaitingLoad = null" not in failed
     assert "input =" not in reopen and "pending =" not in reopen
     queue = UI.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert queue.index("if (!allowHistoryWrite())") < queue.index("relayQueue.take(key, item)")
+    assert queue.index("if (!allowHistoryWrite())") < queue.index("relayQueueVm.claim(item, origin, head = false)")
     relay = UI.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
-    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("relayQueue.takeHead(key, item)")
+    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
     forced = UI.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
-    assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked()" in forced
-    assert "relayQueue.retain(fk, fn.item)" in forced
+    assert "navigation.current(origin.ticket, ::identityCurrent) && !historyWritesBlocked()" in forced
+    assert "relayQueue.retain(origin.key, claim.item)" in forced
+
+    buckets = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/RelayQueueBuckets.kt"
+    retain = buckets.read_text().split("fun retain(", 1)[1].split("fun takeHead(", 1)[0]
+    assert "listOf(item) + rest" in retain and "pause(key)" in retain

@@ -207,13 +207,13 @@ def test_open_session_carries_a_request_epoch():
     assert "var sessionEpoch by navigation.epoch" in c
     body = _block(c, "fun openSession(id: String) {")
     assert "val ticket = navigation.beginRead(id)" in body
-    assert "navigation.load(ticket, repository, ::identityCurrent)" in body
+    assert "navigation.load(ticket, repository, ::drawerCurrent)" in body
     identity = c.split("fun identityCurrent()", 1)[1].split("fun hostCurrent()", 1)[0]
     assert "identityId.isNotBlank() && Prefs.currentId == identityId" in identity
     assert "Prefs.currentEntry()" not in identity
     assert "Prefs.baseUrl == navigationServer" in identity
     assert "fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)" in c
-    assert body.index("if (!hostCurrent()) return") < body.index("navigation.beginRead(id)")
+    assert body.index("if (!drawerCurrent()) return") < body.index("navigation.beginRead(id)")
     assert "ticket.host === host" in nav
     assert "ticket.epoch == read().epoch && ticket.sessionId == read().sessionId" in nav
     assert "if (!current(ticket, identityCurrent)) return SessionReadOutcome.Stale" in nav
@@ -286,7 +286,7 @@ def test_unknown_result_never_guesses_latest_assistant_or_persists_history():
     assert "Api." not in unknown
     reopen = _block(c, "fun openSession(id: String)")
     assert "navigation.beginRead(id)" in reopen
-    assert "Api.getSession(request.sessionId)" in reopen
+    assert "Api.getSession(request.sessionId, catalogIdentity)" in reopen
     assert "navigation." in reopen
 
 # ---------- ⑥ 发版前审查批：runStream 主落点 + 挂起后落地的跨会话守卫 ----------
@@ -337,15 +337,17 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
     落地照样串。钉每个挂起后落点前都有 epoch+sid 比对。"""
     c = _chat()
     body = _block(c, "val live = card.sid == sessionId")
-    assert body.count("val epochAtAction = sessionEpoch") >= 3, \
-        "保存/删除/重生成不再逐支在动作发起时扣请求号"
-    assert body.count("val sidAtAction = sessionId") >= 3, \
-        "保存/删除/重生成不再逐支在动作发起时扣会话 id"
-    # 删除与重生成的截断落地、保存的成功与失败回填——比对必须先于落地
-    assert "sidAtAction != sessionId || requestIdentity != Prefs.requestIdentity()" in body and "sidAtAction != sessionId || !currentRow()) return@launch" in body, \
-        "删除/重生成的 persist 挂起后没有对号就写回列表/起重流"
-    assert body.count("stillHere()") >= 3, \
-        "编辑保存的回填与落地分支不再走 epoch+sid 比对"
+    assert "live && drawerCurrent() && actionEpoch == sessionEpoch" in body
+    assert "card.sid == sessionId" in body
+    assert body.count("applyHistoryMutation(") >= 3
+    for marker, end in (("onSaveEdit = {", "reactionPending ="), ("onDelete = {", "onRegen ="), ("onRegen = {", "onFeedback =")):
+        action = body.split(marker, 1)[1].split(end, 1)[0]
+        assert "requestIdentity == Prefs.requestIdentity()" in action and "currentRow()" in action
+        assert "runScope.current()" in action
+        assert "applyHistoryMutation(" in action
+    mutation = _block(c, "suspend fun applyHistoryMutation(")
+    assert mutation.index("if (!persist(next, runScope)) return false") < mutation.index("if (!stillHere() || !outgoingPreflight.canPublish", mutation.index("persist(next, runScope)")) < mutation.index("publish()")
+    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
     fb = _block(c, "fun sendFeedback(index: Int, rating: Int) {")
     assert "val epochAtRequest = sessionEpoch" in fb and "val sidAtRequest = sessionId" in fb, \
         "反馈发起时没扣双守卫：按 index 落地可能改的是切过来会话的第 index 行"

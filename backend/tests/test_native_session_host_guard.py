@@ -30,8 +30,8 @@ def test_create_session_bound_before_and_after_both_awaits():
 def test_old_persist_result_does_not_reset_active_session():
     persist = section("suspend fun persist(", "suspend fun refreshMessageMetadata(")
     assert persist.index("val ticket = navigation.capture()") < persist.index("Api.replaceMessages(ticket.sessionId")
-    assert persist.index("Api.replaceMessages(ticket.sessionId") < persist.index("if (messageScope?.current() == false || !navigation.current(ticket, ::identityCurrent)) return false") < persist.index("NetMinder.noteSuccess()")
-    assert persist.rindex("if (messageScope?.current() == false || !navigation.current(ticket, ::identityCurrent)) return false") < persist.index("logoutIf401(e)") < persist.index('Prefs.lastSessionId = ""')
+    assert persist.index("Api.replaceMessages(ticket.sessionId") < persist.index("if (!messageScope.current() || !navigation.current(ticket, ::identityCurrent)) return false") < persist.index("NetMinder.noteSuccess()")
+    assert persist.rindex("if (!messageScope.current() || !navigation.current(ticket, ::identityCurrent)) return false") < persist.index("logoutIf401(e)") < persist.index('Prefs.lastSessionId = ""')
     assert "if (navigation.current(resetTicket, ::identityCurrent)) publishCatalog(listTicket, it)" in persist
 
 

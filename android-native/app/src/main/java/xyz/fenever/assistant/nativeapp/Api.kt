@@ -487,8 +487,8 @@ object Api {
         json.decodeFromString(call("/v1/sessions" + (if (model.isNullOrEmpty()) ""
             else "?model=" + java.net.URLEncoder.encode(model, "UTF-8")), "POST",
             expectedIdentity = identity))
-    suspend fun getSession(id: String): SessionDetail =
-        callJson("/v1/sessions/" + enc(id))
+    internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail =
+        json.decodeFromString(call("/v1/sessions/" + enc(id), expectedIdentity = identity))
     internal fun messageScope(owner: String, server: String): MessageScope {
         val capture = Prefs.requestCapture()
         return MessageScope(owner, server, capture.takeIf {
@@ -537,7 +537,7 @@ object Api {
     internal suspend fun deleteSession(id: String, scope: MessageScope) {
         messageRequest("/v1/sessions/" + enc(id), null, "DELETE", scope)
     }
-    internal suspend fun replaceMessages(id: String, messages: List<StoredMessage>, scope: MessageScope? = null) {
+    internal suspend fun replaceMessages(id: String, messages: List<StoredMessage>, scope: MessageScope) {
         val arr = JsonArray(messages.map { m ->
             buildJsonObject {
                 put("role", JsonPrimitive(m.role))
@@ -553,8 +553,7 @@ object Api {
         })
         val path = "/v1/sessions/" + enc(id) + "/messages"
         val body = buildJsonObject { put("messages", arr) }.toString()
-        if (scope == null) call(path, "PUT", body)
-        else messageRequest(path, body, "PUT", scope)
+        messageRequest(path, body, "PUT", scope)
     }
     /* 导出：换一张一次性下载票据。T2.4 起原生不再把票据交给外部浏览器——
        签回的 path 过 ExportName.isTicketPath 门后直接进 DownloadManager 兑换
