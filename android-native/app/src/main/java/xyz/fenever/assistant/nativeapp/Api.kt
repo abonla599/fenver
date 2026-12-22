@@ -55,6 +55,7 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
 @Serializable data class AttachmentDto(val id: String = "", val name: String = "",
                                        val kind: String = "", val size: Long = 0)
 @Serializable data class ReplyTarget(val message_ref: String = "", val role: String = "", val excerpt: String = "")
+@Serializable internal data class FollowUpReply(val suggestions: List<String> = emptyList(), val source: String = "none")
 @Serializable data class MessageReaction(val message_ref: String = "", val reaction: String? = null)
 internal val MESSAGE_REACTIONS = listOf("❤️", "👍", "👎", "‼️", "😂", "✅")
 internal class MessageScope(val owner: String, val server: String, val token: String) {
@@ -399,6 +400,18 @@ object Api {
 
     internal suspend fun getMessageMetadata(id: String, scope: MessageScope): SessionDetail =
         json.decodeFromString(messageRequest("/v1/sessions/" + enc(id), null, "GET", scope))
+
+    // Explicit opt-in only. Scoped one-shot transport avoids reauth/replay of a possibly billed request.
+    internal suspend fun followUpSuggestions(sessionId: String, messageRef: String,
+                                             localHour: Int, scope: MessageScope): FollowUpReply {
+        require(sessionId.isNotBlank() && messageRef.isNotBlank())
+        val body = buildJsonObject {
+            put("session_id", JsonPrimitive(sessionId))
+            put("message_ref", JsonPrimitive(messageRef))
+            put("local_hour", JsonPrimitive(localHour.coerceIn(0, 23)))
+        }.toString()
+        return json.decodeFromString(messageRequest("/v1/chat/suggestions", body, "POST", scope))
+    }
 
     internal suspend fun reactToMessage(id: String, ref: String, emoji: String?,
                                         scope: MessageScope): MessageReaction {

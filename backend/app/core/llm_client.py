@@ -22,6 +22,7 @@ def get_llm_response(
     provider_id: str = None,
     user_id: str = None,
     thinking_index: int = None,
+    *, max_tokens: int = None, timeout: float = None, expected_provider: dict = None,
 ) -> str:
     """统一 LLM 调用。
 
@@ -35,13 +36,18 @@ def get_llm_response(
     抛出去的异常也要落一行 failed。
     """
     provider = store.resolve(provider_id, legacy_model=model, user_id=user_id)
-    client = build_client(provider)
+    if expected_provider is not None and provider != expected_provider:
+        raise ValueError("model configuration changed")
+    client = (build_client(provider) if timeout is None else
+              build_client(provider, timeout=timeout, max_retries=0))
 
     params: Dict[str, Any] = {
         "model": provider["model"],
         "messages": messages,
         "temperature": temperature,
     }
+    if max_tokens is not None:
+        params["max_tokens"] = max_tokens
     if tools:
         params["tools"] = tools
     # 思考参数只有一个写者（Task 12B B3 站点 3）：`USE_PIPELINE=False` 时的 `/v1/chat`

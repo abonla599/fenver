@@ -896,6 +896,49 @@ def chat_summarize(request: ChatRequest, http: Request, principal: Principal = C
         raise HTTPException(status_code=502, detail=f"摘要失败：{reason}")
     return {"reply": reply}
 
+
+# Optional contextual prediction. No history, memory, tools or new model scope.
+from app.core import suggestions as contextual_suggestions
+
+
+class SuggestionsRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    session_id: Optional[str] = Field(None, min_length=1, max_length=128)
+    message_ref: Optional[str] = Field(None, min_length=1, max_length=128)
+    local_hour: Optional[int] = Field(None, ge=0, le=23, strict=True)
+
+
+@app.post("/v1/chat/suggestions")
+def chat_suggestions(request: SuggestionsRequest, http: Request,
+                     principal: Principal = CurrentPrincipal):
+    empty = {"suggestions": [], "source": "none"}
+    if request.session_id is None:
+        return empty
+    owner = principal.user_id
+    data = contextual_suggestions.context(sessions_store, owner, request.session_id,
+                                          request.message_ref)
+    if data is None:
+        raise HTTPException(404, detail="会话不存在")
+    if not data:
+        return empty
+    try:
+        provider = provider_store.resolve(user_id=owner)
+    except ProviderError:
+        return empty
+
+    def gate():
+        _shadow_gate(principal)
+        _throttle_chat(http, principal)
+
+    result = contextual_suggestions.predictor.predict(
+        owner, request.session_id, request.message_ref, data, provider, gate)
+    # A slow result must not reappear after deletion or a later committed turn.
+    if result and contextual_suggestions.context(sessions_store, owner, request.session_id,
+              request.message_ref) == data:
+        return {"suggestions": result, "source": "model"}
+    return empty
+
+
 # ---------- 流式聊天接口 ----------
 from fastapi.responses import StreamingResponse
 import json as json_module

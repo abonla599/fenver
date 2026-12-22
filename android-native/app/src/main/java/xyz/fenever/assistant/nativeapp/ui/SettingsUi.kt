@@ -592,6 +592,15 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     permTick
     val notifGranted = ReminderChannels.notificationsGranted(ctx)
     var hapticsOn by remember { mutableStateOf(Prefs.hapticsEnabled) }
+    val suggestionOwner = me?.userId.orEmpty()
+    val suggestionServer = Prefs.baseUrl
+    var smartFollowUp by remember(suggestionOwner, suggestionServer) {
+        mutableStateOf(Prefs.followUpModelEnabled(suggestionOwner, suggestionServer))
+    }
+    fun setSmartFollowUp(enabled: Boolean) {
+        Prefs.setFollowUpModelEnabled(suggestionOwner, suggestionServer, enabled)
+        smartFollowUp = Prefs.followUpModelEnabled(suggestionOwner, suggestionServer)
+    }
     // v0.36.1：缓存大小是磁盘扫描的结果，同一进程里没必要每次开设置都重算一遍再让人
     // 等"计算中…"——初值吃上一次算好的，后台重量一次覆盖它；只有进程内头一次才算没数。
     var cacheBytes by remember { mutableStateOf(SettingsCache.cacheBytes) }
@@ -710,6 +719,10 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     SetRow(FenverIcon.Haptic, "触感反馈", trailing = null, valSlot = {
         SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
     }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
+    SetRow(FenverIcon.Model, "智能追问建议", trailing = null, valSlot = {
+        SetSwitch(smartFollowUp) { setSmartFollowUp(it) }
+    }) { setSmartFollowUp(!smartFollowUp) }
+    SetNote("仅对已有对话完成的回复生效。关闭时使用本地建议；开启后用服务端默认模型生成下一问（可能和当前对话模型不同），可能额外消耗少量模型额度。新聊天始终使用本地创意建议。")
     SetRow(FenverIcon.Notification, "消息通知设置", valSlot = {
         SetValText(if (notifGranted) "已开启" else "已关闭")
     }) {

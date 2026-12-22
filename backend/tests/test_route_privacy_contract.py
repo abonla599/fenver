@@ -19,6 +19,7 @@ PRIVACY_CLASSES = {
     "owner_private": """
 POST /v1/chat
 POST /v1/chat/summarize
+POST /v1/chat/suggestions
 POST /v1/approval/confirm
 GET /v1/approval/{ticket_id}
 POST /v1/sessions

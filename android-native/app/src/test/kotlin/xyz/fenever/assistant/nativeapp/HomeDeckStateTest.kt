@@ -19,22 +19,21 @@ class HomeDeckStateTest {
         assertFalse(homeDeckSettleExpanded(0.02f, -1000f, 0f, 850f))
         assertTrue(homeDeckSettleExpanded(0.98f, 1000f, 1f, 850f))
     }
-    @Test fun quickPromptsAreStableDistinctAndRotate() {
+    @Test fun curatedStartersAreStableDistinctAndRotate() {
         assertTrue(HOME_QUICK_PROMPT_GROUPS.flatten().distinct().size >= 24)
         val today = homeQuickPrompts(8, 2, 355, 3)
-        assertEquals(4, today.distinct().size)
+        assertEquals(3, today.distinct().size)
+        assertEquals(3, today.map(::homeStarterKind).distinct().size)
         assertEquals(today, homeQuickPrompts(8, 2, 355, 3))
         assertNotEquals(today, homeQuickPrompts(8, 2, 355, 4))
         assertNotEquals(today, homeQuickPrompts(19, 2, 355, 3))
         assertNotEquals(today, homeQuickPrompts(8, 7, 355, 3))
-        today.forEachIndexed { group, prompt -> assertTrue(prompt in HOME_QUICK_PROMPT_GROUPS[group]) }
-        repeat(12) { epoch ->
-            assertFalse(homeQuickPrompts(8, 2, 355, epoch).first().contains("晚饭"))
-            assertFalse(homeQuickPrompts(19, 2, 355, epoch).first().contains("早餐"))
-            assertFalse(homeQuickPrompts(19, 2, 355, epoch).first().contains("午饭"))
-            assertTrue(homeQuickPrompts(19, 2, 355, epoch).none { it.contains("周末") })
+        repeat(16) { epoch ->
+            val workday = homeQuickPrompts(19, 2, 355, epoch)
+            assertTrue(workday.none { it.contains("周末") })
+            assertTrue(workday.all { text -> HOME_QUICK_PROMPT_GROUPS.any { text in it } })
         }
-        assertTrue((0..12).any { epoch ->
+        assertTrue((0..31).any { epoch ->
             homeQuickPrompts(19, 7, 355, epoch).any { it.contains("周末") }
         })
     }

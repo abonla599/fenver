@@ -24,20 +24,22 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     assert 'if (live && showHome && !card.loading) {' in message_area
     assert 'item(key = "home-recommendation-deck")' not in message_area
     assert 'EmptyHero(homeExpanded, homeProgress, homeDragging, quickPrompts,' in message_area
-    assert 'QuickHomeSuggestions' not in composer
+    assert 'FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,' in composer
     assert 'homeProgress' not in composer
     assert 'if (card.sid == sessionId) chooseHomeSuggestion(text)' in message_area
     assert 'BackHandler(enabled = showHome && (homeExpanded || homeDeckVisible)' in UI
     hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
     assert '.verticalScroll(scroll, enabled = fullyReady)' in hero
-    assert 'QuickHomeSuggestions(quickPrompts, progress, quickHeight, compactReady,' in hero
+    assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
-    quick = UI.split("private fun QuickHomeSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
-    assert ".heightIn(max = maxHeight)" in quick
-    assert ".graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }" in quick
+    assert '.graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }' in hero
+    quick = UI.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert ".verticalScroll(rememberScrollState(), enabled = enabled)" in quick
-    assert "SuggestionPill(text, Modifier.fillMaxWidth(), enabled = enabled)" in quick
+    assert "prompts.take(3).forEach" in quick
+    assert "heightIn(min = 48.dp)" in quick
+    assert "FenverIcon(icon, scheme.onSurfaceVariant, Modifier.size(18.dp))" in quick
+    assert ".background(" not in quick and ".border(" not in quick
 
 
 def assert_layer_only_contract(source):
@@ -55,10 +57,10 @@ def assert_layer_only_contract(source):
     assert "progress.floatValue.coerceIn(0f, 1f)" in layers
     assert "homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)" in layers
     assert "homeDeckLayerScale(compactScale, p)" in layers
-    quick = source.split("private fun QuickHomeSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
+    quick = source.split("private fun HomeStarterRows(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
-    assert quick.count("progress.floatValue") == 1
-    assert "graphicsLayer { alpha = (1f - progress.floatValue)" in quick
+    assert "progress.floatValue" not in quick
+    assert "graphicsLayer { alpha = (1f - progress.floatValue)" in hero
 
 
 def test_deck_measurement_and_quick_rows_do_not_follow_progress():
@@ -66,7 +68,7 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
     # Mutation checks: regress to animated measurement/height or a second natural-height pass.
     for before, after in (
         ("val width = constraints.maxWidth", "val p = progress.floatValue; val width = constraints.maxWidth"),
-        ("heightIn(max = maxHeight)", "heightIn(max = maxHeight * (1f - progress.floatValue))"),
+        ("heightIn(max = maxHeight)", "heightIn(max = maxHeight * progress.floatValue)"),
         ("it.measure(Constraints.fixedWidth(width))", "it.measure(Constraints.fixedWidth(width)); it.measure(Constraints.fixedWidth(width))"),
     ):
         # Restrict width mutation to the actual deck measure block.
@@ -83,7 +85,7 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
 
 
 def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
-    hero = UI.split("internal fun EmptyHero(", 1)[1].split("private fun QuickHomeSuggestions", 1)[0]
+    hero = UI.split("internal fun EmptyHero(", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert "detectVerticalDragGestures(" in hero
     assert "onDragCancel = { latestCancel() }" in hero
     assert "latestDrag(amount, dragRange)" in hero
@@ -115,7 +117,7 @@ def test_suggestion_select_only_fills_existing_composer():
     assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in UI
     assert "now.get(java.util.Calendar.DAY_OF_WEEK)" in UI
     assert "remember(identityId, homeServer, sessionId, homeEpoch)" in UI
-    pill = UI.split("private fun SuggestionPill(", 1)[1].split("/* ---------------- 消息行", 1)[0]
+    pill = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
     assert ".heightIn(min = 48.dp)" in pill
 
 def test_upper_recommendations_distinct_from_four_quick_suggestions():
@@ -124,6 +126,6 @@ def test_upper_recommendations_distinct_from_four_quick_suggestions():
     for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"):
         assert title in deck
     pool = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/HomeDeckState.kt").read_text()
-    prompts = pool.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Uses local calendar", 1)[0]
+    prompts = pool.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Exactly three", 1)[0]
     assert prompts.count('"') >= 48
     assert all(title not in prompts for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"))

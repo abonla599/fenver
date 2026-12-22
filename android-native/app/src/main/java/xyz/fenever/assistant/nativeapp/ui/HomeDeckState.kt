@@ -14,47 +14,46 @@ internal fun homeDeckSettleExpanded(progress: Float, velocityY: Float, startProg
         velocityY < 0f
     else progress >= 0.5f
 
+/** Curated new-chat starters: no recent titles, transcript, location, account or model reads. */
+internal enum class HomeStarterKind { CREATIVE, LIFE, EXPLORE, LEARN }
+
 internal val HOME_QUICK_PROMPT_GROUPS = listOf(
-    listOf("帮我规划一顿简单又省事的早餐", "午饭怎么吃得清爽又营养？",
-        "今天晚饭吃什么？帮我想个菜单", "帮我列一份一周采购清单",
-        "帮我安排一次简单的房间整理", "给我一个轻松的作息调整方案",
-        "帮我规划周末的家务和休息时间", "怎样把日常开销记录得更简单？"),
-    listOf("给我一个专注学习的小技巧", "用简单例子解释我接下来发的知识点",
-        "帮我想个笔记标题", "给我一个记单词的小方法",
-        "帮我出一道小练习题", "解释一下我接下来发的公式",
-        "学习累了，怎么短暂休息一下？", "给我一个适合周末练习的英语小话题"),
-    listOf("帮我写条请假消息，自然一点", "这段话帮我改得更客气一点",
-        "帮我写一句简短的感谢", "帮我准备一条礼貌的提醒消息",
-        "怎样婉拒一个不方便接受的邀请？", "帮我把一件事解释得更清楚",
-        "帮我想一句关心朋友的话", "给我一个给同事反馈的委婉表达"),
-    listOf("给我几个下班后放松的小点子", "推荐几个不费钱的休闲方式",
-        "周末在家无聊，推荐点事做", "帮我规划一次附近散步",
-        "推荐一些适合独处的活动", "帮我想几个可以一起玩的小游戏",
-        "给我一个轻松的周末安排", "帮我列一份周末电影观影主题清单")
+    listOf("构思一个出人意料的结尾", "设计一个室内小游戏", "想几个有趣的手工点子",
+        "设计一张主题海报", "构思一个短篇故事角色", "想几个有趣的视频创意",
+        "给一件普通物品想个新用途", "设计一个朋友聚会小游戏"),
+    listOf("给旧物改造一些灵感", "设计一份一人食菜单", "布置一个舒适的阅读角",
+        "想几个低成本收纳点子", "尝试一种简单的周末手作", "给阳台布置一些灵感",
+        "想一个不花太多钱的礼物", "想几个简单的减压小习惯"),
+    listOf("设计一条城市漫游路线", "想几个免费文化活动点子", "制定一次博物馆观察游戏",
+        "想几个周末户外活动点子", "设计一次独处小旅行", "构思一场主题摄影散步",
+        "给一份陌生城市探索清单", "想几个适合朋友的体验活动"),
+    listOf("出一道有趣的逻辑题", "解释一个反直觉的科学现象", "设计一个英语口语游戏",
+        "想一个五分钟观察实验", "给我一个记单词小游戏", "推荐一个有趣的学习主题",
+        "构思一个零基础编程练习", "出一道训练想象力的题")
 )
 
-/** Uses local calendar only. Stable for an epoch; advancing by one rotates each category. */
+/** Exactly three from varied categories; stable for the epoch and local time snapshot. */
 internal fun homeQuickPrompts(hour: Int, weekday: Int, dayOfYear: Int, epoch: Int): List<String> {
     val bucket = hour.coerceIn(0, 23) / 6
-    return HOME_QUICK_PROMPT_GROUPS.mapIndexed { i, group ->
-        // The category remains varied, but do not suggest breakfast in the evening
-        // or dinner early in the morning. The other five life prompts are time-neutral.
-        val meal = when (hour) {
-            in 5..10 -> 0
-            in 11..15 -> 1
-            in 16..21 -> 2
-            else -> -1
-        }
-        val timeEligible = if (i == 0) group.filterIndexed { index, _ -> index >= 3 || index == meal } else group
-        // Calendar uses Sunday=1 and Saturday=7. Weekday home never suggests
-        // activities explicitly framed as "周末"; generic planning remains available.
-        val eligible = if (weekday == 1 || weekday == 7) timeEligible
-            else timeEligible.filterNot { it.contains("周末") }
-        val offset = dayOfYear.toLong() + weekday * 3L + bucket * 2L + epoch + i * 2L
+    val groupCount = HOME_QUICK_PROMPT_GROUPS.size
+    val start = (((epoch.toLong() + bucket + weekday) % groupCount) + groupCount).rem(groupCount).toInt()
+    return (0..2).map { step ->
+        val category = (start + step) % groupCount
+        val group = HOME_QUICK_PROMPT_GROUPS[category]
+        val eligible = if (weekday == 1 || weekday == 7) group else group.filterNot { it.contains("周末") }
+        // Decouple phrase rotation from the rotating category. Otherwise a phrase
+        // can be permanently skipped when the same epoch excludes its category.
+        val offset = dayOfYear.toLong() + weekday * 3L + bucket * 2L + epoch +
+            epoch.toLong() / groupCount + category * 2L
         val index = ((offset % eligible.size) + eligible.size).rem(eligible.size).toInt()
         eligible[index]
     }
 }
+
+internal fun homeStarterKind(prompt: String): HomeStarterKind =
+    HomeStarterKind.values().getOrElse(HOME_QUICK_PROMPT_GROUPS.indexOfFirst { prompt in it }) {
+        HomeStarterKind.CREATIVE
+    }
 
 /** Layer-only interpolation. At 1f every expanded card ends at its measured slot. */
 internal fun homeDeckLayerTranslation(collapsedY: Float, finalY: Float, progress: Float): Float =

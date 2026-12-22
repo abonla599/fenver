@@ -492,6 +492,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val bootSnapshot = remember(bootOwner) { Prefs.snapshot(bootOwner) }
     var sessions by remember { mutableStateOf(bootSnapshot.sessions) }
     var messages by remember { mutableStateOf(listOf<UiMsg>()) }
+    // Suggestions are only eligible after a successfully settled/read turn.
+    var suggestionReady by remember(identityId, Prefs.baseUrl) {
+        mutableStateOf<Triple<String, Int, Long>?>(null)
+    }
+    // A reopened history can lack terminal status on older servers. Never spend a
+    // model request on an ambiguous historical partial answer.
+    var suggestionModelReady by remember(identityId, Prefs.baseUrl) {
+        mutableStateOf<Triple<String, Int, Long>?>(null)
+    }
     // v0.36.1 动效批：会话切换「挤入卡片」的转场快照（见 SwapTarget 注释）——
     // 换会话/换消息/换加载态都会生成新实例，但 AnimatedContent 的 contentKey 只认
     // sid：流式 token 与消息增长不触发转场，只有真正的切换才换卡。
@@ -996,6 +1005,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         trace = traceFromStored(m.trace), messageRef = m.message_ref, reaction = m.reaction, replyTo = m.reply_to)
                 }
                 historyAwaitingLoad = null
+                suggestionReady = messages.lastOrNull()?.let { Triple(id, epoch, it.localId) }
                 sessionLoading = false
                 if (status.startsWith("会话历史未确认")) setStatus("")
             }.onFailure {
@@ -1660,6 +1670,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (needHistory && mine()) pullFromHistory()
             // persistCurrent + loadSessions：标题可能因首条消息被服务端改掉（顶栏要跟着新）
             withContext(NonCancellable) {
+                var suggestionHistoryReady = false
                 // persist 落地前必须对号：此刻 messages 是屏幕上的活列表（可能已是 B 的），
                 // 不守卫就会把 A 的这一轮 PUT 进 B——更狠的变体是 B 还在加载中、列表为空，
                 // 一发空 persist 把 B 的服务端历史整平。会话清单刷新取的是
@@ -1668,9 +1679,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // A quoted turn is server-persisted. Never use the legacy whole-history
                     // PUT after a quote (even if a response failed): it could erase metadata.
                     if (replyRef != null) {
-                        if (!refreshMessageMetadata(replyScope) && mine())
+                        suggestionHistoryReady = refreshMessageMetadata(replyScope)
+                        if (!suggestionHistoryReady && mine())
                             setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
-                    } else if (persist(messages)) refreshMessageMetadata()
+                    } else if (persist(messages)) refreshMessageMetadata().also { suggestionHistoryReady = it }
                 }
                 runCatching { sessions = Api.listSessions() }
                 // 任务卡读的是「当前身份在等哪一条」：身份级状态、不是这一轮的消息落点，无需守卫。
@@ -1686,6 +1698,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
                 val normal = !failed && !stopped && !needHistory && !stopRequested && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
+                if (mine() && normal && suggestionHistoryReady) {
+                    suggestionReady = messages.lastOrNull()?.let { Triple(sidAtSend, epochAtSend, it.localId) }
+                    suggestionModelReady = suggestionReady
+                }
                 afterStreamEnd(sidAtSend, epochAtSend, normal)
             }
         }
@@ -2149,8 +2165,69 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     val quickPrompts = remember(identityId, homeServer, sessionId, homeEpoch) {
         val now = java.util.Calendar.getInstance()
+        // Empty chats have no context. Curated local starters use only calendar and epoch.
         homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY),
             now.get(java.util.Calendar.DAY_OF_WEEK), now.get(java.util.Calendar.DAY_OF_YEAR), homeEpoch)
+    }
+    val finalAssistant = messages.lastOrNull()?.takeIf {
+        suggestionReady == Triple(sessionId, sessionEpoch, it.localId) &&
+            completedAssistantForFollowUp(it.role, it.content, it.transient)
+    }
+    val finalUser = if (finalAssistant != null) messages.dropLast(1).lastOrNull { it.role == "user" } else null
+    val showTurnFollowUps = finalAssistant != null && finalUser != null &&
+        !sessionLoading && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
+        !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
+        !voice.listening && taskView?.visible != true && queues[queueKeyOf(sessionId)].isNullOrEmpty()
+    val currentTurnAllowed by rememberUpdatedState(showTurnFollowUps)
+    val localTurnPrompts = remember(identityId, homeServer, sessionEpoch, finalAssistant?.localId, finalUser?.localId) {
+        if (finalAssistant != null && finalUser != null)
+            localTurnFollowUps(finalUser.content, finalAssistant.content, finalAssistant.localId)
+        else emptyList()
+    }
+    // Paid prediction is opt-in, one-shot and non-blocking. Local phrases are immediate.
+    val modelSuggestionsOn = Prefs.followUpModelEnabled(identityId, homeServer)
+    val predictionAttempted = remember(identityId, homeServer) { mutableSetOf<String>() }
+    val predictionCache = remember(identityId, homeServer) { mutableStateMapOf<String, List<String>>() }
+    val turnPredictionKey = if (suggestionModelReady == suggestionReady) {
+        finalAssistant?.messageRef?.takeIf { it.isNotBlank() }
+            ?.let { ref -> "turn:$sessionId:$ref" }
+    } else null
+    val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null &&
+        !modelMenuOpen && drawerState.currentValue == DrawerValue.Closed) {
+        if (showTurnFollowUps) turnPredictionKey else null
+    } else null
+    val currentPredictionKey by rememberUpdatedState(predictionRequestKey)
+    LaunchedEffect(predictionRequestKey, identityId, homeServer) {
+        val key = predictionRequestKey ?: return@LaunchedEffect
+        val ref = finalAssistant?.messageRef?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val sid = sessionId.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!modelSuggestionsOn || !predictionAttempted.add(key)) return@LaunchedEffect
+        val requestScope = Api.messageScope(identityId, homeServer)
+        if (!requestScope.current()) return@LaunchedEffect
+        val reply = try {
+            Api.followUpSuggestions(
+                sid, ref, java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY), requestScope)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return@LaunchedEffect // Unsupported/old server/offline: keep local suggestions.
+        }
+        if (currentPredictionKey != key || !requestScope.current() ||
+            !Prefs.followUpModelEnabled(identityId, homeServer)) return@LaunchedEffect
+        val clean = safeFollowUpPhrases(reply.suggestions)
+        if (reply.source == "model" && clean.size >= 2) {
+            if (predictionCache.size >= 64) predictionCache.keys.firstOrNull()?.let { predictionCache.remove(it) }
+            predictionCache[key] = clean
+        }
+    }
+    val modelTurnPrompts = if (modelSuggestionsOn && turnPredictionKey != null) predictionCache[turnPredictionKey] else null
+    fun chooseTurnSuggestion(text: String) {
+        if (!currentTurnAllowed || homeEpoch != sessionEpoch ||
+            identityId != Prefs.currentEntry()?.userId.orEmpty() || homeServer != Prefs.baseUrl ||
+            input.text.isNotEmpty() || busy || streamVisible || sessionLoading || voice.listening ||
+            pending.isNotEmpty() || replyDraft != null || messages.lastOrNull()?.localId != finalAssistant?.localId) return
+        input = TextFieldValue(text, selection = TextRange(text.length))
+        runCatching { inputFocus.requestFocus() }
     }
     LaunchedEffect(showHome, homeExpanded, homeDragging, homeEpoch, homeServer) {
         if (!showHome || homeDragging) return@LaunchedEffect
@@ -2622,6 +2699,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             },
                             onShowNow = { item -> queueNowConfirm = item },
                         )
+                    if (showTurnFollowUps) {
+                        FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,
+                            fromModel = modelTurnPrompts != null, enabled = true,
+                            onSuggestion = { text -> chooseTurnSuggestion(text) })
+                    }
                     InputCard(
                         input = input, onInput = { input = it },
                         focusRequester = inputFocus,
@@ -3011,9 +3093,8 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         // composer differently. The centre and all final card endpoints stay fixed.
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val compactSpace = 158f * fontScale
-        val quickHeight = minOf((maxHeight.value * 0.42f).coerceIn(72f, 218f),
-            (maxHeight.value - compactSpace).coerceAtLeast(0f)).dp
-        val collapsedLift = ((maxHeight.value - quickHeight.value - compactSpace) * 0.5f)
+        val quickHeight = minOf(150f * fontScale, (maxHeight.value - compactSpace).coerceAtLeast(0f))
+        val collapsedLift = ((maxHeight.value - quickHeight - compactSpace) * 0.5f)
             .coerceAtLeast(0f).dp
         val liftPx = with(LocalDensity.current) { collapsedLift.toPx() }
         val scroll = rememberScrollState()
@@ -3102,9 +3183,10 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         }
         // Quick questions are a bottom-aligned overlay in the same fixed viewport.
         // They never alter composerPx or the deck's available height during a gesture.
-        if (!fullyReady && quickHeight >= 48.dp) {
-            QuickHomeSuggestions(quickPrompts, progress, quickHeight, compactReady,
-                modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows"),
+        if (!fullyReady && quickHeight >= 48f) {
+            HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,
+                modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")
+                    .graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) },
                 onSuggestion = onSuggestion)
         }
     }
@@ -3165,18 +3247,59 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
     }
 }
 
+/** Empty-chat starters are plain text rows, separate from contextual follow-ups. */
 @Composable
-private fun QuickHomeSuggestions(prompts: List<String>, progress: FloatState, maxHeight: Dp,
-                                 enabled: Boolean, modifier: Modifier = Modifier,
-                                 onSuggestion: (String) -> Unit) {
-    // Fixed maximum height; only the draw layer fades. Invisible rows cannot capture touch.
+private fun HomeStarterRows(prompts: List<String>, maxHeight: Dp, enabled: Boolean,
+                            modifier: Modifier = Modifier, onSuggestion: (String) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
     Column(modifier.widthIn(max = 440.dp).fillMaxWidth().heightIn(max = maxHeight)
-        .clipToBounds().graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }
+        .clipToBounds().then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
+        .verticalScroll(rememberScrollState(), enabled = enabled).padding(bottom = 2.dp)) {
+        prompts.take(3).forEach { text ->
+            val icon = when (homeStarterKind(text)) {
+                HomeStarterKind.CREATIVE -> FenverIcon.Star
+                HomeStarterKind.LIFE -> FenverIcon.Schedule
+                HomeStarterKind.EXPLORE -> FenverIcon.TraceEye
+                HomeStarterKind.LEARN -> FenverIcon.File
+            }
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }
+                    else Modifier.clearAndSetSemantics {})
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FenverIcon(icon, scheme.onSurfaceVariant, Modifier.size(18.dp))
+                Text(text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FollowUpSuggestions(prompts: List<String>, fromModel: Boolean, enabled: Boolean,
+                                 modifier: Modifier = Modifier, onSuggestion: (String) -> Unit) {
+    if (prompts.isEmpty()) return
+    val scheme = MaterialTheme.colorScheme
+    Row(modifier.fillMaxWidth().clipToBounds()
         .then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
-        .verticalScroll(rememberScrollState(), enabled = enabled).padding(bottom = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        prompts.forEach { text ->
-            SuggestionPill(text, Modifier.fillMaxWidth(), enabled = enabled) { onSuggestion(text) }
+        .padding(bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(if (fromModel) "智能建议" else "本地建议", style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant)
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState(), enabled = enabled),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            prompts.take(3).forEach { text ->
+                Box(Modifier.heightIn(min = 48.dp)
+                    .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }
+                        else Modifier.clearAndSetSemantics {}),
+                    contentAlignment = Alignment.Center) {
+                    Text(text, style = MaterialTheme.typography.labelMedium, color = scheme.onSurface,
+                        modifier = Modifier.background(scheme.surface, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp), maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -4379,23 +4502,6 @@ private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -
             ico()
         }
         Text(label, fontSize = 14.sp, color = scheme.onSurface)
-    }
-}
-
-/* 建议词保持原行为：只填输入框。宽度不足时换行，触控区至少 48dp。 */
-@Composable
-private fun SuggestionPill(text: String, modifier: Modifier = Modifier,
-                           enabled: Boolean = true, onClick: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Row(modifier.clip(RoundedCornerShape(14.dp))
-        .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框", onClick = onClick)
-            else Modifier.clearAndSetSemantics {})
-        .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface,
-            modifier = Modifier.weight(1f))
-        FenverIcon(FenverIcon.ChevronRight, scheme.onSurfaceVariant, Modifier.size(16.dp))
     }
 }
 

@@ -71,6 +71,22 @@ object Prefs {
         get() = sp.getBoolean("haptics_enabled", true)
         set(value) = sp.edit().putBoolean("haptics_enabled", value).apply()
 
+    // Paid prediction is explicit and scoped to the current account and service origin.
+    private fun followUpModelKey(owner: String, server: String): String {
+        val scope = "$owner|$server".toByteArray(Charsets.UTF_8)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(scope)
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return "followup_model_enabled_$digest"
+    }
+
+    fun followUpModelEnabled(owner: String, server: String): Boolean =
+        owner.isNotBlank() && sp.getBoolean(followUpModelKey(owner, server), false)
+
+    fun setFollowUpModelEnabled(owner: String, server: String, enabled: Boolean) {
+        if (owner.isNotBlank() && currentEntry()?.userId == owner && baseUrl == server)
+            sp.edit().putBoolean(followUpModelKey(owner, server), enabled).apply()
+    }
+
     /* 上下文预算（k token），聊天发送前按它截断历史。
      * v0.39.x 驾驶舱起降级为「迁移来源」：新读取一律走 contextBudgetK(providerId)，
      * 本键只在 migrateContextBudget() 里被搬进按模型存的 map，之后不再写。 */
