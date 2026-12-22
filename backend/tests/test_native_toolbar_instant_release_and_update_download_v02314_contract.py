@@ -152,7 +152,7 @@ def test_stale_apk_swept_on_boot_with_version_gate():
 def test_earlier_rounds_do_not_regress():
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
-    assert re.search(r"VoiceScreen\(voice\.heard, voice\.level, voiceCancel,\s*"
+    assert re.search(r"VoiceScreen\(voice\.heard, \{ voice\.level \}, voiceCancel,\s*"
                      r"Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
         "第 13 轮贴底卡片不回退"
     assert not re.search(r"if \(!expanded\) \{[\s\S]{0,220}if \(chipVisible\) ModelChip", CHAT), \

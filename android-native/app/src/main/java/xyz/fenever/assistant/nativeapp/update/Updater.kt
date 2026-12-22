@@ -63,6 +63,7 @@ private const val APK_MAX_BYTES = 16L * 1024 * 1024
 private const val REFRESH_MS = 30L * 60L * 1000L
 
 object Updater {
+    private val preview = BuildConfig.APPLICATION_ID.endsWith(".mvvm.preview")
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -105,6 +106,7 @@ object Updater {
      *  用户要按的动作。REFRESH_MS 内不重问：反复进出设置不许每次都打一趟网络。
      *  问不到不抛、不报错、不常驻：失败态只在人主动点了按钮之后才由 attemptDownload 说出。 */
     fun offer() {
+        if (preview) return
         val now = SystemClock.elapsedRealtime()
         if (asking || now - lastAskAt < REFRESH_MS) return
         asking = true
@@ -132,6 +134,7 @@ object Updater {
      *  缓存被清、上一次问失败）才补问一次；补问的失败理由这时才交给 onDone。
      *  这就是「检查失败只在用户主动触发时提示」的那一半：静默那一路从不说话。 */
     fun attemptDownload(app: Context, onDone: (String?) -> Unit) {
+        if (preview) { onDone("本机是独立预览版，不安装正式更新"); return }
         val asked = decision
         if (asked != null && asked.kind == ReleasePlan.Kind.AVAILABLE) {
             startDownload(app, onDone)       // 失败理由（含"没带校验值"）由 startDownload 按人话报回
@@ -195,6 +198,7 @@ object Updater {
      * 没带可信校验值不下第一字节（R5：残包事故的原样就是"先下下来再说"）。
      */
     fun startDownload(app: Context, onDone: (String?) -> Unit) {
+        if (preview) { onDone("本机是独立预览版，不安装正式更新"); return }
         if (downloading) return
         val d = decision
         if (d == null || d.kind != ReleasePlan.Kind.AVAILABLE) {
@@ -310,6 +314,7 @@ object Updater {
 
     /** 「去设置」：优先直达本应用的"安装未知应用"开关页，个别 ROM 没那页就退到应用详情。 */
     fun openInstallPermissionSettings(app: Context) {
+        if (preview) return
         installGuideVersion = null
         val pkg = Uri.parse("package:" + app.packageName)
         val pages = listOf(

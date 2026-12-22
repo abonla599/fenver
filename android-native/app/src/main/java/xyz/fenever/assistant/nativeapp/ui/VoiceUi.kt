@@ -20,6 +20,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +51,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -63,8 +67,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
-import kotlin.math.PI
-import kotlin.math.sin
 
 /* 按住说话：空输入框上长按启动系统语音识别，松手把识别文字直接发出，按住时
  * 上滑进取消区。识别走 SpeechRecognizer（免弹窗的边说边出字），设备上没有识别
@@ -648,7 +650,7 @@ fun Modifier.voiceHold(enabled: () -> Boolean, holdMs: Long = VOICE_HOLD_MS, can
  * Dialog 会另开窗口、把按下中的触摸序列从锚点上抢走。 */
 
 @Composable
-fun VoiceScreen(heard: String, level: Float, cancelling: Boolean,
+fun VoiceScreen(heard: String, level: () -> Float, cancelling: Boolean,
                 modifier: Modifier = Modifier) {
     val scheme = MaterialTheme.colorScheme
     val ink = if (cancelling) scheme.error else scheme.onSurface
@@ -681,24 +683,26 @@ fun VoiceScreen(heard: String, level: Float, cancelling: Boolean,
 /* 波纹条：高度 = 实时音量(level) × 每根柱子的固定权重 × 一个呼吸脉冲。
  * 颜色由外层传入（录音 primary、取消 danger），宽版 30 根。 */
 @Composable
-private fun WaveBars(level: Float, barColor: Color, bars: Int = 30) {
-    val pulse by rememberInfiniteTransition(label = "voicePulse").animateFloat(
+private fun WaveBars(level: () -> Float, barColor: Color, bars: Int = 30) {
+    val pulse = rememberInfiniteTransition(label = "voicePulse").animateFloat(
         0.85f, 1.15f, infiniteRepeatable(tween(360), RepeatMode.Reverse), label = "v")
-    val amp = 0.2f + 0.8f * level
-    Row(Modifier.height(30.dp).padding(top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-        // 权重两头低中间高（半圆 sin），再叠一个 fract(sin) 抖动打散，避免齐步走
-        repeat(bars) { i ->
-            val t = if (bars > 1) i / (bars - 1).toFloat() else 0.5f
-            val center = sin(t * PI.toFloat()) * 0.7f + 0.3f
-            val raw = sin(i * 12.9898f) * 43758.5453f
-            val jitter = abs(raw - raw.toInt())
-            val h = (4f + 24f * amp * center * (0.4f + 0.6f * jitter) * pulse)
-                .coerceIn(3f, 28f)
-            Box(Modifier.width(3.dp).height(h.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(barColor.copy(alpha = 0.55f + 0.45f * center)))
+    val weights = remember(bars) { voiceWaveWeights(bars) }
+    // Same fixed 3dp bars + 3dp gaps, 30dp row with 8dp top inset.
+    // Original row constrained each child to the remaining 22dp height.
+    // Audio level and animated pulse are read here in the draw pass only.
+    Canvas(Modifier.width((bars.coerceAtLeast(1) * 6 - 3).dp)
+        .height(30.dp).padding(top = 8.dp)) {
+        val width = 3.dp.toPx()
+        val gap = 3.dp.toPx()
+        val levelNow = level()
+        val pulseNow = pulse.value
+        weights.forEachIndexed { i, weight ->
+            val h = weight.height(levelNow, pulseNow).dp.toPx().coerceAtMost(size.height)
+            val x = i * (width + gap)
+            val top = (size.height - h) / 2f
+            val corner = minOf(2.dp.toPx(), width / 2f, h / 2f)
+            drawRoundRect(barColor.copy(alpha = weight.alpha), topLeft = Offset(x, top),
+                size = Size(width, h), cornerRadius = CornerRadius(corner))
         }
     }
 }

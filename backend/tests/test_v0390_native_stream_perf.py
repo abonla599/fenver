@@ -71,6 +71,8 @@ def test_content_event_only_appends_and_ticker_publishes_with_guard():
     assert "delay(STREAM_PUBLISH_MS)" in body, "ticker 不按固定窗口跑"
     assert re.search(r"if \(!mine\(\)\) break", body), \
         "ticker 没有 mine() 停笔守卫：A 的孤儿流会把字画到 B"
+    assert "val snapshot = snapshots.next(acc) ?: continue" in body
+    assert body.index("if (!mine()) break") < body.index("snapshots.next(acc)")
     assert "if (snapshot != streamText) streamUi.publishText(snapshot)" in body, \
         "ticker 的发布行变了形状：无变化不写、对号才写是这条设计的本体"
 

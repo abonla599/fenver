@@ -77,18 +77,18 @@ def test_voice_ui_replaces_input_in_place():
     # 整块退役——「嵌在对话框里、模型按钮还露着」不算取代。第 13 轮再把全屏
     # VoiceScreen 收小成贴底圆角卡片（判据见 v02311/v02312 契约），本条只留
     # 「不许第二块屏/不许卡死」的骨架。
-    assert "fun VoiceScreen(heard: String, level: Float, cancelling: Boolean" in VOICE, \
+    assert "fun VoiceScreen(heard: String, level: () -> Float, cancelling: Boolean" in VOICE, \
         "录音态 UI 是 VoiceScreen 贴底卡片：盖住输入位，只留卡片自己"
     assert "VoiceBar" not in VOICE and "MicPulseDot" not in VOICE, \
         "行内胶囊的残骸不许留在文件里误导下轮"
     assert "VoiceOverlay" not in CHAT and "fun VoiceOverlay" not in VOICE, \
         "贴底悬浮浮层整块退役——用户点名「语音ui就取代了输入框」，不是叠一层屏"
     assert re.search(r"if \(voice\.listening\) \{", CHAT) and \
-        re.search(r"VoiceScreen\(voice\.heard, voice\.level, voiceCancel,\s*"
+        re.search(r"VoiceScreen\(voice\.heard, \{ voice\.level \}, voiceCancel,\s*"
                   r"Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
         "录音中根层渲染贴底语音卡（第 13 轮钦定：大小比输入框大点就行）"
     assert "bottom = 168.dp" not in VOICE, "旧胶囊沉底贴屏的偏移量不许残留"
-    assert re.search(r"fun WaveBars\(level: Float, barColor: Color, bars: Int", VOICE), \
+    assert re.search(r"fun WaveBars\(level: \(\) -> Float, barColor: Color, bars: Int", VOICE), \
         "波纹条资产原样保留，搬进语音卡（第 13 轮卡片版收到 bars=24）"
 
 

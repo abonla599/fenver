@@ -42,9 +42,9 @@ VOICE = _read(UI / "ui" / "VoiceUi.kt")
 
 def test_voice_takeover_is_bottom_card():
     assert re.search(r"if \(voice\.listening\) \{[\s\S]{0,160}VoiceScreen\(voice\.heard, "
-                     r"voice\.level, voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
+                     r"\{ voice\.level \}, voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
         "录音中根层渲染语音卡：第 13 轮钦定贴底小卡片，不再整屏（太大不美观）"
-    screen = re.search(r"fun VoiceScreen\(heard: String, level: Float, cancelling: Boolean"
+    screen = re.search(r"fun VoiceScreen\(heard: String, level: \(\) -> Float, cancelling: Boolean"
                        r"[\s\S]*?\n\}", VOICE)
     assert screen, "VoiceScreen 必须在 VoiceUi 里"
     body = screen.group(0)

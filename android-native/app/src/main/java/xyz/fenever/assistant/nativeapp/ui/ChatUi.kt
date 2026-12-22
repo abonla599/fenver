@@ -93,6 +93,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,7 +110,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -140,6 +140,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
@@ -1673,10 +1674,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // mine() 为假立刻停笔：A 的孤儿流不许把字画到 B 的卡上——守卫比"照发"
                 // 多花的这一行，正是会话切换竞态的旧账（v0.36.1 审查批同一判据）。
                 publishJob = launch {
+                    val snapshots = AppendOnlySnapshot()
                     while (isActive) {
                         delay(STREAM_PUBLISH_MS)
                         if (!mine()) break
-                        val snapshot = acc.toString()
+                        val snapshot = snapshots.next(acc) ?: continue
                         if (snapshot != streamText) streamUi.publishText(snapshot)
                     }
                 }
@@ -3246,7 +3248,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 现在贴到底，卡片底色改用页面底色（见 VoiceScreen），底下那条导轨也是同一个色，
             // 视觉上从卡片顶一路连续到屏幕底。
             if (voice.listening) {
-                VoiceScreen(voice.heard, voice.level, voiceCancel,
+                VoiceScreen(voice.heard, { voice.level }, voiceCancel,
                     Modifier.align(Alignment.BottomCenter))
             }
             // 修复轮 Minor 6：这层全屏弹层从前只有右上角 × 一个出口——本文件唯一的
@@ -4977,18 +4979,17 @@ private fun StreamingBubble(text: String, trace: List<TraceItem>, traceExpanded:
 private fun TraceThinkingNow() {
     Row(verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FenverIcon(FenverIcon.ThinkingDots, text3Color(), Modifier.size(22.dp), phase = thinkingPhase())
+        FenverIcon(FenverIcon.ThinkingDots, text3Color(), Modifier.size(22.dp), phaseState = thinkingPhase())
         Text("正在思考", fontSize = 12.sp, color = text3Color())
     }
 }
 
 /* 三点呼吸的相位：0→1 无限跑。单独抽出来，面板与"还没开始"那行共用一套节奏。 */
 @Composable
-private fun thinkingPhase(): Float {
+private fun thinkingPhase(): State<Float> {
     val tr = rememberInfiniteTransition(label = "thinkdots")
-    val p by tr.animateFloat(0f, 1f,
+    return tr.animateFloat(0f, 1f,
         infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "phase")
-    return p
 }
 
 /* ---------------- 过程面板（v0.29.0 · 网页 .msg-trace 的原生对位；v0.30 改版） ----------------
@@ -5027,8 +5028,7 @@ private fun TracePanel(items: List<TraceItem>, expanded: Boolean, liveLabel: Str
     // 计时起点挂在"是哪一步"上：换步归零，同一步反复重组不重置。
     // 服务端只有 tool_result 带 elapsed_ms，进行中的这一步没人报进度，只能客户端数。
     val clockKey = running?.id?.ifEmpty { running.label } ?: "live"
-    val startedAt = remember(clockKey) { android.os.SystemClock.elapsedRealtime() }
-    val chevron by animateFloatAsState(if (expanded) 180f else 0f, label = "chevron")
+    val chevron = animateFloatAsState(if (expanded) 180f else 0f, label = "chevron")
     FenverSurface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -5045,10 +5045,14 @@ private fun TracePanel(items: List<TraceItem>, expanded: Boolean, liveLabel: Str
                         if (pages > 0) " · $pages 个网页" else "",
                     fontSize = 12.sp, color = text3Color(),
                     modifier = Modifier.weight(1f))
-                FenverIcon(FenverIcon.ChevronDown, text3Color(), Modifier.size(14.dp).rotate(chevron))
+                FenverIcon(FenverIcon.ChevronDown, text3Color(), Modifier.size(14.dp)
+                    .graphicsLayer { rotationZ = chevron.value })
             }
-            if (expanded) items.forEach { TraceStepRow(it, onOpenUrl) }
-            if (liveLabel != null) TraceLiveBar(status, startedAt)
+            if (expanded) items.forEach { TraceStepRow(it, onOpenUrl, live = liveLabel != null) }
+            if (liveLabel != null) {
+                val startedAt = remember(clockKey) { android.os.SystemClock.elapsedRealtime() }
+                TraceLiveBar(status, startedAt)
+            }
         }
     }
 }
@@ -5058,7 +5062,7 @@ private fun TracePanel(items: List<TraceItem>, expanded: Boolean, liveLabel: Str
 @Composable
 private fun TraceLiveBar(label: String, startedAt: Long) {
     val scheme = MaterialTheme.colorScheme
-    val spin by rememberInfiniteTransition(label = "livebar")
+    val spin = rememberInfiniteTransition(label = "livebar")
         .animateFloat(0f, 360f,
             infiniteRepeatable(tween(900), RepeatMode.Restart), label = "spin")
     var now by remember(startedAt) {
@@ -5073,7 +5077,7 @@ private fun TraceLiveBar(label: String, startedAt: Long) {
     Row(Modifier.fillMaxWidth().padding(top = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        FenverIcon(FenverIcon.StepBusy, scheme.primary, Modifier.size(14.dp), rotation = spin)
+        FenverIcon(FenverIcon.StepBusy, scheme.primary, Modifier.size(14.dp), rotationState = spin)
         Text(label, fontSize = 12.sp, color = scheme.onSurfaceVariant,
             maxLines = 1, overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f))
@@ -5228,11 +5232,8 @@ internal fun searchSourceName(source: String): String {
 }
 
 @Composable
-private fun TraceStepRow(t: TraceItem, onOpenUrl: (String) -> Unit) {
+private fun TraceStepRow(t: TraceItem, onOpenUrl: (String) -> Unit, live: Boolean) {
     val scheme = MaterialTheme.colorScheme
-    val spin by rememberInfiniteTransition(label = "stepicon")
-        .animateFloat(0f, 360f,
-            infiniteRepeatable(tween(900), RepeatMode.Restart), label = "spin")
     when (t.kind) {
         // 思考文本与答案一眼分开：矮一档墨色 + 左边一道竖线（参考图的排版）。
         // 原来靠斜体区分，斜体在中文里没有字形、只会合成拉伸，读着更累。
@@ -5254,7 +5255,14 @@ private fun TraceStepRow(t: TraceItem, onOpenUrl: (String) -> Unit) {
                 // 状态标记改成画出来的：✓/✗/▋ 这些字形在部分设备上没有，
                 // 缺字就成实心方块（v0.30 用户截图里那条"只有方块的气泡"）。
                 when {
-                    t.pending -> FenverIcon(FenverIcon.StepBusy, text3Color(), Modifier.size(14.dp), rotation = spin)
+                    t.pending -> {
+                        // Historical snapshots never spin, even with a legacy pending flag.
+                        if (live) {
+                            val spin = rememberInfiniteTransition(label = "stepicon").animateFloat(0f, 360f,
+                                infiniteRepeatable(tween(900), RepeatMode.Restart), label = "spin")
+                            FenverIcon(FenverIcon.StepBusy, text3Color(), Modifier.size(14.dp), rotationState = spin)
+                        } else FenverIcon(FenverIcon.StepBusy, text3Color(), Modifier.size(14.dp))
+                    }
                     t.ok -> FenverIcon(FenverIcon.StepDone, scheme.primary, Modifier.size(14.dp))
                     else -> FenverIcon(FenverIcon.StepFailed, scheme.error, Modifier.size(14.dp))
                 }
@@ -5323,11 +5331,12 @@ private fun TraceResultRow(r: TraceHit, onOpenUrl: (String) -> Unit) {
 @Composable
 private fun BlinkCursor() {
     val tr = rememberInfiniteTransition(label = "cursor")
-    val a by tr.animateFloat(1f, 0f,
+    val alpha = tr.animateFloat(1f, 0f,
         infiniteRepeatable(tween(500), RepeatMode.Reverse), label = "blink")
-    Box(Modifier.width(3.dp).height(16.dp)
-        .background(MaterialTheme.colorScheme.primary.copy(alpha = a),
-            RoundedCornerShape(1.5.dp)))
+    val ink = MaterialTheme.colorScheme.primary
+    Canvas(Modifier.width(3.dp).height(16.dp)) {
+        drawRoundRect(ink.copy(alpha = alpha.value), cornerRadius = CornerRadius(1.5.dp.toPx()))
+    }
 }
 
 /* ---------------- 附件缩略图：按 id 现取字节（网页 fileBlobUrl 的原生对位） ----------------

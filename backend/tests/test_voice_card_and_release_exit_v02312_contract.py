@@ -83,9 +83,9 @@ def test_voice_screen_is_compact_bottom_card():
     # 让卡片与窗口底色之间露出两个色阶（用户截图原话「语音输入还是没有填满」）。
     # 现在贴到底、不留 padding；「不铺满全屏、比输入框大一圈」这条意图不变（下一句 fillMaxSize 仍在钉）。
     assert re.search(r"if \(voice\.listening\) \{[\s\S]{0,160}VoiceScreen\(voice\.heard, "
-                     r"voice\.level, voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)\)", CHAT), \
+                     r"\{ voice\.level \}, voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)\)", CHAT), \
         "录音 UI 贴底渲染：用户点名『占据整个屏幕很不美观，大小比输入框大点就行』"
-    screen = re.search(r"fun VoiceScreen\(heard: String, level: Float, cancelling: Boolean"
+    screen = re.search(r"fun VoiceScreen\(heard: String, level: \(\) -> Float, cancelling: Boolean"
                        r"[\s\S]*?\n\}", VOICE)
     assert screen, "VoiceScreen 必须在 VoiceUi 里"
     body = screen.group(0)

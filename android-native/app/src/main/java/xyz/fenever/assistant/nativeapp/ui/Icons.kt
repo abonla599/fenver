@@ -3,6 +3,7 @@ package xyz.fenever.assistant.nativeapp.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -59,10 +60,13 @@ enum class FenverIcon {
 @Composable
 fun FenverIcon(kind: FenverIcon, tint: Color,
                modifier: Modifier = Modifier.size(20.dp),
-               rotation: Float = 0f, phase: Float = 0f) {
+               rotation: Float = 0f, phase: Float = 0f,
+               rotationState: State<Float>? = null, phaseState: State<Float>? = null) {
     Canvas(modifier) {
         val k = size.width / GRID
-        drawFenverIcon(kind, tint, k, STROKE * k, rotation, phase)
+        // Animation state is sampled by the draw phase, not composition.
+        drawFenverIcon(kind, tint, k, STROKE * k,
+            rotationState?.value ?: rotation, phaseState?.value ?: phase)
     }
 }
 

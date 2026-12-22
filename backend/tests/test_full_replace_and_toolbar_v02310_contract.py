@@ -53,7 +53,7 @@ def _recording_takeover_is_anchored(src: str) -> bool:
     composer = _body(screen[header.end() - 1:], "{")
     # 根层底卡必须在 composer 之外；composer 仍持有同一份输入位手势，不能换一行遮住。
     overlay = re.search(r"if\s*\(voice\.listening\)\s*\{\s*VoiceScreen\(voice\.heard,\s*"
-                        r"voice\.level,\s*voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)",
+                        r"\{ voice\.level \},\s*voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)",
                         screen[header.end() - 1 + len(composer):])
     anchor = re.search(r"Box\(Modifier\.weight\(1f\)\.heightIn\(min = 42\.dp\)\.then\(voiceMod\)"
                        r"\s*\.then\(pasteGuardMod\)", card)
@@ -84,7 +84,7 @@ def test_recording_takeover_rejects_inline_overlay_and_detached_anchor():
         (alpha, ".graphicsLayer { alpha = 1f }"),
         (input_call, "Box(Modifier.matchParentSize()) {}\n                    " + input_call),
         (input_call, "VoiceBar()\n                    " + input_call),
-        ("VoiceScreen(voice.heard, voice.level, voiceCancel,", "VoiceBar(voice.heard, voice.level, voiceCancel,"),
+        ("VoiceScreen(voice.heard, { voice.level }, voiceCancel,", "VoiceBar(voice.heard, { voice.level }, voiceCancel,"),
     ):
         assert CHAT.count(old) == 1, old
         assert not _recording_takeover_is_anchored(CHAT.replace(old, new)), new

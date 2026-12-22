@@ -42,7 +42,10 @@ android {
     }
 
     buildTypes {
-        debug {}
+        debug {
+            applicationIdSuffix ".mvvm.preview"
+            versionNameSuffix "-mvvm-preview"
+        }
         release {
             minifyEnabled false
             if (System.getenv("APK_KEYSTORE")) {

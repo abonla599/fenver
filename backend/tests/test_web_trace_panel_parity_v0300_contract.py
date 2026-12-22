@@ -354,7 +354,7 @@ def test_live_bar_is_hidden_for_settled_messages():
     assert re.search(r'panel\.classList\.toggle\("trace-live", live && !empty\)', paint)
     assert 'bar.classList.add("hidden")' in paint, "非 live 那一支没把状态条收起来"
     kt = _kotlin_code(_text(CHAT))
-    assert "if (liveLabel != null) TraceLiveBar" in kt
+    assert "if (liveLabel != null) {" in kt and "TraceLiveBar(status, startedAt)" in kt
 
 
 # ==========================================================================

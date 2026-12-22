@@ -115,11 +115,11 @@ def test_sending_a_question_stashes_the_keyboard():
     这 ROM 上 show 动画会吞掉紧随的一次 hide()，单发压不住。
     """
     src = _text(CHAT)
-    send = _body(src, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null)")
+    send = _body(src, "fun sendNow(text: String")
     assert "stashIme()" in send, "发送路径不再收键盘了：用户每次都要多点一下键盘的收起"
     assert "onAccepted = {" in send and send.index("onAccepted = {") < send.index("stashIme()")
     stream = _body(src, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
-    assert stream.index("onAccepted?.invoke()") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)") < stream.index("prelaunch.invokeAccepted(onAccepted)") < stream.index("prelaunch.markStarted")
 
 
 def test_ime_kit_is_declared_before_send_now():
@@ -130,7 +130,7 @@ def test_ime_kit_is_declared_before_send_now():
     """
     src = _text(CHAT)
     kit = src.index("fun stashIme()")
-    send = src.index("fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null)")
+    send = src.index("fun sendNow(text: String")
     assert kit < send, "stashIme 又跑到 sendNow 后面了：局部函数前向引用，assembleDebug 当场红"
     assert src.index("val imeStash = remember { Handler(Looper.getMainLooper()) }") < send
     assert "imeStash.removeCallbacksAndMessages(null)" in src, "离开组合时清不掉排队中的补刀"
@@ -175,14 +175,14 @@ def test_no_status_mark_depends_on_a_font_that_may_not_have_it():
     assert not left, f"ChatUi.kt 又用字形当状态标记了（{left}）：换台设备就是方块"
     cursor = _body(src, "private fun BlinkCursor()")
     assert "Text(" not in cursor, "光标又回到打字形：缺字就是那块绿方块"
-    assert "background(" in cursor and "Box(" in cursor, "光标改成画的竖条"
+    assert "Canvas(" in cursor and "drawRoundRect(" in cursor and "alpha.value" in cursor, "光标改成画的竖条"
     step = _body(src, "private fun TraceStepRow")
     # v0.36.1 图标语言批：三态标记改走统一入口 FenverIcon（锚点跟着调用改读，判据不变——
     # 状态标记仍然必须是画出来的，不许退回字形）。
     for icon in ("FenverIcon.StepDone", "FenverIcon.StepFailed", "FenverIcon.StepBusy"):
         assert icon in step, f"步前标记少了画出来的 {icon}：三态里有一态又靠字形了"
     panel = _body(src, "private fun TracePanel")
-    assert "FenverIcon.ChevronDown" in panel and "rotate(" in panel, \
+    assert "FenverIcon.ChevronDown" in panel and "graphicsLayer { rotationZ = chevron.value }" in panel, \
         "展开箭头仍是 ▾/▸ 字形"
     for name, body in (("BlinkCursor", cursor), ("TraceStepRow", step), ("TracePanel", panel)):
         got = _glyph_literals(body, BAN_IN_PANEL)
@@ -209,7 +209,7 @@ def test_live_step_reports_elapsed_time_measured_on_the_client():
     assert "remember(clockKey)" in panel, \
         "计时起点没挂在「是哪一步」上：换步不归零，用户看到的秒数是累计的假账"
     assert "android.os.SystemClock.elapsedRealtime()" in panel
-    assert "if (liveLabel != null) TraceLiveBar" in panel, \
+    assert "if (liveLabel != null) {" in panel and "TraceLiveBar(status, startedAt)" in panel, \
         "落定的历史消息也挂上实时条：老消息在原地自己数秒"
 
 

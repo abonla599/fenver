@@ -82,7 +82,7 @@ def test_earlier_rounds_do_not_regress():
     assert "getWindowVisibleDisplayFrame" in VOICE, "第 9 轮几何双保险原样保留（多一路不亏）"
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
-    assert re.search(r"VoiceScreen\(voice\.heard, voice\.level, voiceCancel,\s*"
+    assert re.search(r"VoiceScreen\(voice\.heard, \{ voice\.level \}, voiceCancel,\s*"
                      r"Modifier\.align\(Alignment\.BottomCenter\)", CHAT), \
         "第 13 轮贴底卡片不回退"
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE and \
