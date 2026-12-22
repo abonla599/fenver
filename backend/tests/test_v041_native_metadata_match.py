@@ -42,9 +42,12 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
 
 def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue():
     reopen = UI.split("fun openSession(id: String)", 1)[1].split("// 抽屉拉开", 1)[0]
-    assert reopen.index("historyAwaitingLoad = id to epoch") < reopen.index("Api.getSession(id)")
-    assert reopen.index("if (d.session_id != id)") < reopen.index("historyAwaitingLoad = null") < reopen.index("}.onFailure")
-    assert "historyAwaitingLoad = null" not in reopen.split("}.onFailure")[1]
+    nav = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/SessionNavigation.kt").read_text()
+    assert reopen.index("navigation.beginRead(id)") < reopen.index("Api.getSession(request.sessionId)")
+    assert "loading = true, historyAwaitingLoad = id to next" in nav
+    assert nav.index("if (detail.sessionId != ticket.sessionId)") < nav.index("historyAwaitingLoad = null")
+    failed = nav.split("catch (e: Exception)", 1)[1].split("if (detail.sessionId", 1)[0]
+    assert "historyAwaitingLoad = null" not in failed
     assert "input =" not in reopen and "pending =" not in reopen
     queue = UI.split("fun sendQueuedNow(item: QueuedMsg)", 1)[1].split("afterStreamEnd = {", 1)[0]
     assert queue.index("if (!allowHistoryWrite())") < queue.index("queues[key] = queues[key].orEmpty().filter")

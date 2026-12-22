@@ -176,20 +176,22 @@ def test_drawer_prefetch_wiring_is_untouched():
 
 def test_open_session_carries_a_request_epoch():
     c = _chat()
-    assert "var sessionEpoch by remember { mutableIntStateOf(0) }" in c, \
-        "切会话的请求序号没了：慢回包又会落进新会话的屏幕"
+    nav = _code(NATIVE / "ui" / "SessionNavigation.kt")
+    assert "var sessionEpoch by navigation.epoch" in c
     body = _block(c, "fun openSession(id: String) {")
-    assert "if (epoch != sessionEpoch || Prefs.currentEntry()?.userId.orEmpty() != ownerAtLoad || Prefs.baseUrl != serverAtLoad) return@onSuccess" in body, \
-        "getSession 回包不再对号：竞态守卫失效"
-    assert "if (epoch == sessionEpoch && Prefs.currentEntry()?.userId.orEmpty() == ownerAtLoad &&" in body, "失败分支没有对号守卫"
-    assert "sessionLoading = true" in body, "切会话没有进入加载态"
+    assert "val ticket = navigation.beginRead(id)" in body
+    assert "navigation.load(ticket, repository, ::identityCurrent)" in body
+    assert "Prefs.currentEntry()?.userId.orEmpty() == identityId" in body
+    assert "Prefs.baseUrl == navigationServer" in body
+    assert "ticket.epoch == read().epoch && ticket.sessionId == read().sessionId" in nav
+    assert "if (!current(ticket, identityCurrent)) return SessionReadOutcome.Stale" in nav
+    assert "loading = true, historyAwaitingLoad = id to next" in nav
 
 
 def test_stale_messages_never_sit_under_the_new_title():
     c = _chat()
-    body = _block(c, "fun openSession(id: String) {")
-    assert "messages = emptyList()" in body, \
-        "切换那一刻没清屏：旧消息仍挂在新标题下等回包"
+    nav = _code(NATIVE / "ui" / "SessionNavigation.kt")
+    assert "sessionId = id, epoch = next, messages = emptyList()" in nav
     assert '"正在读取会话…"' in c, "加载中没有可读的轻量提示"
     assert "if (card.loading) item {" in c, \
         "加载提示没有接进转场快照卡的消息列表（动效批：消息区改画 SwapTarget 快照）"

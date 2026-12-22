@@ -457,22 +457,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 一次，让任何一条重建路径都把旧卡片清干净，而不是只靠"外面恰好重建了"。
     val identityId = Prefs.currentEntry()?.userId.orEmpty()
 
-    // ---------- 状态：对照 app.js 的 state / pref ----------
-    var sessionId by remember { mutableStateOf(Prefs.lastSessionId) }
-    // v0.36.1 切会话竞态守卫：每一次会话切换都推进号；getSession 回包时号已不是
-    // 自己出发那一号就整包丢弃——连点两下抽屉里两条会话，慢的那一包绝不能落在
-    // 新会话的屏幕上（旧消息挂在新标题下就是这么来的）。
-    var sessionEpoch by remember { mutableIntStateOf(0) }
-    // 会话内容在途标记：加载中屏上不给旧消息留位，画一条轻量读取提示，
-    // 数据回来后一次性替换（对齐网页 renderSessions 的"要么旧要么新，不混"）。
-    var sessionLoading by remember { mutableStateOf(false) }
+    // Session navigation owns the single Compose snapshot for history/read state.
+    // Legacy send/edit paths delegate to that same state until their next migration.
+    val navigationServer = Prefs.baseUrl
+    val navigation = remember(identityId, navigationServer) {
+        val snapshot = mutableStateOf(SessionNavigationSnapshot<UiMsg>(Prefs.lastSessionId))
+        SessionNavigation(identityId, navigationServer, { snapshot.value }, { snapshot.value = it })
+    }
+    DisposableEffect(navigation) { onDispose { navigation.dispose() } }
+    var sessionId by navigation.sessionId
+    var sessionEpoch by navigation.epoch
+    var sessionLoading by navigation.loading
     // v0.41 冷启动首帧（用户真机反馈「打开软件会话要加载一下才显示」）：上一次退出时的
     // 会话清单已经落在本机（按 userId 隔离），首帧直接用它；网络刷新只负责把顺序、标题、
     // 可用性变得更准。没有快照（首次安装 / 换了账号）时仍是空表，行为与以前完全相同。
     val bootOwner = Prefs.currentEntry()?.userId ?: ""
     val bootSnapshot = remember(bootOwner) { Prefs.snapshot(bootOwner) }
     var sessions by remember { mutableStateOf(bootSnapshot.sessions) }
-    var messages by remember { mutableStateOf(listOf<UiMsg>()) }
+    var messages by navigation.messages
     // Suggestions are only eligible after a successfully settled/read turn.
     var suggestionReady by remember(identityId, Prefs.baseUrl) {
         mutableStateOf<Triple<String, Int, Long>?>(null)
@@ -507,7 +509,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     // A reopen is only authoritative after its GET succeeds, not when the drawer is tapped.
-    var historyAwaitingLoad by remember(identityId, Prefs.baseUrl) { mutableStateOf<Pair<String, Int>?>(null) }
+    var historyAwaitingLoad by navigation.historyAwaitingLoad
     val reactionsPending = remember(identityId, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
     // 同一份快照也给模型清单：顶栏模型芯片与设置页首帧都不再空一拍。
     var providers by remember { mutableStateOf(bootSnapshot.models) }
@@ -957,44 +959,36 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // switchSession：getSession 拉全量消息（含服务端留存的附件条目）
     fun openSession(id: String) {
-        val epoch = sessionEpoch + 1
-        historyAwaitingLoad = id to epoch
-        sessionEpoch = epoch
+        fun identityCurrent() = Prefs.currentEntry()?.userId.orEmpty() == identityId &&
+            Prefs.baseUrl == navigationServer
+        if (!identityCurrent()) return
+        val ticket = navigation.beginRead(id)
         swappedOnce = true   // v0.36.1 动效：从这一次起切换才走「挤入卡片」转场
-        sessionId = id; Prefs.lastSessionId = id
-        // 换会话必关编辑态：编辑框是【这一条会话里第 index 行】的承诺，换列表不兑现
+        Prefs.lastSessionId = id
         editingIndex = null; editingDraft = null
-        // v0.36.1：旧消息不挂在新标题下——切的那一刻就清空进加载态，
-        // 回包一次性替换；再点别的会话会把这一枪的号作废，慢包整包丢弃。
-        messages = emptyList()
-        sessionLoading = true
-        val ownerAtLoad = identityId
-        val serverAtLoad = Prefs.baseUrl
+        // Preserve legacy GET/401 renewal compatibility in this extraction. The
+        // transport still uses live Prefs; Stage3 must scope renewal and GET together.
+        val repository = SessionReadRepository<UiMsg> { request ->
+            val d = Api.getSession(request.sessionId)
+            SessionReadResult(d.session_id, d.messages.map { m ->
+                UiMsg(m.role, m.content, m.message_id, m.model,
+                    attachments = (m.attachments ?: emptyList())
+                        .map { AttItem(it.id, it.name, it.kind, it.size) },
+                    trace = traceFromStored(m.trace), messageRef = m.message_ref,
+                    reaction = m.reaction, replyTo = m.reply_to)
+            })
+        }
         scope.launch {
-            runCatching { Api.getSession(id) }.onSuccess { d ->
-                if (epoch != sessionEpoch || Prefs.currentEntry()?.userId.orEmpty() != ownerAtLoad || Prefs.baseUrl != serverAtLoad) return@onSuccess   // 已不是当前会话的请求：丢
-                if (d.session_id != id) {
-                    sessionLoading = false
-                    historyWriteStatus()
-                    return@onSuccess
+            when (val outcome = navigation.load(ticket, repository, ::identityCurrent)) {
+                SessionReadOutcome.Applied -> {
+                    suggestionReady = messages.lastOrNull()?.let { Triple(id, ticket.epoch, it.localId) }
+                    if (status.startsWith("会话历史未确认")) setStatus("")
                 }
-                messages = d.messages.map { m ->
-                    UiMsg(m.role, m.content, m.message_id, m.model,
-                        attachments = (m.attachments ?: emptyList())
-                            .map { AttItem(it.id, it.name, it.kind, it.size) },
-                        // 落盘回放：重开一条会话也看得见过程（服务端那份 trace 就是为这一句留的）
-                        trace = traceFromStored(m.trace), messageRef = m.message_ref, reaction = m.reaction, replyTo = m.reply_to)
+                SessionReadOutcome.MismatchedSession -> historyWriteStatus()
+                is SessionReadOutcome.Failed -> {
+                    if (!logoutIf401(outcome.error)) setStatus(outcome.error.message ?: "", true)
                 }
-                historyAwaitingLoad = null
-                suggestionReady = messages.lastOrNull()?.let { Triple(id, epoch, it.localId) }
-                sessionLoading = false
-                if (status.startsWith("会话历史未确认")) setStatus("")
-            }.onFailure {
-                if (epoch == sessionEpoch && Prefs.currentEntry()?.userId.orEmpty() == ownerAtLoad &&
-                    Prefs.baseUrl == serverAtLoad) {
-                    sessionLoading = false
-                    if (!logoutIf401(it)) setStatus(it.message ?: "", true)
-                }
+                SessionReadOutcome.Stale -> Unit
             }
         }
     }
