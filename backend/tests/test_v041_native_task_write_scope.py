@@ -21,7 +21,7 @@ def test_task_mutations_use_scoped_transport_without_automatic_replay():
     assert "Request.Builder().url(server.trimEnd('/') + path)" in transport
     assert '.header("Authorization", "Bearer " + token)' in transport
     assert "if (!current()) changed()" in section
-    assert "SessionRenew.reauthOnce()" not in section
+    assert "SessionRenew.reauthOnce(" not in section
     assert "SessionRenew" not in transport
     assert "response.code == 401" in section
     for name in ("startTask", "resumeTask", "decideTask", "stopTask", "answerTask"):

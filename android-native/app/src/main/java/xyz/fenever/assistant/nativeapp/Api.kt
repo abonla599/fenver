@@ -232,6 +232,7 @@ object Api {
     private val metaClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .build()
 
     private fun request(path: String, tokenOverride: String? = null): Request.Builder =
@@ -248,83 +249,150 @@ object Api {
 
     private suspend fun call(path: String, method: String = "GET", body: String? = null,
                              tokenOverride: String? = null): String {
-        val first = runCatching { withContext(Dispatchers.IO) { callOnce(path, method, body, tokenOverride) } }
+        // Capture before dispatch. A 401 may heal only the original request's
+        // identity, never the account selected while the old response was in flight.
+        val requestCapture = Prefs.requestCapture()
+        val origin = requestCapture.identity.server
+        val token = tokenOverride ?: requestCapture.token
+        val initialScope = requestCapture.takeIf { tokenOverride == null && it.token.isNotEmpty() }
+        fun current(captured: RenewalScope?) = if (captured != null)
+            Prefs.renewalCurrent(captured) else Prefs.requestIdentity() == requestCapture.identity
+        fun changed(): Nothing = throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
+        fun requireCurrent(captured: RenewalScope?) { if (!current(captured)) changed() }
+
+        var dispatchedScope = initialScope
+        val first = runCatching {
+            withContext(Dispatchers.IO) {
+                // A queued request may use a token rotated for this exact same
+                // identity before its first dispatch. Never resolve a new owner.
+                val captured = initialScope?.let { Prefs.latestRenewalScope(it.identity) ?: changed() }
+                requireCurrent(captured)
+                dispatchedScope = captured
+                callOnce(path, method, body, origin, captured?.token ?: token, captured, ::current)
+            }
+        }
+        val authScope = dispatchedScope
         val err = first.exceptionOrNull()
-        // 阶梯的第三层（判据 4 的原生半边）：首个 401 先试一次 reauth，成功就照原样
-        // 重打这一次；reauth 也不成才把 401 原样抛出去，由界面落登录页。
-        // `tokenOverride == null` 筛掉的是 adopt/logout：那两次是**替别人**或**替旧值**
-        // 动凭据，拿当前身份的 secret 换一段新会话再去重打，语义就错了。
-        // SELF_HEAL_EXEMPT 筛掉的是另外四条：它们的 401 意思是"口令/答案不对"，不是
-        // "会话过期"。不排掉就是猜错一次密码反而白得一个可用会话，而且重打那一枪把
-        // 登录失败账记了两格——限速预算本来就只有几次。Web 侧 api.js 的
-        // HEAL_EXEMPT_PATHS 是同一份名单（锁：test_v0340_web_device_vault 逐字比两边）。
-        if (err is ApiException && err.status == 401 && tokenOverride == null
-            && path !in SELF_HEAL_EXEMPT
-            && withContext(Dispatchers.IO) { SessionRenew.reauthOnce() }) {
-            return withContext(Dispatchers.IO) { callOnce(path, method, body, null) }
+        if (err is CancellationException) throw err
+        val latestAfterFirst = authScope?.let { Prefs.latestRenewalScope(it.identity) ?: changed() }
+        if (authScope == null) requireCurrent(null)
+        // Keep the existing single recovery of a confirmed HTTP 401; never
+        // start recovery for an auth/login/override or an obsolete scope.
+        if (err is ApiException && err.status == 401 && authScope != null
+            && path !in SELF_HEAL_EXEMPT) {
+            // A concurrent same-generation rotation may already have healed it.
+            val outcome = if (latestAfterFirst != null && latestAfterFirst.token != authScope.token)
+                ReauthOutcome.Recovered(latestAfterFirst)
+            else withContext(Dispatchers.IO) { SessionRenew.reauthOnce(authScope) }
+            val latestAfterHeal = Prefs.latestRenewalScope(authScope.identity) ?: changed()
+            val fresh = if (latestAfterHeal.token != authScope.token) latestAfterHeal
+                else (outcome as? ReauthOutcome.Recovered)?.scope
+            if (fresh != null) {
+                requireCurrent(fresh)
+                val retry = runCatching {
+                    withContext(Dispatchers.IO) {
+                        callOnce(path, method, body, origin, fresh.token, fresh, ::current)
+                    }
+                }
+                val retryError = retry.exceptionOrNull()
+                if (retryError is CancellationException) throw retryError
+                val latestAfterRetry = Prefs.latestRenewalScope(fresh.identity) ?: changed()
+                // A delayed retry's 401 can no longer reject a rotated token.
+                // Never replay it again; a same-generation success is still valid.
+                if (retryError is ApiException && retryError.status == 401 &&
+                    latestAfterRetry.token != fresh.token) changed()
+                return retry.getOrThrow()
+            }
+            // Busy, cooldown, or uncertain network result is not a definitive
+            // credential rejection. Never let it log out a healthy identity.
+            if (outcome != ReauthOutcome.Terminal)
+                throw ApiException(409, "登录状态暂未确认，请稍后刷新或重新登录。")
+            requireCurrent(authScope)
         }
         val value = first.getOrThrow()
-        // 续期发生在**响应已经关掉之后**：不在一条连接里再打另一条（每域名五条的
-        // 连接池上限会被这种嵌套自己占住），也不让一次界面渲染等这一次网络。
-        withContext(Dispatchers.IO) { SessionRenew.renewIfDue() }
+        // Only the request's own successful authenticated response can trigger
+        // renewal. No renewal on account adoption/other-account logout.
+        if (authScope != null && path !in SELF_HEAL_EXEMPT)
+            withContext(Dispatchers.IO) { SessionRenew.renewIfDue(authScope) }
+        // Renewal itself can rotate this token. Check identity generation rather
+        // than the old token here so a successful same-scope rotation is not an error.
+        if (authScope != null) {
+            if (Prefs.latestRenewalScope(authScope.identity) == null) changed()
+        } else requireCurrent(null)
         return value
     }
 
-    private suspend fun callOnce(path: String, method: String = "GET", body: String? = null,
-                                 tokenOverride: String? = null): String =
+    private suspend fun callOnce(path: String, method: String, body: String?,
+                                 origin: String, token: String, scope: RenewalScope?,
+                                 current: (RenewalScope?) -> Boolean): String =
         withContext(Dispatchers.IO) {
-            val rb = request(path, tokenOverride)
-            when (method) {
-                "GET" -> rb.get()
-                "DELETE" -> rb.delete(body?.toRequestBody(JSON_MT) ?: "".toRequestBody(null))
-                // OkHttp 与 fetch 不同：POST/PUT 缺 body 会直接抛
-                // "method 'POST' must have a body"。网页侧这些接口都是空 body 裸 POST
-                // （建会话、设默认、测连通），这里补一个零字节体保持同一语义。
-                else -> rb.method(method, body?.toRequestBody(JSON_MT) ?: "".toRequestBody(null))
+            if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
+            val rb = Request.Builder().url(origin.trimEnd('/') + path).apply {
+                if (token.isNotEmpty()) header("Authorization", "Bearer " + token)
+            }
+            if (method == "GET") rb.get() else {
+                val payload = body?.toRequestBody(JSON_MT) ?: "".toRequestBody(null)
+                val oneShot = object : okhttp3.RequestBody() {
+                    override fun contentType() = payload.contentType()
+                    override fun contentLength() = payload.contentLength()
+                    override fun writeTo(sink: okio.BufferedSink) = payload.writeTo(sink)
+                    override fun isOneShot() = true
+                }
+                rb.method(method, oneShot)
             }
             val req = rb.build()
-            // GET 一律走快线（见 metaClient 的来由）；其余方法留在大超时线路上。
-            if (req.method == "GET") return@withContext getMeta(req)
-            client.newCall(req).execute().use { res ->
+            if (req.method == "GET") return@withContext getMeta(req, scope, current)
+            if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
+            mutationClient.newCall(req).execute().use { res ->
                 val text = res.body?.string() ?: ""
                 if (!res.isSuccessful) throw ApiException(res.code, failDetail(text, res.code))
-                // 2xx 才采：这个头说的是"你这个会话还剩几秒"，401/429 上的同名头说的
-                // 不是这件事。要不要续由 call() 在响应关掉之后判（见那里那一句）。
-                SessionRenew.noteExpiry(res.header("X-Token-Expires-In"), res.code)
+                if (scope != null) SessionRenew.noteExpiry(scope, res.header("X-Token-Expires-In"), res.code)
                 text
             }
         }
 
-    /* 阶梯专用的同步调用：与 call() 隔开是有理由的——
-     * ① renew/reauth 的失败语义是"什么都不做"，走 call() 会把一次失败的续期变成
-     *    一次 401，再顺带触发 reauth，那是把阶梯的两层互相喂成递归；
-     * ② reauth 不许带任何会话凭据头（服务端那条端点只认 device_secret）；
-     * ③ 调用点已经在 IO 栈里，这里保持同步，不再开一层协程。
-     * 返回 (状态码, 响应体, X-Token-Expires-In)：头条一并带回去，续完立刻用服务端给的
-     * 数重新校准，不给本机留一个"猜出来的 30 天"。 */
-    internal fun ladderCall(path: String, body: String, credential: String?):
+    // Generic mutations keep the original confirmed-401 recovery, but never
+    // automatically replay a potentially accepted write or follow a redirect.
+    // Stream and upload clients are deliberately unchanged in this amendment.
+    private val mutationClient = client.newBuilder()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+
+    // A renewal/reauth request has its own fixed-origin credential, and might
+    // consume a single-use secret. No redirects or automatic HTTP/body replay.
+    private val ladderClient = client.newBuilder()
+        .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
+
+    internal fun ladderCall(scope: RenewalScope, path: String, body: String, credential: String?):
             Triple<Int, String, String?> {
-        val rb = Request.Builder().url(Prefs.baseUrl.trimEnd('/') + path)
+        if (!Prefs.renewalCurrent(scope)) throw ApiException(409, "账号或服务器已变化。")
+        val rb = Request.Builder().url(scope.identity.server.trimEnd('/') + path)
         if (!credential.isNullOrEmpty()) rb.header("Authorization", "Bearer " + credential)
-        val req = rb.post(body.toRequestBody(JSON_MT)).build()
-        client.newCall(req).execute().use { res ->
+        val payload = body.toRequestBody(JSON_MT)
+        val oneShot = object : okhttp3.RequestBody() {
+            override fun contentType() = payload.contentType()
+            override fun contentLength() = payload.contentLength()
+            override fun writeTo(sink: okio.BufferedSink) = payload.writeTo(sink)
+            override fun isOneShot() = true
+        }
+        val req = rb.post(oneShot).build()
+        if (!Prefs.renewalCurrent(scope)) throw ApiException(409, "账号或服务器已变化。")
+        ladderClient.newCall(req).execute().use { res ->
             return Triple(res.code, res.body?.string() ?: "", res.header("X-Token-Expires-In"))
         }
     }
 
-    /* 元数据 GET 的一次快问快答：网络层失败（超时/断流/DNS）补一次重试——
-     * GET 幂等，重试不重复扣费也不落第二条数据；HTTP 4xx/5xx 的 ApiException
-     * 不是 IOException，原样上抛绝不重打（401 的语义在调用方，重打只会再戳一次）。 */
-    private fun getMeta(req: Request): String {
+    /* Existing idempotent metadata GET network retry, fixed origin and token.
+     * HTTP 401 is handled only by call(), not by this retry loop. */
+    private fun getMeta(req: Request, scope: RenewalScope?,
+                        current: (RenewalScope?) -> Boolean): String {
         var last: java.io.IOException? = null
         for (attempt in 0 until 2) {
+            if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
             try {
                 metaClient.newCall(req).execute().use { res ->
                     val text = res.body?.string() ?: ""
                     if (!res.isSuccessful) throw ApiException(res.code, failDetail(text, res.code))
-                    // GET 也是"服务端告诉我们还剩多久"的地方：只看不动手，
-                    // 触发统一收在 call() 那一处（两个入口一条判据，不各自造顺序）。
-                    SessionRenew.noteExpiry(res.header("X-Token-Expires-In"), res.code)
+                    if (scope != null) SessionRenew.noteExpiry(scope, res.header("X-Token-Expires-In"), res.code)
                     return text
                 }
             } catch (e: java.io.IOException) {

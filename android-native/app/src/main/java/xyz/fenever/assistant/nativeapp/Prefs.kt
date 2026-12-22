@@ -38,7 +38,12 @@ object Prefs {
     // 宁可多输一次口令，也不把令牌落回明文文件。
     private val tokenMemory = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    // Process-only generation; all identity transitions and renewal CAS share this monitor.
+    private var identityGeneration = 0L
+
+    @Synchronized
     fun init(ctx: Context) {
+        identityGeneration++
         sp = ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         // 续命凭据与会话令牌都进 Keystore 加密区（v0.39 M-8）
         SecretStore.init(ctx)
@@ -62,8 +67,11 @@ object Prefs {
     }
 
     var baseUrl: String
-        get() = sp.getString("base_url", null) ?: BuildConfig.DEFAULT_BASE_URL
-        set(value) = sp.edit().putString("base_url", value.trim().trimEnd('/')).apply()
+        @Synchronized get() = sp.getString("base_url", null) ?: BuildConfig.DEFAULT_BASE_URL
+        @Synchronized set(value) {
+            identityGeneration++
+            sp.edit().putString("base_url", value.trim().trimEnd('/')).apply()
+        }
 
     /* 触感反馈总开关（借鉴 WorkBuddy 的同名设置行）：默认开，关掉后
      * 设置页所有行点击、分段选择与开关都不再震动。 */
@@ -212,11 +220,15 @@ object Prefs {
     }
 
     var currentId: String
-        get() = sp.getString("current_id", "").orEmpty()
-        set(value) = sp.edit().putString("current_id", value).apply()
+        @Synchronized get() = sp.getString("current_id", "").orEmpty()
+        @Synchronized set(value) {
+            identityGeneration++
+            sp.edit().putString("current_id", value).apply()
+        }
 
     /** 当前那一条：currentId 缺失或指向已不在清单里的人 → 取最新那条并写回
      *（与 app.js 的 currentEntry 同一条兜底规则）。 */
+    @Synchronized
     fun currentEntry(): Identity? {
         val list = readIdentities()
         if (list.isEmpty()) return null
@@ -226,6 +238,7 @@ object Prefs {
         return hit
     }
 
+    @Synchronized
     private fun patchCurrent(fields: Identity.() -> Identity) {
         val hit = currentEntry() ?: return
         saveIdentities(readIdentities().map { if (it.userId == hit.userId) it.fields() else it })
@@ -235,6 +248,7 @@ object Prefs {
      * 返回被挤掉那几位的令牌（调用方负责 best-effort 调服务端 logout 让它们失效；
      * 本机只忘不撤会留下看不见的活凭据——M-8 第 3 条）。
      * minSdk 24 没有 java.time，addedAt 用定长毫秒串，排序语义与 ISO 串等价。 */
+    @Synchronized
     fun addIdentity(res: AuthResult): List<String> {
         val list = readIdentities().filter { it.userId != res.user_id }.toMutableList()
         list.add(Identity(userId = res.user_id, username = res.username, role = res.role,
@@ -258,6 +272,7 @@ object Prefs {
         return evicted
     }
 
+    @Synchronized
     fun dropIdentity(userId: String) {
         saveIdentities(readIdentities().filter { it.userId != userId })
         // 本机忘掉这个人 = 服务端那把续命凭据在本机也不再留着（调用方会先/随后
@@ -267,6 +282,7 @@ object Prefs {
         if (currentId == userId) currentId = ""
     }
 
+    @Synchronized
     fun switchTo(userId: String): Boolean {
         val hit = readIdentities().find { it.userId == userId } ?: return false
         currentId = userId
@@ -280,16 +296,18 @@ object Prefs {
     /* 令牌本体不在条目里：SecretStore 加密区优先，加密区不可用时退到进程内存。
      * 旧版留下的明文 token 字段由 migrateLegacyTokens() 搬走并清空。 */
     var token: String
-        get() {
+        @Synchronized get() {
             val id = currentEntry()?.userId ?: return ""
             return tokenFor(id)
         }
-        set(value) {
+        @Synchronized set(value) {
             val id = currentEntry()?.userId ?: return
+            identityGeneration++
             stashToken(id, value)
         }
 
     /** 指定身份那一枚令牌：删别人/退出登录时要在丢掉条目之前拿到它去调 logout。 */
+    @Synchronized
     fun tokenFor(userId: String): String {
         if (userId.isEmpty()) return ""
         val encrypted = SecretStore.readToken(userId)
@@ -314,6 +332,65 @@ object Prefs {
     private fun dropToken(userId: String) {
         SecretStore.dropToken(userId)
         tokenMemory.remove(userId)
+    }
+
+    /** Also captures anonymous and explicit-token override requests: switching
+     * accounts or same-origin re-entry must invalidate them even without a token. */
+    @Synchronized
+    internal fun requestIdentity(): RenewalIdentity =
+        RenewalIdentity(currentId, baseUrl, identityGeneration)
+
+    @Synchronized
+    internal fun requestCapture(): RenewalScope {
+        // Resolve a legacy missing selection only when starting a new request.
+        // Response checks must never select a fallback identity as a side effect.
+        val owner = currentEntry()?.userId
+        return requestIdentity().let { RenewalScope(it, owner?.let(::tokenFor).orEmpty()) }
+    }
+
+    @Synchronized
+    internal fun latestRenewalScope(identity: RenewalIdentity): RenewalScope? {
+        if (identity != requestIdentity() || identity.owner.isEmpty()) return null
+        val currentToken = tokenFor(identity.owner)
+        return if (currentToken.isNotEmpty()) RenewalScope(identity, currentToken) else null
+    }
+
+    /** A credential capture is never persisted or exposed to UI state. */
+    @Synchronized
+    internal fun renewalScope(): RenewalScope? {
+        val id = currentEntry()?.userId ?: return null
+        val token = tokenFor(id)
+        if (token.isEmpty()) return null
+        return RenewalScope(RenewalIdentity(id, baseUrl, identityGeneration), token)
+    }
+
+    @Synchronized
+    internal fun renewalCurrent(scope: RenewalScope): Boolean {
+        return scope.identity == requestIdentity() &&
+            scope.identity.owner.isNotEmpty() && tokenFor(scope.identity.owner) == scope.token
+    }
+
+    @Synchronized
+    internal fun renewalSecret(scope: RenewalScope): String? =
+        if (renewalCurrent(scope)) SecretStore.read(scope.identity.owner) else null
+
+    @Synchronized
+    internal fun commitRenewal(scope: RenewalScope, fresh: String,
+                               oldSecret: String?, newSecret: String?): RenewalScope? {
+        if (!renewalCurrent(scope) || fresh.isEmpty()) return null
+        val id = scope.identity.owner
+        if (oldSecret != null) {
+            if (newSecret.isNullOrEmpty() || SecretStore.read(id) != oldSecret) return null
+            SecretStore.save(id, newSecret)
+        }
+        stashToken(id, fresh)
+        return if (tokenFor(id) == fresh) RenewalScope(scope.identity, fresh) else null
+    }
+
+    @Synchronized
+    internal fun dropExpiredRenewalSecret(scope: RenewalScope, oldSecret: String) {
+        if (renewalCurrent(scope) && SecretStore.read(scope.identity.owner) == oldSecret)
+            SecretStore.drop(scope.identity.owner)
     }
 
     var username: String
@@ -380,17 +457,20 @@ object Prefs {
     }
 
     /* 换服务器等于换一个身份世界：所有身份在新地址上都不作数，清凭据回登录页。 */
+    @Synchronized
     fun setBaseUrlAndReauth(url: String) {
         baseUrl = url
         clearAuth()
     }
 
     /** 退出当前身份：调用方先向服务端撤销令牌，再走这里忘掉本机条目。 */
+    @Synchronized
     fun forgetCurrent() {
         val hit = currentEntry() ?: return
         dropIdentity(hit.userId)
     }
 
+    @Synchronized
     fun clearAuth() {
         saveIdentities(emptyList())
         currentId = ""

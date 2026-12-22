@@ -158,10 +158,14 @@ def test_the_encrypted_store_is_bound_to_the_lifecycle_of_the_local_identity_lis
     新地址上毫无意义，却还占着设备）。
     """
     prefs = _code("Prefs.kt")
-    assert prefs.count("SecretStore.save(") == 1, "登录/注册这一刻不落 secret：静默重登没接上"
-    assert prefs.count("SecretStore.drop(") == 2, \
+    assert prefs.count("SecretStore.save(") == 2, "登录/注册这一刻不落 secret：静默重登没接上"
+    assert prefs.count("SecretStore.drop(") == 3, \
         "忘一人或挤掉最旧时得各删一次：少一处就在本机留下无主的续命凭据"
     assert prefs.count("SecretStore.clear()") == 1, "清空全部身份时不清加密区：换服务器会留旧凭据"
+    assert "SecretStore.save(res.user_id, res.device_secret)" in prefs
+    assert "SecretStore.drop(oldest.userId)" in prefs and "SecretStore.drop(userId)" in prefs
+    assert "SecretStore.save(id, newSecret)" in prefs
+    assert "SecretStore.drop(scope.identity.owner)" in prefs
     assert "SecretStore.init(" in prefs, "加密区没在冷启动建起来，save 会一路静默失败"
 
 
@@ -256,15 +260,13 @@ def test_the_ladder_judge_is_the_single_gate_and_the_stream_guard_comes_first():
     删掉，文本上仍是一份像样的阶梯，症状却是长答正在往外冒字时令牌被换走（老值只剩 60 秒
     命，读取循环握着的正是那一枚）——输出当场断。这一类只能靠"守卫必须在 true 之前"钉住。
     """
-    renewer = _code("SessionRenew.kt")
-    m = re.search(r"fun shouldRenew\(now: Long\): Boolean \{(.*?)\n    \}", renewer, re.S)
-    assert m, "读不到 shouldRenew 的正文：判据顺序这条锁盯的对象变了"
-    body = m.group(1)
-    marks = ["remainingSeconds > THRESHOLD_SECONDS", "streams.get() > 0", "return true"]
+    renewer = _code("RenewalCoordinator.kt")
+    body = renewer.split("private fun shouldRenew(", 1)[1].split("fun renewIfDue(", 1)[0]
+    marks = ["remainingSeconds <= THRESHOLD_SECONDS", "streams == 0", "!s.busy", "cooled("]
     pos = [body.index(x) for x in marks]
-    assert pos == sorted(pos), "守卫顺序倒了：到没到窗口与有没有流都排到了放行之后"
-    assert re.search(r"fun renewIfDue\(\).*shouldRenew\(", renewer, re.S), \
-        "renewIfDue 绕过统一判据自己攒了一套条件：两处顺序会各自漂移"
+    assert pos == sorted(pos), "守卫顺序倒了：阈值/活动流/单飞/冷却"
+    assert "if (!shouldRenew(s, time)) return" in renewer
+    assert "coordinator.renewIfDue(scope)" in _code("SessionRenew.kt")
 
 
 def test_the_401_self_heal_fires_from_exactly_one_place():
@@ -277,7 +279,7 @@ def test_the_401_self_heal_fires_from_exactly_one_place():
     assert corpus.count("reauthOnce") == 2, \
         "reauthOnce 的定义与调用点之外还多了一处：续命重登开始不止一枪"
     api = _code("Api.kt")
-    assert "SessionRenew.reauthOnce()" in api, "401 之后没人拿 device_secret 换新生：阶梯第三层没接上"
+    assert "SessionRenew.reauthOnce(authScope)" in api, "401 之后没人拿 device_secret 换新生：阶梯第三层没接上"
 
 
 def test_the_renewal_only_happens_when_the_server_s_header_says_it_is_due():
@@ -287,7 +289,7 @@ def test_the_renewal_only_happens_when_the_server_s_header_says_it_is_due():
     删掉，症状是"界面只在拉列表时才有头条，续期窗口整个版本没被敲过一次"。
     """
     api = _code("Api.kt")
-    assert api.count('SessionRenew.noteExpiry(res.header("X-Token-Expires-In")') >= 2, \
+    assert api.count('SessionRenew.noteExpiry(scope, res.header("X-Token-Expires-In")') >= 2, \
         "只有一条响应路径采到头条：另一条永远不知道该不该续"
     renewer = _code("SessionRenew.kt")
     assert "/v1/auth/renew" in renewer and "/v1/auth/reauth" in renewer, \
@@ -302,7 +304,7 @@ def test_the_native_trigger_threshold_is_the_same_number_as_the_server_s():
     """
     from app.core.auth import RENEW_ALLOWED_BELOW_SECONDS
 
-    renewer = _code("SessionRenew.kt")
+    renewer = _code("RenewalCoordinator.kt")
     m = re.search(r"const val THRESHOLD_SECONDS\s*=\s*([0-9L*\s]+)", renewer)
     assert m, "读不到原生续期阈值常量：这条锁盯的对象变了"
     expr = m.group(1).strip()
@@ -321,12 +323,54 @@ def test_a_legacy_device_falls_to_the_login_page_instead_of_guessing():
     判据 4 的降级方向。少了 `secret.isEmpty()` 那一句，存量账号会在每一枪 401 上敲一次
     空 body 的 reauth；少了 410 → drop，一把已被服务端判死的钥匙会一直躺在加密区里被重试。
     """
-    renewer = _code("SessionRenew.kt")
-    m = re.search(r"fun reauthOnce\(\): Boolean \{(.*)", renewer, re.S)
-    assert m, "读不到 reauthOnce 的正文"
-    body = m.group(1)
-    head = body.split("try {")[0]
-    assert re.search(r"if \(secret\.isEmpty\(\)\) return false", head), \
-        "空 secret 不早退：存量账号每次 401 都会打一发注定失败的 reauth"
-    assert re.search(r"status == 410.*SecretStore\.drop", body), \
-        "服务端说这把死了却不删：本机留着它只会对着限速器反复敲"
+    renewer = _code("RenewalCoordinator.kt")
+    body = renewer.split("fun reauth(scope: RenewalScope)", 1)[1]
+    assert "if (secret.isEmpty()) return ReauthOutcome.Terminal" in body
+    assert "if (reply.status == 410) store.dropExpiredSecret(scope, secret)" in body
+    prefs = _code("Prefs.kt")
+    commit = prefs.split("internal fun commitRenewal(", 1)[1].split("internal fun dropExpiredRenewalSecret(", 1)[0]
+    assert "if (!renewalCurrent(scope) || fresh.isEmpty()) return null" in commit
+    assert "SecretStore.read(id) != oldSecret" in commit
+    drop = prefs.split("internal fun dropExpiredRenewalSecret(", 1)[1]
+    assert "renewalCurrent(scope) && SecretStore.read(scope.identity.owner) == oldSecret" in drop
+    assert "scope.identity == requestIdentity()" in prefs
+    assert "tokenFor(scope.identity.owner) == scope.token" in prefs
+    identity_read = prefs.split("internal fun requestIdentity()", 1)[1].split("internal fun requestCapture()", 1)[0]
+    assert "currentEntry()" not in identity_read and "tokenFor(" not in identity_read
+    response_read = prefs.split("internal fun latestRenewalScope(", 1)[1].split("internal fun renewalScope()", 1)[0]
+    assert "currentEntry()" not in response_read
+    current_read = prefs.split("internal fun renewalCurrent(", 1)[1].split("internal fun renewalSecret(", 1)[0]
+    assert "currentEntry()" not in current_read
+
+
+def test_renewal_and_retry_are_bound_to_captured_identity_and_origin():
+    prefs = _code("Prefs.kt")
+    assert "private var identityGeneration" in prefs
+    for method in ["addIdentity", "dropIdentity", "switchTo", "clearAuth", "setBaseUrlAndReauth",
+                   "renewalCurrent", "commitRenewal", "dropExpiredRenewalSecret"]:
+        assert re.search(r"@Synchronized\s+(?:internal\s+)?fun " + method, prefs)
+    assert prefs.count("identityGeneration++") >= 3
+    api = _code("Api.kt")
+    call = api.split("private suspend fun call(path:", 1)[1].split("private suspend inline fun", 1)[0]
+    assert call.index("val requestCapture = Prefs.requestCapture()") < call.index("withContext(Dispatchers.IO)")
+    assert "Prefs.renewalCurrent(captured)" in call
+    assert "Prefs.latestRenewalScope(it.identity) ?: changed()" in call
+    assert "SessionRenew.reauthOnce(authScope)" in call
+    assert "callOnce(path, method, body, origin, fresh.token, fresh, ::current)" in call
+    assert "scope.identity.server.trimEnd('/') + path" in call
+    assert "ladderClient.newCall(req)" in call
+    assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in call
+    assert "override fun isOneShot() = true" in call
+    assert "Prefs.renewalCurrent(scope)" in call
+    assert "Prefs.requestIdentity() == requestCapture.identity" in call
+    assert "val latestAfterHeal = Prefs.latestRenewalScope(authScope.identity) ?: changed()" in call
+    assert "val retryError = retry.exceptionOrNull()" in call
+    assert "if (retryError is CancellationException) throw retryError" in call
+    assert "val latestAfterRetry = Prefs.latestRenewalScope(fresh.identity) ?: changed()" in call
+    assert "latestAfterRetry.token != fresh.token) changed()" in call
+    assert call.index("val latestAfterRetry =") < call.index("return retry.getOrThrow()")
+    assert "if (outcome != ReauthOutcome.Terminal)" in call
+    assert "mutationClient.newCall(req)" in call
+    assert "private val mutationClient = client.newBuilder()" in call
+    assert "rb.method(method, oneShot)" in call
+    assert "tokenOverride == null && it.token.isNotEmpty()" in call
