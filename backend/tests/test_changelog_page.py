@@ -390,7 +390,19 @@ const code = blocks.find((b) => b.indexOf("function render(") >= 0);
 if (!code) { console.error("no inline script with function render()"); process.exit(3); }
 
 function makeEl(tag) {
-  const el = { tag: tag, id: "", className: "", children: [], attrs: {}, _own: "" };
+  const el = { tag: tag, id: "", className: "", children: [], attrs: {}, dataset: {},
+               hidden: false, value: "", _own: "" };
+  const listeners = {};
+  el.addEventListener = (kind, fn) => { (listeners[kind] ||= []).push(fn); };
+  el.fire = (kind) => {
+    if (!listeners[kind]?.length) throw new Error("missing event handler: " + el.id + "/" + kind);
+    listeners[kind].forEach((fn) => fn({ target: el }));
+  };
+  el.querySelectorAll = (selector) => {
+    if (selector !== "article") throw new Error("unsupported test DOM selector: " + selector);
+    return walk(el, []).slice(1).filter((n) => n.tag === selector);
+  };
+  el.focus = () => {};
   el.appendChild = (c) => { el.children.push(c); return c; };
   el.setAttribute = (k, v) => { el.attrs[k] = v; };
   el.scrollIntoView = () => {};
@@ -410,12 +422,17 @@ function walk(node, out) {
 }
 const root = makeEl("body");
 const byId = {};
-["logHint", "installableLine", "logList"].forEach((id) => {
-  const el = makeEl("p");
+const tags = { logHint: "p", installableLine: "p", logList: "div", logControls: "div",
+               logSearch: "input", logKind: "select", logMatches: "p", logClear: "button" };
+Object.entries(tags).forEach(([id, tag]) => {
+  if (!html.includes('id="' + id + '"')) throw new Error("missing page element: " + id);
+  const el = makeEl(tag);
   el.id = id;
   byId[id] = el;
   root.appendChild(el);
 });
+byId.logControls.hidden = true;
+byId.logKind.value = "all";
 const document = {
   createElement: makeEl,
   createTextNode: (t) => { const el = makeEl("#text"); el._own = String(t); return el; },
@@ -438,19 +455,47 @@ vm.runInContext(code, sandbox);
 setTimeout(() => {
   const all = walk(root, []);
   const text = (id) => { const n = byId[id]; return n ? n.textContent : null; };
-  process.stdout.write(JSON.stringify({
+  const visible = () => walk(byId.logList, []).filter((n) => n.tag === "article" && !n.hidden).map((n) => n.id);
+  const serverGroupVisible = () => {
+    const group = document.getElementById("serverGroup");
+    return group ? !group.hidden : false;
+  };
+  const snapshot = () => ({ visible: visible(), matches: text("logMatches"),
+                            serverGroupVisible: serverGroupVisible() });
+  if (DATA.releases.length && (byId.logControls.hidden || !text("logMatches"))) {
+    throw new Error("page render did not complete: " + text("logHint"));
+  }
+  const out = {
     hint: text("logHint"),
     headline: text("installableLine"),
     articles: all.filter((n) => n.tag === "article").map((n) => n.id),
     headings: all.filter((n) => n.tag === "h2").map((n) => n.textContent),
     listKids: byId.logList.children.map((n) => n.tag + "|" + n.id + "|" + n.textContent.slice(0, 24)),
-  }));
+    initial: snapshot(),
+  };
+  if (process.argv.length > 4) {
+    byId.logKind.value = "server";
+    byId.logKind.fire("change");
+    out.server = snapshot();
+    byId.logKind.value = "all";
+    byId.logKind.fire("change");
+    byId.logSearch.value = process.argv[4];
+    byId.logSearch.fire("input");
+    out.search = snapshot();
+    byId.logSearch.value = "__no_such_release_fixture__";
+    byId.logSearch.fire("input");
+    out.empty = snapshot();
+    byId.logClear.fire("click");
+    out.cleared = snapshot();
+    out.clearedValues = [byId.logSearch.value, byId.logKind.value];
+  }
+  process.stdout.write(JSON.stringify(out));
 }, 30);
 """
 
 
-def _render_page(html_text: str, releases: list) -> dict:
-    """真跑一次页面渲染，收回 {hint, headline, articles, headings, listKids}。"""
+def _render_page(html_text: str, releases: list, search: str = None) -> dict:
+    """真跑页面 JS，收回头条、全部条目及可见状态；传 search 时再跑真实筛选事件。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("这台机器上没有 node，跑不了这段页面 JS；文本判据那几条照跑")
@@ -462,8 +507,10 @@ def _render_page(html_text: str, releases: list) -> dict:
                                ensure_ascii=False), encoding="utf-8")
     harness = work / "harness.cjs"
     harness.write_text(_RENDER_HARNESS, encoding="utf-8")
-    r = subprocess.run([node, str(harness), str(page), str(data)],
-                       capture_output=True, text=True, encoding="utf-8",
+    args = [node, str(harness), str(page), str(data)]
+    if search is not None:
+        args.append(search)
+    r = subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=120)
     assert r.returncode == 0, f"harness 自己就红了：\n{r.stdout}\n{r.stderr}"
     return json.loads(r.stdout)
@@ -494,6 +541,9 @@ def test_the_rendered_page_headlines_the_version_people_can_install():
     # 一条都不能少：分栏不是"藏起来"
     assert len(out["articles"]) == len(releases), (
         f"产物里 {len(releases)} 条，页面上只剩 {len(out['articles'])} 条：分栏不许吞内容")
+    assert out["articles"] == ["v" + r["version"] for r in installable + server_only]
+    assert out["initial"]["visible"] == out["articles"], "默认筛选不许隐藏任何发版说明"
+    assert out["initial"]["matches"] == f"显示 {len(releases)} / {len(releases)} 个版本"
     assert any("仅服务端修正（无安装包）" in h for h in out["headings"]), \
         f"页面上没有那个分栏标题：{out['headings']}"
     # 服务端修正那几条必须排在分栏标题**之后**（不然"分开"只是说说）
@@ -504,6 +554,26 @@ def test_the_rendered_page_headlines_the_version_people_can_install():
                        if k.split("|")[1] == "v" + server_only[0]["version"]]
     assert first_server_at and first_server_at[0] > group_at[0], \
         f"只换服务端的那几条没有排在分栏标题之后：{order[:4]}…{order[group_at[0]:group_at[0] + 3]}"
+
+
+def test_the_rendered_page_filter_and_clear_keep_entries_and_visibility_separate():
+    releases = [
+        {"version": "0.9.9", "title": "服务端", "server_only": True,
+         "sections": [{"heading": "修正", "items": ["服务端内容"]}]},
+        {"version": "0.9.8", "title": "安卓", "server_only": False,
+         "sections": [{"heading": "修正", "items": ["精确搜索探针"]}]},
+        {"version": "0.9.7", "title": "旧版", "server_only": False,
+         "sections": [{"heading": "修正", "items": ["其它内容"]}]},
+    ]
+    out = _render_page(PAGE.read_text(encoding="utf-8"), releases, search="精确搜索探针")
+    all_ids = ["v0.9.8", "v0.9.7", "v0.9.9"]
+    assert out["articles"] == out["initial"]["visible"] == all_ids
+    assert out["server"]["visible"] == ["v0.9.9"] and out["server"]["serverGroupVisible"]
+    assert out["search"]["visible"] == ["v0.9.8"] and not out["search"]["serverGroupVisible"]
+    assert out["search"]["matches"] == "显示 1 / 3 个版本"
+    assert out["empty"]["visible"] == [] and not out["empty"]["serverGroupVisible"]
+    assert "没有符合条件的版本" in out["empty"]["matches"]
+    assert out["cleared"] == out["initial"] and out["clearedValues"] == ["", "all"]
 
 
 def test_the_rendered_page_goes_red_when_the_headline_follows_the_newest_entry(tmp_path):

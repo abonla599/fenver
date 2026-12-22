@@ -4127,7 +4127,7 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
             )
             }
         } else {
-            // 用户留言保留纸签式卡片，助手正文直接进入阅读区；两者都用既有主题色。
+            // 两种消息都有实体气泡；助手使用较低饱和的 surface，与用户底色区分。
             if (mine) {
                 FenverCard(
                     modifier = Modifier.widthIn(max = 320.dp).then(messageGesture),
@@ -4139,14 +4139,11 @@ private fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edit
                         color = scheme.onSurface)
                 }
             } else {
-                WorkspaceResponse {
-                    // 过程面板排在正文上方（网页 .msg-trace 同位）：历史落定态默认折叠，
-                    // 点标题行展开。只有助手消息带得到 trace。
-                    if (m.trace.isNotEmpty())
-                        TracePanel(m.trace, m.traceExpanded, null, onToggleTrace, onOpenUrl)
-                    Box(Modifier.fillMaxWidth().then(messageGesture)) {
-                        RichText(m.content, scheme.onSurface)
-                    }
+                // 过程面板仍在正文上方，保持独立点击和滚动，不属于气泡的长按区域。
+                if (m.trace.isNotEmpty())
+                    TracePanel(m.trace, m.traceExpanded, null, onToggleTrace, onOpenUrl)
+                WorkspaceResponse(messageGesture) {
+                    RichText(m.content, scheme.onSurface)
                 }
             }
         }
@@ -4255,10 +4252,18 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
     }
 }
 
-/** Shared reading surface for completed and streaming assistant text. */
+/** Shared reading bubble: wrap short replies, constrain long/code replies to the viewport. */
 @Composable
-private fun WorkspaceResponse(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+private fun WorkspaceResponse(modifier: Modifier = Modifier,
+                              content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(topStart = 6.dp, topEnd = 20.dp,
+        bottomStart = 20.dp, bottomEnd = 20.dp)
+    Column(Modifier.widthIn(max = 560.dp).clip(shape)
+        .background(scheme.surface, shape)
+        .border(BorderStroke(1.dp, scheme.outline), shape)
+        .then(modifier)
+        .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
 
@@ -4325,14 +4330,14 @@ private fun StreamingBubble(text: String, trace: List<TraceItem>, traceExpanded:
         horizontalAlignment = Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
         ConversationRoleLabel("助手", false)
+        if (trace.isNotEmpty())
+            TracePanel(trace, traceExpanded,
+                if (text.isEmpty()) "正在思考" else "正在生成", onToggleTrace, onOpenUrl)
+        // v0.31 审批卡片：与 PWA .msg-approval 同一套视觉语言与文案。
+        if (approval != null)
+            ApprovalCard(approval, onApprovalDecision)
         WorkspaceResponse {
-            if (trace.isNotEmpty())
-                TracePanel(trace, traceExpanded,
-                    if (text.isEmpty()) "正在思考" else "正在生成", onToggleTrace, onOpenUrl)
-            else if (text.isEmpty()) TraceThinkingNow()
-            // v0.31 审批卡片：与 PWA .msg-approval 同一套视觉语言与文案。
-            if (approval != null)
-                ApprovalCard(approval, onApprovalDecision)
+            if (trace.isEmpty() && text.isEmpty()) TraceThinkingNow()
             if (text.isEmpty()) BlinkCursor()
             // v0.39 性能 A 包：流式期显示原始 Markdown（早退不吃解析），落定后
             // 消息行仍走完整解析恢复排版——取舍与网页流式同一句话。

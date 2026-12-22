@@ -1410,8 +1410,10 @@ a.set-mini { text-decoration: none; }
   color: var(--fv-text-2);
 }
 .app .msg.assistant .msg-body {
-  /* 助手是可连续阅读的内容，不再为每段长文套一个大卡片。 */
-  background: transparent; border: 0; border-radius: 0; padding: 8px 0;
+  /* 助手与用户都在完整气泡内，使用不同表面层级，长文仍保留阅读空间。 */
+  background: var(--fv-surface); border: 1px solid var(--fv-line);
+  border-radius: var(--fv-radius-xs) var(--fv-radius-md) var(--fv-radius-md) var(--fv-radius-md);
+  padding: 14px 18px; width: fit-content; min-width: 0; max-width: 100%;
   line-height: 1.82;
 }
 .app .msg.assistant .msg-body h1,
@@ -1501,7 +1503,7 @@ a.set-mini { text-decoration: none; }
   .app .top-title { font-size: 15px; }
   .app .messages { padding: 21px 15px 8px; }
   .app .messages-inner { gap: 23px; }
-  .app .msg.assistant .msg-body { line-height: 1.72; }
+  .app .msg.assistant .msg-body { line-height: 1.72; padding: 12px 14px; }
   .app .msg.user .msg-body { padding: 11px 13px; }
   .app .composer { padding: 6px 12px calc(12px + var(--safe-bottom)); }
   .app .input-card { padding: 9px 10px 8px; }

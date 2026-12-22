@@ -37,7 +37,8 @@ def test_completed_message_menu_and_text_selection():
     assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog
     assert 'if (mine && editing) {' in row
     assert row.count("menuOpen = true") == 2
-    assert row.count(".then(messageGesture)") == 2
+    assert row.count(".then(messageGesture)") == 1
+    assert "WorkspaceResponse(messageGesture)" in row
     assert "if (active && menuOpen && !editing)" in row
     assert 'ToolBtn("复制"' in UI
     assert 'ToolBtn("选择文本"' in UI
@@ -61,3 +62,21 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert 'detail.messages.zip(snapshot)' in UI
     assert "refreshMessageMetadata(replyScope)" in UI
     assert "awaitingReplySync" in UI
+
+def test_assistant_bubble_is_shared_and_content_bounded():
+    bubble = UI.split("private fun WorkspaceResponse(", 1)[1].split("private fun ConversationRoleLabel", 1)[0]
+    assert "modifier: Modifier = Modifier" in bubble
+    assert ".widthIn(max = 560.dp).clip(shape)" in bubble
+    assert ".background(scheme.surface, shape)" in bubble
+    assert ".border(BorderStroke(1.dp, scheme.outline), shape)" in bubble
+    assert ".then(modifier)" in bubble
+    assert ".padding(horizontal = 16.dp, vertical = 12.dp)" in bubble
+    assert "fillMaxWidth()" not in bubble
+    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    assert "color = scheme.surfaceVariant" in row
+    assert row.index("TracePanel(m.trace") < row.index("WorkspaceResponse(messageGesture)")
+    assert "RichText(m.content, scheme.onSurface)" in row
+    stream = UI.split("private fun StreamingBubble(", 1)[1].split("private fun TraceThinkingNow", 1)[0]
+    assert stream.index("TracePanel(trace") < stream.index("WorkspaceResponse {")
+    assert stream.index("ApprovalCard(approval") < stream.index("WorkspaceResponse {")
+    assert "RichText(text, scheme.onSurface, streaming = true)" in stream

@@ -672,6 +672,9 @@ DECLARED_HAND_WRITTEN = {
         "再补一帧 done（stream_runs.py 的 cannot_resume 分支自己就 yield 了那条 done）",
     ("main.py", "cancelled"):
         "带的是本轮正文，与 done 同一立场（跨属主本来就看得见回答本身）",
+    ("main.py", "text"):
+        "_with_reply_context 给上游 provider 的多模态 user content 文本分片，引用摘要只进入"
+        "当前属主的模型请求，不是 stream_runs 缓冲帧或客户端 SSE 帧",
     **{k: "给上游 provider 的 schema / 消息分片，不是流上的帧"
        for k in _SCHEMA_SHAPE_KEYS},
     **{k: "思考配方的档位取值 extra_body.thinking.type，随请求体递给上游 provider，"
