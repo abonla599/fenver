@@ -561,3 +561,163 @@ def test_new_default_applies_to_new_tasks_not_saved_checkpoints(client, owner, m
                      ('step', 'provider-a'), ('summary', 'provider-a'),
                      ('plan', 'provider-b'), ('step', 'provider-b'), ('summary', 'provider-b')]
     assert len(charges) == 3
+
+
+@pytest.mark.parametrize("empty", [None, "", " \n\t"])
+def test_empty_summary_is_not_completion_and_retries_only_summary(
+        client, owner, monkeypatch, isolated, empty):
+    calls = []
+    reply = {"content": empty}
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["第一步"])
+
+    def step(*a, **kw):
+        calls.append("tool-side-effect")
+        task_progress.before_tool()
+        return "已保存的步骤结果"
+
+    def summary(**kw):
+        calls.append("summary")
+        return reply["content"]
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", step)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", summary)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    detail = read(client, owner, tid)
+    assert detail["status"] == "failed"
+    assert not detail["final_answer"]
+    assert detail["phase"] == "summary" and detail["checkpoint_id"]
+    assert detail["current_subtask"] == 1 and detail["step_results"] == ["已保存的步骤结果"]
+    durable = json.loads(isolated.read_text("utf-8"))["tasks"][tid]
+    assert durable["status"] == "failed" and durable["phase"] == "summary"
+    assert durable["current_subtask"] == 1 and not durable["final_answer"]
+    assert ts.restore() == 1
+    checkpoint = read(client, owner, tid)["checkpoint_id"]
+    reply["content"] = "汇总已经完成"
+    assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+        "checkpoint_id": checkpoint}).status_code == 202
+    task_center.pool.shutdown()
+    assert calls == ["tool-side-effect", "summary", "summary"]
+    assert read(client, owner, tid)["status"] == "completed"
+    assert read(client, owner, tid)["final_answer"] == "汇总已经完成"
+
+
+@pytest.mark.parametrize("tool_ran", [False, True])
+def test_empty_step_cannot_advance_and_recovery_respects_tool_boundary(
+        client, owner, monkeypatch, isolated, tool_ran):
+    calls = []
+    reply = {"content": " \n\t"}
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["第一步", "第二步"])
+
+    def step(name, **kw):
+        calls.append(name)
+        if tool_ran:
+            task_progress.before_tool()
+        return reply["content"]
+
+    def summary(**kw):
+        calls.append("summary")
+        return "已完成"
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", step)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", summary)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    detail = read(client, owner, tid)
+    assert detail["status"] == "failed"
+    assert detail["current_subtask"] == 0 and detail["step_results"] == []
+    assert calls == ["第一步"]
+    durable = json.loads(isolated.read_text("utf-8"))["tasks"][tid]
+    assert durable["status"] == "failed" and durable["current_subtask"] == 0
+    assert durable["phase"] == ("tool" if tool_ran else "step") and durable["results"] == []
+    assert ts.restore() == 1
+    detail = read(client, owner, tid)
+    if tool_ran:
+        assert detail["phase"] == "tool" and not detail["checkpoint_id"]
+        attempt = json.loads(isolated.read_text("utf-8"))["tasks"][tid]["attempt_id"]
+        assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+            "checkpoint_id": attempt}).status_code == 409
+        assert calls == ["第一步"]
+    else:
+        assert detail["phase"] == "step" and detail["checkpoint_id"]
+        reply["content"] = "有效结果"
+        assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+            "checkpoint_id": detail["checkpoint_id"]}).status_code == 202
+        task_center.pool.shutdown()
+        assert read(client, owner, tid)["status"] == "completed"
+        assert calls == ["第一步", "第一步", "第二步", "summary"]
+
+
+def test_real_task_agent_whitespace_response_stops_before_summary(client, owner, monkeypatch):
+    calls = []
+
+    def reply(*a, **kw):
+        calls.append("step-response")
+        return "  \n"
+
+    def summarize(**kw):
+        calls.append("summary")
+        return "不应汇总空步骤"
+
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["第一步"])
+    monkeypatch.setattr("app.agents.task_agent.get_llm_response", reply)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", summarize)
+    tid = create(client, owner)
+    task_center.pool.shutdown()
+    detail = read(client, owner, tid)
+    assert detail["status"] == "failed" and detail["current_subtask"] == 0
+    assert detail["phase"] == "step" and detail["checkpoint_id"]
+    assert calls == ["step-response"]
+
+
+@pytest.mark.parametrize("write_failure", ["step_checkpoint", "completed_status"])
+def test_write_failure_after_tool_keeps_safe_durable_recovery_boundary(
+        client, owner, monkeypatch, isolated, write_failure):
+    """A committed tool boundary must not be replayed after later writes fail."""
+    calls = []
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["有副作用的一步"])
+
+    def step(*args, **kwargs):
+        task_progress.before_tool()
+        calls.append("tool")
+        return "工具返回结果"
+
+    def summary(**kwargs):
+        calls.append("summary")
+        return "汇总成功"
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", step)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", summary)
+    actual_write = ts._write_unlocked
+
+    def faulty_write():
+        for task in ts.task_store.values():
+            if write_failure == "step_checkpoint" and task.phase == "summary":
+                raise OSError("completed-step checkpoint disk failure")
+            if write_failure == "completed_status" and task.status is ts.TaskStatus.COMPLETED:
+                raise OSError("final status disk failure")
+        actual_write()
+
+    with monkeypatch.context() as disk:
+        disk.setattr(ts, "_write_unlocked", faulty_write)
+        tid = create(client, owner)
+        task_center.pool.shutdown()
+    durable = json.loads(isolated.read_text("utf-8"))["tasks"][tid]
+    assert durable["status"] == "failed" and not durable["final_answer"]
+    assert ts.restore() == 1
+    detail = read(client, owner, tid)
+    assert detail["status"] == "failed"
+    if write_failure == "step_checkpoint":
+        assert durable["phase"] == detail["phase"] == "tool"
+        assert detail["current_subtask"] == 0 and not detail["checkpoint_id"]
+        assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+            "checkpoint_id": durable["attempt_id"]}).status_code == 409
+        assert calls == ["tool"]
+    else:
+        assert durable["phase"] == detail["phase"] == "summary"
+        assert detail["current_subtask"] == 1 and detail["checkpoint_id"]
+        assert client.post(f"/v1/tasks/{tid}/resume", headers=owner, json={
+            "checkpoint_id": detail["checkpoint_id"]}).status_code == 202
+        task_center.pool.shutdown()
+        assert read(client, owner, tid)["status"] == "completed"
+        assert calls == ["tool", "summary", "summary"]

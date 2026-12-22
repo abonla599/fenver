@@ -513,6 +513,11 @@ class Orchestrator:
                     return self._park_suspension(task, need.suspension, idx)
                 resumed_tool = None          # 种子只喂第一步（就是它续跑的那一步）
 
+                # 最终子任务回答与工具原始输出不同：前者为空，不能算步骤完成。
+                # 保留原 phase：若已交给工具，不因缺回答而允许重放这一步。
+                if task.request_id and (not isinstance(result, str) or not result.strip()):
+                    raise ValueError("模型没有返回有效的步骤结果，请核对后继续。")
+
                 # 先写结果、再开始下一步。即使最后一步完成后汇总失败，也只需要重做汇总。
                 with _store_lock:
                     next_index = idx + 1
@@ -537,6 +542,11 @@ class Orchestrator:
                 provider_id=task.provider_id,
                 user_id=task.user_id,
             )
+
+            # 后台任务必须有可交付的最终回答，不能用空内容标记完成。
+            # 失败仍停在已落盘的 summary 阶段，重试只重做汇总。
+            if task.request_id and (not isinstance(final_answer, str) or not final_answer.strip()):
+                raise ValueError("模型没有返回有效的最终汇总，请重试汇总。")
 
             # 保存最终答案
             with _store_lock:

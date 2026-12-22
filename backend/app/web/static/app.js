@@ -3168,6 +3168,7 @@ function startApprovalExpiry(holder, node) {
  * reminderStatusCard 的规矩：渲染判据要能在 node 里真跑一遍才算数。
  */
 const TASK_CARD_TITLE = "需要你输入";
+const TASK_WRITE_UNKNOWN_TEXT = "操作结果尚未确认。请刷新任务状态，核对后再决定是否重试。";
 const TASK_WAITING_TEXT = "等你回复";
 const TASK_EXECUTING_TEXT = "执行中";
 // 非属主与不存在的 id 在服务端是同一句 404（那是归属探测的闸）。这句话要说的是"读不到"，
@@ -3453,8 +3454,9 @@ async function openTaskDetail(taskId, quiet = false) {
 
 /** 错误怎么说法：404 有自己那句话（归属的事），其余照服务端给的原因说，
  *  连不上（fetch 抛 TypeError）说成连不上。把前一种当网络故障重试是这一页最贵的错。 */
-function taskErrorLine(e) {
+function taskErrorLine(e, writing = false) {
   if (!e) return "";
+  if (writing && (!Number.isInteger(e.status) || e.status >= 500)) return TASK_WRITE_UNKNOWN_TEXT;
   if (e.status === 404) return TASK_GONE_TEXT;
   if (e instanceof TypeError) return "连不上服务端，任务状态还没读到。";
   if (e.status === 401) return "";
@@ -3547,7 +3549,7 @@ async function submitTaskAnswer() {
     }
   } catch (e) {
     if (epoch === state.taskEpoch && state.taskOpenId === id) {
-      failure = taskErrorLine(e);
+      failure = taskErrorLine(e, true);
       if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
     }
   } finally {
@@ -3559,7 +3561,7 @@ async function submitTaskAnswer() {
         const read = state.taskDetailRead;
         await refresh;
         if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
-            && state.taskDetail) setTaskError(failure);
+            && (state.taskDetail || failure === TASK_WRITE_UNKNOWN_TEXT)) setTaskError(failure);
       }
       if (epoch === state.taskEpoch) await loadTasks(true);
     }
@@ -3592,6 +3594,11 @@ async function startBackgroundTask() {
     }
     const result = await API.startTask(goal, state.taskDraft.id, state.taskDraft.provider, owner);
     if (epoch !== state.taskEpoch) return;
+    // A successful HTTP status without a task id is not a receipt. Keep the same
+    // request id and goal so a manual retry cannot accidentally create a second job.
+    if (!result || typeof result.task_id !== "string" || !result.task_id.trim()) {
+      throw new Error(TASK_WRITE_UNKNOWN_TEXT);
+    }
     input.value = "";
     state.taskDraft = null;
     if (selection === state.taskDetailRead) {
@@ -3604,7 +3611,7 @@ async function startBackgroundTask() {
     if (epoch !== state.taskEpoch) return;
     if (!needsAuth(e)) setTaskError(e.status === 405 || e.status === 404
       ? "当前服务端尚不支持后台任务，请先更新服务端。"
-      : e.status ? taskErrorLine(e) : "尚未收到受理结果。可刷新列表，或保持原目标再提交一次。");
+      : e.status ? taskErrorLine(e, true) : "尚未收到受理结果。可刷新列表，或保持原目标再提交一次。");
   } finally {
     if (epoch === state.taskEpoch) {
       state.taskCreating = false;
@@ -3635,7 +3642,7 @@ async function changeBackgroundTask(action) {
     });
     else await API.resumeTask(id, { checkpoint_id: d.checkpoint_id });
   } catch (e) {
-    if (epoch === state.taskEpoch && !needsAuth(e)) failure = taskErrorLine(e);
+    if (epoch === state.taskEpoch && !needsAuth(e)) failure = taskErrorLine(e, true);
   } finally {
     if (epoch === state.taskEpoch) {
       state.taskPending.delete(id);
@@ -3644,7 +3651,7 @@ async function changeBackgroundTask(action) {
         const read = state.taskDetailRead;
         await refresh;
         if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
-            && state.taskDetail) setTaskError(failure);
+            && (state.taskDetail || failure === TASK_WRITE_UNKNOWN_TEXT)) setTaskError(failure);
       }
       if (epoch === state.taskEpoch) await loadTasks(true);
     }

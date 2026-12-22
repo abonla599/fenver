@@ -4,7 +4,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # 取全历史。但要把它管的格子说准，别再写反事实（工单 #232 就是被这段旧注释带偏过）：
           # 这一步治的是**浅克隆**——`fetch-depth` 不是 0 时锚点之前那段历史根本没进 runner。
@@ -24,7 +24,7 @@ jobs:
           # gitleaks.yml 靠的是 `gitleaks detect` 那一行；标记之外仍读历史、今天抓不住的形状
           # 列在那个文件的"仍漏清单"里。
           fetch-depth: 0
-      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           # 与本地开发/验证以及 PyInstaller 冻结时所用的解释器对齐。
           # 此前钉在 3.10，而这批代码全是在 3.12 上写、在 3.12 上验、并按 3.12 打成 EXE

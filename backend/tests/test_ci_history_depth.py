@@ -498,7 +498,7 @@ _WITH_KEYS_EXECUTABLE = ("arg", "args", "command", "commands", "commandtorun",
 # 之外，没登记的键名一律红（C 层）。
 _WITH_KEYS_SEEN_IN_TREE = ("distribution", "fetch_depth", "gradle_version",
                            "if_no_files_found", "java_version", "name", "path",
-                           "python_version")
+                           "persist_credentials", "python_version")
 # B 层的值形状：既含被禁的闸门命令串、又像一条会被执行的命令。
 _WITH_TOKEN_SHAPE = "tools/pre_tag_gate.py"
 _WITH_COMMAND_SHAPE = re.compile(r"^\s*(?:python3?|bash|sh|pwsh)\b|--expect")

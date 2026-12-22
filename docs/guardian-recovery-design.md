@@ -59,3 +59,9 @@ Rehearsal cases:
 The existing unknown-marker suite independently exercises exclusive creation and missing/legacy/corrupt marker rejection. A missing PowerShell executable produces explicit skips, **not** a behavior-test pass. The source-contract test still runs in that environment.
 
 This is region-level behavioral evidence, not a real Scheduler/NTFS/Windows deployment, actual process restart, live HTTP acceptance, crash interleaving, or watchdog recovery proof. It cannot prove the three unattended releases or close P0. Record the actual test command, checked-out SHA, PowerShell version, pass/skip counts and any failures alongside later Windows rehearsal results. The remaining acceptance matrix above still requires separate, isolated machine evidence; never run fault injection against production.
+
+### Hosted Windows mock gate
+
+The dedicated **Windows Guardian Rehearsal** workflow runs on the GitHub-hosted `windows-2022` image, never on a self-hosted or production computer. Relevant deploy/test/dependency/workflow changes trigger it on push and pull request, including candidate pushes. It verifies Windows PowerShell **5.1 Desktop**, installs only the pytest dependencies extracted with hashes from the primary lock, and runs the same three disposable test modules with `--noconftest` and a fresh fixture directory under `RUNNER_TEMP`. JUnit output is checked so zero tests, skipped cases or failures cannot count as a successful gate. The checkout has read-only permissions and does not persist credentials.
+
+The real hosted PowerShell run is separate from local PowerShell Core test results. Even a green hosted job demonstrates only the isolated mock cases on Windows 5.1; it does not certify a real scheduler, process, blocked operation, rollback, deployed service, or the three unattended releases.

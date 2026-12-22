@@ -1151,6 +1151,81 @@ def test_background_submit_keeps_its_key_on_connection_loss_and_ignores_double_c
                    ["  新建  ", False, False], ["", "C", None]]
 
 
+def test_malformed_success_does_not_discard_task_creation_receipt_key():
+    """An HTTP success that lacks a usable task id can follow an accepted write."""
+    out = _run_tasks(r"""
+      let seq = 0;
+      Object.defineProperty(globalThis, "crypto", { value: { randomUUID: () => "key-" + ++seq } });
+      const goal = $("taskGoal");
+      goal.value = "新建";
+      const snapshots = [];
+      for (const response of [null, {}, {task_id:" "}, {task_id:42}, {task_id:"C"}]) {
+        API.startTask = async (...args) => { sent.push(args); return response; };
+        await startBackgroundTask();
+        snapshots.push([goal.value, state.taskDraft?.id || null,
+                        $("taskError").textContent, state.taskOpenId]);
+      }
+      return [sent.map(args => args[1]), snapshots];
+    """)
+    keys, snapshots = out
+    assert keys == ["key-1"] * 5
+    for goal, key, error, selection in snapshots[:-1]:
+        assert goal == "新建" and key == "key-1"
+        assert "尚未收到受理结果" in error and not selection
+    assert snapshots[-1] == ["", None, "", "C"]
+
+
+def test_uncertain_write_message_survives_failed_detail_reread():
+    """Do not hide ambiguity about acceptance behind a second failed GET."""
+    out = _run_tasks(r"""
+      const active = {...wait("A"), background:true, status:"running", can_resume:false, phase:"step"};
+      API.getTask = async () => active;
+      await loadTasks();
+      let writes = 0, reads = 0;
+      API.stopTask = async () => { writes++; throw new TypeError("lost response"); };
+      API.getTask = async () => { reads++; throw new TypeError("offline"); };
+      globalThis.confirm = () => true;
+      await changeBackgroundTask("stop");
+      await changeBackgroundTask("stop");
+      return [writes, reads, state.taskDetail, state.taskPending.size,
+              $("taskError").textContent, $("taskStop").disabled];
+    """)
+    assert out[:4] == [1, 1, None, 0]
+    assert "结果尚未确认" in out[4] and "核对后" in out[4] and out[5]
+
+
+def test_task_create_and_approval_responses_cannot_overwrite_new_identity_or_selection():
+    out = _run_tasks(r"""
+      Object.defineProperty(globalThis, "crypto", {value:{randomUUID:()=>"key"}});
+      const goal = $("taskGoal");
+      const create = gate();
+      API.startTask = () => create.p;
+      goal.value = "旧目标";
+      const posting = startBackgroundTask();
+      resetViewForIdentity();
+      state.me = {user_id:"u2"};
+      goal.value = "新目标";
+      create.resolve({task_id:"old"});
+      await posting;
+      const afterCreate = [goal.value, state.taskDraft, state.taskOpenId, $("taskError").textContent];
+      state.me = {user_id:"u1"};
+      const approval = {pending:true, plan_summary:"旧操作", expires_at:2000000000};
+      API.getTask = async id => ({...wait(id), background:true, waiting_since:"current", approval});
+      await openTaskDetail("A");
+      const approve = gate();
+      API.resumeTask = (id,payload) => { sent.push([id,payload]); return approve.p; };
+      globalThis.confirm = () => true;
+      const deciding = changeBackgroundTask("allow");
+      await openTaskDetail("B");
+      approve.reject(new TypeError("response unknown"));
+      await deciding;
+      const afterDecision = [state.taskOpenId, state.taskDetail.task_id, $("taskError").textContent];
+      return [afterCreate, afterDecision, sent];
+    """)
+    assert out == [["新目标", None, "", ""], ["B", "B", ""],
+                   [["A", {"expected_waiting_since": "current", "approval_decision": "allow"}]]]
+
+
 def test_background_answer_recovery_and_stop_are_distinct_actions():
     out = _run_tasks(r"""
       const waiting = {...wait("A"), background: true, waiting_since:"specific"};

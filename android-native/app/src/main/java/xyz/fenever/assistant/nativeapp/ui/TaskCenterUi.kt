@@ -105,7 +105,7 @@ private fun TaskCenterContent(owner: String, server: String, onRequireAuth: (Str
         if (!foreground) return@LaunchedEffect
         try {
             while (current()) {
-                val rows = TaskCenter.page(Api.taskPage(offset, status), owner)
+                val rows = TaskCenter.page(Api.taskPage(offset, status), owner, status, offset)
                 if (!current()) return@LaunchedEffect
                 if (rows.rows.isEmpty() && offset > 0) {
                     changePage(status, offset - TaskCenter.PAGE_SIZE)

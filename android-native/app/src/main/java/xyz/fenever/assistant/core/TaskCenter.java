@@ -46,7 +46,7 @@ public final class TaskCenter {
         public final int total, waiting;
         public final long refreshMs;
 
-        private Page(Map<?, ?> root, String owner) {
+        private Page(Map<?, ?> root, String owner, String filter, int offset) {
             List<Row> mine = new ArrayList<>();
             int replies = 0;
             boolean active = false;
@@ -62,12 +62,27 @@ public final class TaskCenter {
                 if (row.running) active = true;
                 mine.add(row);
             }
-            // 旧服务端没有分页且可能返回管理员视图，只用本人的条目算数量。
+            // Old servers ignore query status/offset/limit and may return an admin
+            // list. Only owner-scoped rows can contribute to local filtering/counts.
             mine.sort((a, b) -> Boolean.compare(b.waiting, a.waiting));
-            rows = Collections.unmodifiableList(mine);
             boolean paged = root.containsKey("waiting_total");
-            total = paged ? count(root.get("total")) : mine.size();
-            waiting = paged ? count(root.get("waiting_total")) : replies;
+            if (paged) {
+                rows = Collections.unmodifiableList(mine);
+                total = count(root.get("total"));
+                waiting = count(root.get("waiting_total"));
+            } else {
+                if (!filter.isEmpty()) {
+                    mine.removeIf(row -> "interrupted".equals(filter) ? !row.interrupted
+                            : row.interrupted || !filter.equals(row.status));
+                }
+                total = mine.size();
+                waiting = replies;
+                int from = Math.min(total, Math.max(0, offset));
+                int to = from + Math.min(PAGE_SIZE, total - from);
+                rows = Collections.unmodifiableList(new ArrayList<>(mine.subList(from, to)));
+            }
+            // Legacy reports all owned rows: an active hidden task may change filter
+            // membership later, so keep polling even if the current page is settled.
             refreshMs = active ? 3000L : replies > 0 ? 10000L : 0L;
         }
 
@@ -130,7 +145,12 @@ public final class TaskCenter {
     }
 
     public static Page page(String raw, String owner) {
-        return new Page(object(raw), owner == null ? "" : owner);
+        return page(raw, owner, "", 0);
+    }
+
+    public static Page page(String raw, String owner, String filter, int offset) {
+        return new Page(object(raw), owner == null ? "" : owner,
+                filter == null ? "" : filter, offset);
     }
 
     public static Detail detail(String raw, String owner, String taskId) {

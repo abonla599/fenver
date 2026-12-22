@@ -1,0 +1,114 @@
+name: Windows Guardian Rehearsal
+
+# Test-only, GitHub-hosted Windows worker. Never run a deployment or real
+# scheduler task here. A pass is mock behavior evidence, not P0 certification.
+on:
+  push:
+    paths:
+      - '.github/workflows/windows-guardian-rehearsal.yml'
+      - '.gitattributes'
+      - 'backend/requirements.lock'
+      - 'backend/tests/test_v041_guardian_*.py'
+      - 'deploy/swap-package.ps1'
+      - 'deploy/watchdog-guardian.ps1'
+      - 'deploy/register-guardian.ps1'
+      - 'deploy/guardian-hidden.vbs'
+  pull_request:
+    paths:
+      - '.github/workflows/windows-guardian-rehearsal.yml'
+      - '.gitattributes'
+      - 'backend/requirements.lock'
+      - 'backend/tests/test_v041_guardian_*.py'
+      - 'deploy/swap-package.ps1'
+      - 'deploy/watchdog-guardian.ps1'
+      - 'deploy/register-guardian.ps1'
+      - 'deploy/guardian-hidden.vbs'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-mock-rehearsal:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    env:
+      PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Require Windows PowerShell 5.1 Desktop
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or
+              $PSVersionTable.PSVersion.Major -ne 5 -or
+              $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw "Windows PowerShell 5.1 Desktop required; got $($PSVersionTable.PSVersion)"
+          }
+          $PSVersionTable | Out-String
+          $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0'
+          $env:PATH = "$windowsPowerShell;$env:PATH"
+          python -c "import os, pathlib, shutil; expected = pathlib.Path(os.environ['SystemRoot'], 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'); actual = shutil.which('powershell.exe'); assert actual and pathlib.Path(actual).resolve() == expected.resolve(), actual; print(actual)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install hash-locked pytest dependencies only
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Derive the subset from the primary lock, with every exact version and
+          # hash intact. Python 3.12/Windows needs only these six pytest packages;
+          # pip's normal resolver + require-hashes rejects missing dependencies.
+          $lockPath = Join-Path $env:RUNNER_TEMP 'fenver-rehearsal-requirements.lock'
+          $selector = @'
+          import pathlib, re, sys
+          wanted = {"pytest", "colorama", "iniconfig", "packaging", "pluggy", "pygments"}
+          found = {}
+          lines = pathlib.Path("backend/requirements.lock").read_text(encoding="utf-8-sig").splitlines()
+          for i, line in enumerate(lines):
+              match = re.fullmatch(r"([a-z0-9-]+)==[^ ]+ \\", line)
+              if not match or match[1] not in wanted:
+                  continue
+              block = [line]
+              for continuation in lines[i+1:]:
+                  if not re.fullmatch(r"    --hash=sha256:[0-9a-f]{64}( \\)?", continuation):
+                      break
+                  block.append(continuation)
+              if match[1] in found or len(block) < 2 or block[-1].endswith("\\"):
+                  raise SystemExit("invalid locked dependency: " + match[1])
+              found[match[1]] = "\n".join(block)
+          if set(found) != wanted:
+              raise SystemExit("incomplete rehearsal dependency lock")
+          pathlib.Path(sys.argv[1]).write_text("\n".join(found[name] for name in sorted(found)) + "\n", encoding="ascii")
+          '@
+          $selector | python - $lockPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-cache-dir --only-binary=:all: --force-reinstall --require-hashes -r $lockPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run only disposable guardian tests and reject skipped cases
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0'
+          $env:PATH = "$windowsPowerShell;$env:PATH"
+          $tempPath = Join-Path $env:RUNNER_TEMP 'fenver-guardian-fixtures'
+          $report = Join-Path $env:RUNNER_TEMP 'fenver-guardian-rehearsal.xml'
+          # These tests need only pytest and stdlib, not application fixtures.
+          # --noconftest prevents accidental app startup or environment mutation.
+          python -m pytest --noconftest --basetemp $tempPath --junitxml $report -q -rs backend/tests/test_v041_guardian_phase_rehearsal.py backend/tests/test_v041_guardian_unknown_marker.py backend/tests/test_v041_guardian_contract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $checkReport = @'
+          import sys, xml.etree.ElementTree as ET
+          tests = ET.parse(sys.argv[1]).getroot().findall(".//testcase")
+          if not tests or any(case.find("skipped") is not None or case.find("failure") is not None or case.find("error") is not None for case in tests):
+              raise SystemExit("rehearsal must execute all collected cases without skip or failure")
+          if not any("test_disposable_phase_rehearsal" in case.get("name", "") for case in tests):
+              raise SystemExit("phase runtime scenarios did not run")
+          print(f"Disposable mock rehearsal: {len(tests)} cases; actual release evidence remains pending")
+          '@
+          $checkReport | python - $report
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

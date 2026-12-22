@@ -17,6 +17,55 @@ public class TaskCenterTest {
         assertFalse(TaskCenter.sameRequestScope("", "https://one", "old", "", "https://one", "old"));
     }
 
+    @Test public void legacyServerFiltersAndPagesAfterOwnerIsolation() {
+        StringBuilder raw = new StringBuilder("{\"tasks\":[");
+        // A legacy admin listing can contain other users, so count and page only mine.
+        raw.append(WAITING);
+        raw.append(",{\"user_id\":\"someone-else\",\"task_id\":\"private\",\"status\":\"waiting_user\"}");
+        for (int i = 0; i < 25; i++) {
+            raw.append(",{\"user_id\":\"u\",\"task_id\":\"done-").append(i)
+                    .append("\",\"status\":\"completed\"}");
+        }
+        raw.append(",{\"user_id\":\"u\",\"task_id\":\"running\",\"status\":\"running\"}");
+        raw.append(",{\"user_id\":\"u\",\"task_id\":\"interrupted\",\"status\":\"running\",\"interrupted_by_restart\":true}");
+        raw.append(",{\"user_id\":\"u\",\"task_id\":\"unknown\",\"status\":\"unrecognized\"}");
+        raw.append(",{\"user_id\":\"u\",\"task_id\":\"wrong-shape\",\"status\":123}");
+        raw.append(",{\"user_id\":123,\"task_id\":\"bad-owner\",\"status\":\"waiting_user\"}");
+        raw.append(",{\"user_id\":\"u\",\"status\":\"waiting_user\"}");
+        raw.append(",false");
+        raw.append("],\"total\":999}");
+        String list = raw.toString();
+        TaskCenter.Page first = TaskCenter.page(list, "u", "completed", 0);
+        assertEquals(25, first.total);
+        assertEquals(20, first.rows.size());
+        assertEquals(1, first.waiting);
+        assertEquals(3000L, first.refreshMs);
+        TaskCenter.Page next = TaskCenter.page(list, "u", "completed", 20);
+        assertEquals(5, next.rows.size());
+        assertEquals("done-20", next.rows.get(0).id);
+        assertTrue(TaskCenter.page(list, "u", "completed", Integer.MAX_VALUE).rows.isEmpty());
+        assertEquals(20, TaskCenter.page(list, "u", "completed", -4).rows.size());
+        assertEquals("running", TaskCenter.page(list, "u", "running", 0).rows.get(0).id);
+        assertEquals(1, TaskCenter.page(list, "u", "running", 0).total);
+        assertEquals("interrupted", TaskCenter.page(list, "u", "interrupted", 0).rows.get(0).id);
+        assertEquals("task-1", TaskCenter.page(list, "u", "waiting_user", 0).rows.get(0).id);
+        assertTrue(TaskCenter.page(list, "", "waiting_user", 0).rows.isEmpty());
+        assertEquals(0, TaskCenter.page(list, "", "waiting_user", 0).waiting);
+        assertEquals(0, TaskCenter.page(list, "u", "no-such-state", 0).total);
+        assertEquals(30, TaskCenter.page(list, "u").total);
+    }
+
+    @Test public void modernServerPageIsNotFilteredOrSlicedAgain() {
+        String raw = "{\"tasks\":[" + WAITING + "],\"total\":43,\"waiting_total\":7}";
+        // The server owns filtering/paging. Do not reapply either to its one page.
+        TaskCenter.Page page = TaskCenter.page(raw, "u", "completed", 20);
+        assertEquals(43, page.total);
+        assertEquals(7, page.waiting);
+        assertEquals(1, page.rows.size());
+        assertEquals("task-1", page.rows.get(0).id);
+        assertThrows(IllegalArgumentException.class, () -> TaskCenter.page("{\"tasks\":{}}", "u", "", 0));
+    }
+
     @Test public void ownerOnlyAndSelectionSurvivesReordering() {
         String running = "{\"task_id\":\"task-2\",\"user_id\":\"u\",\"status\":\"running\"}";
         String other = "{\"task_id\":\"other\",\"user_id\":\"v\",\"status\":\"waiting_user\"}";
