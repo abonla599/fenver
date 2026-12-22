@@ -56,7 +56,7 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert '"reply_to" to s(replyTo)' in API
     assert 'replyTo = replyRef' in UI
     assert 'replyScope?.current() == true' in UI
-    assert 'sendNow(item.text, reply = null)' in UI
+    assert 'sendNow(item.text, reply = null, queuedItem = item)' in UI
     assert 'if (replyRef != null) {' in UI
     assert "val scope = messageScope ?: Prefs.requestCapture().let" in API
     assert "openStream(payload, cursor, scope)" in API
@@ -64,7 +64,7 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert "if (attempt > 0 && cursor == null) needHistory()" in API
     assert "Prefs.requestIdentity() == renewal.identity" in API
     assert 'detail.messages.zip(snapshot)' in UI
-    assert "refreshMessageMetadata(replyScope)" in UI
+    assert "refreshMessageMetadata(settledScope)" in UI
     assert "awaitingReplySync" in UI
 
 def test_assistant_bubble_is_shared_and_content_bounded():

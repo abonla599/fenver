@@ -1,0 +1,57 @@
+"""Actual ChatUi terminal gate: missing terminal does not authorize replay or PUT."""
+from pathlib import Path
+import pytest
+
+UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
+
+
+def assert_terminal_gate(chat):
+    stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert 'var doneStatus: String? = null' in stream
+    assert "doneStatus = ev.status" in stream
+    assert "is ChatEvent.Cancelled -> { sawCancelled = true }" in stream
+    assert "is ChatEvent.CannotResume -> { sawCannotResume = true }" in stream
+    assert "classifyStreamTerminal(doneStatus, sawCancelled, sawCannotResume, failed)" in stream
+    assert "needHistory = requiresCanonicalHistory(outcome)" in stream
+    cancelled = stream.split("catch (e: CancellationException)", 1)[1].split("catch (e: StreamNeedHistoryException)", 1)[0]
+    assert "needHistory = true" in cancelled
+    assert "stopped = true" not in cancelled and "已停止生成" not in cancelled
+    unknown = stream.split("if (needHistory && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
+    assert "metadataRefreshBlocked = true" in unknown and "queuePaused[queueKeyOf(sidAtSend)] = true" in unknown
+    assert "pullFromHistory(" not in stream and "lastAssistant" not in stream
+    assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
+    assert "normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory" in stream
+    assert "val thisTurnInHistory = !doneId.isNullOrBlank()" in stream
+    assert 'it.role == "assistant" && it.messageId == doneId' in stream
+    assert "verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()" in stream
+    assert stream.index("withContext(NonCancellable)") < stream.index("busy = false") < stream.index("afterStreamEnd(sidAtSend")
+    assert stream.count("busy = false") == 1
+    forced = chat.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
+    assert "fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked() && verifiedTerminal" in forced
+    assert "listOf(fn.item) + rest" in forced
+    stop = chat.split("fun stopNow()", 1)[1].split("/* IME", 1)[0]
+    assert "val owner = streamControls.active ?: return" in stop
+    assert "val stoppingJob = owner.job" in stop
+    assert stop.index("Api.cancelStreamRun(rid, owner.scope)") < stop.index("stoppingJob.cancel()")
+    assert stop.count("if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob)") == 2
+    assert "stoppingJob.cancel()" in stop and "streamJob?.cancel()" not in stop
+
+
+def test_unknown_has_no_write_relay_or_false_stop_claim():
+    assert_terminal_gate(UI)
+    for before, after in (
+        ('var doneStatus: String? = null', 'var doneStatus = ""'),
+        ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
+        ("if (!needHistory && mine())", "if (mine())"),
+        ("metadataRefreshBlocked = true", "metadataRefreshBlocked = false"),
+        ("verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()", "verifiedTerminal = true"),
+        ("!historyWritesBlocked() && verifiedTerminal", "!historyWritesBlocked()"),
+        ("if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob)", "if (true)"),
+    ):
+        assert before in UI
+        # Target actual terminal gate, not an earlier unrelated metadata lock.
+        candidate = UI.replace(before, after, 1)
+        if before == "metadataRefreshBlocked = true":
+            candidate = UI.replace("if (needHistory && mine()) {\n                metadataRefreshBlocked = true", "if (needHistory && mine()) {\n                metadataRefreshBlocked = false", 1)
+        with pytest.raises((AssertionError, ValueError)):
+            assert_terminal_gate(candidate)

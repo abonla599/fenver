@@ -30,14 +30,15 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     guard = UI.split("fun historyWritesBlocked()", 1)[1].split("fun allowHistoryWrite()", 1)[0]
     assert "metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)" in guard
     persist = UI.split("suspend fun persist(", 1)[1].split("suspend fun refreshMessageMetadata(", 1)[0]
-    assert persist.index("if (!allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
+    assert persist.index("if (messageScope?.current() == false || !allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
     send = UI.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
-    assert send.index("if (!allowHistoryWrite())") < send.index("if (busy)")
-    assert send.index("if (!allowHistoryWrite()) return@launch", send.index("ensureSession()")) < send.index("pending = emptyList()", send.index("ensureSession()"))
+    assert send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("if (busy)")
+    assert send.index("if (!stillPreparing()) return@launch", send.index("ensureSession(")) < send.index("pending = pending.filterNot", send.index("ensureSession("))
+    assert "!historyWritesBlocked()" in send
     assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
     regen = UI.split("onRegen = {", 1)[1].split("onFeedback =", 1)[0]
     assert "if (!allowHistoryWrite()) return@launch" in regen
-    assert "if (!persist(keep)) return@launch" in regen
+    assert "if (!persist(keep, runScope)) return@launch" in regen
 
 
 def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue():

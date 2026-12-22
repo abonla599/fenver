@@ -1,0 +1,68 @@
+"""Upstream IO publication, canonical error uncertainty and delayed queue generation."""
+from pathlib import Path
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+UI = REPO / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
+CHAT = (UI / "ChatUi.kt").read_text()
+SLOT = (UI / "StreamControlSlot.kt").read_text()
+STATE = (UI / "StreamTurnLifecycle.kt").read_text()
+MAIN = (REPO / "backend/app/main.py").read_text()
+
+
+def assert_guard(chat, slot, state):
+    stream = chat.split("fun streamInto(", 1)[1].split("fun stopNow()", 1)[0]
+    run_callback = stream.split("onRun = {", 1)[1].split(").collect", 1)[0]
+    assert "runScope.identityCurrent()) streamControls.observeRun(control, it)" in run_callback
+    assert "mine()" not in run_callback and "sameIdentity()" not in run_callback and "hostCurrent()" not in run_callback
+    assert "scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }" in stream
+    assert "@Volatile\n        var runId" in slot
+    assert "@Volatile\n    var active" in slot
+    for fn in ("begin(", "release(", "observeRun(owner:"):
+        assert "@Synchronized\n    fun " + fn in slot
+    assert "active === owner && owner.observeRun(id)" in slot
+    assert "@Synchronized\n        fun observeRun(id:" in slot
+    assert "is ChatEvent.Start -> streamControls.observeRun(control, ev.runId)" in stream
+    assert "needHistory = requiresCanonicalHistory(outcome)" in stream
+    helper = state.split("internal fun requiresCanonicalHistory(", 1)[1].split("internal data class TurnCompletion", 1)[0]
+    assert "outcome == TurnOutcome.HISTORY_REQUIRED || outcome == TurnOutcome.SERVER_ERROR" in helper
+    assert "if (outcome == TurnOutcome.SERVER_ERROR)" in stream and "transient = true, trace = settledTrace()" in stream
+    assert "if (needHistory && mine())" in stream and "metadataRefreshBlocked = true" in stream
+    assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
+    assert "verifiedTerminal = !needHistory && suggestionHistoryReady" in stream
+    relay = chat.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
+    assert relay.index("if (!hostCurrent()) return") < relay.index("val key = queueKeyOf(sidAtSend)")
+    assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("delay(300)")
+    assert relay.index("delay(300)") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch") < relay.index("val fresh = queues[key].orEmpty()")
+    assert relay.index("val fresh = queues[key].orEmpty()") < relay.index("queues[key] = fresh.drop(1)")
+
+
+def test_actual_producer_can_save_assistant_before_done_then_error():
+    producer = MAIN.split("def _produce_stream(", 1)[1].split('@app.post("/v1/chat/stream")', 1)[0]
+    assert producer.index('run.claim_message_save()') < producer.index("run.append({**se.done_frame(")
+    last_error = producer.rindex("except Exception as e:")
+    assert producer.index("run.append({**se.done_frame(") < last_error < producer.index("run.append(se.error_frame(", last_error)
+
+
+def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed():
+    assert_guard(CHAT, SLOT, STATE)
+    for old, new in (
+        ("if (runScope.identityCurrent()) streamControls.observeRun(control, it)", "if (sameIdentity()) streamControls.observeRun(control, it)"),
+        ("scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }", "if (mine()) setStatus(statusText)"),
+        ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
+        ("if (!needHistory && mine())", "if (mine())"),
+        ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch", "if (!hostCurrent()) return@launch"),
+    ):
+        assert old in CHAT
+        with pytest.raises((AssertionError, ValueError)):
+            assert_guard(CHAT.replace(old, new, 1), SLOT, STATE)
+    for old, new in (
+        ("@Volatile\n        var runId", "var runId"),
+        ("@Volatile\n    var active", "var active"),
+        ("@Synchronized\n    fun observeRun(owner:", "fun observeRun(owner:"),
+        ("active === owner && owner.observeRun(id)", "owner.observeRun(id)"),
+    ):
+        with pytest.raises(AssertionError):
+            assert_guard(CHAT, SLOT.replace(old, new, 1), STATE)
+    with pytest.raises(AssertionError):
+        assert_guard(CHAT, SLOT, STATE.replace(" || outcome == TurnOutcome.SERVER_ERROR", "", 1))

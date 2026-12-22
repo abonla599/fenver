@@ -1,0 +1,122 @@
+"""Actual ChatUi preflight wiring; fake JVM tests exercise the same production reservation."""
+from pathlib import Path
+import pytest
+
+DIR = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
+CHAT = (DIR / "ChatUi.kt").read_text()
+STATE = (DIR / "StreamTurnLifecycle.kt").read_text()
+
+
+def assert_preflight_contract(chat, state):
+    send = chat.split("fun sendNow(", 1)[1].split("/* 接力（网页 maybeRelay", 1)[0]
+    assert "val origin = turnScope()" in send and "val originNavigation = navigation.capture()" in send
+    assert send.index("if (outgoingPreflight.busy)") < send.index("if (busy) {")
+    assert "val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)" in send
+    assert send.index("OutgoingIntent.capture(") < send.index("outgoingPreflight.reserve(") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert "val draftAtClick = input" in send and "val historyAtClick = messages" in send
+    assert "hostCurrent() && outgoingPreflight.canPublish(it, turnScope())" in send
+    assert "(queuedItem == null || foreground)" in send
+    assert "loadModelsNow(::stillPreparing)" in send and "if (!stillPreparing()) return@launch" in send
+    assert "outgoingPreflight.bindCreatedSession(previous, turnScope(), created)" in send
+    assert "messages != historyAtClick || currentProvider()?.id != provider.id" in send
+    assert "if (queuedItem == null && !intent.attachments.all { it in pending })" in send
+    accepted = send.split("onAccepted = {", 1)[1].split("finally {", 1)[0]
+    assert "UiMsg(\"user\", intent.text, attachments = intent.attachments)" in accepted
+    assert "pending = pending.filterNot { it.id in sentAttachmentIds }" in accepted
+    assert "if (input === draftAtClick && intent.text == draftAtClick.text.trim())" in accepted
+    assert "if (queuedItem == null)" in accepted
+    assert "replyDraftScope === replyScope" in accepted and "awaitingReplySync = true" in accepted
+    assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
+    assert "if (!accepted) {" in send and "retainUnsentQueue()" in send
+    assert "queues[originalQueueKey] = listOf(item) + rest" in send
+    assert "rest.none { it.id == item.id }" in send and "queuePaused[originalQueueKey] = true" in send
+    stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert stream.index("navigation.capture()") < stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())")
+    assert stream.index("outgoingPreflight.handoffPreparation(preparation, turnScope())") < stream.index("busy = true")
+    assert stream.index("busy = true") < stream.index("onAccepted?.invoke()") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert "else if (outgoingPreflight.busy) return false" in stream
+    assert "streamJob = coroutineContext[Job]" in stream
+    assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent)" in stream
+    assert "outboundMsgs(pid.orEmpty()), atts, sidAtSend," in stream
+    # Only blank draft may be created/rebound by send; navigation still validates both awaits.
+    ensure = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
+    assert "if (onCreatedForSend != null && sessionId.isNotEmpty())" in ensure
+    assert ensure.index("navigation.current(ticket, ::identityCurrent)") < ensure.index("onCreatedForSend(created.session_id)") < ensure.index("sessionId = created.session_id")
+    relay = chat.split("fun maybeRelay(", 1)[1].split("/* 立即插话", 1)[0]
+    assert "busy || outgoingPreflight.busy" in relay
+    assert "sendNow(item.text, reply = null, queuedItem = item)" in relay
+    assert "pending = item.attachments" not in chat and "pending = fn.item.attachments" not in chat
+    assert "sendNow(fn.item.text, reply = null, queuedItem = fn.item)" in chat
+    assert "OutgoingIntent(text, attachments.toList(), replyRef)" in state
+    assert "fun handoffPreparation(" in state and "fun abandonPreparation(" in state
+
+
+def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
+    assert_preflight_contract(CHAT, STATE)
+    for before, after in (
+        ("OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)", "OutgoingIntent.capture(t, pending, null)"),
+        ("outgoingPreflight.reserve(origin", "noReservation(origin"),
+        ("hostCurrent() && outgoingPreflight.canPublish(it, turnScope())", "true"),
+        ("loadModelsNow(::stillPreparing)", "loadModelsNow()"),
+        ("outgoingPreflight.bindCreatedSession(previous, turnScope(), created)", "previous"),
+        ("input === draftAtClick && intent.text == draftAtClick.text.trim()", "true"),
+        ("pending.filterNot { it.id in sentAttachmentIds }", "emptyList()"),
+        ("queues[originalQueueKey] = listOf(item) + rest", "queues[queueKeyOf(sessionId)] = listOf(item) + rest"),
+        ("outgoingPreflight.handoffPreparation(preparation, turnScope())", "true"),
+        ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
+        ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
+        ("sendNow(fn.item.text, reply = null, queuedItem = fn.item)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
+    ):
+        assert before in CHAT
+        with pytest.raises((AssertionError, ValueError)):
+            assert_preflight_contract(CHAT.replace(before, after, 1), STATE)
+    with pytest.raises(AssertionError):
+        assert_preflight_contract(CHAT, STATE.replace("attachments.toList()", "attachments", 1))
+
+
+def assert_generation_scope(chat):
+    send = chat.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
+    assert send.index("val requestIdentity = Prefs.requestIdentity()") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert "fun sameRequest() = requestIdentity == Prefs.requestIdentity() && hostCurrent()" in send
+    assert send.index("val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)") < send.index("outgoingPreflight.reserve(")
+    assert "sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(" in send
+    assert "ensureSession(requestCurrent = { sameRequest() && runScope.current() }" in send
+    assert "requestIdentity = requestIdentity, runScope = runScope, onAccepted = {" in send
+    assert "if (queuedItem == null && sameRequest() && navigation.current(originNavigation" in send
+    stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
+    assert stream.index("requestIdentity != Prefs.requestIdentity() || !runScope.current()") < stream.index("busy = true")
+    assert "fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()" in stream
+    assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()" in stream
+    assert "messageScope = runScope," in stream
+    assert stream.index("if (!needHistory && mine())") < stream.index("val settledScope = Api.messageScope(identityId, navigationServer)") < stream.index("persist(messages, settledScope)")
+    assert "if (mine() && settledScope.renewal?.identity == requestIdentity && settledScope.current())" in stream
+    assert "persist(messages, settledScope) && mine()" in stream
+    assert "refreshMessageMetadata(scopedRead = settledScope)" in stream
+    assert stream.index("if (sameIdentity())", stream.index("normal = suggestionHistoryReady")) < stream.index("afterStreamEnd(sidAtSend")
+    create = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
+    assert create.count("if (!requestCurrent() || !navigation.current(") >= 3
+    assert "requestCurrent() && navigation.current(createdTicket, ::identityCurrent)" in create
+    for begin, end in (("onSaveEdit = {", "reactionPending ="), ("onRegen = {", "onFeedback =")):
+        action = chat.split(begin, 1)[1].split(end, 1)[0]
+        assert action.index("val requestIdentity = Prefs.requestIdentity()") < action.index("persist(")
+        assert "streamInto(requestIdentity = requestIdentity, runScope = runScope)" in action
+        assert action.count("Prefs.requestIdentity()") >= 2
+        assert "runScope.current()" in action
+
+
+def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
+    assert_generation_scope(CHAT)
+    for before, after in (
+        ("requestIdentity == Prefs.requestIdentity() && hostCurrent()", "hostCurrent()"),
+        ("sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(", "hostCurrent() && outgoingPreflight.canPublish("),
+        ("ensureSession(requestCurrent = { sameRequest() && runScope.current() }", "ensureSession(requestCurrent = { true }"),
+        ("requestIdentity = requestIdentity, runScope = runScope, onAccepted = {", "onAccepted = {"),
+        ("messageScope = runScope,", "messageScope = replyScope,"),
+        ("runScope.identityCurrent() && hostCurrent()", "hostCurrent()"),
+        ("settledScope.renewal?.identity == requestIdentity && settledScope.current()", "settledScope.current()"),
+        ("persist(messages, settledScope) && mine()", "persist(messages)"),
+        ("refreshMessageMetadata(scopedRead = settledScope)", "refreshMessageMetadata()"),
+    ):
+        assert before in CHAT
+        with pytest.raises((AssertionError, ValueError)):
+            assert_generation_scope(CHAT.replace(before, after, 1))

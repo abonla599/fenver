@@ -247,23 +247,20 @@ def test_engine_picker_does_not_query_packagemanager_in_composition():
 
 # ---------- ⑤ 审查批：pullFromHistory epoch 守卫 + SettingsCache owner 校验 + loaded 位 ----------
 
-def test_pull_from_history_is_epoch_guarded():
-    """审查批：pullFromHistory 也是「请求→落地」路径，必须照 openSession 写法守卫。
-
-    断网取回通常慢——期间切会话，旧会话答案绝不能追加到新会话屏上。
-    钉三件：① 请求前捕获 epoch 和 sessionId；② 回包落地前两者都必须仍匹配；
-    ③ 失败分支也要守卫（旧会话的报错也不该甩在新屏上）。"""
+def test_unknown_result_never_guesses_latest_assistant_or_persists_history():
+    """A definitive user reopen, not an ambiguous last-assistant append, owns canonical history."""
     c = _chat()
-    body = _block(c, "suspend fun pullFromHistory() {")
-    assert "val epochAtRequest = sessionEpoch" in body, \
-        "pullFromHistory 没有在发请求前扣 epoch：回包无法知道自己是不是过期了"
-    assert "val sidAtRequest = sessionId" in body, \
-        "pullFromHistory 没有在发请求前扣 sessionId：切会话后 sid 变了守卫无从比对"
-    assert "if (epochAtRequest != sessionEpoch || sidAtRequest != sessionId) return" in body, \
-        "成功回包落地前没有双守卫（epoch+sid）：断线取回期间切会话，旧答案仍会追加到新屏"
-    assert body.count("epochAtRequest != sessionEpoch || sidAtRequest != sessionId") >= 2, \
-        "失败分支没有守卫：旧会话的取回报错也会甩到新会话屏上"
-
+    assert "suspend fun pullFromHistory(" not in c
+    stream = _block(c, "fun streamInto(")
+    unknown = _block(stream, "if (needHistory && mine())")
+    assert "metadataRefreshBlocked = true" in unknown
+    assert "queuePaused[queueKeyOf(sidAtSend)] = true" in unknown
+    assert "messages =" not in unknown
+    assert "Api." not in unknown
+    reopen = _block(c, "fun openSession(id: String)")
+    assert "navigation.beginRead(id)" in reopen
+    assert "Api.getSession(request.sessionId)" in reopen
+    assert "navigation." in reopen
 
 # ---------- ⑥ 发版前审查批：runStream 主落点 + 挂起后落地的跨会话守卫 ----------
 
@@ -281,26 +278,26 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
     （不守卫会把 A 的一轮 PUT 进 B，或在 B 加载中空列表时把 B 的历史整平）；
     ⑨ 终局清状态行也先对号。"""
     c = _chat()
-    body = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
-    assert "val epochAtSend = sessionEpoch" in body, \
+    body = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
+    assert "val epochAtSend = navigationAtSend.epoch" in body, \
         "发流前没扣请求号：流式落地无从判断自己是不是当前会话的那一枪"
-    assert "val sidAtSend = sessionId" in body, \
+    assert "val sidAtSend = navigationAtSend.sessionId" in body, \
         "发流前没扣会话 id：切会话后守卫无从比对"
-    assert "fun mine() = epochAtSend == sessionEpoch && sidAtSend == sessionId" in body, \
+    assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent)" in body, \
         "epoch+sid 双守卫比对没有成形：锁要求的两处都齐了才算守卫"
     assert "if (!mine()) {" in body and "return@collect" in body, \
         "流式帧落点没有对号丢包闸门：旧会话的 token 仍在刷 streamText/trace"
     assert "streamText = null; streamTrace = emptyList(); streamApproval = null" in body, \
         "对不上号的孤儿流不再顺手撤下临时气泡：A 的半截字会挂着画在 B 的卡上"
-    assert "onStatus = { if (mine()) setStatus(it) }" in body, \
+    assert "scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }" in body, \
         "断线重连的状态行不再对号：A 的重连文案会占掉 B 的状态行"
     assert body.count("if (mine()) {") >= 3, \
         "终局/本地取消/异常三支消息落点不再逐支对号（只锁一处不满足本批判据）"
-    assert "if (needHistory && mine()) pullFromHistory()" in body, \
+    assert "if (needHistory && mine()) {" in body, \
         "取回历史没先对号：会拿着 B 的会话 id 去「取回 A 的这一轮」"
-    assert "else if (persist(messages)) refreshMessageMetadata()" in body, \
+    assert "else if (persist(messages, settledScope) && mine())" in body, \
         "persist 落点没有 epoch+sid 比对：孤儿流会把屏上活列表（可能是 B 的）PUT 错会话"
-    assert "if (mine() && !failed && !stopped && !awaitingReplySync) setStatus(\"\")" in body, \
+    assert "if (mine() && !failed && !stopped && !needHistory && !awaitingReplySync) setStatus(\"\")" in body, \
         "终局清状态行不再对号：A 的收尾会抹掉 B 自己的状态提示"
     # 比对点总量：定义 1 + 帧闸/onStatus/终局/取消/异常/取回/persist/清状态行 8 处调用
     assert body.count("mine()") >= 9, \
@@ -318,7 +315,7 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
     assert body.count("val sidAtAction = sessionId") >= 3, \
         "保存/删除/重生成不再逐支在动作发起时扣会话 id"
     # 删除与重生成的截断落地、保存的成功与失败回填——比对必须先于落地
-    assert body.count("sidAtAction != sessionId) return@launch") >= 1 and "sidAtAction != sessionId || !currentRow()) return@launch" in body, \
+    assert "sidAtAction != sessionId || requestIdentity != Prefs.requestIdentity()" in body and "sidAtAction != sessionId || !currentRow()) return@launch" in body, \
         "删除/重生成的 persist 挂起后没有对号就写回列表/起重流"
     assert body.count("stillHere()") >= 3, \
         "编辑保存的回填与落地分支不再走 epoch+sid 比对"

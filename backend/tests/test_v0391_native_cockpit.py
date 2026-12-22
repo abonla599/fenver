@@ -165,13 +165,13 @@ def test_native_ring_and_panel_compose():
     info = _block(chat, "fun contextRingInfo(")
     assert "* 1000" in info and "/ 1000" in info, "K 与 token 原值必须显式换算"
     assert "Api.contextSegments(" in info
-    assert "Prefs.migrateContextBudget()" in _block(chat, "suspend fun loadModelsNow()")
+    assert "Prefs.migrateContextBudget()" in _block(chat, "suspend fun loadModelsNow(")
 
 
 def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
     assert "if (busy) {" in send and "queues[" in send, "忙时发送没入队"
     assert "queuePaused[" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
@@ -199,20 +199,20 @@ def test_native_relay_queue_data_shape_and_limits():
 
 def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
     busy_branch = _block(send, "if (busy) {")
     assert "QUEUE_MAX_ITEMS" in busy_branch and "接力队列已满" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
     assert 'queues[' in busy_branch and "QueuedMsg(" in busy_branch
     st = _block(c, "fun stopNow() {")
-    assert "queuePaused[queueKeyOf(sessionId)] = true" in st, "停止没暂停本会话队列"
+    assert "queuePaused[queueKeyOf(owner.sessionId)] = true" in st, "停止没暂停本会话队列"
     # streamInto 末尾经 afterStreamEnd 触发接力；normal 必须排除停止/失败/取回
-    assert "var afterStreamEnd: (String, Int, Boolean) -> Unit" in c
+    assert "var afterStreamEnd: (String, Int, Boolean, Boolean) -> Unit" in c
     assert c.index("var afterStreamEnd") < c.index("fun streamInto("), \
         "局部变量不能前向引用：afterStreamEnd 必须声明在 streamInto 之前"
-    rs = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
-    assert "afterStreamEnd(sidAtSend, epochAtSend, normal)" in rs
-    n_at = rs.index("val normal =")
+    rs = _block(c, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
+    assert "afterStreamEnd(sidAtSend, epochAtSend, normal, verifiedTerminal)" in rs
+    n_at = rs.index("normal = suggestionHistoryReady")
     n_line = rs[n_at:rs.index("\n", n_at)]
     assert "!failed" in n_line and "!stopped" in n_line and "!needHistory" in n_line, \
         "normal 把停止/失败/断线取回也算正常收尾"
@@ -238,9 +238,9 @@ def test_native_relay_relay_and_force_next():
 
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
-    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {")
-    assert "val echo = t == input.text.trim()" in send, "没判正文是否就是输入框内容"
-    assert 'if (echo) input = TextFieldValue("")' in send, \
+    send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {")
+    assert "if (input === draftAtClick && intent.text == draftAtClick.text.trim())" in send, "没判正文是否就是输入框内容"
+    assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"
     assert "Web" not in _block(c, "private fun QueueStrip("), \
         "队列条不许 WebView/拼 HTML"
@@ -595,7 +595,7 @@ def test_i1_ring_remember_keys_use_values_not_sizes():
 
 def test_m2_relay_gate_cleared_only_at_stream_end():
     """M-2：sendingQueueId 第二道闸的清除从 sendNow 后挪到每轮收尾入口。
-    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text, reply = null) 之后
+    变异：把 `sendingQueueId = null` 挪回 maybeRelay 的 sendNow(item.text, reply = null, queuedItem = item) 之后
     → tail 断言红；删掉同步段的 sessions.any → 第二条断言红。"""
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
@@ -605,7 +605,7 @@ def test_m2_relay_gate_cleared_only_at_stream_end():
     # 不在「闸已清、busy 未置真」的窗口里挂起
     assert "sessions.any { it.session_id == sessionId }" in mr, \
         "同步段没确保证 ensureSession 直回：可能走进新建会话的挂起路径"
-    tail = mr[mr.index("sendNow(item.text, reply = null)"):]
+    tail = mr[mr.index("sendNow(item.text, reply = null, queuedItem = item)"):]
     assert "sendingQueueId = null" not in tail, \
         "清闸挪回 sendNow 之后：busy 置真前的窗口又敞开了"
 
@@ -703,7 +703,7 @@ def test_i2_clamp_note_survives_the_status_clear():
     spoken = _block(rec, "if (!modelMenuOpen) {")
     assert "setStatus(budgetClampNote(" in spoken and "return true" in spoken, \
         "状态条说了这句话却没回报：下一次清状态照样把它抹掉"
-    lm = _block(chat, "suspend fun loadModelsNow()")
+    lm = _block(chat, "suspend fun loadModelsNow(")
     at = lm.index('setStatus("")')
     line = lm[lm.rindex("\n", 0, at) + 1:lm.index("\n", at)]
     assert "providers.any { it.usable }" in line and "!clampedNow" in line, \

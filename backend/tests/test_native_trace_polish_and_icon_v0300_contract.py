@@ -115,10 +115,11 @@ def test_sending_a_question_stashes_the_keyboard():
     这 ROM 上 show 动画会吞掉紧随的一次 hide()，单发压不住。
     """
     src = _text(CHAT)
-    send = _body(src, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft)")
+    send = _body(src, "fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null)")
     assert "stashIme()" in send, "发送路径不再收键盘了：用户每次都要多点一下键盘的收起"
-    assert send.index("stashIme()") < send.index("streamInto(reply?.message_ref, replyScope)"), \
-        "收键盘排在 streamInto() 之后：流一开就重组，键盘压不干净，得在起流之前"
+    assert "onAccepted = {" in send and send.index("onAccepted = {") < send.index("stashIme()")
+    stream = _body(src, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
+    assert stream.index("onAccepted?.invoke()") < stream.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
 
 
 def test_ime_kit_is_declared_before_send_now():
@@ -129,7 +130,7 @@ def test_ime_kit_is_declared_before_send_now():
     """
     src = _text(CHAT)
     kit = src.index("fun stashIme()")
-    send = src.index("fun sendNow(text: String, reply: ReplyTarget? = replyDraft)")
+    send = src.index("fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null)")
     assert kit < send, "stashIme 又跑到 sendNow 后面了：局部函数前向引用，assembleDebug 当场红"
     assert src.index("val imeStash = remember { Handler(Looper.getMainLooper()) }") < send
     assert "imeStash.removeCallbacksAndMessages(null)" in src, "离开组合时清不掉排队中的补刀"

@@ -230,9 +230,9 @@ def test_native_stop_button_asks_the_server_to_cancel_this_run():
     assert "cancelStreamRun" in api and '"/v1/chat/stream/"' in api and '"/cancel"' in api, \
         "Api.kt 没有打向 /v1/chat/stream/{run_id}/cancel 的封装"
     assert "Api.cancelStreamRun(" in chat, "停止没打服务端取消：只是本地 abort"
-    assert "currentRunId" in chat, "停止没拿住这一轮的 run_id"
+    assert "streamControls.observeRun(control, it)" in chat and "val rid = owner.runId" in chat, "停止没拿住这一轮的 run_id"
     assert "onRun" in chat, "没从流里抓 run_id：cancel 的目标无从取得"
-    assert chat.index("Api.cancelStreamRun(") < chat.index("streamJob?.cancel()"), \
+    assert chat.index("Api.cancelStreamRun(") < chat.index("stoppingJob.cancel()"), \
         "本地取消排在了服务端取消前面：主路径/兜底路径反了"
 
 
@@ -246,6 +246,9 @@ def test_the_resume_stop_and_history_words_are_identical_on_both_ends():
     """
     js = _read(STATIC / "api.js") + _read(STATIC / "app.js")
     kt = _kt_code(API_KT) + _kt_code(CHATUI_KT)
-    for phrase in (STREAM_RESUME_PHRASE, TO_HISTORY_PHRASE, STOPPED_PHRASE):
+    for phrase in (STREAM_RESUME_PHRASE, STOPPED_PHRASE):
         assert phrase in js, f"这句在网页端消失了（对照锚点坏了）：{phrase}"
         assert phrase in kt, f"安卓端还没有这句逐字一致的人话：{phrase}"
+    # Android no longer claims an automatic history recovery it cannot identify.
+    assert TO_HISTORY_PHRASE in js
+    assert "这一轮结果未确认，请重新打开会话查看，不用重发。" in kt

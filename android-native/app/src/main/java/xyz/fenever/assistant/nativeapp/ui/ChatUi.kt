@@ -163,6 +163,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -190,6 +191,7 @@ import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.ReplyTarget
 import xyz.fenever.assistant.nativeapp.MessageScope
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.MessageMetadataIdentity
 import xyz.fenever.assistant.nativeapp.matchMessageMetadata
 import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
@@ -269,7 +271,8 @@ data class ApprovalState(
     val planSummary: String,
     val expiresAt: Double,
     val resolved: Boolean = false,
-    val decision: String = "",  // "allow" / "reject" / "" (pending)
+    val decision: String = "",  // "allow" / "reject" / "timeout" / "unknown"
+    val submitting: Boolean = false,
 )
 
 /* v0.35 #99「需要你输入」卡片的本机状态。detailJson 是 GET /v1/tasks/{id} 的原样回包：
@@ -519,6 +522,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var status by remember { mutableStateOf("") }
     var statusErr by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    // Stage4A: local preflight has one authority; legacy busy owns the paid stream
+    // only after the synchronous handoff. Later stages migrate terminal/stop/relay.
+    val outgoingIdentity = remember(navigationStore) { newTurnIdentity(identityId, navigationServer) }
+    val outgoingPreflight = remember(navigationStore) { StreamTurnLifecycle(outgoingIdentity) }
+    var preparingSend by remember(navigationStore) { mutableStateOf(false) }
+    DisposableEffect(outgoingPreflight) { onDispose { outgoingPreflight.dispose() } }
     var streamText by remember { mutableStateOf<String?>(null) }
     // v0.39 性能 A 包：组合期不再逐 token 读 streamText 的字符串——streamActive 是
     // "这一轮在流式"的开关（起流置真、finally 置假），streamVisible 只回答
@@ -621,7 +630,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var stopRequested by remember { mutableStateOf(false) }
     // 这一轮的 run_id：从 start 帧/onRun 抓来存着——"停止"要打服务端 cancel 就认它，
     // 断线续播也认它。没有它就退化成只能本地断连（等于没停生产）。
-    var currentRunId by remember { mutableStateOf<String?>(null) }
+    val streamControls = remember(navigationStore) { StreamControlSlot<MessageScope, Job>() }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
     // v0.23 T2.2 AC-3：提交失败回编辑态时，草稿要原样还在——父侧存一份，
     // 只给 MessageRow 当初始值（子侧照常自己维护输入），重试成功即清空。
@@ -667,6 +676,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId &&
         Prefs.baseUrl == navigationServer
     fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)
+    fun turnScope() = TurnScope(outgoingIdentity, sessionId, sessionEpoch)
     fun historyWritesBlocked() = !hostCurrent() ||
         metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)
     fun historyWriteStatus() {
@@ -883,10 +893,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     // ---------- 冷启动：模型清单 + 会话列表（网页 boot 的 loadModels/loadSessions） ----------
-    suspend fun loadModelsNow() {
+    suspend fun loadModelsNow(stillCurrent: (() -> Boolean)? = null) {
         if (!hostCurrent()) return
+        if (stillCurrent?.invoke() == false) return
         runCatching { Api.models() }.onSuccess { r ->
             if (!hostCurrent()) return
+            if (stillCurrent?.invoke() == false) return
             providers = r.models
             serverDefault = r.default
             if (providers.none { it.id == Prefs.defaultProviderId && it.usable })
@@ -902,7 +914,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // （状态条自己 6 秒收，见上面那条 LaunchedEffect(status)）。
             if (providers.any { it.usable } && !clampedNow) setStatus("")
             persistStartupSnapshot()
-        }.onFailure { if (!logoutIf401(it)) setStatus(it.message ?: "", true) }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            if (hostCurrent() && stillCurrent?.invoke() != false && !logoutIf401(it))
+                setStatus(it.message ?: "", true)
+        }
     }
 
     /* 模型卡的唯一写口（网页 saveModelCapabilities 的本机对位）：
@@ -1162,7 +1178,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // ---------- 持久化与出站（app.js replaceMessages / outbound 的原生对位） ----------
     /** 返回是否落到了服务端。true 也涵盖"本地草稿会话根本没 id"——那没什么可落。 */
     suspend fun persist(list: List<UiMsg>, messageScope: MessageScope? = null): Boolean {
-        if (!allowHistoryWrite()) return false
+        if (messageScope?.current() == false || !allowHistoryWrite()) return false
         if (sessionId.isEmpty()) return true
         val ticket = navigation.capture()
         return try {
@@ -1171,13 +1187,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             Api.replaceMessages(ticket.sessionId, list.filter { !it.transient }
                 .map { StoredMessage(it.role, it.content, it.messageId, it.model,
                     trace = traceToJson(it.trace), message_ref = it.messageRef) }, messageScope)
-            if (!navigation.current(ticket, ::identityCurrent)) return false
+            if (messageScope?.current() == false || !navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteSuccess()
             true
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!navigation.current(ticket, ::identityCurrent)) return false
+            if (messageScope?.current() == false || !navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteFailure(e)
             when {
                 logoutIf401(e) -> false
@@ -1204,11 +1220,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // Only adopt server refs if the complete persisted history matches the local snapshot.
     // A concurrent edit/other device append must not attach a different message's ref.
-    suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null): Boolean {
+    suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null,
+                                       scopedRead: MessageScope? = null): Boolean {
         if (!hostCurrent()) return false
         val sid = sessionId
         val epoch = sessionEpoch
-        val requestScope = canonicalReplyScope ?: Api.messageScope(identityId, Prefs.baseUrl)
+        val requestScope = canonicalReplyScope ?: scopedRead ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
         val detail = runCatching { Api.getMessageMetadata(sid, requestScope) }.getOrNull() ?: return false
@@ -1347,75 +1364,48 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     /* app.js ensureSession：会话不在清单里（或压根还没有）才建一条，model 记当前 provider。 */
-    suspend fun ensureSession(): Boolean {
-        if (!allowHistoryWrite()) return false
+    suspend fun ensureSession(onCreatedForSend: ((String) -> Boolean)? = null,
+                              requestCurrent: () -> Boolean = { true }): Boolean {
+        if (!requestCurrent() || !allowHistoryWrite()) return false
         if (sessionId.isNotEmpty() && sessions.any { it.session_id == sessionId }) return true
+        // A paid outgoing intent tied to a nonempty session must not silently
+        // become a different session merely because the local list is stale.
+        if (onCreatedForSend != null && sessionId.isNotEmpty()) {
+            setStatus("会话尚未确认，请重新打开会话后发送，草稿已保留", true)
+            return false
+        }
         val ticket = navigation.capture()
         return try {
             val created = Api.createSession(currentProvider()?.id)
-            if (!navigation.current(ticket, ::identityCurrent)) return false
+            if (!requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
+            if (onCreatedForSend != null && !onCreatedForSend(created.session_id)) return false
             sessionId = created.session_id
             Prefs.lastSessionId = created.session_id
             messages = emptyList()
             val createdTicket = navigation.capture()
             try {
                 val fresh = Api.listSessions()
-                if (!navigation.current(createdTicket, ::identityCurrent)) return false
+                if (!requestCurrent() || !navigation.current(createdTicket, ::identityCurrent)) return false
                 sessions = fresh
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 // The new session is already created: list refresh is best effort.
             }
-            navigation.current(createdTicket, ::identityCurrent)
+            requestCurrent() && navigation.current(createdTicket, ::identityCurrent)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!navigation.current(ticket, ::identityCurrent)) return false
+            if (!requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteFailure(e)
             if (!logoutIf401(e)) setStatus("会话创建失败：" + e.message, true)
             false
         }
     }
 
-    /* app.js pullFromHistory：断线续不上、或服务端判这一轮不可续播时，去会话历史里取回
-     * 已经落库的助手回复。关键是"不重发生成"：那一轮的钱要么已经花、要么被服务端的轮次
-     * 边界钱闸停在了边界，结果都在 sessions 里；重发只会再付一次、再落一条一样的助手消息。
-     * 取回只渲染，不再 PUT 覆盖——历史里那条就是这一轮的最终版。
-     * v0.36.1 审查批：这条也是「请求→落地」路径，照 openSession 补守卫——出发时扣下
-     * 请求号与当时的会话 id，回包（以及失败分支）落地前两样都必须还是当前的，否则整包
-     * 丢弃。断线取回往往慢，期间用户完全可能切了会话；旧会话的答案绝不能追加到
-     * 新会话的屏幕上（那是脱敏之外的第二种"串门"）。 */
-    suspend fun pullFromHistory() {
-        setStatus("这一轮接不上了，正在去会话里取回结果…")
-        val epochAtRequest = sessionEpoch
-        val sidAtRequest = sessionId
-        try {
-            val d = Api.getSession(sidAtRequest)
-            if (epochAtRequest != sessionEpoch || sidAtRequest != sessionId) return
-            val lastAssistant = d.messages.lastOrNull { it.role == "assistant" }
-            if (lastAssistant != null) {
-                messages = messages + UiMsg("assistant", lastAssistant.content,
-                    lastAssistant.message_id, lastAssistant.model,
-                    // 断线取回的不止正文：这一轮的过程在服务端已经落盘，取回来照样摊得开
-                    trace = traceFromStored(lastAssistant.trace))
-                setStatus("")
-            } else {
-                // 历史里还没有这一轮的助手消息（多半服务端还在收尾）：明说，别重发。
-                val tip = "这一轮的结果没找到，稍后刷新看看，不用重发"
-                messages = messages + UiMsg("assistant", tip, transient = true)
-                setStatus(tip, true)
-            }
-        } catch (e: Exception) {
-            NetMinder.noteFailure(e)
-            // 失败分支同样守卫：切了会话就别把旧会话的取回报错甩在新屏上。
-            if (epochAtRequest != sessionEpoch || sidAtRequest != sessionId) return
-            messages = messages + UiMsg("assistant",
-                "⚠️ " + (e.message ?: "取回失败"), transient = true)
-            if (!logoutIf401(e)) setStatus(e.message ?: "", true)
-        }
-    }
-
+    /* app.js pullFromHistory (retired on Android). Unknown stream result: do not infer a turn from the latest assistant in
+     * history. The user may explicitly reopen the session for an authoritative
+     * GET, but this read is not proof that an earlier run finished. */
     /* ---------------- runStream（app.js send/runStream 的移植 · v0.25 安卓 T2.4/T2.5/T2.8） ----------------
      * content 增量 → 局部气泡重画；done 收尾按 status 分流：
      *   completed → 落 message_id/model；cancelled → 半截 +「（已停止生成）」照样落本地并持久化；
@@ -1427,10 +1417,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 一样助手消息的病根。停止 = 先打服务端 cancel（run_id 来自 onRun），本地取消只是兜底。 */
     /* 接力触发槽：Kotlin 局部函数不能前向引用，streamInto 够不到后面才定义的
      * maybeRelay/sendNow——先声明空槽，sendNow/maybeRelay 全部就位后再接线。 */
-    var afterStreamEnd: (String, Int, Boolean) -> Unit = { _, _, _ -> }
-    fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {
-        if (!allowHistoryWrite() || busy) return
-        streamJob = scope.launch {
+    var afterStreamEnd: (String, Int, Boolean, Boolean) -> Unit = { _, _, _, _ -> }
+    fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,
+                   preparation: TurnTicket? = null, onAccepted: (() -> Unit)? = null,
+                   requestIdentity: RenewalIdentity = Prefs.requestIdentity(),
+                   runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer)): Boolean {
+        if (!allowHistoryWrite() || busy || !scope.isActive) return false
+        val navigationAtSend = navigation.capture()
+        if (!navigation.current(navigationAtSend, ::identityCurrent) ||
+            requestIdentity != Prefs.requestIdentity() || !runScope.current() || replyScope?.current() == false) return false
+        if (preparation != null) {
+            if (!outgoingPreflight.handoffPreparation(preparation, turnScope())) return false
+        } else if (outgoingPreflight.busy) return false
+        // No suspend between claiming legacy busy, consuming the click-time
+        // payload, and entering the stream. UNDISPATCHED avoids a launch gap;
+        // assign the job from its own context BEFORE the first suspension.
+        busy = true
+        onAccepted?.invoke()
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            streamJob = coroutineContext[Job]
             // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
             // pullFromHistory 的机制，扣的换成发流这一刻的请求号与会话 id）。用户从 A
             // 切到 B 之后，A 这一枪的流式回答绝不能 append 进 B 的 messages、更不能
@@ -1438,11 +1443,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 有意不硬断仍在跑的流：本地 cancel 会改服务端的轮次走向（cancel 与任其
             // 跑完是两笔账），计费语义不动。A 的这轮由服务端照常收尾落库，用户回到 A
             // 经 openSession 取回——这是"先不落错会话"下的可接受最小行为。
-            val epochAtSend = sessionEpoch
-            val sidAtSend = sessionId
-            fun mine() = epochAtSend == sessionEpoch && sidAtSend == sessionId && (replyScope?.current() != false)
-            busy = true; stopRequested = false
-            currentRunId = null
+            val epochAtSend = navigationAtSend.epoch
+            val sidAtSend = navigationAtSend.sessionId
+            val control = streamControls.begin(runScope, checkNotNull(streamJob), sidAtSend, epochAtSend)
+            // Same-generation credential renewal may happen after the stream is consumed.
+            // UI authority is the original noncredential generation + navigation ticket;
+            // transport alone uses the original strict credential scope.
+            fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()
+            fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()
+            stopRequested = false
             streamText = ""
             // 顺序有讲究：streamActive 在 streamText 落好之后翻——跟随环的退出条件
             // 读 streamText != null，先翻表会让环在"槽位还是 null"的那一拍直接空转退出。
@@ -1465,7 +1474,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             fun settledExpanded(): Boolean = streamTraceTouched && streamTraceOpen
             var doneId: String? = null
             var doneModel: String? = null
-            var doneStatus = ""
+            var doneStatus: String? = null
+            var sawCancelled = false
+            var sawCannotResume = false
             var doneFullText = ""
             var failed = false
             var failMsg = ""
@@ -1495,7 +1506,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 档位这一格走发送路径上那同一个闸（pid 与它读的是同一条 currentProvider()
                 // 记录，两次读数中间没有挂起点，不会分叉）。空串在这里转成 null——
                 // Api.chatPayload 的 obj() 跳过 null 键，于是"不发"是整格省略而不是发个空值。
-                val payload = Api.chatPayload(pid, pid, outboundMsgs(pid.orEmpty()), atts, sessionId,
+                val payload = Api.chatPayload(pid, pid, outboundMsgs(pid.orEmpty()), atts, sidAtSend,
                     thinkingLevelForSend(currentProvider()).takeIf { it.isNotEmpty() }, replyTo = replyRef)
                 // v0.39 性能 A 包：content 帧不再逐条写 streamText——只进 acc；屏上由
                 // 这条 40ms 的 ticker 发布最新快照（无变化不写，省一次整页重组）。
@@ -1512,12 +1523,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 Api.streamChat(payload,
                     // 断线重连那句人话直接落状态条——但只对号的那一拍才落，
                     // 切了会话就不许再占用 B 屏幕上的状态行。
-                    onStatus = { if (mine()) setStatus(it) },
+                    onStatus = { statusText ->
+                        // Upstream flowOn(IO): only Main owns Compose/navigation state.
+                        scope.launch { if (streamControls.current(control) && mine()) setStatus(statusText) }
+                    },
                     // run_id 不设守卫是刻意的：它是「停止」要打的那一枪的靶子，不是
                     // 画面/持久化落点。认下最新 run_id，用户切了会话按停止也够得着
                     // 真在跑的那条服务端 run，计费语义不变。
-                    messageScope = replyScope,
-                    onRun = { currentRunId = it }    // 记住 run_id：停止打 cancel、续播也认它
+                    messageScope = runScope,
+                    onRun = {
+                        // Publish immediately on IO, without reading Compose or navigation.
+                        if (runScope.identityCurrent()) streamControls.observeRun(control, it)
+                    }
                 ).collect { ev ->
                     // 流式期间切了会话：这一帧整包丢弃，屏上/list/状态行一概不碰；
                     // 头一帧对不上号时顺手把这一轮挂在屏上的临时气泡与过程撤下，
@@ -1532,7 +1549,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     }
                     if (stopRequested) throw CancellationException("stop")
                     when (ev) {
-                        is ChatEvent.Start -> if (ev.runId.isNotEmpty()) currentRunId = ev.runId
+                        is ChatEvent.Start -> streamControls.observeRun(control, ev.runId)
                         is ChatEvent.Content -> acc.append(ev.text)
                         // v0.29.0 过程帧：与网页 accumulateTrace 同规则 —— 连续 thinking
                         // 并进最后一步（30 个分片不许变 30 行）、tool_result 按 id 认领它的
@@ -1586,14 +1603,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         }
                         // v0.31 审批帧：不进 trace 面板，单独显示确认卡片。
                         is ChatEvent.ApprovalRequest -> {
-                            streamApproval = ApprovalState(
+                            if (control.observeApproval(ev.ticketId)) streamApproval = ApprovalState(
                                 ticketId = ev.ticketId, toolName = ev.toolName,
                                 planSummary = ev.planSummary, expiresAt = ev.expiresAt)
                         }
                         // cancelled / cannot_resume 都不是终止帧：半句与"续不上"的信号都在流里，
                         // 等随后那条 done 收尾，这里不单独终结（与网页内核同一语义，别自创）。
-                        is ChatEvent.Cancelled -> Unit
-                        is ChatEvent.CannotResume -> Unit
+                        is ChatEvent.Cancelled -> { sawCancelled = true }
+                        is ChatEvent.CannotResume -> { sawCannotResume = true }
                         is ChatEvent.Done -> {
                             doneId = ev.messageId; doneModel = ev.model
                             doneStatus = ev.status
@@ -1617,16 +1634,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 NetMinder.noteSuccess()
                 // 终局落点（消息 append、状态行）整段先对号：切了会话，这一枪的
                 // 收尾对屏幕就是废纸——不写 B 的列表、不占 B 的状态行。
+                val outcome = classifyStreamTerminal(doneStatus, sawCancelled, sawCannotResume, failed)
+                needHistory = requiresCanonicalHistory(outcome)
                 if (mine()) {
-                    if (failed) {
+                    if (outcome == TurnOutcome.SERVER_ERROR) {
                         // error 帧：模型真故障，原因已给出，绝不重发整轮去二次付费。
                         messages = messages + UiMsg("assistant",
                             (if (acc.isNotEmpty()) acc.toString() + "\n\n" else "") + "⚠️ " + failMsg,
                             transient = true, trace = settledTrace(),
                             traceExpanded = settledExpanded())
                         setStatus(failMsg, true)
-                    } else when (doneStatus) {
-                        "cancelled" -> {
+                    } else when (outcome) {
+                        TurnOutcome.SERVER_CANCELLED -> {
                             stopped = true
                             val text = if (acc.isNotEmpty()) acc.toString() else doneFullText
                             messages = messages + UiMsg("assistant",
@@ -1634,30 +1653,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 trace = settledTrace(), traceExpanded = settledExpanded())
                             setStatus("已停止生成")
                         }
-                        "cannot_resume" -> needHistory = true
-                        else -> {
+                        TurnOutcome.COMPLETED -> {
                             val text = if (acc.isNotEmpty()) acc.toString() else doneFullText
                             messages = messages + UiMsg("assistant", text, doneId,
                                 doneModel?.ifBlank { null },
                                 trace = settledTrace(), traceExpanded = settledExpanded())
                         }
+                        else -> Unit // Unknown: never invent a completed assistant row.
                     }
                 }
             } catch (e: CancellationException) {
-                // 本地取消的兜底一支：只有服务端 cancel 打不出去时才会走到这里。
-                stopped = true
-                if (mine()) {
-                    messages = messages + UiMsg("assistant",
-                        acc.toString() + "\n\n（已停止生成）", doneId, doneModel?.ifBlank { null },
-                        trace = settledTrace(), traceExpanded = settledExpanded())
-                    setStatus("已停止生成")
-                }
+                // Local detachment does not prove the server stopped.
+                needHistory = true
             } catch (e: StreamNeedHistoryException) {
                 // 410 / 续不上 / 试到上限：去会话里取回，不重发生成（这一枪到了服务端，不算断网）。
                 needHistory = true
             } catch (e: Exception) {
                 NetMinder.noteFailure(e)
                 failed = true
+                needHistory = true
                 val msg = e.message ?: "请求失败"
                 if (mine()) {
                     messages = messages + UiMsg("assistant",
@@ -1675,49 +1689,87 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // v0.39 性能 A 包：先撤 ticker 再清槽——反过来的话，被撤的那一拍
                 // 可能把一份孤儿快照写回刚清空的 streamText。
                 publishJob?.cancel()
-                streamText = null; streamActive = false; busy = false; streamJob = null
+                streamControls.release(control)
+                streamText = null; streamActive = false; streamJob = null; streamApproval = null
                 // 过程已经随 UiMsg 落地，流上的临时累积就地清空（面板不会双倍挂两份）
                 streamTrace = emptyList()
             }
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
-            if (needHistory && mine()) pullFromHistory()
+            if (needHistory && mine()) {
+                metadataRefreshBlocked = true
+                queuePaused[queueKeyOf(sidAtSend)] = true
+                setStatus("这一轮结果未确认，请重新打开会话查看，不用重发。", true)
+            }
             // persistCurrent + loadSessions：标题可能因首条消息被服务端改掉（顶栏要跟着新）
             withContext(NonCancellable) {
+                var normal = false
+                var verifiedTerminal = false
+                try {
                 var suggestionHistoryReady = false
                 // persist 落地前必须对号：此刻 messages 是屏幕上的活列表（可能已是 B 的），
                 // 不守卫就会把 A 的这一轮 PUT 进 B——更狠的变体是 B 还在加载中、列表为空，
                 // 一发空 persist 把 B 的服务端历史整平。会话清单刷新取的是
                 // 服务端真值、与这一轮内容无关，不设守卫照落。
-                if (mine()) {
-                    // A quoted turn is server-persisted. Never use the legacy whole-history
-                    // PUT after a quote (even if a response failed): it could erase metadata.
-                    if (replyRef != null) {
-                        suggestionHistoryReady = refreshMessageMetadata(replyScope)
-                        if (!suggestionHistoryReady && mine())
-                            setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
-                    } else if (persist(messages)) refreshMessageMetadata().also { suggestionHistoryReady = it }
+                if (!needHistory && mine()) {
+                    // Reacquire only this still-current generation after legitimate renewal.
+                    // Never reuse a stale token or follow a different identity/session.
+                    val settledScope = Api.messageScope(identityId, navigationServer)
+                    if (mine() && settledScope.renewal?.identity == requestIdentity && settledScope.current()) {
+                        // A quoted turn is server-persisted. Never use the legacy whole-history
+                        // PUT after a quote (even if a response failed): it could erase metadata.
+                        if (replyRef != null) {
+                            suggestionHistoryReady = refreshMessageMetadata(settledScope)
+                            if (!suggestionHistoryReady && mine())
+                                setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+                        } else if (persist(messages, settledScope) && mine())
+                            refreshMessageMetadata(scopedRead = settledScope).also { suggestionHistoryReady = it }
+                    }
                 }
-                runCatching { sessions = Api.listSessions() }
+                if (sameIdentity()) {
+                    val refreshed = runCatching { Api.listSessions() }.getOrNull()
+                    if (refreshed != null && sameIdentity())
+                        sessions = refreshed
+                }
                 // 任务卡读的是「当前身份在等哪一条」：身份级状态、不是这一轮的消息落点，无需守卫。
                 // 取消态下它自己会再抛 CancellationException——必须 runCatching 接住并留在
                 // NonCancellable 块内：裸调一抛，后面的 afterStreamEnd 就被截掉，
                 // forceNext 插话隐身（用户点了「立即插话」却什么都没有）。
-                if (sawSuspend) runCatching { refreshTaskCard() }
+                if (sawSuspend && sameIdentity())
+                    runCatching { refreshTaskCard() }
                 if (!historyWritesBlocked()) {
-                    if (mine() && !failed && !stopped && !awaitingReplySync) setStatus("")
+                    if (mine() && !failed && !stopped && !needHistory && !awaitingReplySync) setStatus("")
                 }
                 // 收尾同一 job 内触发接力。normal 只认「真的好好说完了」：停止/失败/
                 // 断线取回/服务端 cancelled、cannot_resume 全算异常——异常时不该在用户
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
-                val normal = !failed && !stopped && !needHistory && !stopRequested && !awaitingReplySync &&
+                // GET success is not proof of THIS turn, especially canonical quoted history.
+                val thisTurnInHistory = !doneId.isNullOrBlank() && messages.lastOrNull { !it.transient }?.let {
+                    it.role == "assistant" && it.messageId == doneId
+                } == true
+                normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !stopRequested && !control.stopClaimed && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 if (mine() && normal && suggestionHistoryReady) {
                     suggestionReady = messages.lastOrNull()?.let { Triple(sidAtSend, epochAtSend, it.localId) }
                     suggestionModelReady = suggestionReady
                 }
-                afterStreamEnd(sidAtSend, epochAtSend, normal)
+                verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()
+                } catch (_: Exception) {
+                    normal = false; verifiedTerminal = false
+                    if (mine()) {
+                        metadataRefreshBlocked = true
+                        queuePaused[queueKeyOf(sidAtSend)] = true
+                        setStatus("会话同步未确认，请重新打开会话查看。", true)
+                    }
+                } finally {
+                    busy = false
+                }
+                // No suspension after releasing busy, and no cleanup after the callback
+                // (forceNext may synchronously start the next stream).
+                if (sameIdentity())
+                    afterStreamEnd(sidAtSend, epochAtSend, normal, verifiedTerminal)
             }
         }
+        return true
     }
 
     /* app.js stop()：「停止」终于是一个动作，不再只是关页面/断连的副作用。
@@ -1725,26 +1777,40 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 不发生）；本地取消只是兜底——只在客户端断连等于没停生产，还把这个动作伪装成了"关页面"。
      * 取消成功后不本地断连：那条流会自己收到 cancelled→done 终帧并按 doneStatus=="cancelled"
      * 正常收尾（半句 +「（已停止生成）」照样落本地）。run_id 由 streamInto 的 onRun 抓来落在
-     * currentRunId 上。次序钉死：服务端取消在本地取消前面。 */
+     * 原始 run 控制槽。次序钉死：服务端取消在本地取消前面。 */
     fun stopNow() {
-        // 按「停止」=「别再替我自作主张往下发」：本会话队列先暂停，由用户点「继续队列」
-        // 恢复。这一枪排在取消之前——不管 cancel 走哪条分支，接力都不该被这一下点击放行。
-        queuePaused[queueKeyOf(sessionId)] = true
-        val rid = currentRunId
-        if (rid != null) {
+        val owner = streamControls.active ?: return
+        val stoppingJob = owner.job
+        if (!hostCurrent() || !owner.scope.identityCurrent() || streamJob !== stoppingJob ||
+            !owner.claimStop()) return
+        // Stop belongs to the original run, even if the drawer switched sessions.
+        queuePaused[queueKeyOf(owner.sessionId)] = true
+        val rid = owner.runId
+        if (rid != null && owner.scope.current()) {
             scope.launch {
-                try {
-                    Api.cancelStreamRun(rid)
-                    return@launch          // 服务端已收到取消，让流自己的终帧收尾，不硬断本地连接
-                } catch (e: Exception) {
-                    // 取消这一枪没打出去（网络断了 / run 已终态 404）：落到下面的本地兜底。
+                if (!hostCurrent() || !streamControls.current(owner) || !owner.scope.identityCurrent() || streamJob !== stoppingJob)
+                    return@launch
+                if (owner.scope.current()) try {
+                    Api.cancelStreamRun(rid, owner.scope)
+                    return@launch // Accepted cancel is not a terminal frame. Await the stream.
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Unknown delivery: do not replay against a renewed credential or a new run.
                 }
-                stopRequested = true; streamJob?.cancel()
+                if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob) {
+                    stopRequested = true
+                    stoppingJob.cancel()
+                }
             }
             return
         }
-        // 还没拿到 run_id（这轮尚未握手成功）：没有可取消的服务端 run，只能本地断。
-        stopRequested = true; streamJob?.cancel()
+        // Without the original run id/credential, local detachment is the only safe option.
+        // Stage4B will not claim server cancellation or advance the queue.
+        if (hostCurrent() && streamControls.current(owner) && owner.scope.identityCurrent() && streamJob === stoppingJob) {
+            stopRequested = true
+            stoppingJob.cancel()
+        }
     }
 
     /* IME 压制件（原本挂在语音闸门那段，v0.30 上移到这里）：
@@ -1770,33 +1836,70 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
      * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
-    fun sendNow(text: String, reply: ReplyTarget? = replyDraft) {
-        if (!allowHistoryWrite()) {
-            // Voice input can arrive outside the composer; preserve it instead of sending it.
-            if (input.text.isEmpty() && text.isNotBlank())
+    fun sendNow(text: String, reply: ReplyTarget? = replyDraft, queuedItem: QueuedMsg? = null) {
+        val origin = turnScope()
+        val originNavigation = navigation.capture()
+        val originalQueueKey = queueKeyOf(origin.sessionId)
+        val requestIdentity = Prefs.requestIdentity()
+        fun sameRequest() = requestIdentity == Prefs.requestIdentity() && hostCurrent()
+        // Queued dispatch is never put into the live composer pending/draft.
+        // If preflight failed before any stream was accepted, restore once in
+        // its ORIGINAL bucket, never auto-relay a failed preparation.
+        fun retainUnsentQueue() {
+            val item = queuedItem ?: return
+            if (!sameRequest()) return
+            val rest = queues[originalQueueKey].orEmpty()
+            if (rest.none { it.id == item.id }) queues[originalQueueKey] = listOf(item) + rest
+            queuePaused[originalQueueKey] = true
+            if (sendingQueueId == item.id) sendingQueueId = null
+        }
+        if (!sameRequest() || !allowHistoryWrite()) {
+            if (sameRequest() && queuedItem == null && input.text.isEmpty() && text.isNotBlank())
                 input = TextFieldValue(text, selection = TextRange(text.length))
+            retainUnsentQueue()
             return
         }
         if (awaitingReplySync) {
             setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+            retainUnsentQueue()
+            return
+        }
+        if (outgoingPreflight.busy) {
+            if (queuedItem == null && input.text.isEmpty() && text.isNotBlank())
+                input = TextFieldValue(text, selection = TextRange(text.length))
+            setStatus("正在准备发送，请稍等，草稿已保留")
+            retainUnsentQueue()
             return
         }
         val replyScope = if (reply != null) replyDraftScope else null
+        val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)
+        if (!sameRequest() || !runScope.current()) { retainUnsentQueue(); return }
         val replyEpoch = sessionEpoch
         val replySid = sessionId
         if (reply != null && (busy || streamVisible)) {
             setStatus("请等当前回复结束后再发送这条引用回复", true)
+            retainUnsentQueue()
             return
         }
         fun validReply() = reply == null || (replyScope?.current() == true &&
             replyEpoch == sessionEpoch && replySid == sessionId &&
+            replyDraft == reply && replyDraftScope === replyScope &&
             messages.any { it.messageRef == reply.message_ref && !it.transient })
-        if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return }
+        if (!validReply()) {
+            setStatus("引用的消息已变化，请重新选择", true)
+            retainUnsentQueue()
+            return
+        }
+        val t = text.trim()
+        val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)
+        if (intent.text.isEmpty() && intent.attachments.isEmpty()) {
+            retainUnsentQueue()
+            return
+        }
         if (busy) {
-            // 任务执行中点发送不再吞掉（网页 enqueueQueueItem 同语义）：正文+附件
-            // 进当前会话队列，输入框与附件条一起清——用户按的就是"把它发出去"。
-            val t = text.trim()
-            if (t.isEmpty() && pending.isEmpty()) return
+            // Only a new manual submission joins a busy stream's queue.
+            // An already-claimed queue item must stay in its original bucket.
+            if (queuedItem != null) { retainUnsentQueue(); return }
             val key = queueKeyOf(sessionId)
             val items = queues[key].orEmpty()
             if (items.size >= QUEUE_MAX_ITEMS ||
@@ -1806,50 +1909,100 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             val k = Math.round(Api.estimateTokens(t) / 1000.0).toInt().coerceAtLeast(1)
             queues[key] = items +
-                QueuedMsg(java.util.UUID.randomUUID().toString(), t, pending.toList(), k)
+                QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k)
             pending = emptyList()
             input = TextFieldValue("")
             setStatus("已加入接力队列")
             return
         }
-        val t = text.trim()
-        if (t.isEmpty() && pending.isEmpty()) return
-        streamJob = null
-        scope.launch {
-            if (!allowHistoryWrite()) return@launch
-            if (providers.isEmpty()) {
-                // 冷启动清单还没回来的那几秒按了发送：先说一声在补拉，别让键像坏了
-                //（v0.28.2 真机反馈 2；快线超时见 Api.metaClient，不会再挂 5 分钟）
-                setStatus("正在读取模型清单…")
-                loadModelsNow()
+        val draftAtClick = input
+        val historyAtClick = messages
+        val modelAtClick = currentProvider()?.id
+        var reservation = outgoingPreflight.reserve(origin, historyReady = true, foreground = foreground,
+            claim = queuedItem?.let { TurnQueueClaim(it.id, origin) })
+        if (reservation == null) { retainUnsentQueue(); return }
+        preparingSend = true
+        if (queuedItem != null) sendingQueueId = queuedItem.id
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var accepted = false
+            fun stillPreparing(): Boolean = reservation?.let {
+                sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(it, turnScope()) &&
+                    !busy && !historyWritesBlocked() && (queuedItem == null || foreground)
+            } == true
+            try {
+                if (!stillPreparing() || !navigation.current(originNavigation, ::identityCurrent)) return@launch
+                if (providers.isEmpty()) {
+                    setStatus("正在读取模型清单…")
+                    loadModelsNow(::stillPreparing)
+                    if (!stillPreparing()) return@launch
+                }
+                val provider = currentProvider()
+                if (provider == null) {
+                    setStatus(if (Prefs.role == "admin")
+                        "当前没有可用模型，请在「设置 → 模型服务」中配置"
+                    else "当前没有可用模型：可在「设置 → 模型服务」用自己的 API Key 添加模型，或联系管理员配置", true)
+                    settingsPage = "providers"
+                    return@launch
+                }
+                if (modelAtClick != null && provider.id != modelAtClick) {
+                    setStatus("模型已变化，请确认后再发送，草稿已保留", true)
+                    return@launch
+                }
+                if (!ensureSession(requestCurrent = { sameRequest() && runScope.current() }, onCreatedForSend = { created ->
+                        val previous = reservation
+                        val bound = if (previous != null) outgoingPreflight.bindCreatedSession(previous, turnScope(), created)
+                            else null
+                        if (bound != null) reservation = bound
+                        bound != null
+                    })) return@launch
+                if (!stillPreparing()) return@launch
+                if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return@launch }
+                if (messages != historyAtClick || currentProvider()?.id != provider.id) {
+                    setStatus("会话内容或模型已变化，请确认后再发送，草稿已保留", true)
+                    return@launch
+                }
+                // Attachments added later belong to the next draft; removing an
+                // already captured attachment before dispatch cancels this intent.
+                if (queuedItem == null && !intent.attachments.all { it in pending }) {
+                    setStatus("附件已变化，请确认后再发送，草稿已保留", true)
+                    return@launch
+                }
+                if (queuedItem != null && relayImageBlocked(intent.attachments, provider.supports_vision)) {
+                    setStatus("当前模型不支持图片，请更换模型或移除图片后再发送", true)
+                    return@launch
+                }
+                val ticket = reservation ?: return@launch
+                accepted = streamInto(intent.replyRef, replyScope, preparation = ticket,
+                    requestIdentity = requestIdentity, runScope = runScope, onAccepted = {
+                    if (queuedItem == null) {
+                        val sentAttachmentIds = intent.attachments.map { it.id }.toSet()
+                        pending = pending.filterNot { it.id in sentAttachmentIds }
+                        // A changed draft never belongs to this click, even if
+                        // it later happens to contain the same text.
+                        if (input === draftAtClick && intent.text == draftAtClick.text.trim())
+                            input = TextFieldValue("")
+                    }
+                    messages = messages + UiMsg("user", intent.text, attachments = intent.attachments)
+                    runCatching { stashIme() }
+                    if (reply != null) {
+                        awaitingReplySync = true
+                        if (replyDraft == reply && replyDraftScope === replyScope) {
+                            replyDraft = null; replyDraftScope = null
+                        }
+                    }
+                })
+            } finally {
+                reservation?.let { outgoingPreflight.abandonPreparation(it) }
+                preparingSend = outgoingPreflight.busy
+                if (!accepted) {
+                    retainUnsentQueue()
+                    // Voice may not have text in the composer. Recover only
+                    // into the same still-current empty draft, never another session.
+                    if (queuedItem == null && sameRequest() && navigation.current(originNavigation, ::identityCurrent) &&
+                        input === draftAtClick && input.text.isEmpty() && intent.text.isNotBlank())
+                        input = TextFieldValue(intent.text, selection = TextRange(intent.text.length))
+                }
             }
-            if (currentProvider() == null) {
-                setStatus(if (Prefs.role == "admin")
-                    "当前没有可用模型，请在「设置 → 模型服务」中配置"
-                else
-                    "当前没有可用模型：可在「设置 → 模型服务」用自己的 API Key 添加模型，或联系管理员配置", true)
-                settingsPage = "providers"
-                return@launch
-            }
-            if (!allowHistoryWrite() || !ensureSession()) return@launch
-            if (!allowHistoryWrite()) return@launch
-            if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return@launch }
-            val atts = pending.toList()
-            pending = emptyList()
-            messages = messages + UiMsg("user", t, attachments = atts)
-            // 只清「发出去的正是输入框里那段」：按钮/IME/语音传的都成立；接力与插话
-            // 发的是队列里的正文，此时输入框里可能是用户刚起笔的新草稿，绝不能抹。
-            val echo = t == input.text.trim()
-            if (echo) input = TextFieldValue("")
-            // v0.30 用户诉求：发完问题键盘自动收起，省掉一次手动收键盘，直接看输出。
-            // 用现成的 stashIme（clearFocus + 连发压 IME），不另起一套——单发 hide()
-            // 在这 ROM 上会被 show 动画吞掉（第 8/9 轮真机判例）。
-            stashIme()
-            if (reply != null) {
-                awaitingReplySync = true
-                if (replyDraft == reply) { replyDraft = null; replyDraftScope = null }
-            }
-            streamInto(reply?.message_ref, replyScope)
         }
     }
 
@@ -1857,6 +2010,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * 同步闸先过 canRelay；异常（没好好说完/会话或请求号对不上）不静默吞——把这条
      * 队列标暂停，让「继续队列」成为用户看得见、点得动的出口。 */
     fun maybeRelay(sidAtSend: String, epochAtSend: Int, normal: Boolean) {
+        if (!hostCurrent()) return
+        val relayIdentity = Prefs.requestIdentity()
         val key = queueKeyOf(sidAtSend)
         val items = queues[key].orEmpty()
         val sameSession = epochAtSend == sessionEpoch && sidAtSend == sessionId
@@ -1865,7 +2020,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         if (!canRelay(normal, sameSession, foreground, queuePaused[key] == true,
-                busy, items.isNotEmpty())) {
+                busy || outgoingPreflight.busy, items.isNotEmpty())) {
             if (!normal || !sameSession) queuePaused[key] = true
             return
         }
@@ -1873,13 +2028,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             // 让 300ms：落定动画与状态行收尾走完再起飞下一条。这 300ms 是竞态窗口
             // ——用户可能又发了一条/切了会话/退到后台/按了暂停，所以醒来后全量重验。
             delay(300)
+            if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch
             val fresh = queues[key].orEmpty()
             if (epochAtSend == sessionEpoch && sidAtSend == sessionId && !allowHistoryWrite()) {
                 queuePaused[key] = true
                 return@launch
             }
             if (!canRelay(true, epochAtSend == sessionEpoch && sidAtSend == sessionId,
-                    foreground, queuePaused[key] == true, busy, fresh.isNotEmpty()) ||
+                    foreground, queuePaused[key] == true, busy || outgoingPreflight.busy, fresh.isNotEmpty()) ||
                 sendingQueueId != null) return@launch
             val item = fresh.first()
             if (relayImageBlocked(item.attachments,
@@ -1896,11 +2052,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 sessions.any { it.session_id == sessionId }) {
                 sendingQueueId = item.id
                 queues[key] = fresh.drop(1)
-                pending = item.attachments
+                // Queue payload goes directly to sendNow, never overwrites composer attachments.
                 // 发完就地清闸是假清：sendNow 的 launch 还没跑起来、busy 还没置真时，
                 // 第二道闸已经敞开，下一个 300ms 协程能穿闸重发。清除统一挪到
                 // afterStreamEnd 入口（每轮收尾只清一次，对本轮和接力轮都成立）。
-                sendNow(item.text, reply = null)
+                sendNow(item.text, reply = null, queuedItem = item)
             } else {
                 queuePaused[key] = true
             }
@@ -1912,6 +2068,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * stopNow 的停是暂停与取消，不是发送信号，那条消息要等这一轮按旧坐标收尾后放行。 */
     fun sendQueuedNow(item: QueuedMsg) {
         val key = queueKeyOf(sessionId)
+        if (outgoingPreflight.busy) {
+            setStatus("正在准备发送，这条仍保留在队列")
+            return
+        }
         if (!allowHistoryWrite()) {
             val rest = queues[key].orEmpty()
             if (rest.none { it.id == item.id }) queues[key] = listOf(item) + rest
@@ -1930,34 +2090,36 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 "没有可用模型或会话还没建起来，这条已放回队列并暂停", true)
             return
         }
+        if (busy && streamJob != null && forceNext != null) {
+            setStatus("已有一条插话等待当前回复结束，这条仍保留在队列")
+            return
+        }
         queues[key] = queues[key].orEmpty().filter { it.id != item.id }
         if (busy && streamJob != null) {
             forceNext = ForceNext(sessionId, sessionEpoch, item)
             queuePaused[key] = true
             stopNow()
         } else {
-            pending = item.attachments
-            sendNow(item.text, reply = null)
+            sendNow(item.text, reply = null, queuedItem = item)
         }
     }
 
     // 接线接力触发槽（streamInto 只认这一个口子）：forceNext 优先——用户点名「就现在
     // 发这条」的那一条先走，队列暂停与否管不着它；没有插话待发射才轮到常规接力。
-    afterStreamEnd = { sid, epoch, normal ->
+    afterStreamEnd = { sid, epoch, normal, verifiedTerminal ->
         // 防重入第二道闸统一在每轮收尾入口清（不再由 maybeRelay 发完就地清）：
         // sendNow 的 launch 若还在排队，busy 未置真的窗口里闸必须仍立着。
         sendingQueueId = null
         val fn = forceNext
         if (fn != null) {
             if (fn.sid == sid && fn.epoch == epoch &&
-                fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked()) {
+                fn.sid == sessionId && fn.epoch == sessionEpoch && !historyWritesBlocked() && verifiedTerminal) {
                 // 四个条件缺一不可：前两个对「被停的那条流」恒真（靶就是它立的），
                 // 真判据是后两个——当前屏幕仍是原会话。终帧前切了会话，A 的插话
                 // 绝不能替 B 按下发送；对不上就落回下面的回队支路。
                 forceNext = null
                 queuePaused[queueKeyOf(fn.sid)] = true   // 插话吃掉这一轮，剩余等「继续」
-                pending = fn.item.attachments
-                sendNow(fn.item.text, reply = null)
+                sendNow(fn.item.text, reply = null, queuedItem = fn.item)
             } else {
                 // 插话那轮半途切了会话/换了身份：放回**原会话**队列头并暂停，
                 // 绝不发给中途换上的别的会话；宁可重复也不丢。
@@ -2066,7 +2228,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // onTap 记一笔 fieldPending：挂回文本框、程序化聚焦并请出键盘（点按=打字，长按=说话）。
     var fieldPending by remember { mutableStateOf(false) }
     val voiceArmed = input.text.isEmpty() && !busy && !voice.listening &&
-        !voiceMode && !keyboardUp && !fieldPending
+        !preparingSend && !voiceMode && !keyboardUp && !fieldPending
     LaunchedEffect(fieldPending, keyboardUp) {
         if (!fieldPending) return@LaunchedEffect
         if (keyboardUp) fieldPending = false
@@ -2087,7 +2249,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceHoldMod = Modifier.voiceHold(
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
-        enabled = { !busy && !voice.listening && (voiceMode || (input.text.isEmpty() && !keyboardUp)) },
+        enabled = { !busy && !voice.listening && !outgoingPreflight.busy &&
+            (voiceMode || (input.text.isEmpty() && !keyboardUp)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
         onTap = { if (!voiceMode) fieldPending = true },
         onStart = {
@@ -2420,14 +2583,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     Prefs.baseUrl == actionServer &&
                                     messages.getOrNull(index)?.localId == m.localId
                                 fun editableRow(): Boolean = currentRow() && m.role == "user" &&
-                                    !m.transient && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked()
+                                    !m.transient && !busy && !outgoingPreflight.busy &&
+                                    !streamVisible && !awaitingReplySync && !historyWritesBlocked()
                                 MessageRow(
                                     m = m,
                                     active = live && !voice.listening,
                                     isLastAssistant = m.role == "assistant" &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
                                     editing = live && m.role == "user" && editingIndex == index,
-                                    streaming = live && (busy || streamVisible || awaitingReplySync || historyWritesBlocked()),
+                                    streaming = live && (busy || preparingSend || streamVisible || awaitingReplySync || historyWritesBlocked()),
                                     seedDraft = if (live) editingDraft else null,
                                     copyTip = if (live) copyTip?.takeIf { it.first == index }?.second else null,
                                     onStartEdit = { if (editableRow()) { editingDraft = null; editingIndex = index } },
@@ -2443,7 +2607,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             // 出发那一号那一会话，否则整包作废。
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
+                                            val requestIdentity = Prefs.requestIdentity()
+                                            val runScope = Api.messageScope(identityId, navigationServer)
+                                            if (!runScope.current()) return@launch
                                             fun stillHere() =
+                                                requestIdentity == Prefs.requestIdentity() && runScope.current() &&
                                                 epochAtAction == sessionEpoch &&
                                                     sidAtAction == sessionId && currentRow()
                                             val next = messages.take(index).toMutableList()
@@ -2451,7 +2619,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             // T2.2 AC-3：先落服务端，失败就退回编辑态且草稿原样保留
                                             // （网页同判据：commit 里 await 抛错就不 renderMessages，
                                             // 编辑框和字都还在，按下一次「保存」即重试）。
-                                            if (!persist(next)) {
+                                            if (!persist(next, runScope)) {
                                                 if (stillHere()) {
                                                     if (index <= messages.lastIndex) {
                                                         editingIndex = index; editingDraft = text
@@ -2463,12 +2631,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             editingIndex = null; editingDraft = null
                                             messages = next
                                             // 网页：编辑用户消息后重新生成后续（重走一轮流式）
-                                            if (next[index].role == "user") streamInto()
+                                            if (next[index].role == "user") streamInto(requestIdentity = requestIdentity, runScope = runScope)
                                         }
                                     },
                                     reactionPending = m.messageRef?.let { reactionsPending[it] == true } ?: false,
                                     onReply = {
-                                        if (currentRow() && !busy && !streamVisible && !awaitingReplySync && !m.transient &&
+                                        if (currentRow() && !busy && !outgoingPreflight.busy && !streamVisible && !awaitingReplySync && !m.transient &&
                                             messages[index].messageRef == m.messageRef) {
                                             val ref = m.messageRef
                                             if (!ref.isNullOrBlank()) {
@@ -2534,17 +2702,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         scope.launch {
                                             if (!live || awaitingReplySync || !currentRow()) return@launch
                                             if (!allowHistoryWrite()) return@launch
-                                            if (busy || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
+                                            if (busy || outgoingPreflight.busy || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
+                                            val requestIdentity = Prefs.requestIdentity()
+                                            val runScope = Api.messageScope(identityId, navigationServer)
+                                            if (!runScope.current()) return@launch
                                             val keep = messages.take(index)
-                                            if (!persist(keep)) return@launch
+                                            if (!persist(keep, runScope)) return@launch
                                             // 挂起在途切了会话：截断列表与起重流都作废，
                                             // 否则 A 的截断挂到 B 上、A 的回答流进 B。
                                             if (epochAtAction != sessionEpoch ||
-                                                sidAtAction != sessionId) return@launch
+                                                sidAtAction != sessionId || requestIdentity != Prefs.requestIdentity() ||
+                                                !runScope.current()) return@launch
                                             messages = keep
-                                            streamInto()
+                                            streamInto(requestIdentity = requestIdentity, runScope = runScope)
                                         }
                                     },
                                     onFeedback = { if (currentRow() && m.role == "assistant") sendFeedback(index, it) },
@@ -2564,26 +2736,56 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             if (live && streamVisible) item {
                                     // 流式气泡属于"当下这张卡"：旧卡退场 220ms 里若新会话
                                     // 恰好在流式，不许把这轮的字画到旧卡上。
+                                    val approvalAtRender = streamApproval
+                                    val ownerAtRender = streamControls.active
                                     StreamingBubble(streamText.orEmpty(), streamTrace, streamTraceOpen,
                                         onToggleTrace = {
                                     streamTraceTouched = true
                                     streamTraceOpen = !streamTraceOpen
                                 },
                                         onOpenUrl = onOpenUrl,
-                                        approval = streamApproval,
+                                        approval = approvalAtRender,
                                         onApprovalDecision = { decision ->
-                                    val cur = streamApproval ?: return@StreamingBubble
-                                    if (cur.resolved) return@StreamingBubble
+                                    val cur = approvalAtRender ?: return@StreamingBubble
+                                    val owner = ownerAtRender ?: return@StreamingBubble
+                                    fun stillOwns(rendered: ApprovalState) =
+                                        streamControls.current(owner) && streamJob === owner.job &&
+                                            owner.scope.identityCurrent() && hostCurrent() &&
+                                            owner.sessionId == sessionId && owner.epoch == sessionEpoch &&
+                                            owner.isApproval(cur.ticketId) && streamApproval === rendered
+                                    if (!stillOwns(cur) || cur.resolved || cur.submitting) return@StreamingBubble
                                     if (decision == "__timeout__") {
-                                        // 超时作废：不 POST，只置灰卡片
-                                        streamApproval = cur.copy(resolved = true, decision = "timeout")
+                                        if (owner.claimApproval(cur.ticketId))
+                                            streamApproval = cur.copy(resolved = true, decision = "timeout")
                                         return@StreamingBubble
                                     }
+                                    if (decision != "allow" && decision != "reject") return@StreamingBubble
+                                    if (System.currentTimeMillis() >= cur.expiresAt * 1000) {
+                                        if (owner.claimApproval(cur.ticketId))
+                                            streamApproval = cur.copy(resolved = true, decision = "timeout")
+                                        return@StreamingBubble
+                                    }
+                                    if (!owner.scope.current() || !owner.claimApproval(cur.ticketId)) return@StreamingBubble
+                                    val submitting = cur.copy(submitting = true)
+                                    streamApproval = submitting // one-shot before launch/suspension
                                     scope.launch {
-                                        try {
-                                            Api.confirmApproval(cur.ticketId, decision)
-                                        } catch (_: Exception) { /* 404=票据失效，不杀界面 */ }
-                                        streamApproval = cur.copy(resolved = true, decision = decision)
+                                        if (!stillOwns(submitting)) return@launch
+                                        if (!owner.scope.current() || owner.stopClaimed) {
+                                            streamApproval = cur.copy(resolved = true, decision = "unknown")
+                                            return@launch
+                                        }
+                                        val confirmed = try {
+                                            Api.confirmApproval(cur.ticketId, decision, owner.scope)
+                                            true
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            false // A lost response is not an approval/rejection receipt.
+                                        }
+                                        if (stillOwns(submitting)) {
+                                            streamApproval = cur.copy(resolved = true,
+                                                decision = if (confirmed && owner.scope.current()) decision else "unknown")
+                                        }
                                     }
                                 })
                             }
@@ -4680,16 +4882,16 @@ private const val APPROVAL_REJECT_TEXT = "拒绝"
 private fun ApprovalCard(state: ApprovalState,
                          onDecision: ((String) -> Unit)?) {
     val scheme = MaterialTheme.colorScheme
-    val resolved = state.resolved
+    val resolved = state.resolved || state.submitting
     // 超时自动置灰：票据 expires_at 到点后卡片不再可操作（不重复弹）。
-    LaunchedEffect(state.ticketId, state.expiresAt) {
+    LaunchedEffect(state.ticketId, state.expiresAt, state.resolved, state.submitting) {
         if (resolved) return@LaunchedEffect
         val remainingMs = ((state.expiresAt * 1000) - System.currentTimeMillis()).toLong()
         if (remainingMs > 0) {
             kotlinx.coroutines.delay(remainingMs)
         }
         // 到期后如果还没决定，标记为已解决（超时作废）
-        if (!state.resolved) {
+        if (!state.resolved && !state.submitting) {
             onDecision?.invoke("__timeout__")
         }
     }
@@ -4705,6 +4907,10 @@ private fun ApprovalCard(state: ApprovalState,
         Text(state.planSummary, style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant,
             maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (state.submitting || state.decision == "unknown") {
+            Text(if (state.submitting) "正在确认…" else "审批结果未确认，请勿重复提交",
+                style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        }
         Spacer(Modifier.height(8.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FenverButton(

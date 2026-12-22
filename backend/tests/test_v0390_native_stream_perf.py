@@ -63,7 +63,7 @@ def test_stream_publish_constant_in_approved_range():
 
 def test_content_event_only_appends_and_ticker_publishes_with_guard():
     code = _chat()
-    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
+    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
     assert "is ChatEvent.Content -> acc.append(ev.text)" in body, \
         "content 事件又在逐帧写 streamText：每 token 一次整页重组回来了"
     assert "streamText = acc.toString()" not in body, \
@@ -77,7 +77,7 @@ def test_content_event_only_appends_and_ticker_publishes_with_guard():
 
 def test_finally_cancels_ticker_before_clearing_slots():
     code = _chat()
-    fin = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
+    fin = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
     at = fin.index("finally {")
     tail = fin[at:]
     assert "publishJob?.cancel()" in tail, "finally 没先撤 ticker"
@@ -95,7 +95,7 @@ def test_stream_active_and_derived_visibility():
         "streamVisible 派生没建：父级组合又要直读 streamText"
     assert "import androidx.compose.runtime.derivedStateOf" in code, \
         "derivedStateOf 没 import：Kotlin 编译期就红"
-    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
+    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
     assert "streamActive = true" in body, "起流没翻 streamActive"
     assert body.index("streamActive = true") < body.index("Api.streamChat("), \
         "streamActive 晚于起流才置真：跟随循环起跑晚一拍"
@@ -196,7 +196,7 @@ def test_payload_construction_inside_try_so_finally_always_runs():
     payload 可能抛错之前就起来）。
     """
     code = _chat()
-    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null) {")
+    body = _block(code, "fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,")
     at_try = body.index("try {")
     at_payload = body.index("Api.chatPayload(")
     assert at_try < at_payload, \
