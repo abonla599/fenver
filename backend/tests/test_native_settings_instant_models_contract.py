@@ -30,10 +30,12 @@ def test_settings_sheet_starts_from_the_cached_provider_list():
     src = _settings()
     assert "fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>," in src, \
         "SettingsSheet 不再接收 ChatScreen 已加载的模型清单：首帧又要从空列表起算"
-    assert "var providers by remember { mutableStateOf(cachedProviders) }" in src, \
+    assert "var providers by remember(providerScope) { mutableStateOf(warmProviders) }" in src, \
         "providers 没有用缓存清单做初值：点设置会先闪「读取中」"
-    assert "var modelsLoaded by remember { mutableStateOf(cachedProviders.isNotEmpty()) }" in src, \
+    assert "var modelsLoaded by remember(providerScope) { mutableStateOf(warmProviders.isNotEmpty()) }" in src, \
         "modelsLoaded 没跟着缓存初始化：有缓存也会先挂「正在读取模型清单」"
+    assert "providerScope != null && providerScope == startingProviderScope" in src
+    assert "cachedProviders else emptyList()" in src
     assert "listOf<ModelInfo>()" not in src, \
         "SettingsUi 里又出现空模型列表初值：首帧等待态会回来"
 

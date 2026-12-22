@@ -142,30 +142,19 @@ internal var reenterRequested = false
  *   重进不该再闪一帧"正在读取…"。provListLoaded 按 owner 记录。
  * 长期记忆与日程已各自迁入身份+来源+代际作用域缓存；模型后续独立迁移。 */
 private object SettingsCache {
-    @Volatile var owner = ""                    // 这份缓存属于谁；"" = 还没人写过
-    @Volatile var provShared: List<ProvRow> = emptyList()       // 模型服务页首帧（共享）
-    @Volatile var provMine: List<ProvRow> = emptyList()         // 模型服务页首帧（我的）
-    @Volatile var provMyDefault: String? = null
-    @Volatile var provListLoaded = false        // 模型清单回来过没有（0 供应商也算）
-    @Volatile var cacheBytes = -1L              // 设备级事实，不随身份失效；-1 = 从没算过
-
-    fun adopt(who: String) {
-        if (owner == who) return
-        owner = who
-        provShared = emptyList(); provMine = emptyList(); provMyDefault = null
-        provListLoaded = false
-    }
-
-    // 模型按 owner 隔离的写入经这扇闸；调用方在 launch/组合时扣下当时的 who，
-    // 落笔时 owner 已经换了人 = 这一笔属于旧身份，直接丢。
-    fun setProviders(who: String, shared: List<ProvRow>, mine: List<ProvRow>,
-                     default: String?) {
-        if (owner == who) {
-            provShared = shared; provMine = mine; provMyDefault = default
-            provListLoaded = true
-        }
-    }
+    @Volatile var cacheBytes = -1L
 }
+
+private fun currentProviderScope(): ProviderScopeKey? = synchronized(Prefs) {
+    val identity = Prefs.requestIdentity()
+    if (identity.owner.isBlank()) return@synchronized null
+    val role = Prefs.readIdentities().firstOrNull { it.userId == identity.owner }?.role
+        ?: return@synchronized null
+    ProviderScopeKey(identity.owner, identity.server, identity.generation, role == "admin")
+}
+private val providerCache = ScopedProviderCatalog<ProvRow, Preset>()
+private val providerRepository = ProviderReadRepository { Api.myProviders() }
+private val modelsRepository = ProviderReadRepository { Api.models() }
 
 // Depends on the Stage3 noncredential identity/generation accessor, not a bearer token.
 private fun currentMemoryScope(): MemoryScopeKey? = Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let {
@@ -217,11 +206,17 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     // 弹层每次打开都会重新进组合，若从空列表起算，第一帧必然先画「读取中」再跳成
     // 真实模型（真机反馈：设置页会闪一下）。ChatScreen 冷启动已经拉过 /v1/models，
     // 这里直接用它当首帧，后台刷新照旧。
-    var providers by remember { mutableStateOf(cachedProviders) }
-    var serverDefault by remember { mutableStateOf<String?>(null) }
+    val providerScope = currentProviderScope()
+    providerCache.adopt(providerScope)
+    val startingProviderScope = remember { providerScope }
+    val warmProviders = if (providerScope != null && providerScope == startingProviderScope)
+        cachedProviders else emptyList()
+    var providers by remember(providerScope) { mutableStateOf(warmProviders) }
+    var serverDefault by remember(providerScope) { mutableStateOf<String?>(null) }
+    val modelReads = remember(providerScope) { ProviderReadCycle(providerScope) }
+    DisposableEffect(modelReads) { onDispose { modelReads.dispose() } }
     // v0.36.1：先把缓存认领到当前身份（换人整份作废），再用它当首帧初值——
     // 命中缓存时这一帧直接是旧真值，后台刷新只负责把它变得更准，不再有空窗。
-    SettingsCache.adopt(Prefs.currentEntry()?.userId ?: "")
     // v0.36.1 审查批：这一次组合对应的属主。凡是要往 SettingsCache 落笔的协程/回调
     // 都扣下它，写前经 setter 比对——换身份后在途刷新的同步尾巴不许写进新人的缓存。
     val memoryScope = currentMemoryScope()
@@ -243,12 +238,26 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     /* 首拉有没有回来过：缓存为空时 providers 也是空的，那不等于"服务端没有模型"。
      * v0.28.2 真机反馈 2 的第二半——把"还没读到"说成「服务端还没有可用的模型」，
      * 人会去添加重复的模型服务；读取中就说读取中。有缓存时直接算已加载。 */
-    var modelsLoaded by remember { mutableStateOf(cachedProviders.isNotEmpty()) }
-    fun reloadProviders() {
+    var modelsLoaded by remember(providerScope) { mutableStateOf(warmProviders.isNotEmpty()) }
+    fun reloadProviders(notifyParent: Boolean = true) {
+        val ticket = modelReads.begin(currentProviderScope()) ?: return
         scope.launch {
-            runCatching { val r = Api.models(); providers = r.models; serverDefault = r.default }
-            modelsLoaded = true
-            onModelsChanged()
+            fun current() = modelReads.current(ticket, currentProviderScope())
+            try {
+                val r = modelsRepository.read(ticket) { current() } ?: return@launch
+                if (!current()) return@launch
+                providers = r.models
+                serverDefault = r.default
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // A failed refresh never erases the warm list.
+            } finally {
+                if (current()) {
+                    modelsLoaded = true
+                    if (notifyParent) onModelsChanged()
+                }
+            }
         }
     }
 
@@ -273,10 +282,8 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
             // Keep the previous successful count. MemoryPage surfaces its read failures.
         }
     }
+    LaunchedEffect(modelReads) { reloadProviders(false) }
     LaunchedEffect(Unit) {
-        runCatching { val r = Api.models(); providers = r.models; serverDefault = r.default }
-        modelsLoaded = true
-
         /* v0.34.2：这里不再拉 /health 的 build 往「版本」那一行拼。以前这一行是
          * 「壳 v0.34.0 · 服务端 v0.34.1」两个号码并排，而 build 那截本身就是
          * `git describe` 出来的 vX.Y.Z——在一部手机上，它长得和一个"我能装的版本"
@@ -309,7 +316,7 @@ fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 end = if (page.isEmpty()) 0.dp else 16.dp,
                 top = 4.dp, bottom = 22.dp)) {
             when (page) {
-                "providers" -> ProvidersPage(onChanged = { reloadProviders() })
+                "providers" -> key(providerScope) { ProvidersPage(providerScope, onChanged = { reloadProviders() }) }
                 "accounts" -> AccountsPage(identityTick,
                     onTick = { identityTick++ },
                     onRequireAuth = onRequireAuth,
@@ -1390,21 +1397,25 @@ private data class Preset(val label: String, val baseUrl: String, val model: Str
                           val ctxK: Int?, val vision: Boolean)
 
 @Composable
-private fun ProvidersPage(onChanged: () -> Unit, onAdopted: () -> Unit = onChanged) {
+private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Unit, onAdopted: () -> Unit = onChanged) {
+    if (providerScope == null) {
+        Text("请先登录，再查看模型服务。")
+        return
+    }
     val scope = rememberCoroutineScope()
-    val admin = Prefs.role == "admin"
-    // 审查批：这一页对应的属主，adopt() 已在 SettingsSheet 组合期跑过。
-    val who = SettingsCache.owner
-    // v0.36.1：旧版每次进这一页 remember 都从空列表起算，等于"清空再 reload"——
-    // 重进先闪一帧空架。现在初值吃按 owner 存的上一份清单，后台刷新整体替换；
-    // 审查批加 provListLoaded 位：0 供应商时两份清单也都是空——
-    // "加载过且为空"与"还没加载"必须分得开，否则重进又要闪一帧"正在读取模型服务…"。
-    var shared by remember { mutableStateOf(SettingsCache.provShared) }
-    var mine by remember { mutableStateOf(SettingsCache.provMine) }
-    var myDefault by remember { mutableStateOf<String?>(SettingsCache.provMyDefault) }
-    var provLoaded by remember { mutableStateOf(SettingsCache.provListLoaded) }
-    var presets by remember { mutableStateOf(listOf<Preset>()) }
+    val admin = providerScope.admin
+    val reads = remember(providerScope) { ProviderReadCycle(providerScope) }
+    DisposableEffect(reads) { onDispose { reads.dispose() } }
+    val cached = providerCache.snapshot(providerScope)
+    var catalog by remember(providerScope) { mutableStateOf(cached) }
+    val shared = catalog.shared
+    val mine = catalog.mine
+    val myDefault = catalog.myDefault
+    val provLoaded = catalog.loaded
+    val presets = catalog.presets
     var err by remember { mutableStateOf("") }
+    var defaultIntent by remember { mutableIntStateOf(0) }
+    fun mounted() = reads.mounted(currentProviderScope())
     // 表单：editingId 空串 → 新建；formScope="admin"/"mine" 决定走哪面
     var formOpen by remember { mutableStateOf(false) }
     var editingId by remember { mutableStateOf("") }
@@ -1429,39 +1440,42 @@ private fun ProvidersPage(onChanged: () -> Unit, onAdopted: () -> Unit = onChang
     var tokenBusy by remember { mutableStateOf(false) }
 
     fun reload() {
+        val currentScope = currentProviderScope()
+        val ticket = reads.begin(currentScope) ?: return
+        if (!providerCache.begin(ticket, currentScope)) return
         scope.launch {
+            fun current(t: ProviderReadTicket) = reads.current(t, currentProviderScope())
+            if (!current(ticket)) return@launch
             err = ""
-            runCatching { Api.myProviders() }.onSuccess { data ->
-                shared = ((data["shared"] as? JsonArray) ?: JsonArray(emptyList()))
+            try {
+                val data = providerRepository.read(ticket, ::current) ?: return@launch
+                val sharedParsed = ((data["shared"] as? JsonArray) ?: JsonArray(emptyList()))
                     .mapNotNull(::parseProv)
-                mine = ((data["mine"] as? JsonArray) ?: JsonArray(emptyList()))
+                val mineParsed = ((data["mine"] as? JsonArray) ?: JsonArray(emptyList()))
                     .mapNotNull(::parseProv)
-                myDefault = data["default"]?.jsonPrimitive?.contentOrNull
-                presets = buildList {
+                val defaultParsed = data["default"]?.jsonPrimitive?.contentOrNull
+                val presetsParsed = buildList {
                     (data["presets"] as? JsonObject)?.forEach { (_, v) ->
                         val o = v as? JsonObject ?: return@forEach
-                        val po = (o["preset"] as? JsonObject) ?: o   // 两种形状都收
+                        val po = (o["preset"] as? JsonObject) ?: o
                         add(Preset(
                             label = po["label"]?.jsonPrimitive?.contentOrNull ?: "",
                             baseUrl = po["base_url"]?.jsonPrimitive?.contentOrNull ?: "",
                             model = po["model"]?.jsonPrimitive?.contentOrNull ?: "",
                             ctxK = po["max_context_k"]?.jsonPrimitive?.intOrNull,
-                            vision = po["supports_vision"]?.jsonPrimitive?.booleanOrNull
-                                ?: false))
+                            vision = po["supports_vision"]?.jsonPrimitive?.booleanOrNull ?: false))
                     }
                 }
-                provLoaded = true
-                // setProviders 顺带把 provListLoaded 置真（0 供应商也算加载过）；
-                // owner 校验在 setter 里：换身份后这一笔被丢弃。
-                SettingsCache.setProviders(who, shared, mine, myDefault)
-            }.onFailure {
-                // 后台刷新失败：已显示的清单原样留着（缓存不许被一次失败抹掉），
-                // 但错误必须照说——吞错误才是这里真正要防的事故。
-                err = "模型服务没拉到：" + (it.message ?: "")
+                val next = ProviderCatalogSnapshot(sharedParsed, mineParsed, defaultParsed, presetsParsed, loaded = true)
+                if (current(ticket) && providerCache.publish(ticket, next, currentProviderScope())) catalog = next
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (current(ticket)) err = "模型服务没拉到：" + (e.message ?: "")
             }
         }
     }
-    LaunchedEffect(Unit) { reload() }
+    LaunchedEffect(reads) { reload() }
 
     fun draft(): JsonObject = buildJsonObject {
         if (editingId.isNotEmpty()) put("id", editingId)
@@ -1498,9 +1512,17 @@ private fun ProvidersPage(onChanged: () -> Unit, onAdopted: () -> Unit = onChang
         }
     }
     fun setMyDefault(id: String) {
+        if (!mounted()) return
+        val intent = ++defaultIntent
         scope.launch {
-            runCatching { Api.setMyDefaultProvider(id) }
-            Prefs.defaultProviderId = id
+            if (!mounted() || intent != defaultIntent) return@launch
+            try { Api.setMyDefaultProvider(id) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { /* Preserve the manual local fallback. */ }
+            synchronized(Prefs) {
+                if (!mounted() || intent != defaultIntent) return@launch
+                Prefs.defaultProviderId = id
+            }
             reload(); onChanged()
         }
     }
@@ -1527,8 +1549,11 @@ private fun ProvidersPage(onChanged: () -> Unit, onAdopted: () -> Unit = onChang
                 onMyDefault = { id -> setMyDefault(id) },
                 onSiteDefault = if (admin) ({ id ->
                     scope.launch {
-                        runCatching { Api.setDefaultProvider(id) }
-                        reload(); onChanged()
+                        if (!mounted()) return@launch
+                        try { Api.setDefaultProvider(id) }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { /* Keep the existing refresh-on-failure behavior. */ }
+                        if (mounted()) { reload(); onChanged() }
                     }
                 }) else null,
                 onDelete = { row -> confirmDel = row; delScope = "admin" })

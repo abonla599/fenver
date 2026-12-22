@@ -70,10 +70,12 @@ def test_settings_cache_object_exists_and_is_owner_scoped():
     s = _settings()
     assert "private object SettingsCache {" in s, \
         "v0.36.1 的进程级设置缓存没了：设置页首帧又要从空值起算、画一帧等待态"
-    assert "fun adopt(who: String) {" in s, \
-        "SettingsCache 不再按 owner 认领：换身份时上一个人的条数/清单会留给下一个人"
-    assert 'SettingsCache.adopt(Prefs.currentEntry()?.userId ?: "")' in s, \
-        "模型缓存进设置页没有先认领当前身份"
+    providers = _code(NATIVE / "ui" / "ProviderSettingsState.kt")
+    adopt = _block(providers, "fun adopt(currentScope: ProviderScopeKey?)")
+    assert "if (scope == currentScope) return" in adopt
+    assert "scope = currentScope; snapshot = ProviderCatalogSnapshot(); ticket = null" in adopt
+    assert s.index("providerCache.adopt(providerScope)") < s.index("providerCache.snapshot(providerScope)")
+    assert "ProviderScopeKey(identity.owner, identity.server, identity.generation, role" in s
     # Memory now adopts one credential-free owner+origin+generation cache.
     assert "Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let" in s
     assert "MemoryScopeKey(it.owner, it.server, it.generation)" in s
@@ -107,10 +109,12 @@ def test_first_frame_values_come_from_the_cache_not_empty():
 def test_models_and_memory_refresh_run_in_parallel():
     s = _settings()
     # Independent LaunchedEffects run in parallel and neither awaits the other.
-    model = _block(s, "LaunchedEffect(Unit)")
+    model = _block(s, "fun reloadProviders(notifyParent: Boolean")
     memory = _block(s, "LaunchedEffect(countReads)")
-    assert "Api.models()" in model and "memoryReads.read(ticket, ::current)" in memory
-    assert "memoryReads.read(" not in model and "Api.models()" not in memory
+    assert "modelsRepository = ProviderReadRepository { Api.models() }" in s
+    assert "LaunchedEffect(modelReads) { reloadProviders(false) }" in s
+    assert "modelsRepository.read(ticket)" in model and "memoryReads.read(ticket, ::current)" in memory
+    assert "memoryReads.read(" not in model and "modelsRepository.read(" not in memory
     assert 'countReads.begin("", currentMemoryScope())' in memory
     assert "Api.listMemory(limit)" in s and "Api.searchMemory(query, topK)" in s
     repo = _block(_memory_reads(), "internal class MemoryReadRepository")
@@ -132,18 +136,17 @@ def test_memory_page_has_no_blank_loading_first_frame():
 
 def test_providers_page_renders_cache_first_and_keeps_list_on_failure():
     s = _settings()
-    assert "var shared by remember { mutableStateOf(SettingsCache.provShared) }" in s, \
-        "模型服务页共享清单又从空列表起算：重进先闪空架"
-    assert "var mine by remember { mutableStateOf(SettingsCache.provMine) }" in s, \
-        "模型服务页我的清单同上"
-    assert "SettingsCache.setProviders(who, shared, mine, myDefault)" in s, \
-        "刷新成功没经 owner 闸写回模型服务清单缓存"
-    assert '"正在读取模型服务…"' in s, "进程内首次加载没有骨架/等待态"
-    err_at = s.index('模型服务没拉到')
-    blk_at = s.rindex(".onFailure {", 0, err_at)
-    fb = _block(s[blk_at:], ".onFailure {")
-    assert "shared =" not in fb and "mine =" not in fb, \
-        "后台刷新失败把已显示的清单清空了——错误要照说，缓存不许被抹"
+    assert "val cached = providerCache.snapshot(providerScope)" in s
+    assert "var catalog by remember(providerScope) { mutableStateOf(cached) }" in s
+    assert "val shared = catalog.shared" in s and "val mine = catalog.mine" in s
+    assert "providerCache.publish(ticket, next, currentProviderScope())" in s
+    assert '"正在读取模型服务…"' in s
+    page = _block(s, "private fun ProvidersPage(")
+    reload = _block(page, "fun reload()")
+    failure = _block(reload, "catch (e: Exception)")
+    assert "if (current(ticket)) err" in failure
+    assert "catalog =" not in failure and "providerCache.publish" not in failure
+
 
 
 # ---------- ② ScheduleUi：进场只播一次 ----------
@@ -352,10 +355,13 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
 def test_settings_cache_writes_are_owner_checked():
     """Provider owner gate remains; memory and schedule use identity/generation gates."""
     s = _settings()
-    obj = _block(s, "private object SettingsCache {")
-    assert "fun setProviders(who: String" in obj
-    assert "if (owner == who)" in _block(obj, "fun setProviders(")
-    assert "SettingsCache.setProviders(who, shared, mine, myDefault)" in s
+    provider = _code(NATIVE / "ui" / "ProviderSettingsState.kt")
+    pub = _block(provider, "fun publish(read: ProviderReadTicket")
+    assert "read.scope != scope || read.scope != currentScope || ticket !== read" in pub
+    assert pub.index("read.scope != currentScope") < pub.index("snapshot = response.copy")
+    assert "current(ticket) && providerCache.publish(ticket, next, currentProviderScope())" in s
+    assert "reads.begin(currentScope) ?: return" in s
+    assert "DisposableEffect(reads) { onDispose { reads.dispose() } }" in s
     assert "if (currentScheduleScope() == scheduleScope) scheduleVal = it" in s
     assert "SettingsCache.setScheduleVal(" not in s and "SettingsCache.scheduleVal" not in s
     assert "if (mounted()) onValChanged(state.snapshot.label)" in _schedule()
@@ -387,10 +393,12 @@ def test_settings_cache_fields_are_volatile():
     """Remaining settings fields are volatile; memory snapshot is synchronized as a unit."""
     s = _settings()
     obj = _block(s, "private object SettingsCache {")
-    assert "@Volatile var owner" in obj
-    assert "@Volatile var provShared" in obj
-    assert "@Volatile var provListLoaded" in obj
     assert "@Volatile var cacheBytes" in obj
+    provider = _code(NATIVE / "ui" / "ProviderSettingsState.kt")
+    for fn in ("adopt", "snapshot", "begin", "publish"):
+        assert "@Synchronized fun " + fn in provider
+    assert "loaded = true" in _block(provider, "fun publish(read: ProviderReadTicket")
+    assert "shared = response.shared.toList()" in provider and "mine = response.mine.toList()" in provider
     cache = _block(_memory_reads(), "internal class ScopedMemoryCache")
     for fn in ("adopt", "snapshot", "beginCount", "beginList", "publishCount", "publishList"):
         assert "@Synchronized\n    fun " + fn in cache
@@ -403,8 +411,7 @@ def test_providers_page_uses_loaded_bit_not_empty_heuristic():
 
     0 供应商/0 记忆的人 loaded 位也是 true，重进直接显示空态，不再闪一帧骨架。"""
     s = _settings()
-    assert "mutableStateOf(SettingsCache.provListLoaded)" in s, \
-        "provLoaded 初值没吃 provListLoaded 位：0 供应商的人重进要闪骨架"
-    assert "SettingsCache.provShared.isNotEmpty() || SettingsCache.provMine.isNotEmpty()) }" \
-        not in s, \
-        "provLoaded 的空列表启发式回来了：加载过且为空被当成还没加载"
+    assert "val provLoaded = catalog.loaded" in s
+    assert "var catalog by remember(providerScope) { mutableStateOf(cached) }" in s
+    assert "val cached = providerCache.snapshot(providerScope)" in s
+    assert "mutableStateOf(shared.isNotEmpty()" not in s
