@@ -1,0 +1,51 @@
+name: Partial signed Android OS installation evidence
+
+on:
+  push:
+    branches: ['qa/v042-install-only']
+    paths:
+      - '.github/workflows/android-signed-install-only.yml'
+      - 'tools/android-emulator-acceptance/install_only.py'
+      - 'tools/android-emulator-acceptance/test_install_only.py'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  os-install-only:
+    if: github.ref == 'refs/heads/qa/v042-install-only' && github.event_name == 'push' && github.repository == 'abonla599/fenver'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      EVIDENCE_DIR: ${{ github.workspace }}/install-only-evidence
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Host contract tests (not emulator evidence)
+        run: python tools/android-emulator-acceptance/test_install_only.py
+      - name: Prepare disposable rootable API30 emulator
+        timeout-minutes: 8
+        run: bash tools/android-emulator-acceptance/start_emulator.sh
+      - name: Verify exact signed artifact provenance and bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/android-emulator-acceptance/fetch_signed.py
+      - name: Partial OS package install and file retention only (no app launch)
+        timeout-minutes: 8
+        run: python tools/android-emulator-acceptance/install_only.py
+      - name: Destroy disposable emulator
+        if: always()
+        run: |
+          timeout --kill-after=5s 15s adb emu kill || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: v042-partial-os-install-only-evidence
+          path: install-only-evidence/
+          if-no-files-found: error

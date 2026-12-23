@@ -21,3 +21,21 @@ reboot is required after a verified write because each fresh app process
 still must actually complete HTTPS requests to the isolated fixture.
 Signed bytes, UID-based network rules and the real upgrade assertions remain
 unchanged; no TLS verification bypass or user trust configuration is used.
+
+## Separate partial OS-only fallback
+
+The branch-only `qa/v042-install-only` workflow is independent from the
+full TLS/UI acceptance. It is warranted after the API30 hosted emulator
+repeatedly vanished during writable-system reboot. It uses exactly the same
+pinned official artifacts and signing certificate, but does **not** remount or
+reboot Android, provision a CA, install a recognizer, launch Fenver, or
+authenticate. It fails closed unless the sole disposable emulator is rootable
+and both IPv4 and IPv6 OUTPUT chains begin with a global non-loopback DROP.
+It verifies this before either install and after both installs. It checks
+stopped package state, instantaneous process list and Activity Manager start
+events. A synthetic file alone is placed in the app-private sandbox with
+matching UID/GID/SELinux context, then actual `adb install -r` must preserve
+the UID, first-install time, file bytes and permissions while advancing code
+76 to 77. This is partial OS install and file-retention evidence only; no
+app migration, conversation retention, TLS, UI, performance, physical phone,
+or production gate is satisfied by it. Host tests are not device evidence.
