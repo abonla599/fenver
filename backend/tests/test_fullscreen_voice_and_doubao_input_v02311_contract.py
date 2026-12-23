@@ -68,8 +68,9 @@ def test_doubao_three_state_input_card():
         "新增明确打字意图，旧条件全部保留：键盘/打字意图/有字/生成中展开为两行"
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
-    # v0.36.1 图标语言批：声纹钮改走统一入口（锚点跟着调用改读，判据不变）
-    assert "FenverIcon(FenverIcon.VoiceWave" in CHAT, "声纹钮（图 1/2 左侧 ·)) 图标）：语音模式开关"
+    # 最新真机反馈：将原声纹入口替换为更直观的麦克风；模式切换路径不变。
+    assert CHAT.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 2
+    assert CHAT.count('label = if (voiceMode) "切换到键盘输入" else "切换到语音输入"') == 2
     assert "GhostCircleButton(onClick = onCamera)" not in CHAT, \
         "相机钮从输入条退役（图 1 里没有它）；＋面板的相机 tile 照旧"
     assert assert_brand_input_placeholder(CHAT) and '"按住说话"' in CHAT

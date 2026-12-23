@@ -140,22 +140,24 @@ def test_suggestion_select_only_fills_existing_composer():
     assert "if (!fieldPending) return@LaunchedEffect" in effect
     assert effect.index("withFrameNanos { }") < effect.index("inputFocus.requestFocus()") < effect.index("keyboardController?.show()")
     assert "sendNow(" not in callback and "streamInto(" not in callback and "Api." not in callback
-    assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in DECK
+    assert "starterRotation.forScope(deckScope, now.get(java.util.Calendar.DAY_OF_WEEK))" in DECK
     assert "now.get(java.util.Calendar.DAY_OF_WEEK)" in DECK
     assert "key(deckScope)" in DECK and "deckScope.epoch)" in DECK
     pill = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
     assert ".heightIn(min = 48.dp)" in pill
 
-def assert_scoped_catalog_contract(source, catalog, state):
+def assert_scoped_catalog_contract(source, catalog, state, chat=UI):
     """Kotlin catalog tests cover rotation; bind that tested selector to the real home."""
     host = source.split("internal fun HomeDeckHost(", 1)[1].split("internal fun EmptyHero(", 1)[0]
     assert "key(deckScope)" in host
     assert "homeRecommendations(" in host, "the visible deck must consume the rotating catalog"
-    assert "homeQuickPrompts(" in host, "keep distinct compact starter selection"
+    assert "starterRotation.forScope(deckScope, now.get(java.util.Calendar.DAY_OF_WEEK))" in host, "keep distinct compact starter selection"
+    assert "val homeStarterRotation = remember(identityId, homeServer) { HomeStarterRotation() }" in chat
+    assert "starterRotation = homeStarterRotation" in chat
     assert "val now = remember { java.util.Calendar.getInstance() }" in host
     assert "val recommendations = remember {" in host
     assert "val quickPrompts = remember {" in host
-    assert host.count("deckScope.epoch)") == 2
+    assert host.count("deckScope.epoch)") == 1
     selector = host.split("val recommendations = remember {", 1)[1].split("fun publishBoundary()", 1)[0]
     for forbidden in ("sessions", "title", "Api.", "Prefs.", "localStartFollowUps"):
         assert forbidden not in selector
@@ -169,7 +171,17 @@ def assert_scoped_catalog_contract(source, catalog, state):
     assert "internal enum class HomeRecommendationKind" in catalog
     assert catalog.count("HomeRecommendation(") >= 48
     prompts = state.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Exactly three", 1)[0]
-    assert prompts.count('"') >= 48
+    assert prompts.count('"') >= 160
+    starter_selector = state.split("internal fun homeQuickPrompts(", 1)[1].split("internal fun homeStarterKind", 1)[0]
+    assert "random: Random = Random.Default" in starter_selector
+    assert ".shuffled(random).take(3)" in starter_selector
+    assert ".random(random)" in starter_selector
+    assert "if (scope == lastScope) return snapshot" in starter_selector
+    assert "scope.owner != lastScope?.owner || scope.server != lastScope?.server" in starter_selector
+    assert "seen.clear()" in starter_selector and "snapshot = emptyList()" in starter_selector
+    assert "eligible.filterNot { it in previous }" in starter_selector
+    for forbidden in ("Api.", "Prefs.", "java.net.", "android.content.", "localStartFollowUps"):
+        assert forbidden not in starter_selector
     # This catalog must not query private account information or consume paid models.
     for forbidden in ("Api.", "Prefs.", "localStartFollowUps(", "java.net.", "android.content.", "sessionId"):
         assert forbidden not in catalog
@@ -183,7 +195,8 @@ def test_upper_deck_rotates_independently_of_quick_suggestions():
     for before, after in (
         ("key(deckScope)", "key(Unit)"),
         ("homeRecommendations(", "fixedRecommendations("),
-        ("homeQuickPrompts(", "reuseDeckPrompts("),
+        ("starterRotation.forScope(", "reuseDeckPrompts("),
+        ("val quickPrompts = remember {", "val quickPrompts = run {"),
         ("val recommendations = remember {", "val recommendations = run {"),
         ("recommendations.forEachIndexed", "fixedCards.forEachIndexed"),
         ("CompactHomeRecommendation(recommendations.first()", "CompactHomeRecommendation(fixed.first()"),
@@ -193,6 +206,17 @@ def test_upper_deck_rotates_independently_of_quick_suggestions():
             assert_scoped_catalog_contract(DECK.replace(before, after, 1), catalog, STATE)
     with pytest.raises(AssertionError):
         assert_scoped_catalog_contract(DECK, catalog + "\nval paid = Api.model()", STATE)
+    for before, after in (
+        (".shuffled(random).take(3)", ".take(3)"),
+        ("(unused.ifEmpty { available }).random(random)", "available.first()"),
+        ("if (scope == lastScope) return snapshot", "if (false) return snapshot"),
+        ("eligible.filterNot { it in previous }", "eligible"),
+    ):
+        with pytest.raises(AssertionError):
+            assert_scoped_catalog_contract(DECK, catalog, STATE.replace(before, after, 1))
+    with pytest.raises(AssertionError):
+        assert_scoped_catalog_contract(DECK, catalog, STATE, UI.replace(
+            "remember(identityId, homeServer) { HomeStarterRotation() }", "remember { HomeStarterRotation() }", 1))
 
 
 def assert_full_home_viewport_drag(source):

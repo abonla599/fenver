@@ -125,6 +125,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.onLongClick
@@ -2445,6 +2446,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty
     val homeEpoch = sessionEpoch
     val homeServer = Prefs.baseUrl
+    val homeStarterRotation = remember(identityId, homeServer) { HomeStarterRotation() }
     val focusScope = HomeDeckScope(identityId, homeServer, sessionId, homeEpoch)
     var homeRecommendationFocus by remember(focusScope) { mutableStateOf<HomeRecommendationFocus?>(null) }
     val selectedHomeRecommendation = homeRecommendationFocus?.recommendation
@@ -2977,6 +2979,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             ) {
                                 HomeDeckHost(
                                     deckScope = HomeDeckScope(identityId, homeServer, card.sid, homeEpoch),
+                                    starterRotation = homeStarterRotation,
                                     interactive = homeDeckInteractive,
                                     animScaleOff = animScaleOff,
                                     validateBoundary = { card.sid == sessionId && homeStillCurrent() },
@@ -3531,7 +3534,7 @@ internal fun hoverBg(): Color = FenverTokens.BgHover
 /* One 48dp touch target, smaller visual circle: primary send stands out, while the
  * other tools stay quiet. Press/rotation affects the painted icon, not the touch target. */
 @Composable
-private fun GhostCircleButton(onClick: () -> Unit, size: Dp = 36.dp, rotation: Float = 0f,
+private fun GhostCircleButton(onClick: () -> Unit, size: Dp, rotation: Float = 0f,
                               fill: Color? = null, label: String,
                               content: @Composable () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -3539,12 +3542,12 @@ private fun GhostCircleButton(onClick: () -> Unit, size: Dp = 36.dp, rotation: F
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(if (pressed) 0.94f else 1f, tween(120), label = "btnScale")
     Box(Modifier.size(48.dp).clip(CircleShape)
-        .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+        .clickable(role = Role.Button, interactionSource = interaction, indication = null, onClick = onClick)
         .semantics { contentDescription = label },
         contentAlignment = Alignment.Center) {
         Box(Modifier.size(size)
             .graphicsLayer { scaleX = scale; scaleY = scale; rotationZ = rotation }
-            .background(fill ?: if (pressed) scheme.surfaceVariant else Color.Transparent, CircleShape),
+            .background(fill ?: if (pressed) scheme.secondaryContainer else scheme.surface, CircleShape),
             contentAlignment = Alignment.Center) { content() }
     }
 }
@@ -3698,6 +3701,12 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                       onPickEngine: () -> Unit, onOpenVoiceCheck: () -> Unit,
                       voiceTick: Int) {
     val scheme = MaterialTheme.colorScheme
+    // InputCard fills the viewport minus the composer's two 12dp outside margins.
+    // Width sizing, not animated IME height; no per-frame constraint subcomposition.
+    val controlMetrics = composerControlsMetrics(LocalConfiguration.current.screenWidthDp - 24)
+    val controlSize = controlMetrics.visualDiameterDp.dp
+    val controlIconSize = controlMetrics.iconDp.dp
+    val controlGap = controlMetrics.gapDp.dp
     val view = LocalView.current
     // 第 17 轮（用户验收改判：「粘贴的UI不好看，希望它小一点并且位置跟着光标」）：
     // 第 15 轮的 PopupMenu 竖排大列表换紧凑胶囊 PopupWindow，弹在光标正上方
@@ -3743,18 +3752,19 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
         border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f)),
         shape = RoundedCornerShape(24.dp),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+        Column(Modifier.padding(horizontal = controlMetrics.horizontalPaddingDp.dp,
+            vertical = controlMetrics.verticalPaddingDp.dp)) {
             // 输入位行：锚点 Box 三态同一个节点——收起/展开切换不销毁它，
             // 已按下的手指不会半路丢录音状态机（第 11 轮锚点槽位教训）。
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                horizontalArrangement = Arrangement.spacedBy(controlGap)) {
                 if (!expanded) {
-                    // 收起左钮：声纹=语音模式开关；语音模式换键盘图标+主色实心一眼可辨
-                    GhostCircleButton(onClick = onToggleVoice,
+                    // 收起左钮：麦克风=语音模式开关；语音模式换键盘图标
+                    GhostCircleButton(onClick = onToggleVoice, size = controlSize,
                         fill = if (voiceMode) scheme.primaryContainer else null,
                         label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
-                        if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(19.dp))
-                        else FenverIcon(FenverIcon.VoiceWave, scheme.onSurfaceVariant, Modifier.size(19.dp))
+                        if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))
+                        else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
                     }
                 }
                 Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)
@@ -3766,14 +3776,14 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     if (gateOn) {
                         if (voiceMode) Row(horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically) {
-                            FenverIcon(FenverIcon.Mic, scheme.onSurfaceVariant, Modifier.size(17.dp))
+                            FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
                             Spacer(Modifier.width(8.dp))
                             Text("按住说话", fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = scheme.onSurfaceVariant)
+                                color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         else Text(if (voiceLive) "正在听你说…" else inputPlaceholder,
-                            fontSize = 15.sp, color = text3Color())
+                            fontSize = 15.sp, color = text3Color(), maxLines = 1, overflow = TextOverflow.Ellipsis)
                     } else {
                         CompositionLocalProvider(
                             LocalTextToolbar provides nativeToolbar) {
@@ -3816,13 +3826,13 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                 if (!expanded) {
                     // v0.41：模型钮与上下文环从输入卡退场（模型切换只在顶栏右上角那一处）
                     // 收起右钮：＋附件面板开关；open 态整枚旋转 45° 变「×」语义
-                    GhostCircleButton(onClick = onToggleAttach,
+                    GhostCircleButton(onClick = onToggleAttach, size = controlSize,
                         rotation = if (attachOpen) 45f else 0f,
                         fill = if (attachOpen) scheme.primaryContainer else null,
                         label = if (attachOpen) "收起附件" else "添加附件") {
                         FenverIcon(FenverIcon.Plus,
-                            if (attachOpen) scheme.primary else scheme.onSurfaceVariant,
-                            Modifier.size(19.dp))
+                            if (attachOpen) scheme.primary else scheme.onSurface,
+                            Modifier.size(controlIconSize))
                     }
                 }
             }
@@ -3831,12 +3841,12 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                 // 退役（＋面板里「相机」tile 照旧），腾出的位置给豆包同款声纹/模型钮。
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GhostCircleButton(onClick = onToggleVoice,
+                    horizontalArrangement = Arrangement.spacedBy(controlGap)) {
+                    GhostCircleButton(onClick = onToggleVoice, size = controlSize,
                         fill = if (voiceMode) scheme.primaryContainer else null,
                         label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
-                        if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(19.dp))
-                        else FenverIcon(FenverIcon.VoiceWave, scheme.onSurfaceVariant, Modifier.size(19.dp))
+                        if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))
+                        else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
                     }
                     // v0.41：输入卡里不再有模型钮/上下文环——用户点名「对话框的模型切换删了吧，
                     // 右上角不是有了吗」。模型切换只保留顶栏那一处，上下文长度也已撤掉，
@@ -3844,28 +3854,31 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     Spacer(Modifier.weight(1f))
                     if (busy) {
                         // 生成中：右侧只留「停止」一枚，＋/发送都让位，避免误点
-                        Row(Modifier.clip(CircleShape)
-                            .background(scheme.surface, CircleShape)
-                            .clickable(onClickLabel = "停止生成", onClick = onStop)
-                            .heightIn(min = 48.dp).padding(horizontal = 14.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(13.dp))
-                            Text("停止", fontSize = 14.sp, color = scheme.onSurface)
+                        Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+                            .clickable(role = Role.Button, onClickLabel = "停止生成", onClick = onStop),
+                            contentAlignment = Alignment.Center) {
+                            Row(Modifier.heightIn(min = controlSize)
+                                .background(scheme.surface, CircleShape)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(controlGap)) {
+                                FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(controlIconSize))
+                                Text("停止", fontSize = 14.sp, color = scheme.onSurface)
+                            }
                         }
                     } else {
-                        GhostCircleButton(onClick = onToggleAttach,
+                        GhostCircleButton(onClick = onToggleAttach, size = controlSize,
                             rotation = if (attachOpen) 45f else 0f,
                             fill = if (attachOpen) scheme.primaryContainer else null,
                             label = if (attachOpen) "收起附件" else "添加附件") {
-                            FenverIcon(FenverIcon.Plus, if (attachOpen) scheme.primary else scheme.onSurfaceVariant,
-                                Modifier.size(19.dp))
+                            FenverIcon(FenverIcon.Plus, if (attachOpen) scheme.primary else scheme.onSurface,
+                                Modifier.size(controlIconSize))
                         }
                         if (canSend) {
-                            // 发送：40dp 实心 primary 圆钮，无光晕；字色跟着 onPrimary。
-                            GhostCircleButton(onClick = onSend, size = 40.dp,
+                            // 发送：与工具同尺寸的实心 primary 圆钮，无光晕。
+                            GhostCircleButton(onClick = onSend, size = controlSize,
                                 fill = scheme.primary, label = "发送消息") {
-                                FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(20.dp))
+                                FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))
                             }
                         }
                     }

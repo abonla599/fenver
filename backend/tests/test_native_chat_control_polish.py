@@ -4,20 +4,60 @@ from pathlib import Path
 UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
 
 
-def test_composer_controls_share_visible_size_and_independent_touch_target():
-    ghost = UI.split("private fun GhostCircleButton(", 1)[1].split("private fun ActionPill(", 1)[0]
-    assert "size: Dp = 36.dp" in ghost
+def assert_composer_controls(source):
+    ghost = source.split("private fun GhostCircleButton(", 1)[1].split("private fun ActionPill(", 1)[0]
+    assert "size: Dp, rotation: Float = 0f" in ghost
     assert "Box(Modifier.size(48.dp).clip(CircleShape)" in ghost
     assert ghost.index(".clickable(") < ghost.index("Box(Modifier.size(size)")
     assert "rotationZ = rotation" in ghost
     assert ".border(" not in ghost
-    assert "contentDescription = label" in ghost
-    card = UI.split("private fun InputCard(", 1)[1].split("private class PopupTextToolbar", 1)[0]
-    assert "GhostCircleButton(onClick = onSend, size = 40.dp," in card
+    assert "contentDescription = label" in ghost and "role = Role.Button" in ghost
+    assert "fill ?: if (pressed) scheme.secondaryContainer else scheme.surface" in ghost
+    card = source.split("private fun InputCard(", 1)[1].split("private class PopupTextToolbar", 1)[0]
+    assert "composerControlsMetrics(LocalConfiguration.current.screenWidthDp - 24)" in card
+    assert "val controlSize = controlMetrics.visualDiameterDp.dp" in card
+    assert "val controlIconSize = controlMetrics.iconDp.dp" in card
+    assert "val controlGap = controlMetrics.gapDp.dp" in card
+    assert "BoxWithConstraints(" not in card
+    assert "GhostCircleButton(onClick = onSend, size = controlSize," in card
     assert 'fill = scheme.primary, label = "发送消息"' in card
-    assert card.count("GhostCircleButton(onClick = onToggleVoice,") == 2
-    assert card.count("GhostCircleButton(onClick = onToggleAttach,") == 2
-    assert '.clickable(onClickLabel = "停止生成", onClick = onStop)' in card
+    assert card.count("GhostCircleButton(onClick = onToggleVoice, size = controlSize,") == 2
+    assert card.count("GhostCircleButton(onClick = onToggleAttach, size = controlSize,") == 2
+    assert card.count("FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))") == 2
+    assert card.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 2
+    assert "FenverIcon.VoiceWave" not in card
+    assert "Modifier.size(19.dp)" not in card
+    assert "FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))" in card
+    assert '.clickable(role = Role.Button, onClickLabel = "停止生成", onClick = onStop)' in card
+    assert "Row(Modifier.heightIn(min = controlSize)" in card
+    assert "FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(controlIconSize))" in card
+
+
+def test_composer_controls_share_visible_size_and_independent_touch_target():
+    assert_composer_controls(UI)
+    import pytest
+    for old, new in (
+        ("Box(Modifier.size(48.dp).clip(CircleShape)", "Box(Modifier.size(36.dp).clip(CircleShape)"),
+        ("GhostCircleButton(onClick = onSend, size = controlSize,", "GhostCircleButton(onClick = onSend, size = 28.dp,"),
+        ("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))",
+         "else FenverIcon(FenverIcon.VoiceWave, scheme.onSurface, Modifier.size(controlIconSize))"),
+        ("composerControlsMetrics(LocalConfiguration.current.screenWidthDp - 24)",
+         "composerControlsMetrics(LocalConfiguration.current.screenHeightDp - 24)"),
+    ):
+        assert old in UI
+        with pytest.raises(AssertionError):
+            assert_composer_controls(UI.replace(old, new, 1))
+
+
+def test_responsive_sizing_policy_is_bounded_and_uses_canonical_high_contrast_roles():
+    src = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
+    policy = (src / "ComposerControlsPolicy.kt").read_text()
+    assert "if (availableWidthDp < 336)" in policy
+    assert "ComposerControlsMetrics(38, 22, 6, 7, 4)" in policy
+    assert "ComposerControlsMetrics(40, 24, 8, 8, 6)" in policy
+    icons = (src / "Icons.kt").read_text()
+    mic = icons.split("private fun DrawScope.drawMic(", 1)[1].split("/** 键盘", 1)[0]
+    assert "drawRoundRect(" in mic and "drawArc(" in mic and "seg(" in mic
 
 
 def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract():

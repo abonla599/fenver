@@ -2,6 +2,7 @@ package xyz.fenever.assistant.nativeapp.ui
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.random.Random
 
 class HomeDeckStateTest {
     @Test fun continuousDragClampsAndReverses() {
@@ -86,23 +87,81 @@ class HomeDeckStateTest {
         assertEquals(270, homeDeckSettleDurationMs(0.5f, 0f))
         assertTrue(homeDeckSettleDurationMs(0.9f, 1f) < homeDeckSettleDurationMs(0.4f, 1f))
     }
-    @Test fun curatedStartersAreStableDistinctAndRotate() {
-        assertTrue(HOME_QUICK_PROMPT_GROUPS.flatten().distinct().size >= 24)
-        val today = homeQuickPrompts(8, 2, 355, 3)
-        assertEquals(3, today.distinct().size)
-        assertEquals(3, today.map(::homeStarterKind).distinct().size)
-        assertEquals(today, homeQuickPrompts(8, 2, 355, 3))
-        assertNotEquals(today, homeQuickPrompts(8, 2, 355, 4))
-        assertNotEquals(today, homeQuickPrompts(19, 2, 355, 3))
-        assertNotEquals(today, homeQuickPrompts(8, 7, 355, 3))
-        repeat(16) { epoch ->
-            val workday = homeQuickPrompts(19, 2, 355, epoch)
-            assertTrue(workday.none { it.contains("周末") })
-            assertTrue(workday.all { text -> HOME_QUICK_PROMPT_GROUPS.any { text in it } })
+    @Test fun curatedStartersRandomizeAcrossSeedsAndUseDistinctKinds() {
+        val catalog = HOME_QUICK_PROMPT_GROUPS.flatten()
+        assertEquals(80, catalog.size)
+        assertEquals(80, catalog.distinct().size)
+        val samples = (0..31).map { seed ->
+            homeQuickPrompts(2, emptySet(), emptySet(), Random(seed))
         }
-        assertTrue((0..31).any { epoch ->
-            homeQuickPrompts(19, 7, 355, epoch).any { it.contains("周末") }
+        assertTrue(samples.distinct().size > 20)
+        samples.forEach { sample ->
+            assertEquals(3, sample.distinct().size)
+            assertEquals(3, sample.map(::homeStarterKind).distinct().size)
+            assertTrue(sample.all { it in catalog && !it.contains("周末") })
+        }
+        assertTrue((0..100).any { seed ->
+            homeQuickPrompts(7, emptySet(), emptySet(), Random(seed)).any { it.contains("周末") }
         })
+    }
+
+    @Test fun starterLeaseSurvivesHomeRemountWithoutAdvancingRandomState() {
+        val rotation = HomeStarterRotation(Random(42))
+        val control = HomeStarterRotation(Random(42))
+        val scope = HomeDeckScope("owner", "server", "session", 1)
+        val first = rotation.forScope(scope, 2)
+        assertEquals(control.forScope(scope, 2), first)
+        // A same-scope call (including calendar change) is not a new sample.
+        repeat(30) { assertEquals(first, rotation.forScope(scope, 7)) }
+        val next = HomeDeckScope("owner", "server", "new-session", 2)
+        assertEquals(control.forScope(next, 2), rotation.forScope(next, 2))
+    }
+
+    @Test fun starterLeaseNeverRepeatsAdjacentEvenWhenCategoryBagsRefill() {
+        val rotation = HomeStarterRotation(Random(8))
+        var previous = emptySet<String>()
+        val perKind = HomeStarterKind.values().associateWith { mutableSetOf<String>() }
+        val eligibleByKind = HOME_QUICK_PROMPT_GROUPS.map { group -> group.filterNot { it.contains("周末") }.toSet() }
+        repeat(200) { epoch ->
+            val next = rotation.forScope(HomeDeckScope("owner", "server", "s$epoch", epoch), 2)
+            assertEquals(3, next.size)
+            assertEquals(3, next.map(::homeStarterKind).distinct().size)
+            assertTrue(next.toSet().intersect(previous).isEmpty())
+            next.forEach { prompt ->
+                val kind = homeStarterKind(prompt)
+                val seen = perKind.getValue(kind)
+                if (prompt in seen) {
+                    assertEquals(eligibleByKind[kind.ordinal], seen)
+                    seen.clear()
+                }
+                assertTrue(seen.add(prompt))
+            }
+            previous = next.toSet()
+        }
+    }
+
+    @Test fun starterLeaseClearsGeneratedHistoryOnOwnerOrServerChange() {
+        // Compare against the same RNG stream with deliberately empty prior sets.
+        val rotation = HomeStarterRotation(Random(11))
+        val expectedRandom = Random(11)
+        val first = homeQuickPrompts(2, emptySet(), emptySet(), expectedRandom)
+        assertEquals(first, rotation.forScope(HomeDeckScope("a", "x", "s", 1), 2))
+        val second = homeQuickPrompts(2, emptySet(), emptySet(), expectedRandom)
+        assertEquals(second, rotation.forScope(HomeDeckScope("b", "x", "s", 1), 2))
+        val third = homeQuickPrompts(2, emptySet(), emptySet(), expectedRandom)
+        assertEquals(third, rotation.forScope(HomeDeckScope("b", "y", "s", 1), 2))
+    }
+
+    @Test fun starterLeaseExcludesPreviousAcrossCalendarChange() {
+        val rotation = HomeStarterRotation(Random(73))
+        var previous = emptySet<String>()
+        repeat(100) { epoch ->
+            val day = if (epoch % 2 == 0) 7 else 2
+            val next = rotation.forScope(HomeDeckScope("owner", "server", "s$epoch", epoch), day)
+            assertTrue(next.toSet().intersect(previous).isEmpty())
+            if (day == 2) assertTrue(next.none { it.contains("周末") })
+            previous = next.toSet()
+        }
     }
 
     @Test fun layerInterpolationUsesFixedEndpoints() {

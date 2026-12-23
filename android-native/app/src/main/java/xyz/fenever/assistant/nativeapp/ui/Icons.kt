@@ -201,14 +201,16 @@ private fun DrawScope.drawCamera(tint: Color, k: Float, sw: Float) {
     dot(tint, k, 18f, 10.3f)
 }
 
-/** 麦克风：胶囊 + 抱弧 + 短杆底座（胶囊是圆形体，不吃方框切角）。 */
+/** 麦克风：圆头拾音体 + U 形抱弧 + 短杆底座，语音入口清晰易认。 */
 private fun DrawScope.drawMic(tint: Color, k: Float, sw: Float) {
-    drawRoundRect(tint, Offset(9.3f * k, 2.4f * k), Size(5.4f * k, 10.8f * k),
-        CornerRadius(2.7f * k, 2.7f * k), style = Stroke(width = sw))
-    drawArc(tint, 0f, 180f, false, Offset(5.8f * k, 6f * k), Size(12.4f * k, 12.4f * k),
+    drawRoundRect(tint, Offset(8.5f * k, 2.4f * k), Size(7f * k, 11f * k),
+        CornerRadius(3.5f * k, 3.5f * k), style = Stroke(width = sw))
+    drawArc(tint, 0f, 180f, false, Offset(5.2f * k, 5.1f * k), Size(13.6f * k, 13.6f * k),
         style = Stroke(width = sw, cap = StrokeCap.Round))
-    seg(tint, sw, k, 12f to 18.8f, 12f to 21.2f)
-    seg(tint, sw, k, 8.8f to 21.4f, 15.2f to 21.4f)
+    seg(tint, sw, k, 5.2f to 10.5f, 5.2f to 11.9f)
+    seg(tint, sw, k, 18.8f to 10.5f, 18.8f to 11.9f)
+    seg(tint, sw, k, 12f to 18.7f, 12f to 21.4f)
+    seg(tint, sw, k, 8.5f to 21.4f, 15.5f to 21.4f)
 }
 
 /** 键盘：切角外框 + 键帽状态点一排 + 空格条。 */

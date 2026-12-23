@@ -86,6 +86,7 @@ private fun HomeRecommendationKind.icon(): FenverIcon = when (this) {
 @Composable
 internal fun HomeDeckHost(
     deckScope: HomeDeckScope,
+    starterRotation: HomeStarterRotation,
     interactive: Boolean,
     animScaleOff: Boolean,
     validateBoundary: () -> Boolean,
@@ -112,10 +113,8 @@ internal fun HomeDeckHost(
                 deckScope.epoch)
         }
         val quickPrompts = remember {
-            // No conversation text or account data is read for new-chat local suggestions.
-            homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY),
-                now.get(java.util.Calendar.DAY_OF_WEEK), now.get(java.util.Calendar.DAY_OF_YEAR),
-                deckScope.epoch)
+            // Only the current display lease and calendar day enter this local RNG.
+            starterRotation.forScope(deckScope, now.get(java.util.Calendar.DAY_OF_WEEK))
         }
         fun publishBoundary() {
             expanded = motion.expanded
