@@ -1319,75 +1319,20 @@ def get_approval_status(ticket_id: str,
     }
 
 # ---------- 会话管理 ----------
-# 归属只由 principal 推导：路由不接受任何来自 body/query/path 的 user_id 或
-# owner，否则"我是谁"就成了客户端说了算。
-# 非本人一律 404 而不是 403：403 等于承认这个 id 存在，session_id 是 uuid4，
-# 但只要有一次 403 漏出来，这个接口就成了"哪些会话真实存在"的探测器。
-@app.post("/v1/sessions")
-def create_session(model: Optional[str] = None,
-                         principal: Principal = CurrentPrincipal):
-    # 默认不再刻服务商名（F-1f）。会话上的 model 只是展示元数据——真正用哪个
-    # provider 是每次聊天时 resolve 决定的，这里传空串而不是 None：老记录与
-    # 白名单投影里该字段一直是字符串，别让"没指定"把形状改成 null。
-    return sessions_store.create(model or "", owner=principal.user_id)
+# 这里只负责组装，真实 HTTP 处理器与请求模型由独立模块维护。
+# 与聊天/建议/导出共用这一份实时 SessionStore，不在 router 导入时创建第二份。
+from app.session.session_router import (MessageReactionRequest, SessionMessagesRequest,
+                                        SessionRoutes)
 
-@app.get("/v1/sessions")
-def list_sessions(principal: Principal = CurrentPrincipal):
-    return {"sessions": sessions_store.list_summaries(principal.user_id)}
-
-@app.get("/v1/sessions/{session_id}")
-def get_session(session_id: str, principal: Principal = CurrentPrincipal):
-    session = sessions_store.get(session_id, owner=principal.user_id)
-    if session is None:
-        # 404 而非 403：403 等于承认这个 id 存在，可以被拿来枚举
-        raise HTTPException(status_code=404, detail="会话不存在")
-    # 投影而不是裸记录：owner 是存储内部字段，列表侧早有白名单，详情没有就等于
-    # 三条读路径各说各话，下一个加字段的人只能猜该抄哪一条。
-    return sessions_store.public(session)
-
-@app.delete("/v1/sessions/{session_id}")
-def delete_session(session_id: str, principal: Principal = CurrentPrincipal):
-    if sessions_store.delete(session_id, owner=principal.user_id):
-        return {"status": "deleted", "session_id": session_id}
-    raise HTTPException(status_code=404, detail="会话不存在")
-
-class SessionMessagesRequest(BaseModel):
-    # 整份回写与单次聊天不是一个量：前端每次发消息都回写整份历史，500 条是
-    # "会话还能正常存回去"的上限，不是"一次对话能带多少轮"。
-    messages: List[Dict[str, Any]] = Field(default_factory=list,
-                                           max_length=MAX_SESSION_MESSAGES)
-
-@app.put("/v1/sessions/{session_id}/messages")
-def replace_session_messages(session_id: str, req: SessionMessagesRequest,
-                                   principal: Principal = CurrentPrincipal):
-    """整体替换会话消息，使前端编辑/删除/重新生成后的视图与后端一致。"""
-    try:
-        replaced = sessions_store.replace(session_id, principal.user_id, req.messages)
-    except SessionLimitError as e:
-        # 422 而不是 404：replace 返回 False 的含义是"没有这条会话"，而超限是
-        # "这条会话存在，但你给的这份历史存不下"。混成 404 只会让客户端把一次
-        # 永远存不下的回写当成会话丢了，反复重试。
-        raise HTTPException(status_code=422, detail=hide_paths(str(e)))
-    if not replaced:
-        raise HTTPException(status_code=404, detail="会话不存在")
-    return {"status": "updated", "count": len(req.messages)}
-
-class MessageReactionRequest(BaseModel):
-    emoji: Optional[str] = Field(..., max_length=8)
-
-
-@app.put("/v1/sessions/{session_id}/messages/{message_ref}/reaction")
-def set_message_reaction(session_id: str, message_ref: str, request: MessageReactionRequest,
-                         principal: Principal = CurrentPrincipal):
-    if request.emoji is not None and request.emoji not in REACTION_EMOJI:
-        raise HTTPException(400, detail="不支持的表情")
-    try:
-        result = sessions_store.set_reaction(session_id, principal.user_id, message_ref, request.emoji)
-    except OSError as exc:
-        raise HTTPException(503, detail="表情未能保存，请重试") from exc
-    if result is None:
-        raise HTTPException(404, detail="消息不存在或已失效，请刷新会话")
-    return result
+_session_routes = SessionRoutes(lambda: sessions_store)
+app.include_router(_session_routes.router)
+# Prior Python imports keep pointing at the actual registered endpoints.
+create_session = _session_routes.create_session
+list_sessions = _session_routes.list_sessions
+get_session = _session_routes.get_session
+delete_session = _session_routes.delete_session
+replace_session_messages = _session_routes.replace_session_messages
+set_message_reaction = _session_routes.set_message_reaction
 
 
 # ---------- 日程（"今天该干什么"那份清单） ----------

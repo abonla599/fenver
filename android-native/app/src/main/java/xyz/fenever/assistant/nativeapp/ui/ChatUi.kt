@@ -227,9 +227,7 @@ data class QueuedMsg(val id: String, val text: String,
 /** 插话请求：「就现在发这一条」连同出发时的会话坐标——流收尾时对不上号就把它
  *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
 private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
-private data class AttachmentLaunch(val navigation: SessionReadTicket, val scope: MessageScope)
 private data class VoiceOrigin(val navigation: SessionReadTicket, val identity: RenewalIdentity)
-private data class AttachmentPayload(val bytes: ByteArray, val name: String, val mime: String)
 
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
 private const val QUEUE_DRAFT_KEY = "__draft__"
@@ -1021,28 +1019,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()
     fun beginAttachment(slot: ExternalInputSlot<AttachmentLaunch>, launch: () -> Unit) {
         val ticket = AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer))
-        if (!attachmentCurrent(ticket) || !slot.begin(ticket)) return
-        try { launch() } catch (e: Exception) {
-            slot.cancel(ticket)
-            if (attachmentCurrent(ticket)) setStatus("无法打开附件选择：" + e.message, true)
+        launchAttachmentPicker(slot, ticket, ::attachmentCurrent, launch) { e ->
+            setStatus("无法打开附件选择：" + e.message, true)
         }
     }
     fun uploadPicked(ticket: AttachmentLaunch, failure: String, read: () -> AttachmentPayload) {
         if (!attachmentCurrent(ticket)) return
         scope.launch {
-            try {
-                val payload = withContext(Dispatchers.IO) {
-                    if (!ticket.scope.current()) throw CancellationException("attachment scope changed")
-                    read()
-                }
-                if (!attachmentCurrent(ticket)) return@launch
-                val u = Api.upload(payload.bytes, payload.name, payload.mime, ticket.scope)
-                if (attachmentCurrent(ticket)) pending = pending + AttItem(u.id, u.name, u.kind, u.size)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (attachmentCurrent(ticket)) setStatus(failure + e.message, true)
-            }
+            completeAttachmentUpload(ticket, ::attachmentCurrent, read,
+                onAccepted = { pending = pending + it },
+                onFailure = { setStatus(failure + it.message, true) })
         }
     }
     val picker = key(navigationStore) {
@@ -1993,25 +1979,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Only the exact finished turn may promote its confirmed interrupt. Unknown
     // history cannot authorize another dispatch; the original bucket is paused.
     afterStreamEnd = { sid, epoch, normal, verifiedTerminal, operation ->
-        val command = relayDispatch.takeInterrupt(operation)
-        if (command != null) {
-            val claim = command.dispatch
-            val origin = claim.origin
-            if (origin.identity == Prefs.requestIdentity() && hostCurrent() &&
-                origin.ticket.sessionId == sid && origin.ticket.epoch == epoch &&
-                navigation.current(origin.ticket, ::identityCurrent) && !historyWritesBlocked() && verifiedTerminal) {
-                relayQueue.pause(origin.key)
-                val promoted = relayDispatch.promote(command)
-                if (promoted != null) sendNow(promoted.item.text, reply = null, queuedDispatch = promoted)
-                else relayQueue.retain(origin.key, claim.item)
-            } else if (origin.identity == Prefs.requestIdentity() && hostCurrent()) {
-                relayQueue.retain(origin.key, claim.item)
-                if (origin.ticket.sessionId == sessionId && origin.ticket.epoch == sessionEpoch && historyWritesBlocked())
-                    historyWriteStatus()
-                else setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
-            }
-        } else {
-            maybeRelay(sid, epoch, normal)
+        when (val result = resolveRelayTerminal(sid, epoch, verifiedTerminal, operation,
+            relayDispatch, relayQueue,
+            identityAndHostCurrent = { origin -> origin.identity == Prefs.requestIdentity() && hostCurrent() },
+            navigationCurrent = { origin -> navigation.current(origin.ticket, ::identityCurrent) },
+            selectionMatches = { origin -> origin.ticket.sessionId == sessionId && origin.ticket.epoch == sessionEpoch },
+            historyWritesBlocked = ::historyWritesBlocked)) {
+            RelayTerminalAction.Automatic -> maybeRelay(sid, epoch, normal)
+            RelayTerminalAction.NoAction -> Unit
+            RelayTerminalAction.HistoryBlocked -> historyWriteStatus()
+            RelayTerminalAction.RetainedAfterSwitch -> setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
+            is RelayTerminalAction.Send -> sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)
         }
     }
 

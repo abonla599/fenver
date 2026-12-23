@@ -46,7 +46,7 @@ def assert_preflight_contract(chat, state):
     assert "busy || preparingSend" in relay
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in relay
     assert "pending = item.attachments" not in chat and "pending = fn.item.attachments" not in chat
-    assert "sendNow(promoted.item.text, reply = null, queuedDispatch = promoted)" in chat
+    assert "sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)" in chat
     assert "OutgoingIntent(text, attachments.toList(), replyRef)" in state
     assert "fun handoffPreparation(" in state and "fun abandonPreparation(" in state
 
@@ -65,7 +65,7 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("outgoingPreflight.beginOpening(operation, turnScope())", "true"),
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
         ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
-        ("sendNow(promoted.item.text, reply = null, queuedDispatch = promoted)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
+        ("sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):

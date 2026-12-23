@@ -68,8 +68,12 @@ def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue(
     relay = UI.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
     assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
     forced = UI.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
-    assert "navigation.current(origin.ticket, ::identityCurrent) && !historyWritesBlocked()" in forced
-    assert "relayQueue.retain(origin.key, claim.item)" in forced
+    assert "resolveRelayTerminal(sid, epoch, verifiedTerminal, operation," in forced
+    assert "navigationCurrent = { origin -> navigation.current(origin.ticket, ::identityCurrent) }" in forced
+    assert "historyWritesBlocked = ::historyWritesBlocked" in forced
+    terminal = UI_PATH.with_name("RelayTerminalCoordinator.kt").read_text()
+    assert "navigationCurrent(origin) && !historyWritesBlocked() && verifiedTerminal" in terminal
+    assert "relayQueue.retain(origin.key, claim.item)" in terminal
 
     buckets = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/RelayQueueBuckets.kt"
     retain = buckets.read_text().split("fun retain(", 1)[1].split("fun takeHead(", 1)[0]

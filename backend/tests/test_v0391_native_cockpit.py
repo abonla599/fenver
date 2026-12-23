@@ -239,7 +239,7 @@ def test_native_relay_relay_and_force_next():
     # 立即插话：对不上号的那一条要回队首并暂停，不能丢
     assert "relayQueueVm.reserveInterrupt(item, origin, turn)" in c
     assert "QueueOrigin(confirmation.identity, confirmation.ticket, key)" in c
-    assert "relayQueue.retain(origin.key, claim.item)" in c and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
+    assert "relayQueue.retain(origin.key, claim.item)" in _c("ui/RelayTerminalCoordinator.kt") and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
     # 插话前已存在的旧 forceNext 覆盖语义：先占位后停流
     fn_at = c.index("relayQueueVm.reserveInterrupt(item, origin, turn)")
     stop_at = c.index("stopNow()", fn_at)
@@ -584,12 +584,16 @@ def test_c1_force_next_send_requires_current_session_coordinates():
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
     # 对号支路：被停流的坐标（与靶同源、恒真）+ 当前屏幕坐标（真判据）缺一不可
+    assert "resolveRelayTerminal(sid, epoch, verifiedTerminal, operation," in ae
+    assert "navigationCurrent = { origin -> navigation.current(origin.ticket, ::identityCurrent) }" in ae
+    assert "identityAndHostCurrent = { origin -> origin.identity == Prefs.requestIdentity() && hostCurrent() }" in ae
+    terminal = _block(_c("ui/RelayTerminalCoordinator.kt"), "fun resolveRelayTerminal(")
     for needle in ("origin.ticket.sessionId == sid", "origin.ticket.epoch == epoch",
-                   "navigation.current(origin.ticket, ::identityCurrent)", "origin.identity == Prefs.requestIdentity()"):
-        assert needle in ae, f"插话放行的对号支路缺条件：{needle}"
+                   "navigationCurrent(origin)", "identityAndHostCurrent(origin)"):
+        assert needle in terminal, f"插话放行的对号支路缺条件：{needle}"
     # 对不上当前坐标时必须仍走回队支路：放回**原会话**队列头并暂停
-    assert "relayDispatch.takeInterrupt(operation)" in ae
-    assert "relayQueue.retain(origin.key, claim.item)" in ae and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队支路不再 unshift 原会话队列"
+    assert "relayDispatch.takeInterrupt(operation)" in terminal
+    assert "relayQueue.retain(origin.key, claim.item)" in terminal and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队支路不再 unshift 原会话队列"
 
 
 def test_i1_ring_remember_keys_use_values_not_sizes():
@@ -612,7 +616,8 @@ def test_m2_relay_gate_cleared_only_at_stream_end():
     → tail 断言红；删掉同步段的 sessions.any → 第二条断言红。"""
     c = _c("ui/ChatUi.kt")
     ae = _block(c, "afterStreamEnd = {")
-    assert "relayDispatch.takeInterrupt(operation)" in ae and "relayDispatch.finish(queuedDispatch)" in c, "收尾入口没统一清防重入闸"
+    assert "resolveRelayTerminal(sid, epoch, verifiedTerminal, operation," in ae
+    assert "relayDispatch.takeInterrupt(operation)" in _c("ui/RelayTerminalCoordinator.kt") and "relayDispatch.finish(queuedDispatch)" in c, "收尾入口没统一清防重入闸"
     mr = _block(c, "fun maybeRelay(")
     # 同步段加纯内存判据：保证 sendNow 里 ensureSession() 立即返回 true，
     # 不在「闸已清、busy 未置真」的窗口里挂起

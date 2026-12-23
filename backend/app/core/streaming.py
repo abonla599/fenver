@@ -429,44 +429,29 @@ def stream_chat_events(
                                                   elapsed_ms=0, truncated=False))
                     continue
 
-                # v0.31 审批层：需要审批的工具先检查是否已确认
-                if approval.needs_approval(name):
-                    if approval.is_round_fused(user_id, name):
-                        blocked_msg = (f"{name} 已被用户拒绝，本轮不再重试。"
-                                       "请基于已有信息回答用户。")
-                        msgs.append({"role": "tool", "tool_call_id": call_id,
-                                     "content": blocked_msg})
-                        if rich:
-                            rframe = se.tool_result_frame(call_id, name, False, blocked_msg,
-                                                          elapsed_ms=0, truncated=False)
-                            _push_frame(rframe)
-                            yield rframe
-                            _record_step(se.step_tool(call_id, name, label, False, blocked_msg,
-                                                      elapsed_ms=0, truncated=False))
-                        continue
-                    # 创建审批请求
-                    approval_req = approval.create_approval_request(name, parsed_args if isinstance(parsed_args, dict) else {}, user_id)
-                    pending_msg = (f"〔审批待确认〕{name} 需要用户确认后才能执行。"
-                                   f"票据 ID: {approval_req['ticket_id']}。"
-                                   "请告知用户点击确认卡片。")
+                # 聊天审批入口同非流式；SSE 只对新的待审批票据发确认帧。
+                gate = approval.prepare_chat_approval(
+                    name, parsed_args if isinstance(parsed_args, dict) else {}, user_id)
+                if gate is not None:
                     msgs.append({"role": "tool", "tool_call_id": call_id,
-                                 "content": pending_msg})
+                                 "content": gate.message})
                     if rich:
-                        # 发一条审批请求帧（客户端据此显示确认卡片）
-                        approval_frame = {
-                            "type": se.FRAME_APPROVAL_REQUEST,
-                            "ticket_id": approval_req["ticket_id"],
-                            "tool_name": name,
-                            "plan_summary": approval_req["plan_summary"],
-                            "expires_at": approval_req["expires_at"],
-                        }
-                        _push_frame(approval_frame)
-                        yield approval_frame
-                        rframe = se.tool_result_frame(call_id, name, False, pending_msg,
+                        approval_req = gate.request
+                        if approval_req is not None:
+                            approval_frame = {
+                                "type": se.FRAME_APPROVAL_REQUEST,
+                                "ticket_id": approval_req["ticket_id"],
+                                "tool_name": name,
+                                "plan_summary": approval_req["plan_summary"],
+                                "expires_at": approval_req["expires_at"],
+                            }
+                            _push_frame(approval_frame)
+                            yield approval_frame
+                        rframe = se.tool_result_frame(call_id, name, False, gate.message,
                                                       elapsed_ms=0, truncated=False)
                         _push_frame(rframe)
                         yield rframe
-                        _record_step(se.step_tool(call_id, name, label, False, pending_msg,
+                        _record_step(se.step_tool(call_id, name, label, False, gate.message,
                                                   elapsed_ms=0, truncated=False))
                     continue
 

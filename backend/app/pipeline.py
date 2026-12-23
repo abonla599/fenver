@@ -266,36 +266,18 @@ class ChatPipeline:
                                     tool_call.id, name, _tool_label(name, args),
                                     False, blocked, elapsed_ms=0, truncated=False))
                             continue
-                        # v0.31 审批层：需要审批的工具先检查是否已确认
-                        if approval.needs_approval(name):
-                            if approval.is_round_fused(self.user_id, name):
-                                blocked_msg = (f"{name} 已被用户拒绝，本轮不再重试。"
-                                               "请基于已有信息回答用户。")
-                                msgs.append({
-                                    "role": "tool",
-                                    "tool_call_id": tool_call.id,
-                                    "content": blocked_msg,
-                                })
-                                if rich:
-                                    trace_out.append(se.step_tool(
-                                        tool_call.id, name, _tool_label(name, args),
-                                        False, blocked_msg, elapsed_ms=0, truncated=False))
-                                continue
-                            # 创建审批请求（票据在服务端，客户端通过帧拿到 ticket_id）
-                            approval_req = approval.create_approval_request(
-                                name, args, self.user_id)
-                            pending_msg = (f"〔审批待确认〕{name} 需要用户确认后才能执行。"
-                                           f"票据 ID: {approval_req['ticket_id']}。"
-                                           "请告知用户点击确认卡片。")
+                        # 聊天审批口径与流式相同，非流式只回填消息与 trace。
+                        gate = approval.prepare_chat_approval(name, args, self.user_id)
+                        if gate is not None:
                             msgs.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
-                                "content": pending_msg,
+                                "content": gate.message,
                             })
                             if rich:
                                 trace_out.append(se.step_tool(
                                     tool_call.id, name, _tool_label(name, args),
-                                    False, pending_msg, elapsed_ms=0, truncated=False))
+                                    False, gate.message, elapsed_ms=0, truncated=False))
                             continue
                         print(f"[Pipeline] 调用工具: {name}({args})")
                         label = _tool_label(name, args)

@@ -375,6 +375,39 @@ def is_round_fused(user_id: str, tool_name: str) -> bool:
         return True
 
 
+@dataclass(frozen=True)
+class ChatApprovalGate:
+    """普通聊天的待审批结果；None 票据表示本轮已拒绝，无新确认卡片。"""
+
+    message: str
+    request: Optional[Dict] = None
+
+
+def prepare_chat_approval(tool_name: str, arguments: dict,
+                          user_id: str) -> Optional[ChatApprovalGate]:
+    """共享聊天侧的审批入口，仍按旧次序判需要审批、再查拒绝、最后建票。
+
+    回 None 只表示聊天侧不需要创建确认卡片，并不是执行授权：执行器仍按
+    registry 和票据验证作最终判决。调用者必须先过自己的 RoundGuard；
+    本函数不执行工具、不消费票据，也不改变模型记账或 SSE 帧时序。
+    后台任务用带 task_ref 的独立授权停点，不能使用聊天的 user/tool 熔断。
+    """
+    if not needs_approval(tool_name):
+        return None
+    if is_round_fused(user_id, tool_name):
+        return ChatApprovalGate(
+            f"{tool_name} 已被用户拒绝，本轮不再重试。"
+            "请基于已有信息回答用户。"
+        )
+    request = create_approval_request(tool_name, arguments, user_id)
+    return ChatApprovalGate(
+        f"〔审批待确认〕{tool_name} 需要用户确认后才能执行。"
+        f"票据 ID: {request['ticket_id']}。"
+        "请告知用户点击确认卡片。",
+        request=request,
+    )
+
+
 def fuse_round(user_id: str, tool_name: str) -> None:
     """用户拒绝后，本轮熔断该工具。"""
     # 熔断到本轮结束（简化为 5 分钟后过期，足够覆盖一次对话）
