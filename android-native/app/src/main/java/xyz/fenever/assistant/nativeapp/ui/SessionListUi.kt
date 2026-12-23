@@ -205,28 +205,33 @@ internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionS
                 }
             }
 
-            // 独立底部账号入口保留原透明底、无边线与圆角点击反馈；整个区域仍可打开设置。
+            // 独立底部账号入口：整行仍直接打开设置；头像与设置胶囊只突出入口，
+            // 不另加边线、嵌套点击控件或滚动内容。
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
                 .heightIn(min = 56.dp)
                 .clip(RoundedCornerShape(18.dp))
-                .clickable(role = Role.Button, onClick = { onSettings(); onClose() })
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .clickable(role = Role.Button, onClickLabel = "打开账户设置",
+                    onClick = { onSettings(); onClose() })
+                .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(36.dp)
-                    .background(scheme.primaryContainer, CircleShape),
+                Box(Modifier.size(42.dp)
+                    .background(scheme.primary, CircleShape),
                     contentAlignment = Alignment.Center) {
-                    Text(Prefs.username.take(1).ifBlank { "·" },
-                        fontSize = 15.sp, color = scheme.primary,
-                        fontWeight = FontWeight.SemiBold)
+                    FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(26.dp))
                 }
-                Column(Modifier.weight(1f)) {
-                    Text(Prefs.username.ifBlank { "未登录" }, style = MaterialTheme.typography.bodyMedium,
-                        color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("设置", style = MaterialTheme.typography.bodySmall,
-                        color = scheme.onSurfaceVariant)
+                Text(Prefs.username.ifBlank { "未登录" }, style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold, color = scheme.onSurface,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                Row(Modifier.heightIn(min = 48.dp)
+                    .background(scheme.secondaryContainer, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FenverIcon(FenverIcon.Settings, scheme.onSecondaryContainer, Modifier.size(22.dp))
+                    Text("设置", style = MaterialTheme.typography.labelLarge,
+                        color = scheme.onSecondaryContainer, maxLines = 1)
                 }
-                FenverIcon(FenverIcon.Settings, xyz.fenever.assistant.nativeapp.theme.text3Color(), Modifier.size(20.dp))
             }
         }
     }

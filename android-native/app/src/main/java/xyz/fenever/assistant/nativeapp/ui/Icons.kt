@@ -50,7 +50,7 @@ enum class FenverIcon {
     ChevronDown, ChevronRight, ChevronLeft, ChevronDoubleLeft, ChevronDoubleRight,
     VoiceWave, Menu, TraceEye, StepDone, StepFailed, StepBusy, ThinkingDots,
     Close, Check, ThumbUp, ThumbDown, Trash, Edit,
-    Settings, ModelService, Model, Memory, Schedule, Reminder, Haptic,
+    Settings, Profile, ModelService, Model, Memory, Schedule, Reminder, Haptic,
     Notification, ClearCache, Info, Refresh, Moon, Mail, OpenExternal,
     License, ServiceAddress, Logout, SwapAccounts, PasswordKey, Export,
     Bolt, Star, SiteDefault, Context, Warning,
@@ -102,6 +102,7 @@ private fun DrawScope.drawFenverIcon(kind: FenverIcon, tint: Color,
         FenverIcon.Trash -> drawTrash(tint, k, sw)
         FenverIcon.Edit -> drawEdit(tint, k, sw)
         FenverIcon.Settings -> drawSettings(tint, k, sw)
+        FenverIcon.Profile -> drawProfile(tint, k, sw)
         FenverIcon.ModelService -> drawModelService(tint, k, sw)
         FenverIcon.Model -> drawModel(tint, k, sw)
         FenverIcon.Memory -> drawMemory(tint, k, sw)
@@ -397,14 +398,34 @@ private fun DrawScope.drawEdit(tint: Color, k: Float, sw: Float) {
     seg(tint, sw, k, 12.8f to 8.8f, 15.2f to 11.2f)
 }
 
-/** 设置（滑块三行）：三横 + 每行一颗空心钮——自家的"设置"不画齿轮。 */
+/** 设置入口：六齿轮廓 + 空心轴，沿用统一 24 格网、描边与圆角。 */
 private fun DrawScope.drawSettings(tint: Color, k: Float, sw: Float) {
-    seg(tint, sw, k, 4f to 7.6f, 20f to 7.6f)
-    seg(tint, sw, k, 4f to 12f, 20f to 12f)
-    seg(tint, sw, k, 4f to 16.4f, 20f to 16.4f)
-    drawCircle(tint, 1.9f * k, Offset(9f * k, 7.6f * k), style = Stroke(width = sw))
-    drawCircle(tint, 1.9f * k, Offset(15f * k, 12f * k), style = Stroke(width = sw))
-    drawCircle(tint, 1.9f * k, Offset(7.4f * k, 16.4f * k), style = Stroke(width = sw))
+    val gear = Path()
+    var first = true
+    val tooth = listOf(-30f to 7.1f, -18f to 7.1f, -14f to 9.5f,
+        14f to 9.5f, 18f to 7.1f)
+    repeat(6) { index ->
+        tooth.forEach { (offset, radius) ->
+            val angle = (-90f + index * 60f + offset) * kotlin.math.PI.toFloat() / 180f
+            val x = (12f + radius * cos(angle)) * k
+            val y = (12f + radius * sin(angle)) * k
+            if (first) { gear.moveTo(x, y); first = false } else gear.lineTo(x, y)
+        }
+    }
+    gear.close()
+    drawPath(gear, tint, style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    drawCircle(tint, 3.2f * k, Offset(12f * k, 12f * k), style = Stroke(width = sw))
+}
+
+/** 账户图标：清晰的人形轮廓，不依赖名字首字或设备字体。 */
+private fun DrawScope.drawProfile(tint: Color, k: Float, sw: Float) {
+    drawCircle(tint, 3.5f * k, Offset(12f * k, 7.2f * k), style = Stroke(width = sw))
+    val shoulders = Path().apply {
+        moveTo(4.8f * k, 20f * k)
+        cubicTo(4.8f * k, 15.5f * k, 8f * k, 13.6f * k, 12f * k, 13.6f * k)
+        cubicTo(16f * k, 13.6f * k, 19.2f * k, 15.5f * k, 19.2f * k, 20f * k)
+    }
+    drawPath(shoulders, tint, style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
 
 /** 模型服务（#）：井字四线，抽屉与设置页同一语义同一枚。 */

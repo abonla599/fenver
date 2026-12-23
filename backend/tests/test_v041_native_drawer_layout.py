@@ -43,7 +43,8 @@ def test_footer_is_outside_weighted_scroll_and_uses_system_insets():
     assert DRAWER.index("items(list, key = { it.session_id })") < end
     footer = DRAWER.index("Prefs.username.ifBlank")
     assert footer > end, "account must not scroll away with the session list"
-    assert '.clickable(role = Role.Button, onClick = { onSettings(); onClose() })' in DRAWER[end:footer]
+    assert '.clickable(role = Role.Button, onClickLabel = "打开账户设置",' in DRAWER[end:footer]
+    assert 'onClick = { onSettings(); onClose() })' in DRAWER[end:footer]
     assert ".heightIn(min = 56.dp)" in DRAWER[end:footer]
     assert "Spacer(Modifier.height" not in DRAWER[end:footer]
 
@@ -71,13 +72,48 @@ def test_drawer_uses_original_color_roles_not_desaturated_new_palette():
     assert re.search(r'Text\("会话",[\s\S]*?color = scheme.onSurface,', DRAWER)
     assert re.search(r'Text\(label,[\s\S]*?color = xyz.fenever.assistant.nativeapp.theme.text3Color\(\)', DRAWER)
     footer = DRAWER.split("// 独立底部账号入口", 1)[1].split("pendingDelete?.let", 1)[0]
-    # Only the original avatar has a colored background: the account row itself is transparent.
-    assert footer.count(".background(") == 1
-    assert ".background(scheme.primaryContainer, CircleShape)" in footer
-    assert "color = scheme.primary" in footer and "color = scheme.onSurfaceVariant" in footer
-    assert "FenverIcon(FenverIcon.Settings, xyz.fenever.assistant.nativeapp.theme.text3Color()" in footer
+    # Only the circular avatar and right-hand pill have colored backgrounds;
+    # the account row itself remains transparent and border-free.
+    assert footer.count(".background(") == 2
+    assert ".background(scheme.primary, CircleShape)" in footer
+    assert "FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(26.dp))" in footer
+    assert ".background(scheme.secondaryContainer, RoundedCornerShape(16.dp))" in footer
+    assert "FenverIcon(FenverIcon.Settings, scheme.onSecondaryContainer, Modifier.size(22.dp))" in footer
+    assert "color = scheme.onSurface," in footer and "color = scheme.onSecondaryContainer," in footer
+    assert "Prefs.username.take(1)" not in footer
+    assert 'Text("设置", style = MaterialTheme.typography.labelLarge' in footer
+    assert footer.count(".clickable(") == 1 and footer.count(".heightIn(min = 48.dp)") == 1
     row = DRAWER.split("private fun SessionDrawerRow(", 1)[1]
     assert ".then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)" in row
+
+
+def test_drawer_footer_icon_contrast_uses_canonical_theme_colors():
+    theme = (UI.parent / "theme/Theme.kt").read_text()
+    tokens = dict(re.findall(r"val (\w+) = Color\(0xFF([0-9A-Fa-f]{6})\)", theme))
+
+    def luminance(hex_color):
+        rgb = [int(hex_color[i:i + 2], 16) / 255 for i in range(0, 6, 2)]
+        linear = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb]
+        return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+    def contrast(a, b):
+        x, y = sorted((luminance(tokens[a]), luminance(tokens[b])))
+        return (y + 0.05) / (x + 0.05)
+
+    # The footer uses existing semantic color roles, not a new palette.
+    for role in ("primary = FenverTokens.Accent", "onPrimary = FenverTokens.BtnPrimaryInk",
+                 "val BtnPrimaryInk = BrandInk", "secondaryContainer = FenverTokens.Surface3",
+                 "onSecondaryContainer = FenverTokens.Text"):
+        assert role in theme
+    assert contrast("Accent", "BrandInk") >= 4.5  # profile over circular avatar
+    assert contrast("Surface3", "Text") >= 4.5    # gear and visible Settings label
+    assert contrast("Accent", "Surface") >= 3.0  # avatar contrasts with drawer itself
+
+    icons = (UI / "Icons.kt").read_text()
+    gear = icons.split("private fun DrawScope.drawSettings(", 1)[1].split("/** 账户图标", 1)[0]
+    assert "repeat(6)" in gear and "gear.close()" in gear and "drawCircle(" in gear
+    profile = icons.split("private fun DrawScope.drawProfile(", 1)[1].split("/** 模型服务", 1)[0]
+    assert "drawCircle(" in profile and "shoulders" in profile and "cubicTo(" in profile
 
 
 def assert_edge_to_edge(activity, chat, drawer, auth, voice, manifest):
