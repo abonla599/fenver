@@ -110,7 +110,7 @@ class ReActAgent:
 
         # --- 记账状态（与 pipeline/streaming 同口径） ---
         billed = empty_usage()
-        rounds = 0
+        tool_rounds = 0
         ok = True
 
         try:
@@ -124,9 +124,10 @@ class ReActAgent:
                         print(f"[ReActAgent] ⏰ {timeout_msg}")
 
                     try:
-                        summary = self._force_summarize(client, provider, messages, task)
+                        summary = self._force_summarize(client, provider, messages, task, billed=billed)
                         return f"{timeout_msg}\n\n{summary}"
                     except:
+                        ok = False
                         return timeout_msg
 
                 if self.verbose:
@@ -148,8 +149,6 @@ class ReActAgent:
                     # 用户的档位去改它的输出（判据见 test_v0391_thinking_mapping.py §13）。
                     kwargs.update(thinking_kwargs_for(provider, thinking_index))
                     response = client.chat.completions.create(**kwargs)
-                    rounds += 1
-                    msg = response.choices[0].message
                     # 记账：与 pipeline/streaming 同口径，取上游回传的 usage
                     u = getattr(response, "usage", None)
                     if u is not None:
@@ -157,7 +156,9 @@ class ReActAgent:
                         # 与两条聊天路径一致：回执也须进入本轮工具预算，达到上限
                         # 后 guard.check 拦住下一次工具，不抹去已发生的计费或结果。
                         guard.record_tokens(getattr(u, "total_tokens", 0) or 0)
+                    msg = response.choices[0].message
                 except Exception as e:
+                    ok = False
                     # 这句话会原样进 /v1/agent/run 的响应体：上游把 Authorization
                     # 打印回来不是假设，出口先过 scrub_secrets（约束：错误文案不裸走）。
                     error_msg = f"调用LLM出错: {scrub_secrets(str(e))}"
@@ -167,6 +168,7 @@ class ReActAgent:
 
                 # --- 2. 检查原生 tool_calls ---
                 if msg.tool_calls:
+                    tool_rounds += 1
                     # 把助手消息（含 tool_calls）追加进历史
                     msgs_dump = msg.model_dump() if hasattr(msg, "model_dump") else {
                         "role": "assistant", "content": msg.content,
@@ -244,8 +246,9 @@ class ReActAgent:
                 print(f"[ReActAgent] ⚠️ 达到最大轮次 {self.max_turns}，强制总结")
 
             try:
-                return self._force_summarize(client, provider, messages, task)
+                return self._force_summarize(client, provider, messages, task, billed=billed)
             except:
+                ok = False
                 return "抱歉，任务执行达到最大轮次限制，未能得出完整结论。"
         except BaseException:
             ok = False
@@ -255,7 +258,7 @@ class ReActAgent:
             usage.record_call(user_id=(user_id or "").strip() or "unattributed",
                               provider_id=provider["id"],
                               paid_by=provider.get("paid_by") or "operator",
-                              tool_rounds=max(0, rounds - 1), ok=ok, **billed)
+                              tool_rounds=tool_rounds, ok=ok, **billed)
 
     def _build_system_prompt(self) -> str:
         """构建系统提示词"""
@@ -283,7 +286,8 @@ class ReActAgent:
 - 如果任务无法完成，诚实告知用户原因
 """
 
-    def _force_summarize(self, client, provider, messages: List[Dict], task: str) -> str:
+    def _force_summarize(self, client, provider, messages: List[Dict], task: str,
+                         *, billed: Optional[Dict[str, Any]] = None) -> str:
         """强制总结当前对话"""
         summary_prompt = f"请基于以上对话历史，对任务「{task}」给出你目前能得出的最佳答案。即使信息不完整，也请尽量提供有价值的内容。"
 
@@ -295,4 +299,6 @@ class ReActAgent:
             messages=summarize_messages,
             temperature=0.5,
         )
+        if billed is not None:
+            add_usage(billed, getattr(response, "usage", None))
         return response.choices[0].message.content or ""

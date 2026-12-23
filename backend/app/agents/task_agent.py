@@ -10,7 +10,7 @@ import json
 from app.agents.task_approval import ApprovalNeeded, check_tool
 from app.core import task_progress
 from app.core.guardrails import RoundGuard
-from app.core.llm_client import get_llm_response
+from app.core.llm_client import capture_model_receipt, get_llm_response
 from app.tools.executor import execute_tool_detailed
 from app.tools.registry import is_available
 
@@ -134,9 +134,15 @@ class TaskAgent:
                              "content": f"工具执行结果: {seed}"})
 
         for turn in range(self.max_turns):
-            response = get_llm_response(self.model, messages,
-                                        provider_id=self.provider_id,
-                                        user_id=self.user_id)
+            with capture_model_receipt() as capture:
+                response = get_llm_response(self.model, messages,
+                                            provider_id=self.provider_id,
+                                            user_id=self.user_id)
+            # 同其他模型循环：只拿这一次真实 usage 的 total_tokens 入护栏，
+            # 在判工具之前累加；不从 task_usage 推断、不重复记账或补造总数。
+            receipt = capture.receipt
+            if receipt is not None and receipt.usage_reported:
+                guard.record_tokens(receipt.total_tokens)
             
             # 检查是否有工具调用
             if "<tool_call>" in response:

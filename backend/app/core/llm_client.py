@@ -8,11 +8,49 @@ streaming 里的那份重复且互不同步，是"界面模型与实际调用不
 否则普通用户拿到任务能力的那天，花钱的入口就又成了两条腿——一条记账、
 一条不记。判据在 tests/test_v025_task_ownership_contract.py。
 """
-from typing import List, Dict, Optional, Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import Iterator, List, Dict, Optional, Any
 
 from app.core import task_progress, usage
 from app.core.model_usage import empty_usage, set_usage
 from app.core.providers import store, build_client, thinking_kwargs_for
+
+
+@dataclass(frozen=True)
+class ModelCallReceipt:
+    """Internal snapshot of one successful legacy call's already projected usage."""
+
+    usage_reported: bool
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    reasoning_tokens: int
+    cached_tokens: int
+
+
+@dataclass
+class _ReceiptCapture:
+    receipt: Optional[ModelCallReceipt] = None
+
+
+_receipt_capture = ContextVar("legacy_llm_receipt_capture", default=None)
+
+
+@contextmanager
+def capture_model_receipt() -> Iterator[_ReceiptCapture]:
+    """Capture one synchronous call's receipt without changing its text API.
+
+    Only callers that need round accounting create a scope. Nested scopes,
+    exceptions and parallel execution cannot reuse a previous request's slot.
+    """
+    capture = _ReceiptCapture()
+    token = _receipt_capture.set(capture)
+    try:
+        yield capture
+    finally:
+        _receipt_capture.reset(token)
 
 
 def get_llm_response(
@@ -58,11 +96,13 @@ def get_llm_response(
     params.update(thinking_kwargs_for(provider, thinking_index))
 
     billed = empty_usage()
+    usage_reported = False
     ok = True
     try:
         response = client.chat.completions.create(**params)
         u = getattr(response, "usage", None)
         if u is not None:
+            usage_reported = True
             set_usage(billed, u)
         return response.choices[0].message.content
     except BaseException:
@@ -74,3 +114,9 @@ def get_llm_response(
                           paid_by=provider.get("paid_by") or "operator",
                           ok=ok, **billed)
         task_progress.record_model_call(provider, billed)
+        # The real ledger and task accounting above retain their single call and
+        # error behavior. Publish only the successful call's existing projection
+        # to the opt-in caller, not another usage event, and no provider secrets.
+        capture = _receipt_capture.get()
+        if ok and capture is not None:
+            capture.receipt = ModelCallReceipt(usage_reported=usage_reported, **billed)
