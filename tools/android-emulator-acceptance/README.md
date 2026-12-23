@@ -7,3 +7,17 @@ One disposable AOSP API30 x86_64 emulator (1080×2160, 440 dpi) starts with non-
 Additional observations: held recording panel stays low with existing conversation visible; release exits; actual upward swipe from greeting exposes a catalogue CTA; actual downward swipe collapses without tapping X or Back; IME visibly opens while title remains and collapses without a hidden send. Each uses actual accessibility state and screenshot (not a fabricated successful marker); unknown observations fail the test. No live chat requests allowed. `emulator-frames-advisory.txt` is raw emulator-only diagnostic, **not** smoothness/FPS evidence for a phone. Device-level D01–D15/P01–P09, true mic/recognition, OEM keyboard/gesture navigation, live server/backups, release/watchdog acceptance and real user data retention remain separate gates.
 
 `result.json`, signed provenance, synthetic UI XML/screenshots, and sanitized request path/authorization booleans are the only evidence, plus emulator and crash diagnostics. Generated private CA/key, synthetic preference file, fixture JKS and APKs reside in runner temp and are not uploaded. A failure stops acceptance; do not fill in results from assumptions.
+
+
+The emulator is launched with the official `-writable-system` option and uses
+bounded `adb root` plus direct `adb remount` before installing the ephemeral CA.
+A platform-explicit remount reboot requirement triggers a bounded reconnect
+and proof of a different kernel boot ID; arbitrary remount failures stop the
+fixture. A successful direct remount does **not** alone establish trust: the
+CA may not overwrite another root, must read back with identical SHA-256,
+root:root ownership, mode 644 and the existing system certificate SELinux
+context. This happens before installing either signed app; no unnecessary
+reboot is required after a verified write because each fresh app process
+still must actually complete HTTPS requests to the isolated fixture.
+Signed bytes, UID-based network rules and the real upgrade assertions remain
+unchanged; no TLS verification bypass or user trust configuration is used.

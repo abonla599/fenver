@@ -19,28 +19,28 @@ printf '%s\n' 'subjectAltName=IP:10.0.2.2' 'extendedKeyUsage=serverAuth' 'basicC
 openssl x509 -req -in "$work/server.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" -CAcreateserial \
   -days 1 -extfile "$work/server.ext" -out "$work/server.pem" > /dev/null 2>&1
 hash=$(openssl x509 -in "$work/ca.pem" -subject_hash_old -noout)
+[[ $hash =~ ^[0-9a-f]{8}$ ]]
 cp "$work/ca.pem" "$work/$hash.0"
 
 # Root is required only on the synthetic emulator (never a private physical phone).
 fixture_checkpoint "root UID proof"
 fixture_root
-fixture_checkpoint "disable verity"
-fixture_adb 45s disable-verity
-fixture_checkpoint "reboot after disable verity and verify changed boot ID"
-fixture_reboot
-fixture_checkpoint "root and remount disposable system"
-fixture_root
-fixture_adb 120s remount
-fixture_checkpoint "install synthetic CA"
-fixture_adb 45s push "$work/$hash.0" "/system/etc/security/cacerts/$hash.0"
-fixture_adb 20s shell chmod 644 "/system/etc/security/cacerts/$hash.0"
-fixture_adb 20s shell chown root:root "/system/etc/security/cacerts/$hash.0"
-fixture_adb 20s shell restorecon "/system/etc/security/cacerts/$hash.0"
-fixture_checkpoint "reboot after CA install and verify changed boot ID"
-fixture_reboot
-fixture_checkpoint "root and confirm ephemeral CA retained"
-fixture_root
-fixture_adb 20s shell test -f "/system/etc/security/cacerts/$hash.0"
+fixture_checkpoint "direct writable-system remount, reboot only if explicitly required"
+fixture_remount_system
+device_ca="/system/etc/security/cacerts/$hash.0"
+# Never overwrite an existing system trust root, even on this disposable device.
+fixture_adb 20s shell test ! -e "$device_ca"
+peer_context=$(fixture_peer_ca_context "$device_ca")
+ca_sha=$(sha256sum "$work/$hash.0" | awk '{print $1}')
+fixture_checkpoint "install synthetic CA into writable test system"
+fixture_adb 45s push "$work/$hash.0" "$device_ca"
+fixture_adb 20s shell chmod 644 "$device_ca"
+fixture_adb 20s shell chown root:root "$device_ca"
+fixture_adb 20s shell restorecon "$device_ca"
+fixture_verify_ca "$device_ca" "$ca_sha" "$peer_context"
+# The signed apps have not been installed or started yet. Their fresh actual
+# HTTPS requests to the fixture are the trust proof; do not force a reboot
+# merely for this test system change.
 fixture_adb 20s shell input keyevent KEYCODE_WAKEUP
 fixture_adb 20s shell input keyevent 82
 fixture_adb 20s shell settings put global window_animation_scale 1
