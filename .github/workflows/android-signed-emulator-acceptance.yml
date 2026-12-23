@@ -1,0 +1,58 @@
+name: Synthetic signed Android upgrade and UI acceptance
+
+# Branch-only, isolated lane; no release, signing secrets, real accounts or production.
+on:
+  workflow_dispatch:
+  push:
+    branches: ['qa/v042-signed-emulator']
+    paths:
+      - '.github/workflows/android-signed-emulator-acceptance.yml'
+      - 'tools/android-emulator-acceptance/**'
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  synthetic-signed-acceptance:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      EVIDENCE_DIR: ${{ github.workspace }}/emulator-evidence
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare rootable disposable API30 emulator (animations enabled)
+        run: bash tools/android-emulator-acceptance/start_emulator.sh
+      - name: Verify exact signed artifact provenance and bytes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/android-emulator-acceptance/fetch_signed.py
+      - name: Install ephemeral synthetic TLS and recognizer fixture
+        run: bash tools/android-emulator-acceptance/boot_fixture.sh
+      - name: Exercise real signed install, upgrade, home gestures, keyboard and voice UI
+        run: |
+          python tools/android-emulator-acceptance/exercise.py \
+            --old "$RUNNER_TEMP/fenver-apks/fenver-0.41.0.apk" \
+            --new "$RUNNER_TEMP/fenver-apks/fenver-0.42.0.apk" \
+            --out "$EVIDENCE_DIR"
+      - name: Capture synthetic emulator diagnostics
+        if: always()
+        run: |
+          mkdir -p "$EVIDENCE_DIR"
+          adb exec-out screencap -p > "$EVIDENCE_DIR/final-screen.png" || true
+          adb logcat -d -t 500 -s AndroidRuntime:E > "$EVIDENCE_DIR/crash.log" || true
+          adb shell dumpsys gfxinfo xyz.fenever.assistant.native framestats > emulator-evidence/emulator-frames-advisory.txt || true
+          adb emu kill || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: v042-synthetic-signed-acceptance-evidence
+          path: emulator-evidence/
+          if-no-files-found: error

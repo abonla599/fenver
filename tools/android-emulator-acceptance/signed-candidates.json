@@ -1,0 +1,28 @@
+{
+  "official_certificate_sha256": "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002",
+  "package": "xyz.fenever.assistant.native",
+  "old": {
+    "run": 51346794118,
+    "artifact": 17667478824,
+    "name": "fenver-0.41.0-code76-signed-candidate",
+    "head": "7779ae68c79fdf5355b3d01eacc341a7f302494e",
+    "zip_sha256": "ccffdfd71ec869efd43a7b834c68f9d9edb2942a7fad32d3b3ee2d879ab7a962",
+    "apk_name": "fenver-0.41.0.apk",
+    "apk_sha256": "76c244e3367300d9e9f3f1947675c523563739cc1ed3a18a4313c0dfb5a32f8b",
+    "apk_bytes": 8012667,
+    "version": "0.41.0",
+    "code": 76
+  },
+  "new": {
+    "run": 51378529908,
+    "artifact": 17681867395,
+    "name": "fenver-0.42.0-code77-signed-candidate",
+    "head": "cabde5a1558d2dc8cf94d241df0603550acbd761",
+    "zip_sha256": "c1619b73731057d950c5f97c3315403ea688dc89a3dbe53aa01cb636d7d5352b",
+    "apk_name": "fenver-0.42.0.apk",
+    "apk_sha256": "d58329b9a50cd5d87c2a40285ee4a534745566418c82b8d158163eb639c2b4e0",
+    "apk_bytes": 8267543,
+    "version": "0.42.0",
+    "code": 77
+  }
+}

@@ -1,0 +1,10 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="xyz.fenever.qa.recognizer">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="30" />
+    <application android:label="Fenver synthetic recognition fixture" android:allowBackup="false">
+        <service android:name=".FixtureRecognitionService" android:exported="true"
+                 android:permission="android.permission.BIND_SPEECH_RECOGNITION_SERVICE">
+            <intent-filter><action android:name="android.speech.RecognitionService" /></intent-filter>
+            <meta-data android:name="android.speech" android:resource="@xml/recognition" />
+        </service>
+    </application>
+</manifest>
