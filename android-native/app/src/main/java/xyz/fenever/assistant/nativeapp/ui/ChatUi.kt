@@ -1927,7 +1927,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val origin = QueueOrigin(confirmation.identity, confirmation.ticket, key)
         if (busy) {
             val turn = outgoingPreflight.activeTicket
-            if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn)) {
+            val activeRun = actions.active
+            if (activeRun != null && turn != null && !canReserveRelayInterrupt(turn, turnScope(),
+                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())) {
+                setStatus("另一会话仍在生成，这条仍保留在队列")
+                return
+            }
+            if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn)) {
                 setStatus("已有一条插话或当前正在收尾，这条仍保留在队列")
                 return
             }

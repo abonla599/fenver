@@ -1,5 +1,16 @@
 package xyz.fenever.assistant.nativeapp.ui
 
+/** An interrupt is a request to stop THIS visible run and send a queued item.
+ * Global Stop may intentionally address an offscreen run, but choosing an item
+ * in another session must never cancel that run. Check both authorities before
+ * claiming/removing the queued item; neither a terminal guard nor restoring the
+ * item later can undo an already issued cancellation. */
+internal fun canReserveRelayInterrupt(turn: TurnTicket, current: TurnScope,
+                                      runSessionId: String, runEpoch: Int,
+                                      runIdentityCurrent: Boolean): Boolean =
+    runIdentityCurrent && turn.scope == current &&
+        runSessionId == current.sessionId && runEpoch == current.epoch
+
 /** Synchronous, main-dispatcher decision for a released stream turn. The actual
  * send still passes through the host's normal scoped sendNow preflight; this
  * coordinator cannot acquire credentials, perform I/O, or start a second turn. */

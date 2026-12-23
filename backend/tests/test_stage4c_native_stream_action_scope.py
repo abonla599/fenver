@@ -49,7 +49,14 @@ def assert_contract(chat, actions=ACTIONS, slot=SLOT, presentation=PRESENTATION)
     assert "val resolved = state.resolved || state.submitting" in presentation
     assert "审批结果未确认，请勿重复提交" in presentation
     forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert forced.index("if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))") < forced.index("relayQueueVm.claim(item, origin, head = false)")
+    assert "val activeRun = actions.active" in forced
+    guard = "!canReserveRelayInterrupt(turn, turnScope(),\n                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())"
+    reserve = "if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))"
+    assert forced.index(guard) < forced.index(reserve) < forced.index("stopNow()") < forced.index("relayQueueVm.claim(item, origin, head = false)")
+    assert "return" in forced[forced.index(guard):forced.index(reserve)]
+    terminal = (ROOT / "ui/RelayTerminalCoordinator.kt").read_text()
+    assert "runIdentityCurrent && turn.scope == current &&" in terminal
+    assert "runSessionId == current.sessionId && runEpoch == current.epoch" in terminal
 
 
 def test_exact_rendered_ticket_and_run_own_one_shot_writes():
@@ -62,7 +69,8 @@ def test_exact_rendered_ticket_and_run_own_one_shot_writes():
         ("val cur = approvalAtRender", "val cur = streamApproval"),
         ("Api.confirmApproval(command.rendered.ticketId, command.decision, owner.scope)", "Api.confirmApproval(command.rendered.ticketId, command.decision)"),
         ("actions.completeApproval(command, confirmed && owner.scope.current())", "actions.completeApproval(command, true)"),
-        ("if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
+        ("if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
+        ("!canReserveRelayInterrupt(turn, turnScope(),\n                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())", "false"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):

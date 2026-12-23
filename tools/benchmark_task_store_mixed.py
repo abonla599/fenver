@@ -211,8 +211,8 @@ def main():
         from app.task_service import TaskService
         ns={"store":store,"copy":copy,"TaskStatus":store.TaskStatus}
         snapshot,list_snapshot,recovery_key,approval_view=read_functions(
-            backend/"app/task_center.py",["snapshot","list_snapshot","recovery_key","approval_view"],ns)
-        is_approval,=read_functions(backend/"app/agents/task_approval.py",["is_approval"],ns)
+            repo/"backend/app/task_center.py",["snapshot","list_snapshot","recovery_key","approval_view"],ns)
+        is_approval,=read_functions(repo/"backend/app/agents/task_approval.py",["is_approval"],ns)
         service=TaskService(storage=store,center=SimpleNamespace(snapshot=snapshot,list_snapshot=list_snapshot,
             recovery_key=recovery_key,approval_view=approval_view,is_approval=is_approval))
         # Approval view isn't invoked on any approval task; fixture contains no tools or approvals.

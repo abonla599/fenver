@@ -39,6 +39,49 @@ class RelayTerminalCoordinatorTest {
                 historyWritesBlocked = { historyBlocked })
     }
 
+    @Test fun interruptMustMatchVisibleSessionEpochAndOwnedRunBeforeQueueOrStop() {
+        val f = Fixture()
+        assertTrue(f.queue.enqueue(f.origin.key, f.pending))
+        val other = QueuedMsg("other", "B queued", emptyList(), 1)
+        assertTrue(f.queue.enqueue("session-b", other))
+        val control = StreamControlSlot<String, Any>()
+        val owned = control.begin("scope", Any(), f.turnScope.sessionId, f.turnScope.epoch)
+        var stops = 0
+        fun tryInterrupt(current: TurnScope, runSid: String = owned.sessionId,
+                         runEpoch: Int = owned.epoch, identityCurrent: Boolean = true) {
+            if (canReserveRelayInterrupt(f.turn, current, runSid, runEpoch, identityCurrent)) {
+                val key = current.sessionId
+                val item = if (key == "session-b") other else f.pending
+                val origin = f.origin.copy(key = key, ticket = f.origin.ticket.copy(
+                    sessionId = key, epoch = current.epoch))
+                assertNotNull(f.slot.reserveInterrupt(item, origin, f.turn))
+                assertTrue(f.queue.take(key, item))
+                assertTrue(control.claimStop(owned))
+                stops++
+            }
+        }
+        tryInterrupt(f.turnScope.copy(sessionId = "session-b"))
+        tryInterrupt(f.turnScope.copy(epoch = f.turnScope.epoch + 2)) // A -> B -> A
+        tryInterrupt(f.turnScope.copy(identity = newTurnIdentity("owner", "server")))
+        tryInterrupt(f.turnScope.copy(identity = newTurnIdentity("another", "server")))
+        tryInterrupt(f.turnScope.copy(identity = newTurnIdentity("owner", "different-server")))
+        tryInterrupt(f.turnScope, identityCurrent = false) // old credential generation
+        tryInterrupt(f.turnScope, runSid = "another-run-session")
+        tryInterrupt(f.turnScope, runEpoch = owned.epoch + 1)
+        assertEquals(0, stops)
+        assertFalse(owned.stopClaimed)
+        assertNull(f.slot.interrupt)
+        assertEquals(listOf(f.pending), f.queue.items(f.origin.key))
+        assertEquals(listOf(other), f.queue.items("session-b"))
+        // Existing same-session interruption still reserves and stops exactly once.
+        tryInterrupt(f.turnScope)
+        assertEquals(1, stops)
+        assertTrue(owned.stopClaimed)
+        assertNotNull(f.slot.interrupt)
+        assertTrue(f.queue.items(f.origin.key).isEmpty())
+        assertEquals(listOf(other), f.queue.items("session-b"))
+    }
+
     @Test fun verifiedExactTurnPromotesOnceWithoutReplacingComposerOrQueue() {
         val f = Fixture()
         val command = f.reserve()
