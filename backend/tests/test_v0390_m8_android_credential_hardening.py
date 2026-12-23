@@ -92,14 +92,26 @@ def test_compose_backup_path_has_limits_and_a_real_healthcheck():
 def test_user_visible_exception_text_goes_through_path_masking():
     # _code 是 Java/Kotlin 的剥注释尺子，对 Python 会把字符串里的 /* 当注释开头；
     # 这里只按行去掉 # 注释，够这条锁用。
-    raw = (REPO_ROOT / "backend" / "app" / "main.py").read_text(encoding="utf-8")
-    main = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("#"))
-    assert "detail=str(e)" not in main
-    assert main.count("detail=hide_paths(str(e))") >= 15
+    app = REPO_ROOT / "backend" / "app"
+    # 任务路由拆分后，锁仍覆盖旧入口及真正挂载的执行/会话模块。
+    def code(path):
+        return "\n".join(ln for ln in path.read_text(encoding="utf-8").splitlines()
+                         if not ln.lstrip().startswith("#"))
+    main = code(app / "main.py")
+    task = code(app / "task_router.py")
+    service = code(app / "task_service.py")
+    modules = [main, task, service]
+    # 后续会话 API 拆分时同样保留原有防护计数，不因模块移动而漏扫。
+    session = app / "session" / "session_router.py"
+    if session.is_file():
+        modules.append(code(session))
+    all_routes = "\n".join(modules)
+    assert "detail=str(e)" not in all_routes
+    assert all_routes.count("detail=hide_paths(str(e))") >= 15
     # f-string 拼接与 scrub_secrets 这两形同样会把磁盘路径带出去（复核发现）
     assert 'detail=f"反馈保存失败：{e}"' not in main
     assert 'detail=hide_paths(f"反馈保存失败：{e}")' in main
     assert 'detail=f"意见反馈保存失败：{e}"' not in main
     assert 'detail=hide_paths(f"意见反馈保存失败：{e}")' in main
-    assert "detail=scrub_secrets(str(e))" not in main
-    assert "detail=hide_paths(scrub_secrets(str(e)))" in main
+    assert "detail=scrub_secrets(str(e))" not in all_routes
+    assert "detail=hide_paths(scrub_secrets(str(e)))" in task

@@ -158,3 +158,25 @@ def test_cancel_and_delete_cannot_resurrect_a_task(owned_task, monkeypatch):
     assert service.cancel(task.task_id, **user) is None
     storage.restore()
     assert storage.get_task(task.task_id) is None
+
+
+def test_agent_provider_error_hides_paths_and_credentials(client, owned_task, monkeypatch):
+    """The relocated provider error handler must still redact both kinds of data."""
+    _, headers = owned_task
+    from app.core.pathmask import PATH_MASK
+    from app.core.providers import ProviderError, REDACTED
+
+    private_path = "/home/synthetic-owner/providers.json"
+    fake_token = "sk-" + "g" * 26
+    raw_error = f"provider unavailable {private_path}; Authorization: Bearer {fake_token}"
+
+    def fail(*args, **kwargs):
+        raise ProviderError(raw_error)
+
+    monkeypatch.setattr(task_router.provider_store, "resolve", fail)
+    result = client.post("/v1/agent/run", headers=headers, json={"task": "test"})
+    assert result.status_code == 400
+    detail = result.json()["detail"]
+    assert private_path not in detail and fake_token not in detail
+    assert PATH_MASK in detail and REDACTED in detail
+    assert "provider unavailable" in detail
