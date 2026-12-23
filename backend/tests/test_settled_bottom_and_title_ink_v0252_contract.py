@@ -152,21 +152,21 @@ def test_native_streaming_follow_still_gated_on_already_at_bottom():
 # ---------- ② 顶栏标题：显式主题墨色，不许落成默认纯黑 ----------
 
 def test_native_topbar_title_uses_theme_ink_not_default_black():
-    """顶栏对话标题必须显式 color = onSurface（网页 .topbar h1 走 --text 的同义）。
-
-    v0.36.0 起标题由 ui/FenverComponents.kt 的 FenverTopBar 统一渲染，ChatUi 只传
-    title = topTitle；判据跟着搬到组件里，钉的仍是「标题显式跟主题墨色」——Compose
-    不写 color 落的是默认黑，深色主题下"标题纯黑不好辨认"就是这条没写。
+    """单行品牌/模型顶栏仍传递真实会话标题；标题在侧栏头可见、菜单读屏可读。
+    通用设置顶栏及实际新聊天标题都显式使用主题墨色，不落成纯黑。
     """
     code = _kt_code()
-    assert re.search(r"FenverTopBar\(\s*title\s*=\s*topTitle", code), \
-        "顶栏不再把 topTitle 交给 FenverTopBar：标题的来源断了"
+    assert re.search(r"ChatTopNavigation\(\s*sessionTitle\s*=\s*topTitle", code)
+    assert "currentTitle = topTitle," in code, "标题未传给侧栏"
+    chat_top = code.split("private fun ChatTopNavigation(", 1)[1].split("private fun GhostCircleButton(", 1)[0]
+    assert 'contentDescription = "打开会话列表，当前会话：$sessionTitle"' in chat_top
+    assert re.search(r'Text\("Fenver",[\s\S]{0,200}?color = scheme.onSurface', chat_top)
+    drawer = _strip_kotlin_comments((CHATUI_KT.parent / "SessionListUi.kt").read_text(encoding="utf-8"))
+    assert re.search(r"Text\(currentTitle,[\s\S]{0,200}?color = scheme.onSurface", drawer)
     comp = _strip_kotlin_comments(
         (CHATUI_KT.parent / "FenverComponents.kt").read_text(encoding="utf-8"))
     m = re.search(r"Text\(\s*title[\s\S]{0,400}?\)", comp)
-    assert m, "FenverTopBar 里找不到 Text(title …)：组件被改名或标题渲染搬走了"
-    assert re.search(r"color\s*=\s*MaterialTheme\.colorScheme\.onSurface\b", m.group(0)), \
-        "FenverTopBar 标题没显式 onSurface：默认纯黑压在深色顶栏上，用户认不出标题"
+    assert m and re.search(r"color\s*=\s*MaterialTheme\.colorScheme\.onSurface\b", m.group(0))
 
 
 # ---------- 网页权威出处仍在（对照失效就喊人，不许安卓自创语义） ----------

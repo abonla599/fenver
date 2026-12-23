@@ -47,15 +47,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
-import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 
-/* 左侧会话抽屉：surface 全高面板，品牌行 + 导航 + 搜索 + 按日分组的会话 + 账户行。
+/* 左侧会话抽屉：surface 全高面板，品牌行 + 导航 + 搜索 + 按日分组的会话 + 底部设置/新对话。
  * tick 每次拉开 ++ 以重拉清单（不在这里做缓存）；
  * 非活动行没有删除钮，长按兜底；活动行才露「×」。 */
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
-internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionSummary>,
+internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, sessions: List<SessionSummary>,
                   onNewChat: () -> Unit, onOpen: (String) -> Unit,
                   onMemory: () -> Unit, onTasks: () -> Unit, onSettings: () -> Unit,
                   onModelService: () -> Unit, hostCurrent: () -> Boolean,
@@ -122,8 +121,13 @@ internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionS
                 verticalAlignment = Alignment.CenterVertically) {
                 xyz.fenever.assistant.nativeapp.theme.AiBrandMark(32)
                 Spacer(Modifier.width(10.dp))
-                BrandText("Fenver", 20)
-                Spacer(Modifier.weight(1f))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    BrandText("Fenver", 20)
+                    // The chat header stays one line; the real session title remains
+                    // visible here even when history is searched or scrolled.
+                    Text(currentTitle, style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 FenverTopBarAction(onClose) {
                     FenverIcon(FenverIcon.Close,
                         scheme.onSurfaceVariant, Modifier.size(18.dp)
@@ -134,28 +138,11 @@ internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionS
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = true),
                 contentPadding = PaddingValues(bottom = 4.dp)) {
                 item(key = "drawer-navigation") {
-                    Column {
-                        FenverSurface(
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                            color = scheme.primary,
-                            border = null,
-                            shape = RoundedCornerShape(16.dp),
-                            onClick = onNewChat,
-                        ) {
-                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                FenverIcon(FenverIcon.Plus, scheme.onPrimary, Modifier.size(20.dp))
-                                Text("新对话", style = MaterialTheme.typography.titleMedium,
-                                    color = scheme.onPrimary)
-                            }
-                        }
-                        Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
-                            DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
-                            DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
-                        }
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        DrawerNav(FenverIcon.ModelService, "模型服务", onModelService)
+                        DrawerNav(FenverIcon.Memory, "长期记忆", onMemory)
+                        DrawerNav(FenverIcon.StepDone, "任务中心", onTasks)
                     }
                 }
                 item(key = "drawer-search") {
@@ -205,32 +192,36 @@ internal fun SessionDrawer(tick: Int, currentId: String, sessions: List<SessionS
                 }
             }
 
-            // 独立底部账号入口：整行仍直接打开设置；头像与设置胶囊只突出入口，
-            // 不另加边线、嵌套点击控件或滚动内容。
+            // 独立底部操作：头像已移到聊天顶栏，设置在左，新对话在右。
+            // 两枚固定在列表之外，保留系统安全边距；新对话仅使用原建会话回调。
             Row(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 4.dp)
-                .heightIn(min = 56.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .clickable(role = Role.Button, onClickLabel = "打开账户设置",
-                    onClick = { onSettings(); onClose() })
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(42.dp)
-                    .background(scheme.primary, CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(26.dp))
+                .heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FenverSurface(
+                    modifier = Modifier.weight(0.9f),
+                    color = scheme.secondaryContainer, border = null, shape = RoundedCornerShape(24.dp),
+                    onClick = { onSettings(); onClose() },
+                ) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                        FenverIcon(FenverIcon.Settings, scheme.onSecondaryContainer, Modifier.size(22.dp))
+                        Text("设置", style = MaterialTheme.typography.labelLarge,
+                            color = scheme.onSecondaryContainer, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                Text(Prefs.username.ifBlank { "未登录" }, style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold, color = scheme.onSurface,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                Row(Modifier.heightIn(min = 48.dp)
-                    .background(scheme.secondaryContainer, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FenverIcon(FenverIcon.Settings, scheme.onSecondaryContainer, Modifier.size(22.dp))
-                    Text("设置", style = MaterialTheme.typography.labelLarge,
-                        color = scheme.onSecondaryContainer, maxLines = 1)
+                FenverSurface(
+                    modifier = Modifier.weight(1.1f),
+                    color = scheme.primary, border = null, shape = RoundedCornerShape(24.dp),
+                    onClick = onNewChat,
+                ) {
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally)) {
+                        FenverIcon(FenverIcon.Edit, scheme.onPrimary, Modifier.size(22.dp))
+                        Text("新对话", style = MaterialTheme.typography.labelLarge,
+                            color = scheme.onPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
             }
         }

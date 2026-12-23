@@ -2604,6 +2604,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             SessionDrawer(
                 tick = drawerTick,
                 currentId = sessionId,
+                currentTitle = topTitle,
                 sessions = if (drawerCurrent()) sessions else emptyList(),
                 onNewChat = {
                     // 网页 newChat：先清空再 ensureSession —— 新对话立刻建出来
@@ -2644,30 +2645,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // dimming scrim reach both physical screen edges.
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
             Column(Modifier.fillMaxSize()) {
-                // ---------- 顶栏：56dp，菜单 44dp 可点区，右侧模型胶囊 ----------
-                FenverTopBar(
-                    title = topTitle,
-                    eyebrow = "Fenver",
-                    leading = {
-                        FenverTopBarAction(onClick = { scope.launch { drawerState.open() } }) {
-                            FenverIcon(FenverIcon.Menu,
-                                MaterialTheme.colorScheme.onSurfaceVariant,
-                                Modifier.size(20.dp).semantics { contentDescription = "打开会话列表" })
-                        }
-                    },
-                    actions = {
-                        if (providers.any { it.usable }) {
-                            val modelName = currentProvider()?.name ?: "选择模型"
-                            FenverChip(
-                                text = modelName,
-                                modifier = Modifier.semantics { contentDescription = "切换模型：$modelName" },
-                                onClick = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
-                                trailing = {
-                                    FenverIcon(FenverIcon.ChevronDown,
-                                        MaterialTheme.colorScheme.onSurfaceVariant,
-                                        Modifier.size(16.dp))
-                                },
-                            )
+                // ---------- 顶栏：单行品牌/模型与账户，当前会话名移入侧栏 ----------
+                ChatTopNavigation(
+                    sessionTitle = topTitle,
+                    modelName = if (providers.any { it.usable }) currentProvider()?.name ?: "选择模型" else null,
+                    accountName = Prefs.username.ifBlank { "未登录" },
+                    onOpenDrawer = { scope.launch { drawerState.open() } },
+                    onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
+                    onOpenAccount = {
+                        if (hostCurrent() && !voice.listening) {
+                            stashIme()
+                            attachOpen = false; modelMenuOpen = false
+                            settingsPage = "accounts"
                         }
                     },
                 )
@@ -3523,6 +3512,48 @@ private fun fmtSize(bytes: Long): String = when {
 /* 单主题：bg-hover 取官网 --surface-3 那一档，不再按主题分叉。 */
 @Composable
 internal fun hoverBg(): Color = FenverTokens.BgHover
+
+/** Chat owns a single-line brand/model selector; settings pages keep FenverTopBar.
+ * User's current conversation name is still visible in the drawer header, and
+ * the hamburger's accessibility label includes it even with the drawer closed.
+ */
+@Composable
+private fun ChatTopNavigation(sessionTitle: String, modelName: String?, accountName: String,
+                              onOpenDrawer: () -> Unit, onChooseModel: () -> Unit,
+                              onOpenAccount: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).background(scheme.surface)
+        .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        FenverTopBarAction(onOpenDrawer) {
+            FenverIcon(FenverIcon.Menu, scheme.onSurface, Modifier.size(24.dp)
+                .semantics { contentDescription = "打开会话列表，当前会话：$sessionTitle" })
+        }
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).clip(RoundedCornerShape(16.dp))
+            .then(if (modelName != null) Modifier.clickable(role = Role.Button, onClick = onChooseModel)
+                .semantics { contentDescription = "Fenver，切换模型：$modelName" } else Modifier)
+            .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Fenver", style = MaterialTheme.typography.titleLarge,
+                color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = if (modelName != null) Modifier.weight(0.9f, fill = false) else Modifier)
+            if (modelName != null) {
+                Text(modelName, style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1.1f, fill = false))
+                FenverIcon(FenverIcon.ChevronDown, scheme.onSurfaceVariant, Modifier.size(18.dp))
+            }
+        }
+        FenverTopBarAction(onOpenAccount) {
+            Box(Modifier.size(38.dp).background(scheme.primary, CircleShape)
+                .semantics { contentDescription = "打开账户：$accountName" },
+                contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(24.dp))
+            }
+        }
+    }
+}
 
 /* ---------------- 输入卡（第 12 轮真机反馈：豆包三态输入区） ----------------
  * 收起态一行：[声纹] [发消息或按住说话…] [＋]；

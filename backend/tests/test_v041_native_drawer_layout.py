@@ -41,12 +41,20 @@ def test_footer_is_outside_weighted_scroll_and_uses_system_insets():
     assert DRAWER.index('item(key = "drawer-navigation")') < end
     assert DRAWER.index('item(key = "drawer-search")') < end
     assert DRAWER.index("items(list, key = { it.session_id })") < end
-    footer = DRAWER.index("Prefs.username.ifBlank")
-    assert footer > end, "account must not scroll away with the session list"
-    assert '.clickable(role = Role.Button, onClickLabel = "打开账户设置",' in DRAWER[end:footer]
-    assert 'onClick = { onSettings(); onClose() })' in DRAWER[end:footer]
-    assert ".heightIn(min = 56.dp)" in DRAWER[end:footer]
-    assert "Spacer(Modifier.height" not in DRAWER[end:footer]
+    footer = DRAWER.index("// 独立底部操作")
+    assert footer > end, "settings and new chat must not scroll away with the session list"
+    actions = DRAWER[footer:DRAWER.index("pendingDelete?.let", footer)]
+    assert actions.count("FenverSurface(") == 2
+    assert actions.count(".heightIn(min = 48.dp)") == 2
+    assert "onClick = { onSettings(); onClose() }" in actions
+    assert "onClick = onNewChat," in actions
+    assert ".heightIn(min = 56.dp)" in actions
+    assert "Spacer(Modifier.height" not in actions
+    assert DRAWER.count("onClick = onNewChat,") == 1
+    assert DRAWER.count('Text("新对话",') == 1
+    assert actions.index('Text("设置",') < actions.index('Text("新对话",')
+    assert "Prefs.username" not in DRAWER
+
 
 
 def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
@@ -71,18 +79,18 @@ def test_drawer_uses_original_color_roles_not_desaturated_new_palette():
     assert "placeholderColor = xyz.fenever.assistant.nativeapp.theme.text3Color()" in DRAWER
     assert re.search(r'Text\("会话",[\s\S]*?color = scheme.onSurface,', DRAWER)
     assert re.search(r'Text\(label,[\s\S]*?color = xyz.fenever.assistant.nativeapp.theme.text3Color\(\)', DRAWER)
-    footer = DRAWER.split("// 独立底部账号入口", 1)[1].split("pendingDelete?.let", 1)[0]
-    # Only the circular avatar and right-hand pill have colored backgrounds;
-    # the account row itself remains transparent and border-free.
-    assert footer.count(".background(") == 2
-    assert ".background(scheme.primary, CircleShape)" in footer
-    assert "FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(26.dp))" in footer
-    assert ".background(scheme.secondaryContainer, RoundedCornerShape(16.dp))" in footer
+    footer = DRAWER.split("// 独立底部操作", 1)[1].split("pendingDelete?.let", 1)[0]
+    # Two independent shared buttons, no full row tint, divider or nested click action.
+    assert footer.count("FenverSurface(") == 2 and ".background(" not in footer
+    assert "color = scheme.secondaryContainer, border = null, shape = RoundedCornerShape(24.dp)" in footer
+    assert "color = scheme.primary, border = null, shape = RoundedCornerShape(24.dp)" in footer
     assert "FenverIcon(FenverIcon.Settings, scheme.onSecondaryContainer, Modifier.size(22.dp))" in footer
-    assert "color = scheme.onSurface," in footer and "color = scheme.onSecondaryContainer," in footer
-    assert "Prefs.username.take(1)" not in footer
+    assert "FenverIcon(FenverIcon.Edit, scheme.onPrimary, Modifier.size(22.dp))" in footer
+    assert "color = scheme.onSecondaryContainer," in footer and "color = scheme.onPrimary," in footer
+    assert "FenverIcon.Profile" not in footer
     assert 'Text("设置", style = MaterialTheme.typography.labelLarge' in footer
-    assert footer.count(".clickable(") == 1 and footer.count(".heightIn(min = 48.dp)") == 1
+    assert 'Text("新对话", style = MaterialTheme.typography.labelLarge' in footer
+    assert ".clickable(" not in footer
     row = DRAWER.split("private fun SessionDrawerRow(", 1)[1]
     assert ".then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)" in row
 
@@ -107,13 +115,38 @@ def test_drawer_footer_icon_contrast_uses_canonical_theme_colors():
         assert role in theme
     assert contrast("Accent", "BrandInk") >= 4.5  # profile over circular avatar
     assert contrast("Surface3", "Text") >= 4.5    # gear and visible Settings label
-    assert contrast("Accent", "Surface") >= 3.0  # avatar contrasts with drawer itself
+    assert contrast("Accent", "Surface") >= 3.0  # accent action and profile contrast with their surfaces
 
     icons = (UI / "Icons.kt").read_text()
     gear = icons.split("private fun DrawScope.drawSettings(", 1)[1].split("/** 账户图标", 1)[0]
     assert "repeat(6)" in gear and "gear.close()" in gear and "drawCircle(" in gear
     profile = icons.split("private fun DrawScope.drawProfile(", 1)[1].split("/** 模型服务", 1)[0]
     assert "drawCircle(" in profile and "shoulders" in profile and "cubicTo(" in profile
+
+
+def test_compact_chat_navigation_keeps_account_and_model_accessible():
+    top = CHAT.split("private fun ChatTopNavigation(", 1)[1].split("/* ---------------- 输入卡", 1)[0]
+    wire = CHAT.split("                ChatTopNavigation(", 1)[1].split("// ---------- v0.36.1", 1)[0]
+    assert "sessionTitle = topTitle" in wire
+    assert 'accountName = Prefs.username.ifBlank { "未登录" }' in wire
+    assert 'onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }' in wire
+    assert 'settingsPage = "accounts"' in wire and "hostCurrent() && !voice.listening" in wire
+    assert "onOpenDrawer = { scope.launch { drawerState.open() } }" in wire
+    assert "Modifier.fillMaxWidth().heightIn(min = 56.dp).background(scheme.surface)" in top
+    assert "Column(" not in top
+    assert top.index("FenverTopBarAction(onOpenDrawer)") < top.index('Text("Fenver",') < top.index("FenverTopBarAction(onOpenAccount)")
+    assert 'contentDescription = "打开会话列表，当前会话：$sessionTitle"' in top
+    assert 'contentDescription = "Fenver，切换模型：$modelName"' in top
+    assert "heightIn(min = 48.dp)" in top and "role = Role.Button, onClick = onChooseModel" in top
+    assert "FenverIcon(FenverIcon.ChevronDown" in top
+    assert 'contentDescription = "打开账户：$accountName"' in top
+    assert ".background(scheme.primary, CircleShape)" in top
+    assert "FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(24.dp))" in top
+    assert "currentTitle = topTitle," in CHAT and "Text(currentTitle," in DRAWER
+    assert "升级" not in top + wire and "临时" not in top + wire
+    components = (UI / "FenverComponents.kt").read_text()
+    action = components.split("fun FenverTopBarAction(", 1)[1].split("fun FenverSheet(", 1)[0]
+    assert "Modifier.size(48.dp).clip(CircleShape).clickable(role = Role.Button" in action
 
 
 def assert_edge_to_edge(activity, chat, drawer, auth, voice, manifest):
