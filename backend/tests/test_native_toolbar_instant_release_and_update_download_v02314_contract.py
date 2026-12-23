@@ -37,6 +37,7 @@ def _read(p: Path) -> str:
 
 
 CHAT = _read(UI / "ui" / "ChatUi.kt")
+PRESENTATION = _read(UI / "ui" / "ConversationPresentation.kt")
 VOICE = _read(UI / "ui" / "VoiceUi.kt")
 UPD = _read(UI / "update" / "Updater.kt")
 MAIN = _read(UI / "MainActivity.kt")
@@ -47,7 +48,7 @@ def test_native_popup_toolbar_at_both_text_fields():
     # 第 17 轮再改判（用户：「粘贴的UI不好看，希望小一点并且位置跟着光标」）：
     # PopupMenu 竖排大列表也退场，换光标锚定的紧凑胶囊 PopupWindow。
     # 本轮钉的是不变量——只换壳不改行为：接口形状、四动作、两处挂载。
-    assert "import android.widget.PopupMenu" not in CHAT and "PopupMenu(" not in CHAT, \
+    assert "import android.widget.PopupMenu" not in CHAT + PRESENTATION and "PopupMenu(" not in CHAT + PRESENTATION, \
         "第 17 轮：v02314 的大列表壳被用户否了，import 与调用全退场（胶囊壳细节钉在 v02316 契约）"
     chip = re.search(r"class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = chip.group(0)
@@ -62,9 +63,9 @@ def test_native_popup_toolbar_at_both_text_fields():
         "点外面/失焦自动收：hide 必须真 dismiss（用户：『点哪都不消失』的本体）"
     for act in ("剪切", "复制", "粘贴", "全选"):
         assert act in body, f"菜单项 {act} 照回调供给，一个都不缺"
-    assert CHAT.count("LocalTextToolbar provides") == 2, \
+    assert CHAT.count("LocalTextToolbar provides") == 1 and PRESENTATION.count("LocalTextToolbar provides") == 1, \
         "聊天输入框 + 消息编辑框两处都罩上自绘壳，别处文本域不受牵连"
-    assert "NoopTextToolbar" not in CHAT and "TapAwareTextToolbar" not in CHAT, \
+    assert "NoopTextToolbar" not in CHAT + PRESENTATION and "TapAwareTextToolbar" not in CHAT + PRESENTATION, \
         "历史上的空壳/魔改壳都不许借尸"
 
 

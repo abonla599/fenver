@@ -223,7 +223,7 @@ HEADER_TOKENS = ["查看 ", "收起 ", " 个步骤", " 个网页"]
 
 def test_header_copy_is_the_same_sentence_on_both_clients():
     js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     for token in HEADER_TOKENS:
         assert token in js, f"网页标题行不再说 {token!r}：双端说法长岔了"
         assert token in kt, f"原生标题行不再说 {token!r}：双端说法长岔了"
@@ -259,7 +259,7 @@ def test_web_header_counts_like_the_native_panel():
 
 def test_seconds_are_one_rule_on_both_clients():
     js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     assert "(n / 1000).toFixed(1) + \"s\"" in js, "网页的秒数口径换了：双端各报各的"
     assert '"%.1fs".format(ms / 1000.0)' in kt, "原生的秒数口径换了：双端各报各的"
     assert '" ms"' not in js, "网页又回到直接甩毫秒：18734 ms 这种数字人读不动"
@@ -320,7 +320,7 @@ def test_live_status_bar_is_wired_on_both_clients():
     assert "setInterval(traceTickOnce, 100)" in js, "秒表不 ticks：那条状态条就是装的"
     assert "dataset.since" in js and "Date.now() - panel._liveSince" in js, \
         "秒数不是本地现算的：抄一个假进度比没有更糟"
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     assert "delay(100)" in kt and "elapsedRealtime()" in kt, \
         "原生那侧的本地秒表没了：双端一条对不上"
 
@@ -344,7 +344,7 @@ def test_the_clock_resets_when_the_running_step_changes():
         "计时起点不挂在「是哪一步」上：换步不归零，用户看到的秒数是累计的假账"
     assert 'running.id || running.label || running.name || "step"' in paint, \
         "兜底键没了：id 为空串的那一步永远不重置"
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     assert "remember(clockKey)" in kt, "原生那侧的换步归零没了"
 
 
@@ -354,7 +354,7 @@ def test_live_bar_is_hidden_for_settled_messages():
     paint = _function_body(js, "paintTrace")
     assert re.search(r'panel\.classList\.toggle\("trace-live", live && !empty\)', paint)
     assert 'bar.classList.add("hidden")' in paint, "非 live 那一支没把状态条收起来"
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     assert "if (liveLabel != null) {" in kt and "TraceLiveBar(status, startedAt)" in kt
 
 
@@ -367,7 +367,7 @@ def test_empty_trace_still_says_its_thinking():
     assert "trace-now" in html and "正在思考" in html, "空 trace 那一行没了"
     css = _css_code(_text(CSS))
     assert ".msg-trace.trace-empty .trace-head" in css, "空态还顶着一条「查看 0 个步骤」"
-    kt = _kotlin_code(_text(CHAT))
+    kt = _kotlin_code(_text(CHAT.with_name("ConversationPresentation.kt")))
     assert "TraceThinkingNow()" in kt and "正在思考" in kt, "原生那侧的「正在思考」没了"
 
 

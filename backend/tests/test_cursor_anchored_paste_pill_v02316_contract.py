@@ -34,14 +34,15 @@ def _read(p: Path) -> str:
 
 
 CHAT = _read(UI / "ui" / "ChatUi.kt")
+PRESENTATION = _read(UI / "ui" / "ConversationPresentation.kt")
 VOICE = _read(UI / "ui" / "VoiceUi.kt")
 
 
 def test_popup_menu_retired_cursor_anchored_pill_in_place():
     # 「粘贴的UI不好看…小一点…位置跟着光标」——竖排大列表换光标锚定小胶囊
-    assert "import android.widget.PopupMenu" not in CHAT and "PopupMenu(" not in CHAT, \
+    assert "import android.widget.PopupMenu" not in CHAT + PRESENTATION and "PopupMenu(" not in CHAT + PRESENTATION, \
         "第 17 轮改判：v0.23.14 的 PopupMenu 大列表被用户否了（块头大、贴角落、不跟光标），import 与调用全退场（注释里留案底无妨）"
-    pill = re.search(r"private class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
+    pill = re.search(r"internal class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = pill.group(0)
     assert "PopupWindow(row" in body and "showAtLocation(view, Gravity.TOP or Gravity.START" in body, \
         "胶囊壳：PopupWindow 按窗口坐标定位，不是锚控件的列表菜单"
@@ -58,7 +59,7 @@ def test_popup_menu_retired_cursor_anchored_pill_in_place():
 
 
 def test_toolbar_interface_and_actions_unchanged():
-    pill = re.search(r"private class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
+    pill = re.search(r"internal class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = pill.group(0)
     assert re.search(r"override fun showMenu\(rect: Rect, onCopyRequested", body), \
         "接口形状仍按 BOM 2024.06.00（Compose 1.6.8）showMenu(rect, 四可空回调) 钉死"
@@ -75,15 +76,15 @@ def test_toolbar_interface_and_actions_unchanged():
 
 
 def test_both_call_sites_upgraded_colors_and_view_hoist_kept():
-    assert CHAT.count("LocalTextToolbar provides") == 2, \
+    assert CHAT.count("LocalTextToolbar provides") == 1 and PRESENTATION.count("LocalTextToolbar provides") == 1, \
         "聊天输入框 + 消息编辑框两处都罩胶囊壳，别处文本域不受牵连"
     assert ("val toolbarBg = scheme.inverseSurface.toArgb()" in CHAT and
         "PopupTextToolbar(view, toolbarBg, toolbarFg)" in CHAT), \
         "输入框挂点：深色胶囊配色从组合里取好递进构造"
-    assert "PopupTextToolbar(editView, editTbBg, editTbFg)" in CHAT, \
+    assert "PopupTextToolbar(editView, editTbBg, editTbFg)" in PRESENTATION, \
         "编辑框挂点同款升级"
     assert "remember(view, toolbarBg, toolbarFg)" in CHAT and \
-        "remember(editView, editTbBg, editTbFg)" in CHAT, \
+        "remember(editView, editTbBg, editTbFg)" in PRESENTATION, \
         "LocalView.current/配色都在 remember 计算体外取（CI 编译判例不回退）"
 
 

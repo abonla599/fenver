@@ -27,7 +27,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" / \
      "assistant" / "nativeapp" / "ui"
 ICONS = UI / "Icons.kt"
-FOUR = [UI / name for name in ("ChatUi.kt", "SettingsUi.kt", "SessionListUi.kt", "ScheduleUi.kt")]
+FOUR = [UI / name for name in ("ChatUi.kt", "ConversationPresentation.kt", "SettingsUi.kt", "SessionListUi.kt", "ScheduleUi.kt")]
 GRADLE = REPO_ROOT / "android-native" / "app" / "build.gradle"
 
 # 图标位用过的字形名单：这一批全部换成了画出来的 FenverIcon，字符串字面量里一个都不许留。

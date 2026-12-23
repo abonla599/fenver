@@ -743,8 +743,8 @@ def test_the_native_client_checks_search_urls_itself():
     整文件 grep），并要求它落到"其余一律回空串"——`else ""` 那半句才是这条闸门的本体，少写
     就等于 `javascript:` 一路走到 Intent。
     """
-    body = _kotlin_body(_text(KOTLIN / "ui" / "ChatUi.kt"),
-                        "private fun safeTraceUrl", "ChatUi.kt safeTraceUrl")
+    body = _kotlin_body(_text(KOTLIN / "ui" / "ConversationPresentation.kt"),
+                        "private fun safeTraceUrl", "ConversationPresentation.kt safeTraceUrl")
     for scheme in se._URL_SAFE_SCHEMES:
         assert f'"{scheme}"' in body, f"原生这一侧没放行 {scheme}：与服务端白名单长岔了"
     assert re.search(r'else\s*""', body), "不放行的协议必须回空串，而不是原样交给 onOpenUrl"
@@ -900,7 +900,8 @@ def test_nobody_writes_process_text_into_a_log():
     log_call = re.compile(r"console\.(?:log|info|debug)\s*\(|Log\.[divwe]\s*\(|"
                           r"println[!]?\s*\(|System\.out\.print|logging\.|logger\.")
     clients = [STATIC / "app.js", STATIC / "api.js", STATIC / "chat-trace.js",
-               KOTLIN / "Api.kt", KOTLIN / "ui" / "ChatUi.kt"]
+               KOTLIN / "Api.kt", KOTLIN / "ui" / "ChatUi.kt",
+               KOTLIN / "ui" / "ConversationPresentation.kt"]
     for path in clients:
         src = _text(path)
         for m in log_call.finditer(src):
@@ -938,8 +939,8 @@ def test_the_process_panel_only_ever_renders_text_nodes():
     assert "innerHTML" not in span and "insertAdjacentHTML" not in span, \
         "过程面板开始拼 HTML 了：第三方标题/摘要于是成了可执行入口"
     assert "textContent" in span, "过程面板不再走文本节点，判据本身要重写"
-    kt = _text(KOTLIN / "ui" / "ChatUi.kt")
-    region = _kotlin_body(kt, "private fun TraceStepRow", "ChatUi.kt TraceStepRow")
+    kt = _text(KOTLIN / "ui" / "ConversationPresentation.kt")
+    region = _kotlin_body(kt, "private fun TraceStepRow", "ConversationPresentation.kt TraceStepRow")
     assert "fromHtml" not in region and "HtmlCompat" not in region and "html(" not in region, \
         "原生过程面板把字符串按 HTML 解了：同一份注入在壳上照样成立"
 
@@ -988,7 +989,7 @@ def test_the_omitted_marker_says_the_same_thing_on_both_clients():
     一端「…中间 3 步已省略…」另一端「(略过 3 步)」就是"悄悄裁了还不说"的另一种写法。
     """
     js = _text(STATIC / "chat-trace.js")
-    kt = _text(KOTLIN / "ui" / "ChatUi.kt")
+    kt = _text(KOTLIN / "ui" / "ConversationPresentation.kt")
     for src, label in ((js, "网页"), (kt, "原生")):
         assert "…中间 " in src and " 步已省略…" in src, \
             f"{label}那侧的省略标记不再是「…中间 N 步已省略…」：双端文案长岔了"

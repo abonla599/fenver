@@ -40,6 +40,7 @@ def _code_only(text: str) -> str:
 
 
 CHAT = _read(UI / "ui" / "ChatUi.kt")
+PRESENTATION = _read(UI / "ui" / "ConversationPresentation.kt")
 BACKSTOP = re.search(r"@Composable\nprivate fun Modifier\.pasteBackstop\([\s\S]*?\n\}", CHAT)
 CLIP = re.search(r"private fun readClipText\([\s\S]*?\n\}", CHAT)
 
@@ -120,7 +121,7 @@ def test_clipboard_read_accepts_nonstandard_mime_text_only():
 
 
 def test_pill_shell_and_mounts_untouched():
-    pill = re.search(r"private class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
+    pill = re.search(r"internal class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = pill.group(0)
     assert re.search(r"override fun showMenu\(rect: Rect, onCopyRequested", body), \
         "1.6.8 接口形状照旧（BOM 2024.06.00），本轮零改动"
@@ -128,7 +129,7 @@ def test_pill_shell_and_mounts_untouched():
         re.search(r"val above = rect\.bottom - h - 6f \* dp", body), \
         "第 18 轮的选区末端落点公式不回退"
     assert re.search(r"setTextSize\(TypedValue\.COMPLEX_UNIT_SP, 13f\)", body), "13sp 小胶囊不回退"
-    assert CHAT.count("LocalTextToolbar provides") == 2, "两处挂载数不变：只加观察器，没加第三个壳"
+    assert CHAT.count("LocalTextToolbar provides") == 1 and PRESENTATION.count("LocalTextToolbar provides") == 1, "两处挂载数不变：只加观察器，没加第三个壳"
     assert re.search(r"toolbar\.showMenu\(rect, null, \{ pasteRef\.value\.invoke\(text\) \}, null, null\)", CHAT), \
         "补位复用同一只壳、只递粘贴一项（第三参正是 onPasteRequested）"
 

@@ -41,6 +41,7 @@ def _read(p: Path) -> str:
 
 
 CHAT = _read(UI / "ui" / "ChatUi.kt")
+PRESENTATION = _read(UI / "ui" / "ConversationPresentation.kt")
 VOICE = _read(UI / "ui" / "VoiceUi.kt")
 
 
@@ -103,7 +104,7 @@ def test_keyboard_up_still_gates_voice_and_placeholder():
         "收起和展开文字输入都使用简短品牌占位"
     assert "fieldFocused" not in CHAT and "onFieldFocus" not in CHAT, \
         "焦点代理（收键盘不收焦点→卡死）不许借尸回来"
-    assert "PopupTextToolbar" in CHAT and CHAT.count("LocalTextToolbar provides") == 2, \
+    assert "PopupTextToolbar" in CHAT and CHAT.count("LocalTextToolbar provides") == 1 and PRESENTATION.count("LocalTextToolbar provides") == 1, \
         "原生粘贴菜单壳两处挂载原样在位——信号修通后长按弹的就是它"
 
 

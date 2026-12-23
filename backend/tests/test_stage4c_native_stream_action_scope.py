@@ -4,11 +4,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 CHAT = (ROOT / "ui/ChatUi.kt").read_text()
+PRESENTATION = (ROOT / "ui/ConversationPresentation.kt").read_text()
 ACTIONS = (ROOT / "ui/StreamExecutionActions.kt").read_text()
 SLOT = (ROOT / "ui/StreamControlSlot.kt").read_text()
 
 
-def assert_contract(chat, actions=ACTIONS, slot=SLOT):
+def assert_contract(chat, actions=ACTIONS, slot=SLOT, presentation=PRESENTATION):
     stream = chat.split("fun streamInto(", 1)[1].split("fun stopNow()", 1)[0]
     assert "actions.begin(runScope, ownJob, sidAtSend, epochAtSend)" in stream
     assert "if (runScope.identityCurrent()) actions.observeRun(control, it)" in stream
@@ -45,8 +46,8 @@ def assert_contract(chat, actions=ACTIONS, slot=SLOT):
     assert "!scopeCurrent || !owner.claimApproval(rendered.ticketId)" in actions
     assert "present(submitting)" in actions
     assert 'if (confirmed) command.decision else "unknown"' in actions
-    assert "val resolved = state.resolved || state.submitting" in chat
-    assert "审批结果未确认，请勿重复提交" in chat
+    assert "val resolved = state.resolved || state.submitting" in presentation
+    assert "审批结果未确认，请勿重复提交" in presentation
     forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
     assert forced.index("if (actions.active == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))") < forced.index("relayQueueVm.claim(item, origin, head = false)")
 

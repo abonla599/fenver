@@ -2,6 +2,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
 CHAT = (ROOT / "ChatUi.kt").read_text()
+PRESENTATION = (ROOT / "ConversationPresentation.kt").read_text()
 VOICE = (ROOT / "VoiceUi.kt").read_text()
 ICONS = (ROOT / "Icons.kt").read_text()
 
@@ -21,14 +22,14 @@ def test_wave_reads_level_and_pulse_only_in_one_fixed_canvas():
 def test_animating_trace_cursor_icon_state_draw_only_no_settled_clock():
     icon = ICONS.split("fun FenverIcon(", 1)[1].split("private fun DrawScope.drawFenverIcon", 1)[0]
     assert icon.index("Canvas(modifier)") < icon.index("rotationState?.value") < icon.index("phaseState?.value")
-    panel = CHAT.split("private fun TracePanel(", 1)[1].split("private fun TraceLiveBar(", 1)[0]
+    panel = PRESENTATION.split("private fun TracePanel(", 1)[1].split("private fun TraceLiveBar(", 1)[0]
     assert panel.index("if (liveLabel != null) {") < panel.index("remember(clockKey)") < panel.index("TraceLiveBar(status, startedAt)")
     assert "graphicsLayer { rotationZ = chevron.value }" in panel
-    step = CHAT.split("private fun TraceStepRow(", 1)[1].split("private fun TraceResultRow(", 1)[0]
+    step = PRESENTATION.split("private fun TraceStepRow(", 1)[1].split("private fun TraceResultRow(", 1)[0]
     assert step.index("t.pending -> {") < step.index("if (live)") < step.index("rememberInfiniteTransition")
     assert "rotationState = spin" in step and "else FenverIcon(FenverIcon.StepBusy" in step
-    assert "phaseState = thinkingPhase()" in CHAT
-    cursor = CHAT.split("private fun BlinkCursor(", 1)[1].split("/* ---------------- 附件缩略图", 1)[0]
+    assert "phaseState = thinkingPhase()" in PRESENTATION
+    cursor = PRESENTATION.split("private fun BlinkCursor(", 1)[1].split("/* ---------------- 附件缩略图", 1)[0]
     assert cursor.index("Canvas(") < cursor.index("alpha.value")
     assert "tween(500)" in cursor and "width(3.dp).height(16.dp)" in cursor
 

@@ -154,6 +154,9 @@ class ReActAgent:
                     u = getattr(response, "usage", None)
                     if u is not None:
                         add_usage(billed, u)
+                        # 与两条聊天路径一致：回执也须进入本轮工具预算，达到上限
+                        # 后 guard.check 拦住下一次工具，不抹去已发生的计费或结果。
+                        guard.record_tokens(getattr(u, "total_tokens", 0) or 0)
                 except Exception as e:
                     # 这句话会原样进 /v1/agent/run 的响应体：上游把 Authorization
                     # 打印回来不是假设，出口先过 scrub_secrets（约束：错误文案不裸走）。

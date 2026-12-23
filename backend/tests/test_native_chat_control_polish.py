@@ -13,7 +13,7 @@ def assert_composer_controls(source):
     assert ".border(" not in ghost
     assert "contentDescription = label" in ghost and "role = Role.Button" in ghost
     assert "fill ?: if (pressed) scheme.secondaryContainer else scheme.surface" in ghost
-    card = source.split("private fun InputCard(", 1)[1].split("private class PopupTextToolbar", 1)[0]
+    card = source.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
     assert "composerControlsMetrics(LocalConfiguration.current.screenWidthDp - 24)" in card
     assert "val controlSize = controlMetrics.visualDiameterDp.dp" in card
     assert "val controlIconSize = controlMetrics.iconDp.dp" in card
@@ -61,7 +61,7 @@ def test_responsive_sizing_policy_is_bounded_and_uses_canonical_high_contrast_ro
 
 
 def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract():
-    card = UI.split("private fun InputCard(", 1)[1].split("private class PopupTextToolbar", 1)[0]
+    card = UI.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
     assert "color = scheme.surfaceVariant," in card
     assert "border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f))" in card
     assert "Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)" in card

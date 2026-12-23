@@ -210,7 +210,7 @@ def test_payload_construction_inside_try_so_finally_always_runs():
 # ------------------------------------------------ RichText 流式早退与终稿 --
 
 def test_rich_text_streaming_early_exit_skips_parsing():
-    code = _chat()
+    code = _code(CHATUI.with_name("ConversationPresentation.kt"))
     assert "internal fun RichText(text: String, color: Color, streaming: Boolean = false)" in code, \
         "RichText 的 streaming 参数没了：终稿默认全解析的形状变了"
     body = _block(code, "internal fun RichText(text: String, color: Color, streaming: Boolean = false)")
@@ -223,8 +223,8 @@ def test_rich_text_streaming_early_exit_skips_parsing():
 
 
 def test_streaming_bubble_passes_true_and_final_rows_stay_default_false():
-    code = _chat()
-    bubble = _block(code, "private fun StreamingBubble")
+    code = _code(CHATUI.with_name("ConversationPresentation.kt"))
+    bubble = _block(code, "internal fun StreamingBubble")
     assert "RichText(text, scheme.onSurface, streaming = true)" in bubble, \
         "流式气泡没传 streaming=true：它还在逐帧重解析整段正文"
     assert "RichText(m.content, scheme.onSurface)" in code, \

@@ -38,6 +38,8 @@ MAIN_KT = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz
            "fenever" / "assistant" / "nativeapp" / "MainActivity.kt")
 
 
+PRESENTATION_KT = CHAT_KT.with_name("ConversationPresentation.kt")
+
 def _text(path: Path) -> str:
     assert path.is_file(), f"契约的另一端不在仓库里：{path}"
     return path.read_text(encoding="utf-8")
@@ -208,7 +210,7 @@ def test_pwa_prefix_and_labels_match_server():
 
 
 def test_native_prefix_and_labels_match_server():
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(PRESENTATION_KT))
     m = re.search(r'const val SEARCH_SOURCE_PREFIX = "([^"]*)"', kt)
     assert m, "ChatUi.kt 不再定义 SEARCH_SOURCE_PREFIX：双端措辞要长岔了"
     assert m.group(1) == se.SEARCH_SOURCE_PREFIX
@@ -221,7 +223,7 @@ def test_native_prefix_and_labels_match_server():
 def test_prefix_is_written_out_only_once_per_client():
     """连接词只许活在常量定义里一次；第二处手写就是「各端各写各的」的开端。"""
     js = _js_code(_text(TRACE_JS))
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(CHAT_KT) + "\n" + _text(PRESENTATION_KT))
     assert (js + _js_code(_text(APP_JS))).count(se.SEARCH_SOURCE_PREFIX) == 1, "app.js 里手写副本出现了第二处"
     assert kt.count(se.SEARCH_SOURCE_PREFIX) == 1, "ChatUi.kt 里手写副本出现了第二处"
 
@@ -242,7 +244,7 @@ def test_search_source_name_matches_the_server_rule():
 
 
 def test_native_display_function_follows_the_same_rule():
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(PRESENTATION_KT))
     assert "fun searchSourceName(source: String): String" in kt
     body = _span(kt, "fun searchSourceName(source: String): String",
                  "private fun TraceStepRow")
@@ -299,7 +301,7 @@ def test_the_search_title_line_is_the_same_sentence_on_the_pwa():
 
 
 def test_the_native_title_line_builds_the_same_sentence():
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(PRESENTATION_KT))
     m = re.search(r'"搜索：\$\{t\.query\}" \+ if \(src\.isEmpty\(\)\) "" else '
                   r'SEARCH_SOURCE_PREFIX \+ src', kt)
     assert m, "原生的搜索步标题不再是「搜索：q + 前缀 + 源名」这一句：双端措辞长岔了"
@@ -414,7 +416,7 @@ def test_citation_rows_match_item_by_item_across_both_clients():
 
 def test_both_clients_render_one_row_per_hit():
     js = _js_code(_text(TRACE_JS))
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(PRESENTATION_KT))
     rows = "(Array.isArray(s.results) ? s.results : []).forEach((r) => { list.appendChild(traceResultNode(r)); });"
     assert rows in " ".join(js.split()), "网页不再给每条命中画一行"
     assert "t.results.forEach { TraceResultRow(it, onOpenUrl) }" in kt, \
@@ -452,7 +454,7 @@ def test_pwa_link_attributes_are_written_once_in_source():
 
 
 def test_native_citation_click_goes_through_the_gate_to_the_browser():
-    kt = _kt_code(_text(CHAT_KT))
+    kt = _kt_code(_text(PRESENTATION_KT))
     at = kt.index("private fun TraceResultRow")
     body = kt[at:at + 2600]
     assert 'val url = safeTraceUrl(r.url)' in body, "原生引用条不再对每条 url 过本地闸"

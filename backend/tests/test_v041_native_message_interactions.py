@@ -3,6 +3,7 @@ from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 UI = (NATIVE / "ui/ChatUi.kt").read_text()
+PRESENTATION = (NATIVE / "ui/ConversationPresentation.kt").read_text()
 API = (NATIVE / "Api.kt").read_text()
 SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 
@@ -11,8 +12,8 @@ def test_assistant_messages_cannot_edit_or_delete():
     assert 'fun editableRow(): Boolean = currentRow() && m.role == "user"' in UI
     assert 'if (!editableRow() || editingIndex != index) return@launch' in UI
     assert 'if (!editableRow()) return@launch' in UI
-    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
-    dialog = UI.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
+    row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
     assert 'ToolBtn("编辑"' not in row and 'ToolBtn("删除"' not in row
     assert 'if (m.role == "user" && !m.transient) {' in dialog
     own_actions = dialog.split('if (m.role == "user" && !m.transient) {', 1)[1].split('}', 1)[0]
@@ -21,7 +22,7 @@ def test_assistant_messages_cannot_edit_or_delete():
 
 def test_completed_message_menu_and_text_selection():
     assert "active = live && !voice.listening," in UI
-    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     gesture = row.split("val messageGesture =", 1)[1].split("else Modifier", 1)[0]
     assert "if (active && !editing)" in gesture
     assert "detectTapGestures(onLongPress = { menuOpen = true })" in gesture
@@ -31,7 +32,7 @@ def test_completed_message_menu_and_text_selection():
                    'ToolBtn("重新生成"', 'ToolBtn(icon = FenverIcon.ThumbUp',
                    'ToolBtn(icon = FenverIcon.ThumbDown', 'ToolBtn(emoji'):
         assert action not in row
-    dialog = UI.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
+    dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
     assert 'if (isLastAssistant) ToolBtn("重新生成"' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
@@ -41,10 +42,10 @@ def test_completed_message_menu_and_text_selection():
     assert row.count(".then(messageGesture)") == 1
     assert "WorkspaceResponse(messageGesture)" in row
     assert "if (active && menuOpen && !editing)" in row
-    assert 'ToolBtn("复制"' in UI
-    assert 'ToolBtn("选择文本"' in UI
-    assert "SelectionContainer {" in UI
-    assert "else RichText(m.content, scheme.onSurface)" in UI
+    assert 'ToolBtn("复制"' in PRESENTATION
+    assert 'ToolBtn("选择文本"' in PRESENTATION
+    assert "SelectionContainer {" in PRESENTATION
+    assert "else RichText(m.content, scheme.onSurface)" in PRESENTATION
 
 
 def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
@@ -72,7 +73,7 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert "awaitingReplySync" in UI
 
 def test_assistant_bubble_is_shared_and_content_bounded():
-    bubble = UI.split("private fun WorkspaceResponse(", 1)[1].split("private fun ConversationRoleLabel", 1)[0]
+    bubble = PRESENTATION.split("private fun WorkspaceResponse(", 1)[1].split("private fun ConversationRoleLabel", 1)[0]
     assert "modifier: Modifier = Modifier" in bubble
     assert ".widthIn(max = 560.dp).clip(shape)" in bubble
     assert ".background(scheme.surface, shape)" in bubble
@@ -80,11 +81,11 @@ def test_assistant_bubble_is_shared_and_content_bounded():
     assert ".then(modifier)" in bubble
     assert ".padding(horizontal = 16.dp, vertical = 12.dp)" in bubble
     assert "fillMaxWidth()" not in bubble
-    row = UI.split("private fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
+    row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     assert "color = scheme.surfaceVariant" in row
     assert row.index("TracePanel(m.trace") < row.index("WorkspaceResponse(messageGesture)")
     assert "RichText(m.content, scheme.onSurface)" in row
-    stream = UI.split("private fun StreamingBubble(", 1)[1].split("private fun TraceThinkingNow", 1)[0]
+    stream = PRESENTATION.split("internal fun StreamingBubble(", 1)[1].split("private fun TraceThinkingNow", 1)[0]
     assert stream.index("TracePanel(trace") < stream.index("WorkspaceResponse {")
     assert stream.index("ApprovalCard(approval") < stream.index("WorkspaceResponse {")
     assert "RichText(text, scheme.onSurface, streaming = true)" in stream

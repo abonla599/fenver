@@ -18,6 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" / \
      "assistant" / "nativeapp" / "ui"
 CHAT = UI / "ChatUi.kt"
+PRESENTATION = UI / "ConversationPresentation.kt"
 ICONS = UI / "Icons.kt"
 RES = REPO_ROOT / "android-native" / "app" / "src" / "main" / "res"
 BUILD = REPO_ROOT / "android-native" / "app" / "build.gradle"
@@ -170,7 +171,7 @@ def test_no_status_mark_depends_on_a_font_that_may_not_have_it():
 
     面板与光标用的每一个标记（呼吸光标、展开箭头、步前 ✓/✗/进行中）一律改画。
     """
-    src = _strip_kotlin_comments(_text(CHAT))
+    src = _strip_kotlin_comments(_text(CHAT) + "\n" + _text(PRESENTATION))
     left = _glyph_literals(src)
     assert not left, f"ChatUi.kt 又用字形当状态标记了（{left}）：换台设备就是方块"
     cursor = _body(src, "private fun BlinkCursor()")
@@ -201,7 +202,7 @@ def test_live_step_reports_elapsed_time_measured_on_the_client():
     服务端只有 tool_result 帧带 elapsed_ms（executor.py 量的），thinking / search
     与"还没等到结果"的工具步都没有时长——所以这一格只能客户端自己数。
     """
-    src = _text(CHAT)
+    src = _text(PRESENTATION)
     bar = _body(src, "private fun TraceLiveBar")
     assert "elapsedRealtime()" in bar, "秒数不是本地表的：那是抄的一个假进度"
     assert re.search(r"delay\(100\)", bar), "不 ticks 就走不到 0.1 秒一格"
@@ -219,7 +220,7 @@ def _has_pre_frame_thinking(src: str) -> bool:
     TracePanel 独立处理非空 trace；正文容器里第一条语句必须同时判空 trace 与正文。
     不把两种状态重新并成 else，也不允许只判其中一格。
     """
-    bubble = _body(_strip_kotlin_comments(src), "private fun StreamingBubble")
+    bubble = _body(_strip_kotlin_comments(src), "internal fun StreamingBubble")
     response = _body(bubble, "WorkspaceResponse")
     return bool(re.match(
         r"\{\s*if\s*\(\s*trace\.isEmpty\(\)\s*&&\s*text\.isEmpty\(\)\s*\)"
@@ -233,7 +234,7 @@ def test_panel_is_there_before_the_first_frame_lands():
 
     这正是用户"复杂任务我看不出它想到哪一步"里最难的那一段：什么都还没有的时候。
     """
-    src = _text(CHAT)
+    src = _text(PRESENTATION)
     assert _has_pre_frame_thinking(src), \
         "空 trace 且正文还没开始时空着：用户只剩一条光标"
     assert 'TracePanel(m.trace, m.traceExpanded, null' in src, \
@@ -242,7 +243,7 @@ def test_panel_is_there_before_the_first_frame_lands():
 
 def test_pre_frame_thinking_guard_rejects_missing_or_wrong_conditions():
     """在真源码上变异：少判任一格、改成或、注释掉或移出正文容器均不许绿。"""
-    src = _text(CHAT)
+    src = _text(PRESENTATION)
     guard = "if (trace.isEmpty() && text.isEmpty()) TraceThinkingNow()"
     assert src.count(guard) == 1 and _has_pre_frame_thinking(src)
     for replacement in ("", "if (text.isEmpty()) TraceThinkingNow()",
@@ -261,7 +262,7 @@ def test_pre_frame_thinking_guard_rejects_missing_or_wrong_conditions():
 
 def test_omitted_and_panel_names_survive_the_redesign():
     """改版不许把别的锁读法拆掉：函数名与那句省略标记是 test_process_trace_contract 的锚。"""
-    src = _text(CHAT)
+    src = _text(PRESENTATION)
     for anchor in ("private fun TracePanel", "private fun TraceStepRow",
                    "private fun safeTraceUrl"):
         assert anchor in src, f"{anchor} 被改名：另一把锁的锚点找不到了"

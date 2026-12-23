@@ -29,10 +29,11 @@ def _read(p: Path) -> str:
 
 
 CHAT = _read(UI / "ui" / "ChatUi.kt")
+PRESENTATION = _read(UI / "ui" / "ConversationPresentation.kt")
 
 
 def test_pill_reanchored_to_selection_end_handle():
-    pill = re.search(r"private class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
+    pill = re.search(r"internal class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = pill.group(0)
     assert re.search(r"val x = \(rect\.right - w - 6f \* dp\)", body), \
         "横向贴选区末端（把手所在右缘），不再从大框左缘起算"
@@ -45,7 +46,7 @@ def test_pill_reanchored_to_selection_end_handle():
 
 
 def test_pill_shell_invariants_not_regressed():
-    pill = re.search(r"private class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
+    pill = re.search(r"internal class PopupTextToolbar\([\s\S]*?\n\}", CHAT)
     body = pill.group(0)
     assert "PopupWindow(row" in body and "showAtLocation(view, Gravity.TOP or Gravity.START" in body, \
         "胶囊壳本体不回退（细节钉在 v02316 契约，这里只守大门）"
@@ -53,7 +54,7 @@ def test_pill_shell_invariants_not_regressed():
     assert "isOutsideTouchable = true" in body, "点外面自动收不回退"
     assert re.search(r"override fun showMenu\(rect: Rect, onCopyRequested", body), \
         "1.6.8 接口形状不回退"
-    assert CHAT.count("LocalTextToolbar provides") == 2, "两处挂载不回退"
+    assert CHAT.count("LocalTextToolbar provides") == 1 and PRESENTATION.count("LocalTextToolbar provides") == 1, "两处挂载不回退"
 
 
 def test_version_bumped_and_release_notes_brief():

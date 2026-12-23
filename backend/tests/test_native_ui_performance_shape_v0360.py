@@ -47,14 +47,14 @@ def test_startup_keeps_apk_sweep_off_the_main_thread():
 def test_chat_boot_fans_out_and_rich_text_parses_once_per_text():
     src = _t("ui/ChatUi.kt")
     assert "itemsIndexed(card.msgs, key =" in src, "消息列表又丢了稳定 key"
-    assert "remember(text) { parseRichTextParts(text) }" in src, \
+    assert "remember(text) { parseRichTextParts(text) }" in _t("ui/ConversationPresentation.kt"), \
         "RichText 又在组合体里对全文重切 ``` 了"
     for call in ("loadModelsNow()", "refreshSessionsNow()", "refreshTaskCard()"):
         assert f"launch {{ {call} }}" in src, f"{call} 没进并行分支，冷启动又串行了"
 
 
 def test_attachment_decode_leaves_the_main_thread():
-    body = _body(_t("ui/ChatUi.kt"), "private fun AttPreview")
+    body = _body(_t("ui/ConversationPresentation.kt"), "private fun AttPreview")
     assert "withContext(Dispatchers.Default" in body, \
         "AttPreview 的图片解码又占主线程了"
 

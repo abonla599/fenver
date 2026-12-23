@@ -26,6 +26,8 @@ CHAT_KT = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz
 APPROVAL_PY = REPO_ROOT / "backend" / "app" / "core" / "approval.py"
 
 
+PRESENTATION_KT = CHAT_KT.with_name("ConversationPresentation.kt")
+
 def _read(path: Path) -> str:
     assert path.is_file(), f"契约的另一端不在仓库里：{path}"
     return path.read_text(encoding="utf-8")
@@ -142,7 +144,7 @@ class TestApprovalCopyContract:
     def test_native_matches_server(self):
         """原生端文案与服务端逐字一致。"""
         py_src = _read(APPROVAL_PY)
-        kt_src = _strip_kt_comments(_read(CHAT_KT))
+        kt_src = _strip_kt_comments(_read(PRESENTATION_KT))
         assert _extract_const_kt(kt_src, "APPROVAL_TITLE") == _extract_const_py(py_src, "APPROVAL_TITLE")
         assert _extract_const_kt(kt_src, "APPROVAL_ALLOW_TEXT") == _extract_const_py(py_src, "APPROVAL_ALLOW_TEXT")
         assert _extract_const_kt(kt_src, "APPROVAL_REJECT_TEXT") == _extract_const_py(py_src, "APPROVAL_REJECT_TEXT")
@@ -150,7 +152,7 @@ class TestApprovalCopyContract:
     def test_pwa_and_native_identical(self):
         """PWA 与原生文案互相逐字一致（双保险）。"""
         js_src = _strip_js_comments(_read(APP_JS))
-        kt_src = _strip_kt_comments(_read(CHAT_KT))
+        kt_src = _strip_kt_comments(_read(PRESENTATION_KT))
         assert _extract_const_js(js_src, "APPROVAL_TITLE") == _extract_const_kt(kt_src, "APPROVAL_TITLE")
         assert _extract_const_js(js_src, "APPROVAL_ALLOW_TEXT") == _extract_const_kt(kt_src, "APPROVAL_ALLOW_TEXT")
         assert _extract_const_js(js_src, "APPROVAL_REJECT_TEXT") == _extract_const_kt(kt_src, "APPROVAL_REJECT_TEXT")
@@ -183,7 +185,7 @@ class TestApprovalUIPresence:
 
     def test_native_has_approval_card_composable(self):
         """原生端有 ApprovalCard Composable。"""
-        kt = _strip_kt_comments(_read(CHAT_KT))
+        kt = _strip_kt_comments(_read(PRESENTATION_KT))
         assert "fun ApprovalCard" in kt, "原生端缺少 ApprovalCard Composable"
 
     def test_native_handles_approval_event(self):
@@ -221,15 +223,15 @@ class TestApprovalThreePaths:
 
     def test_native_allow_path(self):
         """原生允许路径。"""
-        kt = _strip_kt_comments(_read(CHAT_KT))
+        kt = _strip_kt_comments(_read(PRESENTATION_KT))
         assert '"allow"' in kt, "原生缺少 allow 决策"
 
     def test_native_reject_path(self):
         """原生拒绝路径。"""
-        kt = _strip_kt_comments(_read(CHAT_KT))
+        kt = _strip_kt_comments(_read(PRESENTATION_KT))
         assert '"reject"' in kt, "原生缺少 reject 决策"
 
     def test_native_timeout_path(self):
         """原生超时路径。"""
-        kt = _strip_kt_comments(_read(CHAT_KT))
+        kt = _strip_kt_comments(_read(PRESENTATION_KT))
         assert "__timeout__" in kt or "timeout" in kt.lower(), "原生缺少超时处理"

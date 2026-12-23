@@ -28,7 +28,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KOTLIN = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java"
           / "xyz" / "fenever" / "assistant" / "nativeapp")
-CHAT_UI = KOTLIN / "ui" / "ChatUi.kt"
+CHAT_UI = KOTLIN / "ui" / "ConversationPresentation.kt"
 
 
 def _text(path: Path) -> str:
@@ -57,7 +57,7 @@ def _kotlin_body(src: str, anchor: str, label: str) -> str:
 # --------------------------------------------------------------------------
 
 def _reference_bold_segments(src: str):
-    """与 ChatUi.kt `boldSegments` 一行对一行：只认成对的 `**`，未闭合的原样留着。"""
+    """与 ConversationPresentation.kt `boldSegments` 一行对一行：只认成对的 `**`，未闭合的原样留着。"""
     out = []
     rest = src
     while True:
