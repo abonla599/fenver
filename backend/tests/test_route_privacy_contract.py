@@ -53,6 +53,8 @@ POST /v1/me/providers/{provider_id}/test
 POST /v1/me/providers/test
 GET /v1/me/usage
 POST /v1/device/context
+GET /v1/device/context
+POST /v1/device/context/provider-binding
 DELETE /v1/device/context
 """,
     # 管理员也只可修改自己的记忆权重。

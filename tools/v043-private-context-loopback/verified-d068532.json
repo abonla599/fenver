@@ -1,0 +1,23 @@
+{
+  "adversarial_ref_reuse_http": 404,
+  "android_runtime_used": false,
+  "binding_preflights": 1,
+  "context_uploads": 1,
+  "disk_canary_absent": true,
+  "egress_guard_installed": true,
+  "history_count": 0,
+  "kotlin_flow_pass": true,
+  "model_builds": 1,
+  "model_calls": 1,
+  "nonloopback_block_count": 1,
+  "private_provider_payload_safe": true,
+  "private_provider_route_safe": true,
+  "private_requests": 1,
+  "server_log_canary_absent": true,
+  "session_unchanged": true,
+  "source_commit": "d068532faf0819cba99a3a50ed030fb6c7646c2a",
+  "source_tree": "6efe3f67345dce3b94189a3eb725400ca1930b11",
+  "synthetic_only": true,
+  "tool_attempts": 0,
+  "usage_calls": 1
+}
