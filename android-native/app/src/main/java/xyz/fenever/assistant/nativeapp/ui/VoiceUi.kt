@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -509,6 +510,8 @@ fun rememberKeyboardVisible(): Boolean {
         val root = view.rootView
         var oiv = root.viewTreeObserver
         val loc = IntArray(2)
+        val frame = Rect()
+        var lastMeasureAt = -100L
         var maxH = 0
         var lastW = -1
         var maxFB = 0
@@ -519,7 +522,16 @@ fun rememberKeyboardVisible(): Boolean {
                 oiv = root.viewTreeObserver
                 oiv.addOnGlobalLayoutListener(listener)
             }
-            val frame = Rect()
+            if (!root.isAttachedToWindow) return
+            val rootInsets = ViewCompat.getRootWindowInsets(root)
+            if (rootInsets != null &&
+                (rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom > 0 ||
+                    rootInsets.isVisible(WindowInsetsCompat.Type.ime()))) {
+                // A platform-reported IME is conclusive, even if its floating
+                // form does not occupy the bottom edge. No geometry walk needed.
+                visible = true
+                return
+            }
             root.getWindowVisibleDisplayFrame(frame)
             root.getLocationOnScreen(loc)
             val h = root.height
@@ -530,13 +542,22 @@ fun rememberKeyboardVisible(): Boolean {
             else if (frame.bottom > maxFB) maxFB = frame.bottom
             // The full edge-to-edge root now includes the system navigation bar. A
             // visible system bar alone must never be misclassified as a keyboard.
-            val systemBottom = ViewCompat.getRootWindowInsets(root)
+            val systemBottom = rootInsets
                 ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0
             visible = (loc[1] + root.height) - frame.bottom - systemBottom > root.height / 5 ||
                 (maxH - h > maxH / 5) ||
                 (maxFB - frame.bottom > maxFB / 5)
         }
-        listener = ViewTreeObserver.OnGlobalLayoutListener { measure() }
+        listener = ViewTreeObserver.OnGlobalLayoutListener {
+            // Repeated resize/layout dispatch during one IME animation must not
+            // walk the window and InsetsCompat for every frame. The independent
+            // 250ms poll remains unthrottled for OEMs with missing callbacks.
+            val now = SystemClock.uptimeMillis()
+            if (now - lastMeasureAt >= 64L) {
+                lastMeasureAt = now
+                measure()
+            }
+        }
         val rehook = object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {
                 if (!oiv.isAlive) {
@@ -549,6 +570,7 @@ fun rememberKeyboardVisible(): Boolean {
         root.addOnAttachStateChangeListener(rehook)
         oiv.addOnGlobalLayoutListener(listener)
         polled[0] = { measure() }
+        measure()
         onDispose {
             polled[0] = null
             root.removeOnAttachStateChangeListener(rehook)

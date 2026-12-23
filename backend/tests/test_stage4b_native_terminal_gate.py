@@ -5,7 +5,10 @@ import pytest
 UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
 
 
-def assert_terminal_gate(chat):
+PROJECTION = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/StreamTerminalProjection.kt").read_text()
+
+
+def assert_terminal_gate(chat, projection=PROJECTION):
     stream = chat.split("fun streamInto(", 1)[1].split("/* app.js stop()", 1)[0]
     assert 'var doneStatus: String? = null' in stream
     assert "doneStatus = ev.status" in stream
@@ -21,8 +24,10 @@ def assert_terminal_gate(chat):
     assert "pullFromHistory(" not in stream and "lastAssistant" not in stream
     assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
     assert "normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory" in stream
-    assert "val thisTurnInHistory = !doneId.isNullOrBlank()" in stream
-    assert 'it.role == "assistant" && it.messageId == doneId' in stream
+    assert "val latestCanonical = messages.lastOrNull { !it.transient }" in stream
+    assert "val thisTurnInHistory = canonicalHistoryMatchesThisTurn(doneId,\n                    latestCanonical?.role, latestCanonical?.messageId)" in stream
+    proof = projection.split("internal fun canonicalHistoryMatchesThisTurn(", 1)[1]
+    assert '!doneId.isNullOrBlank() && latestRole == "assistant" && latestId == doneId' in proof
     assert "verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()" in stream
     assert stream.index("withContext(NonCancellable)") < stream.index("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") < stream.index("afterStreamEnd(sidAtSend")
     assert stream.count("outgoingPreflight.releaseAfterLegacyReconciliation(operation)") == 1
@@ -45,6 +50,8 @@ def test_unknown_has_no_write_relay_or_false_stop_claim():
         ("if (!needHistory && mine())", "if (mine())"),
         ("metadataRefreshBlocked = true", "metadataRefreshBlocked = false"),
         ("verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()", "verifiedTerminal = true"),
+        ("val latestCanonical = messages.lastOrNull { !it.transient }", "val latestCanonical = messages.lastOrNull()"),
+        ("canonicalHistoryMatchesThisTurn(doneId,", "canonicalHistoryMatchesThisTurn(null,"),
         ("!historyWritesBlocked() && verifiedTerminal", "!historyWritesBlocked()"),
         ("if (hostCurrent() && owner.scope.identityCurrent())", "if (true)"),
     ):
@@ -55,3 +62,12 @@ def test_unknown_has_no_write_relay_or_false_stop_claim():
             candidate = UI.replace("if (needHistory && mine()) {\n                metadataRefreshBlocked = true", "if (needHistory && mine()) {\n                metadataRefreshBlocked = false", 1)
         with pytest.raises((AssertionError, ValueError)):
             assert_terminal_gate(candidate)
+
+    for before, after in (
+        ('!doneId.isNullOrBlank() && latestRole', 'latestRole'),
+        ('latestRole == "assistant" && ', ''),
+        ('latestId == doneId', 'true'),
+    ):
+        assert before in PROJECTION
+        with pytest.raises(AssertionError):
+            assert_terminal_gate(UI, PROJECTION.replace(before, after, 1))

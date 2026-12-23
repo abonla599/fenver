@@ -38,8 +38,9 @@ def test_keyboard_signal_is_height_shrink_not_focus():
     # 键盘把窗顶扁是物理事实，个别 ROM 抹不平；收窗即弹回，跟焦点无关。
     assert "fieldFocused" not in CHAT and "onFieldFocus" not in CHAT, \
         "焦点接线不许复活：收键盘不收焦点，这路信号天生测不到「键盘已收」"
-    assert re.search(r"val keyboardUp = WindowInsets\.ime\.getBottom\(density\) > 0"
-                     r" \|\| frameKeyboardUp", CHAT), \
+    assert re.search(r"val keyboardUp = imeKeyboardUp \|\| frameKeyboardUp", CHAT) and \
+        "val imeInsets = WindowInsets.ime" in CHAT and \
+        "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }" in CHAT, \
         "keyboardUp 两路取或：ime 内衬兜底 + rememberKeyboardVisible（可见区差 || 窗高缩水）"
     assert re.search(r"var maxH = 0", VOICE) and re.search(r"else if \(h > maxH\) maxH = h", VOICE), \
         "历史最高窗高基线在 rememberKeyboardVisible 里"

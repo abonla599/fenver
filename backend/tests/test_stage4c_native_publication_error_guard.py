@@ -8,9 +8,10 @@ CHAT = (UI / "ChatUi.kt").read_text()
 SLOT = (UI / "StreamControlSlot.kt").read_text()
 STATE = (UI / "StreamTurnLifecycle.kt").read_text()
 MAIN = (REPO / "backend/app/main.py").read_text()
+PROJECTION = (UI / "StreamTerminalProjection.kt").read_text()
 
 
-def assert_guard(chat, slot, state):
+def assert_guard(chat, slot, state, projection=PROJECTION):
     stream = chat.split("fun streamInto(", 1)[1].split("fun stopNow()", 1)[0]
     run_callback = stream.split("onRun = {", 1)[1].split(").collect", 1)[0]
     assert "runScope.identityCurrent()) actions.observeRun(control, it)" in run_callback
@@ -26,7 +27,13 @@ def assert_guard(chat, slot, state):
     assert "needHistory = requiresCanonicalHistory(outcome)" in stream
     helper = state.split("internal fun requiresCanonicalHistory(", 1)[1].split("internal data class TurnCompletion", 1)[0]
     assert "outcome == TurnOutcome.HISTORY_REQUIRED || outcome == TurnOutcome.SERVER_ERROR" in helper
-    assert "if (outcome == TurnOutcome.SERVER_ERROR)" in stream and "transient = true, trace = settledTrace()" in stream
+    assert stream.index("if (mine()) {", stream.index("needHistory = requiresCanonicalHistory(outcome)")) < stream.index("projectStreamTerminal(outcome, acc.toString(), doneFullText,")
+    assert stream.count("transient = row.transient, trace = settledTrace()") == 2
+    error = projection.split("TurnOutcome.SERVER_ERROR ->", 1)[1].split("TurnOutcome.SERVER_CANCELLED ->", 1)[0]
+    assert "row = transientStreamFailure(partialText, failureReason)" in error
+    failure = projection.split("internal fun transientStreamFailure(", 1)[1].split("internal fun projectStreamTerminal(", 1)[0]
+    assert "transient = true" in failure
+    assert 'TurnOutcome.NOT_STARTED, TurnOutcome.HISTORY_REQUIRED -> StreamTerminalProjection()' in projection
     assert "if (needHistory && mine())" in stream and "metadataRefreshBlocked = true" in stream
     assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
     assert "verifiedTerminal = !needHistory && suggestionHistoryReady" in stream
@@ -50,6 +57,7 @@ def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed()
         ("if (runScope.identityCurrent()) actions.observeRun(control, it)", "if (sameIdentity()) actions.observeRun(control, it)"),
         ("scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }", "if (mine()) setStatus(statusText)"),
         ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
+        ("transient = row.transient, trace = settledTrace()", "transient = false, trace = settledTrace()"),
         ("if (!needHistory && mine())", "if (mine())"),
         ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch", "if (!hostCurrent()) return@launch"),
     ):
@@ -66,3 +74,6 @@ def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed()
             assert_guard(CHAT, SLOT.replace(old, new, 1), STATE)
     with pytest.raises(AssertionError):
         assert_guard(CHAT, SLOT, STATE.replace(" || outcome == TurnOutcome.SERVER_ERROR", "", 1))
+
+    with pytest.raises(AssertionError):
+        assert_guard(CHAT, SLOT, STATE, PROJECTION.replace("transient = true", "transient = false", 1))

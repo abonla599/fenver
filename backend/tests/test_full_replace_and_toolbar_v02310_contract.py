@@ -43,9 +43,9 @@ def _recording_takeover_is_anchored(src: str) -> bool:
     card = _body(code, "private fun InputCard(")
     # 测量 composer 的节点就是录音期间透明、但不卸载的节点。alpha 不能只挂到某一枚按钮。
     header = re.search(
-        r"Column\(Modifier\.fillMaxWidth\(\)\.imePadding\(\)\s*"
+        r"Column\(Modifier\.fillMaxWidth\(\)\s*"
         r"\.graphicsLayer\s*\{\s*alpha\s*=\s*if\s*\(voice\.listening\)\s*0f\s+else\s+1f\s*\}\s*"
-        r"\.onSizeChanged\s*\{\s*composerPx\s*=\s*it\.height\s*\}\s*"
+        r"\.onSizeChanged\s*\{\s*composerPx\.intValue\s*=\s*it\.height\s*\}\s*"
         r"\.padding\(horizontal = 12\.dp\)\s*\.padding\(top = 4\.dp, bottom = 12\.dp\)\)\s*\{",
         screen)
     if not header:

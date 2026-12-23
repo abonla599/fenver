@@ -72,8 +72,9 @@ def test_keyboard_up_is_window_height_shrink():
     # 「键盘收起来之后输入框立即换回胶囊样式」：焦点信号撤下，换窗高缩水
     assert "fieldFocused" not in CHAT and "onFieldFocus" not in CHAT, \
         "收键盘不收焦点——第 14 轮焦点代理天生测不到『键盘已收』，不许复活"
-    assert re.search(r"val keyboardUp = WindowInsets\.ime\.getBottom\(density\) > 0"
-                     r" \|\| frameKeyboardUp", CHAT), \
+    assert re.search(r"val keyboardUp = imeKeyboardUp \|\| frameKeyboardUp", CHAT) and \
+        "val imeInsets = WindowInsets.ime" in CHAT and \
+        "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }" in CHAT, \
         "keyboardUp = ime 内衬 || rememberKeyboardVisible"
     assert re.search(r"var maxH = 0", VOICE) and re.search(r"else if \(h > maxH\) maxH = h", VOICE), \
         "历史最高窗高基线：adjustResize 键盘起窗被顶扁"

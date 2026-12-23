@@ -135,7 +135,10 @@ def test_suggestion_select_only_fills_existing_composer():
     assert "if (!homeStillCurrent()) return false" in callback
     assert "motion.setTarget(false)" in DECK.split("onSuggestion = { text ->", 1)[1].split("internal fun EmptyHero", 1)[0]
     assert "input = TextFieldValue(text, selection = TextRange(text.length))" in callback
-    assert "inputFocus.requestFocus()" in callback
+    assert "if (!voiceMode) fieldPending = true" in callback
+    effect = UI.split("LaunchedEffect(fieldPending, keyboardUp)", 1)[1].split("val voiceHoldMod", 1)[0]
+    assert "if (!fieldPending) return@LaunchedEffect" in effect
+    assert effect.index("withFrameNanos { }") < effect.index("inputFocus.requestFocus()") < effect.index("keyboardController?.show()")
     assert "sendNow(" not in callback and "streamInto(" not in callback and "Api." not in callback
     assert "homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY)" in DECK
     assert "now.get(java.util.Calendar.DAY_OF_WEEK)" in DECK

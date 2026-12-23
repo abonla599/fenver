@@ -14,9 +14,9 @@ def test_recording_hides_entire_composer_without_removing_its_pointer_owner():
     # Scope the lock to the actual composer, not an arbitrary mention in comments.
     composer = CHAT.split("// ---------- .composer", 1)[1].split("// .model-menu 第 12 轮", 1)[0]
     composer = re.sub(r"//[^\n]*", "", composer)
-    assert re.search(r"Column\(Modifier\.fillMaxWidth\(\)\.imePadding\(\)"
+    assert re.search(r"Column\(Modifier\.fillMaxWidth\(\)"
                      r"\s*\.graphicsLayer \{ alpha = if \(voice\.listening\) 0f else 1f \}"
-                     r"\s*\.onSizeChanged \{ composerPx = it.height \}", composer)
+                     r"\s*\.onSizeChanged \{ composerPx.intValue = it.height \}", composer)
     assert composer.count("InputCard(") == 1
     assert "voiceMod = voiceHoldMod" in composer
     assert "if (!voice.listening)" not in composer

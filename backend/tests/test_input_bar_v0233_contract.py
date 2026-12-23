@@ -29,7 +29,9 @@ VOICE = _read(UI / "ui" / "VoiceUi.kt")
 def test_keyboard_gate_measures_window_not_only_ime_insets():
     assert "rememberKeyboardVisible()" in CHAT, \
         "键盘检测必须走窗口可见区实测：adjustResize 下 IME 内衬恒为 0（第 4 轮根因）"
-    assert re.search(r"WindowInsets\.ime\.getBottom\(density\) > 0 \|\| frameKeyboardUp", CHAT), \
+    assert "val keyboardUp = imeKeyboardUp || frameKeyboardUp" in CHAT and \
+        "val imeInsets = WindowInsets.ime" in CHAT and \
+        "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }" in CHAT, \
         "keyboardUp 要双保险：内衬有值吃内衬，另外吃实测"
     assert "getWindowVisibleDisplayFrame" in VOICE, \
         "实测的实现（可见区缩水超 1/5 屏判键盘在）必须留在 VoiceUi 里"

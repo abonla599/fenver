@@ -26,7 +26,9 @@ def assert_brand_input_placeholder(chat):
 
 def assert_voice_home_contract(chat, voice, deck=DECK):
     gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputReady)" in gate
+    assert "val homeInputEmpty = input.text.isEmpty() && pending.isEmpty() && replyDraft == null" in gate
+    assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty)" in gate
     assert "val showHome = homeContentReady && homeInputReady && !voice.listening" in gate
     assert "rememberUpdatedState(homeDeckInteractive)" in gate
     assert "key(deckScope)" in deck
@@ -35,7 +37,9 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     assert "LaunchedEffect(interactive)" in deck and "motion.cancel()" in deck
     messages = chat.split("val areaListState", 1)[1].split("// ---------- .composer", 1)[0]
     assert "if (live && renderHome && !card.loading) {" in messages
-    assert "interactive = homeDeckInteractive" in messages
+    assert "typing = typingSurface && !voice.listening" in messages
+    assert messages.count("interactive = homeDeckInteractive") == 2
+    assert "HomeImeViewport(" in messages and "HomeDeckHost(" in messages
     assert "userScrollEnabled = !voice.listening" in messages
     assert "active = live && !voice.listening" in messages
     # The only new touch guard is inside the message area, outside the hold owner.
@@ -63,8 +67,10 @@ def test_recording_preserves_home_viewport_and_caps_bottom_panel():
     assert_voice_home_contract(CHAT, VOICE)
     for before, after in (
         ("if (live && renderHome && !card.loading)", "if (live && showHome && !card.loading)"),
-        ("homeContentReady && (voice.listening || homeInputReady)", "homeContentReady && homeInputReady && !voice.listening"),
+        ("homeContentReady && (voice.listening || homeInputEmpty)", "homeContentReady && homeInputReady && !voice.listening"),
         ("HomeDeckScope(identityId, homeServer, card.sid, homeEpoch)", "HomeDeckScope(identityId, homeServer, card.sid, 0)"),
+        ("typing = typingSurface && !voice.listening", "typing = typingSurface"),
+        ("val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty", "val homeInputReady = homeInputEmpty"),
         ("interactive = homeDeckInteractive", "interactive = true"),
         ("userScrollEnabled = !voice.listening", "userScrollEnabled = true"),
     ):

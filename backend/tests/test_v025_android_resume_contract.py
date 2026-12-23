@@ -22,11 +22,14 @@ build-native-apk.yml 的 assembleDebug 兜编译、其余仍需真机。
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / \
     "fenever" / "assistant" / "nativeapp"
 API_KT = UI / "Api.kt"
 CHATUI_KT = UI / "ui" / "ChatUi.kt"
+TERMINAL_KT = UI / "ui" / "StreamTerminalProjection.kt"
 STATIC = REPO_ROOT / "backend" / "app" / "web" / "static"
 
 # 双端逐字对齐的三句人话——唯一出处在网页端，安卓不许改写一个字。
@@ -245,10 +248,38 @@ def test_the_resume_stop_and_history_words_are_identical_on_both_ends():
     还在"，防的是有人改安卓时顺手把网页也改了、两头一起漂。
     """
     js = _read(STATIC / "api.js") + _read(STATIC / "app.js")
-    kt = _kt_code(API_KT) + _kt_code(CHATUI_KT)
+    chat = _kt_code(CHATUI_KT)
+    kt = _kt_code(API_KT) + chat
     for phrase in (STREAM_RESUME_PHRASE, STOPPED_PHRASE):
         assert phrase in js, f"这句在网页端消失了（对照锚点坏了）：{phrase}"
-        assert phrase in kt, f"安卓端还没有这句逐字一致的人话：{phrase}"
+    assert STREAM_RESUME_PHRASE in kt
+    _assert_stopped_copy_is_projected(chat, _kt_code(TERMINAL_KT))
     # Android no longer claims an automatic history recovery it cannot identify.
     assert TO_HISTORY_PHRASE in js
     assert "这一轮结果未确认，请重新打开会话查看，不用重发。" in kt
+
+
+def _assert_stopped_copy_is_projected(chat, terminal):
+    # Actual cancelled branch and UI projection, not a dangling old literal.
+    stopped = terminal.split("TurnOutcome.SERVER_CANCELLED ->", 1)[1].split("TurnOutcome.COMPLETED ->", 1)[0]
+    assert f'notice = StreamTerminalNotice("{STOPPED_PHRASE}")' in stopped
+    assert f'（{STOPPED_PHRASE}）' in stopped and "stopped = true" in stopped
+    collector = chat.split("val outcome = classifyStreamTerminal", 1)[1].split("catch (e: CancellationException)", 1)[0]
+    assert collector.index("if (mine())") < collector.index("val projection = projectStreamTerminal(")
+    assert "projection.notice?.let { setStatus(it.text, it.error) }" in collector
+    assert "projection.row?.let { row ->" in collector
+
+
+def test_stopped_copy_lock_rejects_detached_or_drifted_projection():
+    chat, terminal = _kt_code(CHATUI_KT), _kt_code(TERMINAL_KT)
+    for index, before, after in (
+        (1, f'notice = StreamTerminalNotice("{STOPPED_PHRASE}")', 'notice = StreamTerminalNotice("已暂停")'),
+        (1, f"（{STOPPED_PHRASE}）", "（已暂停）"),
+        (0, "projection.notice?.let { setStatus(it.text, it.error) }", ""),
+        (0, "projection.row?.let { row ->", "projection.row?.run { row ->"),
+    ):
+        broken = [chat, terminal]
+        assert before in broken[index]
+        broken[index] = broken[index].replace(before, after, 1)
+        with pytest.raises(AssertionError):
+            _assert_stopped_copy_is_projected(*broken)

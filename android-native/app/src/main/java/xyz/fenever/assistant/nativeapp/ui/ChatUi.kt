@@ -2,6 +2,7 @@ package xyz.fenever.assistant.nativeapp.ui
 
 import android.content.ComponentName
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Handler
@@ -61,7 +62,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.safeDrawingPadding
@@ -104,6 +105,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,6 +114,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
@@ -134,6 +137,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalDensity
@@ -155,6 +159,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -572,7 +577,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val listState = rememberLazyListState()
     // v0.28：composer 那一块此刻的实测高度（像素）。悬浮「跳到底部」箭头
     // 要悬在它正上方 14dp——箭头是浮层不占布局，位置只能按实测高度算。
-    var composerPx by remember { mutableIntStateOf(0) }
+    val composerPx = remember { mutableIntStateOf(0) }
     val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
@@ -1643,30 +1648,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 val outcome = classifyStreamTerminal(doneStatus, sawCancelled, sawCannotResume, failed)
                 needHistory = requiresCanonicalHistory(outcome)
                 if (mine()) {
-                    if (outcome == TurnOutcome.SERVER_ERROR) {
-                        // error 帧：模型真故障，原因已给出，绝不重发整轮去二次付费。
-                        messages = messages + UiMsg("assistant",
-                            (if (acc.isNotEmpty()) acc.toString() + "\n\n" else "") + "⚠️ " + failMsg,
-                            transient = true, trace = settledTrace(),
-                            traceExpanded = settledExpanded())
-                        setStatus(failMsg, true)
-                    } else when (outcome) {
-                        TurnOutcome.SERVER_CANCELLED -> {
-                            stopped = true
-                            val text = if (acc.isNotEmpty()) acc.toString() else doneFullText
-                            messages = messages + UiMsg("assistant",
-                                text + "\n\n（已停止生成）", doneId, doneModel?.ifBlank { null },
-                                trace = settledTrace(), traceExpanded = settledExpanded())
-                            setStatus("已停止生成")
-                        }
-                        TurnOutcome.COMPLETED -> {
-                            val text = if (acc.isNotEmpty()) acc.toString() else doneFullText
-                            messages = messages + UiMsg("assistant", text, doneId,
-                                doneModel?.ifBlank { null },
-                                trace = settledTrace(), traceExpanded = settledExpanded())
-                        }
-                        else -> Unit // Unknown: never invent a completed assistant row.
+                    val projection = projectStreamTerminal(outcome, acc.toString(), doneFullText,
+                        doneId, doneModel, failMsg)
+                    projection.row?.let { row ->
+                        messages = messages + UiMsg("assistant", row.content, row.messageId, row.model,
+                            transient = row.transient, trace = settledTrace(), traceExpanded = settledExpanded())
                     }
+                    if (projection.stopped) stopped = true
+                    projection.notice?.let { setStatus(it.text, it.error) }
                 }
             } catch (e: CancellationException) {
                 // Local detachment does not prove the server stopped.
@@ -1680,9 +1669,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 needHistory = true
                 val msg = e.message ?: "请求失败"
                 if (mine()) {
-                    messages = messages + UiMsg("assistant",
-                        (if (acc.isNotEmpty()) acc.toString() + "\n\n" else "") + "⚠️ " + msg,
-                        transient = true, trace = settledTrace(),
+                    val row = transientStreamFailure(acc.toString(), msg)
+                    messages = messages + UiMsg("assistant", row.content,
+                        transient = row.transient, trace = settledTrace(),
                         traceExpanded = settledExpanded())
                     if (!logoutIf401(e)) setStatus(msg, true)
                 }
@@ -1750,9 +1739,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 断线取回/服务端 cancelled、cannot_resume 全算异常——异常时不该在用户
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
                 // GET success is not proof of THIS turn, especially canonical quoted history.
-                val thisTurnInHistory = !doneId.isNullOrBlank() && messages.lastOrNull { !it.transient }?.let {
-                    it.role == "assistant" && it.messageId == doneId
-                } == true
+                val latestCanonical = messages.lastOrNull { !it.transient }
+                val thisTurnInHistory = canonicalHistoryMatchesThisTurn(doneId,
+                    latestCanonical?.role, latestCanonical?.messageId)
                 normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !control.detachRequested && !control.stopClaimed && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 if (mine() && normal && suggestionHistoryReady) {
@@ -1863,13 +1852,29 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val root = LocalView.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeStash = remember { Handler(Looper.getMainLooper()) }
+    // The explicit tap-to-type request must be visible before showing the IME.
+    // It is scoped to the present conversation, not a remembered keyboard focus.
+    var fieldPending by remember(navigationStore, sessionEpoch) { mutableStateOf(false) }
+    var hardwareInputLease by remember(navigationStore, sessionEpoch) { mutableStateOf(false) }
+    val composerHadFocus = remember(navigationStore, sessionEpoch) { booleanArrayOf(false) }
     DisposableEffect(imeStash) { onDispose { imeStash.removeCallbacksAndMessages(null) } }
     fun stashIme() {
         focusManager.clearFocus()
-        runCatching { root.windowInsetsController?.hide(WindowInsetsCompat.Type.ime()) }
+        fieldPending = false
+        hardwareInputLease = false
+        imeStash.removeCallbacksAndMessages(null)
+        val hideEpoch = sessionEpoch
+        // Do not issue both a Compose and a platform hide for the same attempt.
+        fun hide() {
+            if (android.os.Build.VERSION.SDK_INT >= 30) {
+                runCatching { root.windowInsetsController?.hide(WindowInsetsCompat.Type.ime()) }
+            } else keyboardController?.hide()
+        }
+        hide()
         for (i in 1..4) {
             imeStash.postDelayed({
-                runCatching { root.windowInsetsController?.hide(WindowInsetsCompat.Type.ime()) }
+                // Keep the proven ROM workaround, but not across later typing intent.
+                if (hostCurrent() && sessionEpoch == hideEpoch && !fieldPending) hide()
             }, i * 180L)
         }
     }
@@ -2293,33 +2298,57 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun trySystemVoice() {
         if (voiceCurrent(voiceOrigin) && systemVoiceSlot.begin(voiceOrigin)) launchSystemVoice()
     }
-    // 键盘弹出时长按归文本框自己（选字），键盘没出来才接管为按住说话。
-    // 第 3 轮只用 IME 内衬判——本机是 adjustResize 非 edge-to-edge，键盘把窗口
-    // 整个顶扁、内衬恒为 0，门控在真机上形同虚设（第 4 轮反馈的根因）。
-    // 双保险：内衬有值吃内衬，另外实测窗口可见区缩水。
+    // The system animates the edge-to-edge inset. Do not subscribe this entire
+    // screen to each animated integer: only visibility transitions reach composition.
+    // Older ROMs still get the measured window fallback from VoiceUi.
     val density = LocalDensity.current
+    val imeInsets = WindowInsets.ime
+    val imeKeyboardUp by remember(imeInsets, density) {
+        derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }
+    }
     val frameKeyboardUp = rememberKeyboardVisible()
-    // 第 15 轮改判（用户真机：「点键盘下箭头收了键盘，输入框还停在打字态」）：
-    // 第 14 轮拿焦点当键盘代理，收键盘不收焦点——信号永远卡在"有键盘"，胶囊回不去。
-    // 焦点信号整个撤下，换 rememberKeyboardVisible 里的窗口绝对高度缩水信号：
-    // 键盘起=窗被顶扁（本 App manifest 声明 adjustResize，第 9 轮真机已证），
-    // 键盘收=窗弹回，无论用什么方式收都能测到。ime 内衬那路保留兜别的机型。
-    val keyboardUp = WindowInsets.ime.getBottom(density) > 0 || frameKeyboardUp
-    // root / keyboardController / imeStash / stashIme 已上移到 sendNow 之前：
-    // v0.30 起「发送即收键盘」要在 sendNow 里调 stashIme，而局部函数不能前向引用。
-    // 第 10 轮（用户点名「不希望出现键盘闪一下」，学豆包/DeepSeek）：语音闸门在位的
-    // 窗口里根本不挂文本框——没框就没焦点可抢，键盘无从闪现。短按松手由 voiceHold 的
-    // onTap 记一笔 fieldPending：挂回文本框、程序化聚焦并请出键盘（点按=打字，长按=说话）。
-    var fieldPending by remember { mutableStateOf(false) }
+    val keyboardUp = imeKeyboardUp || frameKeyboardUp
+    // Keep the field mounted and expand BEFORE the IME begins. Once visible,
+    // ownership hands off to the real keyboard signal without a second layout switch.
+    val typingSurface = keyboardUp || fieldPending
+    val configuration = LocalConfiguration.current
+    val hardwareKeyboardConnected =
+        (configuration.keyboard == Configuration.KEYBOARD_QWERTY ||
+            configuration.keyboard == Configuration.KEYBOARD_12KEY) &&
+            configuration.hardKeyboardHidden != Configuration.HARDKEYBOARDHIDDEN_YES
+    // Physical keyboard focus may keep the field mounted; it must never masquerade
+    // as visible software IME (which would prevent a dismissed keyboard collapsing).
+    val hardwareTyping = hardwareKeyboardConnected && hardwareInputLease
     val voiceArmed = input.text.isEmpty() && !busy && !voice.listening &&
-        !preparingSend && !voiceMode && !keyboardUp && !fieldPending
+        !preparingSend && !voiceMode && !keyboardUp && !fieldPending && !hardwareTyping
     LaunchedEffect(fieldPending, keyboardUp) {
         if (!fieldPending) return@LaunchedEffect
+        // A fresh typing action cancels all delayed hides from the last send/voice turn.
+        imeStash.removeCallbacksAndMessages(null)
         if (keyboardUp) fieldPending = false
         else {
-            runCatching { inputFocus.requestFocus() }
+            // Wait for the pending composition to mount/expand the TextField.
+            withFrameNanos { }
+            if (!fieldPending || !hostCurrent() || voiceMode || voice.listening) {
+                fieldPending = false
+                return@LaunchedEffect
+            }
+            if (runCatching { inputFocus.requestFocus() }.isFailure) {
+                fieldPending = false
+                return@LaunchedEffect
+            }
             keyboardController?.show()
+            // A hardware keyboard, failed focus/IME or canceled request must not
+            // leave the expanded pending surface wedged. Visibility still wins if
+            // the platform reports an unusually late IME; expiry never calls hide.
+            delay(IME_OPEN_REQUEST_TIMEOUT_MS)
+            fieldPending = false
         }
+    }
+    BackHandler(enabled = fieldPending && !keyboardUp) {
+        focusManager.clearFocus()
+        fieldPending = false
+        hardwareInputLease = false
     }
     // 第 19 轮改判（小米真机：「虽然我同意了他对我的话筒权限，但是长按输入框的时候还是
     // 不能接收到声音」）：旧闸 `(voiceMode || !keyboardUp)` 把「键盘起着」整段排除在语音
@@ -2334,7 +2363,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
         enabled = { voiceCurrent(voiceOrigin) && !busy && !voice.listening && !preparingSend &&
-            (voiceMode || (input.text.isEmpty() && !keyboardUp)) },
+            (voiceMode || (input.text.isEmpty() && !keyboardUp)) &&
+            (voiceMode || (!fieldPending && !hardwareTyping)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
         onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode) fieldPending = true },
         onStart = start@{
@@ -2411,8 +2441,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 录音只接管输入区域；上方既有空态仍绘制，手势/推荐写入闸单独判断。
     val homeContentReady = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
         !historyWritesBlocked() && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
-    val homeInputReady = !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null
-    val renderHome = homeContentReady && (voice.listening || homeInputReady)
+    val homeInputEmpty = input.text.isEmpty() && pending.isEmpty() && replyDraft == null
+    val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty
+    // The home remains mounted for the IME transition; only its interaction gate
+    // changes on tap. HomeImeViewport reads the animated inset in the draw layer.
+    val renderHome = homeContentReady && (voice.listening || homeInputEmpty)
     val showHome = homeContentReady && homeInputReady && !voice.listening
     val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
@@ -2426,7 +2459,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val finalUser = if (finalAssistant != null) messages.dropLast(1).lastOrNull { it.role == "user" } else null
     val showTurnFollowUps = finalAssistant != null && finalUser != null &&
         !sessionLoading && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
-        !keyboardUp && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
+        !keyboardUp && !fieldPending && !hardwareTyping && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
         !voice.listening && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val currentTurnAllowed by rememberUpdatedState(showTurnFollowUps)
     val localTurnPrompts = remember(identityId, homeServer, sessionEpoch, finalAssistant?.localId, finalUser?.localId) {
@@ -2472,14 +2505,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     val modelTurnPrompts = if (modelSuggestionsOn && turnPredictionKey != null) predictionCache[turnPredictionKey] else null
     fun chooseTurnSuggestion(text: String) {
-        if (!currentTurnAllowed || homeEpoch != sessionEpoch ||
+        if (!currentTurnAllowed || fieldPending || homeEpoch != sessionEpoch ||
             identityId != Prefs.currentEntry()?.userId.orEmpty() || homeServer != Prefs.baseUrl ||
             input.text.isNotEmpty() || busy || streamVisible || sessionLoading || voice.listening ||
             pending.isNotEmpty() || currentReply() != null || messages.lastOrNull()?.localId != finalAssistant?.localId) return
         input = TextFieldValue(text, selection = TextRange(text.length))
-        runCatching { inputFocus.requestFocus() }
+        if (!voiceMode) fieldPending = true
     }
-    fun homeStillCurrent() = currentHomeAllowed && homeEpoch == sessionEpoch &&
+    fun homeStillCurrent() = currentHomeAllowed && !fieldPending && homeEpoch == sessionEpoch &&
         identityId == Prefs.currentEntry()?.userId.orEmpty() && homeServer == Prefs.baseUrl &&
         messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
         input.text.isEmpty() && pending.isEmpty() && currentReply() == null && !voice.listening &&
@@ -2487,7 +2520,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun chooseHomeSuggestion(text: String): Boolean {
         if (!homeStillCurrent()) return false
         input = TextFieldValue(text, selection = TextRange(text.length))
-        runCatching { inputFocus.requestFocus() }
+        if (!voiceMode) fieldPending = true
         return true
     }
 
@@ -2563,8 +2596,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         },
     ) {
         // Paint the whole window, then emulate the old system-fitted viewport inside
-        // the chat branch only. Safe drawing includes the IME; child ime/status modifiers
-        // consume only remaining insets, so composer/list/voice retain one shared viewport.
+        // the chat branch only. Safe drawing owns the IME and system bars for
+        // composer/list/voice, so no child needs its own animated IME padding.
         // Keep the ModalNavigationDrawer itself outside this padding so its surface and
         // dimming scrim reach both physical screen edges.
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
@@ -2657,7 +2690,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     Box(Modifier.fillMaxSize().zIndex(if (live) 1f else 0f)
                         .blockRecordingHistoryTouches(voice.listening)) {
                         // ---------- .messages：padding 14/12/6，条目间 gap 22 ----------
-                        LazyColumn(Modifier.fillMaxWidth().imePadding()
+                        LazyColumn(Modifier.fillMaxWidth()
                             .padding(horizontal = 12.dp),
                             state = areaListState,
                             userScrollEnabled = !voice.listening,
@@ -2896,25 +2929,31 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         }
                         // Home is a fixed sibling viewport, not a variable-height lazy item.
                         if (live && renderHome && !card.loading) {
-                            HomeDeckHost(
-                                deckScope = HomeDeckScope(identityId, homeServer, card.sid, homeEpoch),
+                            HomeImeViewport(
+                                typing = typingSurface && !voice.listening,
                                 interactive = homeDeckInteractive,
-                                animScaleOff = animScaleOff,
-                                validateBoundary = { card.sid == sessionId && homeStillCurrent() },
-                                onSuggestion = { text ->
-                                    card.sid == sessionId && chooseHomeSuggestion(text)
-                                },
-                            )
+                                imeBottomPx = { imeInsets.getBottom(density) },
+                            ) {
+                                HomeDeckHost(
+                                    deckScope = HomeDeckScope(identityId, homeServer, card.sid, homeEpoch),
+                                    interactive = homeDeckInteractive,
+                                    animScaleOff = animScaleOff,
+                                    validateBoundary = { card.sid == sessionId && homeStillCurrent() },
+                                    onSuggestion = { text ->
+                                        card.sid == sessionId && chooseHomeSuggestion(text)
+                                    },
+                                )
+                            }
                         }
                     }
                 }
 
                 // ---------- .composer：附件行 / 建议 / 输入卡 / 下挂两张玻璃面板 ----------
-                Column(Modifier.fillMaxWidth().imePadding()
+                Column(Modifier.fillMaxWidth()
                     // 录音卡顶部有圆角，且识别文字/IME 会改变覆盖范围，不能靠它的高度遮住输入卡。
                     // 只停画整块 composer：保留原测量、布局与按住事件的 Box，结束恢复同一节点。
                     .graphicsLayer { alpha = if (voice.listening) 0f else 1f }
-                    .onSizeChanged { composerPx = it.height }
+                    .onSizeChanged { composerPx.intValue = it.height }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
                     renderedReply?.let { selection ->
@@ -2996,6 +3035,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         voiceMode = voiceMode,
                         onToggleVoice = { setVoiceMode(!voiceMode) },
                         keyboardUp = keyboardUp,
+                        openingIme = fieldPending,
+                        onComposerFocus = { focused ->
+                            val lostFocus = composerHadFocus[0] && !focused
+                            composerHadFocus[0] = focused
+                            if (focused) {
+                                imeStash.removeCallbacksAndMessages(null)
+                                if (hardwareKeyboardConnected) hardwareInputLease = true
+                            } else {
+                                hardwareInputLease = false
+                                // An initial unfocused mount must not cancel a request;
+                                // only a real loss of previously granted focus can.
+                                if (lostFocus) fieldPending = false
+                            }
+                        },
                         voiceArmed = voiceArmed,
                         voiceLive = voice.listening,
                         voiceHintOn = voiceHintOn,
@@ -3271,7 +3324,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 enter = fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.7f),
                 exit = fadeOut(tween(120)) + scaleOut(tween(120), targetScale = 0.7f),
                 modifier = Modifier.align(Alignment.BottomCenter)
-                    .padding(bottom = with(LocalDensity.current) { composerPx.toDp() } + 14.dp),
+                    .offset { IntOffset(0, -composerPx.intValue - 14.dp.roundToPx()) },
             ) {
                 FenverSurface(
                     modifier = Modifier.size(40.dp),
@@ -3583,7 +3636,8 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                       onStop: () -> Unit, onSend: () -> Unit,
                       canSend: Boolean, voiceMod: Modifier,
                       voiceMode: Boolean, onToggleVoice: () -> Unit,
-                      keyboardUp: Boolean,
+                      keyboardUp: Boolean, openingIme: Boolean,
+                      onComposerFocus: (Boolean) -> Unit,
                       voiceArmed: Boolean, voiceLive: Boolean,
                       voiceHintOn: Boolean, voiceHintLabel: String?,
                       onOpenVoiceService: () -> Unit, onTrySystemVoice: () -> Unit,
@@ -3602,11 +3656,13 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     // v0.28.3（真机「空框长按没粘贴」兜底，见 pasteBackstop 注释）：键盘起+空框+
     // 语音闸门不在位时，长按归文本框自家链条；链条哑了（工具条没弹起）才补位。
     val latestInput by rememberUpdatedState(input)
-    var fieldRect by remember { mutableStateOf<Rect?>(null) }
+    // The paste popup needs only the latest position on demand. Geometry changes
+    // every inset frame but must not write to the Compose snapshot.
+    val fieldRect = remember { arrayOfNulls<Rect>(1) }
     // 第 12 轮（豆包三态输入区，用户逐图钦定）：收起=单胶囊 [声纹][发消息或按住
     // 说话…][＋]；单点展开（键盘起/有字/生成中）=上行「输入消息…」文本区 +
     // 下行 [声纹][模型钮][＋][发送/停止]。
-    val expanded = keyboardUp || input.text.isNotEmpty() || busy
+    val expanded = composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty(), busy)
     // 语音闸门在位就不挂文本框（第 10 轮零键盘闪机制原样保留）：没框就没焦点可抢。
     val gateOn = voiceMode || voiceArmed || voiceLive
     // 用户要求收起、展开文字输入都用简短品牌占位，长按说明只留在可访问语义。
@@ -3617,7 +3673,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
         // 挂出来的时候才可能弹粘贴）。第 19 轮空框长按改归语音后，两者靠 voiceTick
         // 分流：这一按期间语音真的开起来了，兜底观察器整趟让位。
         eligible = { !gateOn && keyboardUp && !voiceMode && latestInput.text.isEmpty() },
-        anchorRect = { fieldRect },
+        anchorRect = { fieldRect[0] },
         voiceTick = { voiceTick },
         onPasteText = { text ->
             val cur = latestInput
@@ -3675,8 +3731,11 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                             modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 200.dp)
                                 .padding(horizontal = 6.dp, vertical = 7.dp)
                                 .focusRequester(focusRequester)
+                                // A newly focused text field (also when a draft already exists)
+                                // cancels older delayed hides. Focus is NOT keyboard visibility.
+                                .onFocusChanged { onComposerFocus(it.isFocused) }
                                 // v0.28.3：兜底粘贴弹胶囊要贴着框——把根坐标量下来备着
-                                .onGloballyPositioned { fieldRect = it.boundsInRoot() },
+                                .onGloballyPositioned { fieldRect[0] = it.boundsInRoot() },
                             // 网页：Enter 发送、Shift+Enter 换行。手机键盘对位：Send 键=发送，
                             // 键盘上的回车/换行键照常插入换行（Gboard 上 Shift 语义由键面自己给）。
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),

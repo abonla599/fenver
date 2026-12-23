@@ -102,7 +102,10 @@ def assert_edge_to_edge(activity, chat, drawer, auth, voice, manifest):
     assert "safeDrawingPadding()" not in outer and "navigationBarsPadding()" not in outer
     assert "Column(Modifier.fillMaxSize().safeDrawingPadding())" in drawer
     assert drawer.count("safeDrawingPadding()") == 1
-    assert "WindowInsets.ime.getBottom(density) > 0 || frameKeyboardUp" in chat
+    assert "val imeInsets = WindowInsets.ime" in chat
+    assert "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }" in chat
+    assert "val keyboardUp = imeKeyboardUp || frameKeyboardUp" in chat
+    assert ".imePadding()" not in chat  # IME already consumed once by the root safe drawing viewport
     assert "?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.systemBars())?.bottom ?: 0" in voice
     assert "(loc[1] + root.height) - frame.bottom - systemBottom > root.height / 5" in voice
 
@@ -120,6 +123,9 @@ def test_edge_to_edge_keeps_activity_bars_visible_and_content_safe():
         (0, "darkScrim = Color.TRANSPARENT", "darkScrim = Color.BLACK"),
         (1, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "safeDrawingPadding().background(MaterialTheme.colorScheme.background)"),
         (1, "ModalNavigationDrawer(", "ModalNavigationDrawer(modifier = Modifier.safeDrawingPadding(),"),
+        (1, "imeKeyboardUp || frameKeyboardUp", "imeKeyboardUp"),
+        (1, "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }", "mutableStateOf(true)"),
+        (1, "LazyColumn(Modifier.fillMaxWidth()", "LazyColumn(Modifier.fillMaxWidth().imePadding()"),
         (2, "fillMaxHeight().shadow", "fillMaxHeight().safeDrawingPadding().shadow"),
         (2, "Column(Modifier.fillMaxSize().safeDrawingPadding())", "Column(Modifier.fillMaxSize())"),
         (3, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "background(MaterialTheme.colorScheme.background)"),

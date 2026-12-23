@@ -53,8 +53,8 @@ def test_backstop_exists_and_mounted_on_anchor_box():
     assert elig and "gateOn" in elig.group(1) and "keyboardUp" in elig.group(1) \
         and "latestInput.text.isEmpty()" in elig.group(1), \
         "上班闸门三条件：语音闸门不在位 + 键盘起 + 框是空的（只兜被点名的场景）"
-    assert "anchorRect = { fieldRect }" in CHAT and \
-        ".onGloballyPositioned { fieldRect = it.boundsInRoot() }" in CHAT, \
+    assert "anchorRect = { fieldRect[0] }" in CHAT and \
+        ".onGloballyPositioned { fieldRect[0] = it.boundsInRoot() }" in CHAT, \
         "补位弹的胶囊要贴着输入框：框的根坐标量下来递给 showMenu"
 
 
@@ -102,8 +102,10 @@ def test_backstop_closures_read_latest_state():
     assert "rememberUpdatedState" in body, \
         "pointerInput 只在 key 变化时重启协程，闸门/坐标/回调必须现取最新那份"
     assert "val latestInput by rememberUpdatedState(input)" in CHAT and \
-        "var fieldRect by remember { mutableStateOf<Rect?>(null) }" in CHAT, \
-        "调用侧同样备好消息源：input 与框坐标各挂一个可观察的最新值"
+        "val fieldRect = remember { arrayOfNulls<Rect>(1) }" in CHAT, \
+        "调用侧 input 是最新状态；坐标放在稳定数组里，仅回调读取最新值，不随 IME 位移触发重组"
+    assert "anchorRect = { fieldRect[0] }" in CHAT
+    assert ".onGloballyPositioned { fieldRect[0] = it.boundsInRoot() }" in CHAT
     assert re.search(r"onInput\(TextFieldValue\(cur\.text\.replaceRange\(start, end, text\)", CHAT), \
         "补位插入走 onInput，落在当前选区、光标停在粘贴文字之后"
 

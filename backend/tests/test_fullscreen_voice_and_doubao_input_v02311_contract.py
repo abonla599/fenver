@@ -61,8 +61,11 @@ def test_voice_takeover_is_bottom_card():
 
 
 def test_doubao_three_state_input_card():
-    assert re.search(r"val expanded = keyboardUp \|\| input\.text\.isNotEmpty\(\) \|\| busy", CHAT), \
-        "三态判据（对标图 1→2）：键盘起/有字/生成中才展开成两行，收起是单胶囊"
+    assert "val expanded = composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty(), busy)" in CHAT
+    assert "openingIme = fieldPending" in CHAT
+    policy = _read(UI / "ui" / "ImePresentationPolicy.kt")
+    assert "Boolean = imeVisible || openingIme || hasText || busy" in policy, \
+        "新增明确打字意图，旧条件全部保留：键盘/打字意图/有字/生成中展开为两行"
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
     # v0.36.1 图标语言批：声纹钮改走统一入口（锚点跟着调用改读，判据不变）
