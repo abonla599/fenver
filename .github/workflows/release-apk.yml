@@ -341,6 +341,7 @@ jobs:
           exit 1
 
       - name: Stage APK with a friend-friendly filename
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           set -eu
           apk=android-native/app/build/outputs/apk/release/app-release.apk
@@ -358,6 +359,60 @@ jobs:
           # 后端就得只认 PUBLISH_ASSET_PREFIXES 那一个。
           cp "$apk" "fenver-${ver}.apk"
           ls -l "fenver-${ver}.apk"
+
+      # v0.42 独立稳定候选：复用正式签名链，不打 tag、不触发公开 Release。
+      # 候选必须与已验证的正式签名连续；即便普通签名守卫获豁免，这道闸也不放行。
+      - name: Verify and stage v0.42.0 signed candidate
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-candidate'
+        run: |
+          set -euo pipefail
+          apk=android-native/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          test -x "${bt}aapt" && test -x "${bt}apksigner"
+          badging=$("${bt}aapt" dump badging "$apk")
+          printf '%s\n' "$badging" | grep -E "^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='77' versionName='0[.]42[.]0'( |$)"
+          if printf '%s\n' "$badging" | grep -q '^application-debuggable'; then
+            echo "::error::候选不得是 debug 包"
+            exit 1
+          fi
+          certs=$("${bt}apksigner" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$certs" | grep -Fx 'Verified using v2 scheme (APK Signature Scheme v2): true'
+          printf '%s\n' "$certs" | grep -Fx 'Number of signers: 1'
+          # SDK versions differ only in the label for the verified certificate.
+          # Require exactly one digest line in either observed format; reject
+          # conflicting, duplicate, unknown or non-v2 scheme-labelled digests.
+          cert_digest=$(printf '%s\n' "$certs" | grep -F 'certificate SHA-256 digest:')
+          case "$cert_digest" in
+            'Signer #1 certificate SHA-256 digest: 3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002'|\
+            'V2 Signer: certificate SHA-256 digest: 3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002')
+              printf '%s\n' "$cert_digest" ;;
+            *)
+              echo "::error::候选签名指纹不符或签名者身份不明确"
+              exit 1 ;;
+          esac
+          mkdir -p candidate-output
+          install -m 0644 "$apk" candidate-output/fenver-0.42.0.apk
+          (cd candidate-output && sha256sum fenver-0.42.0.apk > fenver-0.42.0.apk.sha256 && sha256sum -c fenver-0.42.0.apk.sha256)
+
+      - name: Upload v0.42.0 signed candidate (not a Release)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-candidate'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-0.42.0-code77-signed-candidate
+          path: |
+            candidate-output/fenver-0.42.0.apk
+            candidate-output/fenver-0.42.0.apk.sha256
+          retention-days: 3
+          if-no-files-found: error
+
+      # tag lane 会重新构建；同证书/版本并不证明字节相同。实际即将上传的
+      # APK 必须与本版签名种子逐字节一致，否则禁止发布（不替代本地部署验收）。
+      - name: Verify publish APK against signed seed manifest
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -eu
+          python3 tools/verify_release_apk.py --tag "$GITHUB_REF_NAME" --apk "fenver-${GITHUB_REF_NAME#v}.apk"
 
       # 手工 Run workflow 只用来验签名链，绝不发版：dispatch 事件里没有 tag，
       # Release 的名字与包里 versionName 无从对上，发出去就是一个名字错乱的公开版本。
