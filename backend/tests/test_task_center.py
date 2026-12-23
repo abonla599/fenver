@@ -533,7 +533,7 @@ def test_new_default_applies_to_new_tasks_not_saved_checkpoints(client, owner, m
         calls.append(('summary', kw['provider_id']))
         return '完成'
 
-    monkeypatch.setattr(main, '_resolve_agent_provider', resolve)
+    monkeypatch.setattr("app.task_router._resolve_agent_provider", resolve)
     monkeypatch.setattr(main.orchestrator.planner, 'plan', plan)
     monkeypatch.setattr(main.orchestrator.executor, 'execute_task', step)
     monkeypatch.setattr('app.agents.orchestrator.get_llm_response', summarize)

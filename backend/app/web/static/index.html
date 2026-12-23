@@ -981,6 +981,9 @@
   <!-- layers.js 提供 makeLayerStack，app.js 在加载时就调它建栈（那时会 replaceState 一次），
        所以必须排在前面。它只认 history、不碰 DOM，因此也能被 node 直接跑起来验行为。 -->
   <script src="layers.js"></script>
+  <script src="task-center.js"></script>
+  <script src="chat-trace.js"></script>
+  <script src="settings-feedback.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

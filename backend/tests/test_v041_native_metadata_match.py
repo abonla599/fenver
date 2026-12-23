@@ -1,27 +1,37 @@
 """Source entrypoint contract: ordinary metadata refresh is scoped and cannot rebind stale rows."""
 from pathlib import Path
 
-UI = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt").read_text()
+UI_PATH = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt"
+UI = UI_PATH.read_text()
+PROJECTION = UI_PATH.with_name("MessageHistoryProjection.kt").read_text()
 
 
 def test_metadata_reconciliation_is_scoped_and_ordered():
     body = UI.split("suspend fun refreshMessageMetadata(", 1)[1].split("/* 轻量整理", 1)[0]
     assert "if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||" in body
     assert "detail.session_id != sid) return false" in body
-    assert "if (messages.filter { !it.transient } != snapshot) return false" in body
-    assert body.index("if (messages.filter { !it.transient } != snapshot)") < body.index("val match = matchMessageMetadata(")
-    assert body.index("if (match == null)") < body.index("val metadata = detail.messages.zip(snapshot)")
-    assert "local.localId to if (match[index]) remote else null" in body
-    assert "local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)" in body
+    assert "val snapshot = messages.filter { !it.transient }" in body
+    assert body.index("detail.session_id != sid) return false") < body.index("reconcileMessageMetadata(snapshot, messages, detail.messages)")
+    assert "MetadataReconciliation.Stale -> return false" in body
+    assert body.index("detail.session_id != sid) return false") < body.index("projectCanonicalHistory(detail.messages)")
+    assert "if (canonicalReplyScope != null) {" in body
+    assert PROJECTION.index("if (current.filter { !it.transient } != snapshot)") < PROJECTION.index("val match = matchMessageMetadata(")
+    assert PROJECTION.index("if (match == null)") < PROJECTION.index("val metadata = stored.zip(snapshot)")
+    assert "local.localId to if (match[index]) remote else null" in PROJECTION
+    assert "local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)" in PROJECTION
+    assert "is MetadataReconciliation.Matched -> messages = projection.rows" in body
 
 
 def test_stale_refs_and_reply_draft_are_invalidated_until_reopen():
     assert "var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId)" in UI
     body = UI.split("suspend fun refreshMessageMetadata(", 1)[1].split("/* 轻量整理", 1)[0]
     assert "(canonicalReplyScope == null && metadataRefreshBlocked)" in body
-    conflict = body.split("if (match == null) {", 1)[1].split("val metadata =", 1)[0]
+    conflict = body.split("is MetadataReconciliation.Conflict -> {", 1)[1].split("is MetadataReconciliation.Matched", 1)[0]
     assert "metadataRefreshBlocked = true" in conflict
-    assert "copy(messageRef = null, reaction = null, replyTo = null)" in conflict
+    assert "messages = projection.rows" in conflict
+    invalidation = PROJECTION.split("if (match == null) {", 1)[1].split("val metadata =", 1)[0]
+    assert "MetadataReconciliation.Conflict(current.map" in invalidation
+    assert "if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null)" in invalidation
     assert "composerVm.reply.clearCurrent(currentQuoteOrigin())" in conflict
     assert "return false" in conflict
 

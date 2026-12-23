@@ -52,7 +52,8 @@ const MD = (() => {
     if (typeof hljs !== "undefined" || hljsLoading) return;
     hljsLoading = true;
     const s = document.createElement("script");
-    s.src = "vendor/highlight.min.js";
+    const token = String(window.__ASSETS__ || "");
+    s.src = "vendor/highlight.min.js" + (/^[0-9]+$/.test(token) ? "?v=" + token : "");
     s.onload = () => { hljsLoading = false; highlightPending(); };
     s.onerror = () => {
       // 加载失败：清掉这具 script 尸体再放行重试，否则每失败一次 head 里

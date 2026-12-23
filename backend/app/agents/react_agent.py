@@ -10,6 +10,7 @@ import time
 import json
 from typing import List, Dict, Any, Optional
 
+from app.core.model_usage import empty_usage, add_usage
 from app.core.providers import store, build_client, scrub_secrets, thinking_kwargs_for
 from app.core import usage
 from app.core.guardrails import RoundGuard
@@ -108,8 +109,7 @@ class ReActAgent:
             print(f"[ReActAgent] 最大轮次: {self.max_turns}, 最大时长: {max_duration}秒")
 
         # --- 记账状态（与 pipeline/streaming 同口径） ---
-        billed = {k: 0 for k in ("prompt_tokens", "completion_tokens",
-                                 "total_tokens", "reasoning_tokens", "cached_tokens")}
+        billed = empty_usage()
         rounds = 0
         ok = True
 
@@ -153,13 +153,7 @@ class ReActAgent:
                     # 记账：与 pipeline/streaming 同口径，取上游回传的 usage
                     u = getattr(response, "usage", None)
                     if u is not None:
-                        billed["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
-                        billed["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
-                        billed["total_tokens"] += getattr(u, "total_tokens", 0) or 0
-                        details = getattr(u, "completion_tokens_details", None)
-                        billed["reasoning_tokens"] += (getattr(details, "reasoning_tokens", 0) or 0) if details else 0
-                        pdetails = getattr(u, "prompt_tokens_details", None)
-                        billed["cached_tokens"] += (getattr(pdetails, "cached_tokens", 0) or 0) if pdetails else 0
+                        add_usage(billed, u)
                 except Exception as e:
                     # 这句话会原样进 /v1/agent/run 的响应体：上游把 Authorization
                     # 打印回来不是假设，出口先过 scrub_secrets（约束：错误文案不裸走）。

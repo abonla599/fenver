@@ -27,6 +27,7 @@ import pytest
 from app.core.mcp_stdio_config import ID_RE
 from app.web.web_router import ADMIN_DIR
 from tests.test_web_pwa import _strip_html_comments, _strip_js_comments
+from tests._admin_script_source import admin_script_source, admin_script_paths
 
 ADMIN = Path(ADMIN_DIR)
 MCP_FUNCTIONS = (
@@ -44,7 +45,7 @@ def _html() -> str:
 
 
 def _js() -> str:
-    return _strip_js_comments(_raw("admin.js"))
+    return _strip_js_comments(admin_script_source(ADMIN))
 
 
 def _css() -> str:
@@ -131,7 +132,7 @@ def test_mcp_icon_is_inline_and_defined():
     # 内联线性图标：有 path 数据、没有 emoji，也不引外部图标库。
     icon_block = re.search(r"mcp:\s*\[([^\]]+)\]", block.group(1))
     assert icon_block and icon_block.group(1).count('"M') >= 3
-    assert not re.search(r"[\U0001F300-\U0001FAFF]", _raw("admin.js"))
+    assert not re.search(r"[\U0001F300-\U0001FAFF]", admin_script_source(ADMIN))
 
 
 # ---------- 2. 四个端点都经 req()（带 CSRF），不新起裸 fetch ----------
@@ -425,6 +426,9 @@ const sandbox = {
   console, setTimeout, clearTimeout,
 };
 vm.createContext(sandbox);
+for (const helper of process.argv.slice(3)) {
+  vm.runInContext(fs.readFileSync(helper, "utf8"), sandbox, { filename: helper });
+}
 vm.runInContext(instrumented, sandbox, { filename: "admin.js" });
 
 const probe = sandbox.__mcpProbe;
@@ -620,7 +624,7 @@ def test_mcp_toggle_stays_locked_after_failed_load_behaviour(tmp_path):
     harness = tmp_path / "mcp_probe.cjs"
     harness.write_text(_MCP_PROBE_JS, encoding="utf-8")
     proc = subprocess.run(
-        [node, str(harness), str(ADMIN / "admin.js")],
+        [node, str(harness), str(ADMIN / "admin.js"), *(str(path) for path in admin_script_paths(ADMIN)[:-1])],
         capture_output=True, text=True, timeout=120,
     )
     assert proc.returncode == 0, \

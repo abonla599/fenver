@@ -52,7 +52,7 @@ from app.core import stream_events as se
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC = REPO_ROOT / "backend" / "app" / "web" / "static"
-MAIN_PY = REPO_ROOT / "backend" / "app" / "main.py"
+TASK_ROUTER = REPO_ROOT / "backend" / "app" / "task_router.py"
 APP_PY = REPO_ROOT / "backend" / "app"
 # 服务端把帧写到线上的那三个文件（与 test_process_trace_contract 的 EMIT_SIDE 同一份范围，
 # 那里判"别手打"，这里判"别认一个发不出来的名字"）。
@@ -75,7 +75,7 @@ TASK_FACE_FUNCS = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "tas
 # 双向核对：这里多了没人调用不红（只是白搭一段），少了立刻红（node 抛 ReferenceError，
 # 三条用例一起炸在 harness 的 assert out["ok"]）。Task 5 漏了 resetQueuesForIdentity、
 # Task 9 漏了 renderQueueStrip，两次都是这个形状。
-IDENTITY_SLICE_FUNCS = ("taskBelongsToMe", "paintTaskInfo", "watchTasks", "renderTaskList",
+IDENTITY_SLICE_FUNCS = ("initialTaskState", "resetTasks", "taskBelongsToMe", "paintTaskInfo", "watchTasks", "renderTaskList",
                         "setTaskError", "resetViewForIdentity", "resetMessageScope",
                         "closeMessageMenu", "clearReplyDraft",
                         "resetQueuesForIdentity", "renderQueueStrip", "queueFor", "queueKey")
@@ -251,7 +251,7 @@ var renderMessages = () => {};
 var renderSessions = () => {};
 var NetMinder = { note: () => {} };
 var needsAuth = () => false;
-var API = {};
+var API = { taskPageSize: 20 };
 // 换身份那一段切片里 renderQueueStrip 要读 pref.sessionId（排队条按会话分桶）。
 // 这是一份只读的本机态桩：它只给一个稳定的会话键，队列内容一律由用例自己铺。
 var pref = { sessionId: "s-1", userId: "u-1" };
@@ -267,14 +267,14 @@ def _api_source() -> str:
 
 
 def _app_source() -> str:
-    return _text(STATIC / "app.js")
+    return _task_face_source() + "\n" + _text(STATIC / "app.js")
 
 
 def _task_module_source() -> str:
-    """app.js 里任务面那一组纯函数 + 它们共用的文案常量（一次切齐，不写第二份清单）。"""
-    src = _app_source()
+    """task-center.js 里任务面那一组纯函数 + 它们共用的文案常量（一次切齐，不写第二份清单）。"""
+    src = _task_face_source()
     consts = "\n".join(re.findall(
-        r'^const TASK_[A-Z_]+ = \{[^}]*\};|^const TASK_[A-Z_]+ = "[^"]*";',
+        r'^[ \t]*const TASK_[A-Z_]+ = \{[^}]*\};|^[ \t]*const TASK_[A-Z_]+ = "[^"]*";',
         src, flags=re.M | re.S))
     assert "TASK_CARD_TITLE" in consts, "任务面的文案常量一条都没扫到——那条正则坏了"
     names = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "taskStatusLine",
@@ -283,16 +283,8 @@ def _task_module_source() -> str:
 
 
 def _task_face_source() -> str:
-    """任务面整组函数（纯函数 + 接线函数）：判"任务面源码不挂流事件"的范围就是这一整组。
-
-    锁的读法只认 evt / onEvent / streamChat 这几个词与 `type` 字面量比较（见文件头
-    「仍漏清单」）；这一句限定的是**被扫的源码范围**，不是识别形状的射程。
-    """
-    src = _app_source()
-    extra = [n for n in TASK_FACE_FUNCS if n not in (
-        "taskStatusText", "taskProgressLine", "taskWaitingLine", "taskStatusLine",
-        "taskCardView", "paintTaskCard", "taskErrorLine")]
-    return _task_module_source() + "\n" + "\n".join(_js_function(src, n) for n in extra)
+    """整份任务模块都不应依赖流事件，新增函数也在检查范围内。"""
+    return _text(STATIC / "task-center.js")
 
 
 def _card_block(html: str) -> str:
@@ -391,14 +383,14 @@ def test_the_three_task_wrappers_are_exported_and_hit_the_agreed_endpoints():
 def test_the_answer_request_shape_matches_the_endpoint_model():
     """answerTask 支持旧请求及新增的等待时间校验，goal 仍是必填字段。
 
-    这几格的权威是 main.py 里那条模型：`goal` 是
+    这几格的权威是 task_router.py 里那条模型：`goal` 是
     必填 str（可带 max_length，`Field(..., ...)` 头一个 `...` 就是必填），续跑判定认的
     却是 task_id。所以带出去的必须是**任务自己那条 goal**——空串也过校验，却把"这一枪
     在续哪件事"从服务端日志里抹掉，而那是排查重复付费时唯一想看的一行。
     """
-    src = _text(MAIN_PY)
+    src = _text(TASK_ROUTER)
     block = re.search(r"class OrchestrateRequest\(BaseModel\):\n((?:[ \t].*\n)*)", src)
-    assert block, "main.py 里找不到 OrchestrateRequest——那条模型改名了，这把锁得跟着改读法"
+    assert block, "task_router.py 里找不到 OrchestrateRequest——那条模型改名了，这把锁得跟着改读法"
     lines = dict(re.findall(r"^    (\w+)\s*:\s*([^\n]+)$", block.group(1), flags=re.M))
     assert set(lines) == {"goal", "task_id", "user_answer", "expected_waiting_since"}, sorted(lines)
     assert lines["expected_waiting_since"].startswith("Optional[str]")
@@ -497,6 +489,7 @@ def test_the_app_side_event_handler_still_routes_only_through_the_existing_seam(
     recognised = set(re.findall(r'evt\.type\s*===\s*"([A-Za-z_]+)"', body))
     assert recognised == {"approval_request"}, \
         f"onEvent 多认了帧：{sorted(recognised - {'approval_request'})}"
+    assert "taskCenter." not in body
     for name in TASK_FACE_FUNCS + TASK_API_FUNCS:
         assert not re.search(rf"\b{name}\s*\(", body), f"onEvent 调到了任务面：{name}"
 
@@ -683,22 +676,28 @@ def test_the_nav_entry_and_the_answer_input_are_wired():
         "SET_PAGES 少了 tasks 这一条：openSetPage 会把标题写成 undefined"
 
 
-def test_the_card_reads_keys_the_server_actually_answers(isolated_tasks):
+def test_the_card_reads_keys_the_server_actually_answers(isolated_tasks, client, enforced):
     """渲染读的键必须真是 GET /v1/tasks/{id} 答得出的那些，以及游标里那些。
 
-    本票禁改后端，而 `waiting_*` 那一族被 A5 做 == 全等断言、加不了键——于是前端只能用
-    现有键。这条把"用现有键"从口头承诺变成判据：详情端点的顶层键从 main.py 现读，
-    游标键与那三个数由 task_store 的真函数产出，不是测试手搓的形状。
+    用真实登录身份走挂载后的详情端点，避免把模块中的内部字段当成线上响应。
+    游标键与那三个数由 task_store 的真函数产出。
     """
+    from app.main import app
+    routes = [r for r in app.routes if getattr(r, "path", None) == "/v1/tasks/{task_id}"
+              and "GET" in (getattr(r, "methods", None) or ())]
+    assert len(routes) == 1, "详情端点必须只有一条实际挂载路由"
     ts = isolated_tasks
-    task = _parked(ts)
-    cursor_keys = set(task.resume_cursor)
+    headers = enforced("任务卡片契约")
+    user_id = client.get("/v1/auth/me", headers=headers).json()["user_id"]
+    task = _parked(ts, user_id)
+    response = client.get(f"/v1/tasks/{task.task_id}", headers=headers)
+    assert response.status_code == 200, response.text
+    detail = response.json()
+    assert detail["resume_cursor"] == task.resume_cursor
+    cursor_keys = set(detail["resume_cursor"])
     info_keys = set(ts.waiting_timeout_info(task))
-
-    src = _text(MAIN_PY)
-    endpoint = _python_block(src, "@app.get(\"/v1/tasks/{task_id}\")")
-    top_keys = set(re.findall(r'^\s{8}"(\w+)":', endpoint, flags=re.M))
-    assert "resume_cursor" in top_keys, f"详情端点不再回游标了：{sorted(top_keys)}"
+    top_keys = set(detail)
+    assert info_keys <= top_keys
 
     js_src = _app_source()
     rendered = "\n".join(_js_function(js_src, n) for n in
@@ -709,23 +708,7 @@ def test_the_card_reads_keys_the_server_actually_answers(isolated_tasks):
     assert {"waiting_expires_at", "waiting_timeout_seconds", "waiting_elapsed_seconds"} <= info_keys
     assert {"status", "resume_cursor", "waiting_expires_at"} <= detail_keys, sorted(detail_keys)
     assert cursor_read <= cursor_keys, f"渲染读了游标里没有的键：{sorted(cursor_read - cursor_keys)}"
-    allowed = top_keys | info_keys | {"progress_percent", "subtask_index", "subtask_total",
-                                      "waiting_since"}
-    assert detail_keys <= allowed, f"渲染读了这些服务端没答的顶层键：{sorted(detail_keys - allowed)}"
-
-
-def _python_block(src: str, decorator: str) -> str:
-    """从装饰器那一行起，截出那个函数体（按缩进走到下一颗顶格行为止）。"""
-    at = src.index(decorator)
-    body_start = src.index("\n", src.index("):", at))
-    end = body_start + 1
-    while end < len(src):
-        nl = src.find("\n", end)
-        line = src[end:nl if nl > 0 else len(src)]
-        if line.strip() and not line.startswith((" ", "\t", ")")):
-            break
-        end = nl + 1
-    return src[body_start:end]
+    assert detail_keys <= top_keys, f"渲染读了这些服务端没答的顶层键：{sorted(detail_keys - top_keys)}"
 
 
 # ==========================================================================
@@ -913,8 +896,15 @@ def _identity_source() -> str:
     app = _app_source()
     message_decls = "\n".join(re.search(rf"^let {name} = [^;]+;", app, re.M).group(0)
                               for name in ("openMessageMenu", "replyDraft", "messageViewEpoch"))
+    # 单函数测试沿用可观察的假状态，实际工厂、绑定与私有状态另有整模块测试。
+    adapters = """
+    const taskCenter = { reset: resetTasks };
+    const feedbackPage = { reset() {} };
+    const ownerId = () => (state.me && state.me.user_id) || pref.userId;
+    const providerId = () => pref.provider;
+    """
     return _with_dom(message_decls + "\n" + _task_module_source() + "\n" + "\n".join(
-        _js_function(app, n) for n in IDENTITY_SLICE_FUNCS))
+        _js_function(app, n) for n in IDENTITY_SLICE_FUNCS) + "\n" + adapters)
 
 
 def test_the_identity_slice_declares_every_function_it_calls():
@@ -1596,19 +1586,91 @@ def test_no_in_flight_reply_can_land_on_the_new_identity_page():
     assert not problems, "换号后旧请求仍写进了新页面：\n" + "\n".join(problems)
 
 
-def test_this_feature_grew_no_new_static_file():
-    """这一页用到的四份文件都还在 SW 的外壳清单里 —— 新功能一律长在既有文件里。
-
-    两份预缓存清单的既有锁是**单向**的（只判"清单里每条都取得到"），新增一个静态文件而不
-    写进 sw.js 时两边都不红，那是 09-17 新旧混发的复现形状。反向核对归 #138，本票只做一件
-    力所能及的事：证明自己这一页没有把内容搬进一个没被清单罩着的文件。
-    """
+def test_task_module_is_loaded_before_app_and_precached():
+    """页面按依赖顺序加载，预缓存必须覆盖拆出的任务模块。"""
+    html = _text(STATIC / "index.html")
+    assert html.count('src="task-center.js"') == 1
+    assert html.index('src="api.js"') < html.index('src="task-center.js"') < html.index('src="app.js"')
     sw = _text(STATIC / "sw.js")
     listed = set(re.findall(r'"([^"]+)"', sw.split("const NAV = [", 1)[1].split("]", 1)[0]))
     listed |= set(re.findall(r'"([^"]+)"', sw.split("const ASSETS = [", 1)[1].split("]", 1)[0]))
-    for name in ("index.html", "app.js", "api.js", "style.css"):
+    for name in ("index.html", "app.js", "task-center.js", "api.js", "style.css"):
         assert name in listed, f"{name} 不在 SW 的外壳清单里：离线时它要回源，新旧混发"
         assert (STATIC / name).is_file()
+
+
+def test_full_task_module_keeps_instances_and_accounts_separate():
+    """跑实际工厂和 app.js 装配，覆盖重复绑定、翻页、换身份及旧响应返回的顺序。"""
+    app = _text(STATIC / "app.js")
+    wiring = re.search(r"^  (taskCenter = createTaskCenter\(\{.*?^  \}\);)", _js_function(app, "initializePageModules"), re.M | re.S)
+    assert wiring and "taskCenter.bind();" in _js_function(app, "bind")
+    assert "taskCenter.reset();" in _js_function(app, "resetViewForIdentity")
+    assert not re.search(r"\bstate\.task(?:s|[A-Z])", app)
+    source = _with_dom(_task_face_source() + "\n" + "const " + wiring.group(1))
+    out = _run_node(source, r"""
+      Object.defineProperty(globalThis, "crypto", {value:{randomUUID:()=>"key"}});
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+      const page = __el("taskPage"), offsets = [], writes = [], listeners = [];
+      document.querySelector = () => page;
+      document.addEventListener = (type, fn) => listeners.push([type, fn]);
+      document.visibilityState = "hidden";
+      $("taskFilter").value = "";
+      state.me = { user_id: "a" };
+      pref.provider = "old";
+      API.taskPageSize = 7;
+      taskCenter.bind();
+      taskCenter.bind();
+      const open = taskCenter.isOpen();
+      $("settings").classList.add("hidden");
+      const closed = taskCenter.isOpen();
+      $("settings").classList.remove("hidden");
+
+      let release;
+      API.listTasks = async page => {
+        offsets.push(page.offset);
+        return { total: 8, tasks: [{ task_id:"1", user_id:"a", goal:"旧内容", status:"completed" }] };
+      };
+      API.getTask = () => new Promise(resolve => { release = resolve; });
+      const pending = taskCenter.load();
+      await turn();
+      $("taskGoal").value = "旧目标";
+      $("taskAnswerInput").value = "旧回答";
+      taskCenter.reset();
+      state.me = { user_id: "b" };
+      pref.provider = "new";
+      release({ task_id:"1", user_id:"a", goal:"旧内容", status:"completed" });
+      await pending;
+      const cleared = [$("taskTitle").textContent, $("taskGoal").value,
+                       $("taskAnswerInput").value, $("taskList")._children.length];
+
+      API.listTasks = async page => {
+        offsets.push(page.offset);
+        return { total:8, tasks:[{ task_id:"2", user_id:"b", goal:"新目标", status:"completed" }] };
+      };
+      API.getTask = async () => ({ task_id:"2", user_id:"b", goal:"新目标", status:"completed" });
+      await taskCenter.load();
+      const pagerVisible = !$("taskPager").classList.contains("hidden");
+      $("taskNext").onclick();
+      await turn();
+      const other = createTaskCenter({ $, API, needsAuth, NetMinder,
+                                      ownerId: () => "b", providerId: () => "new" });
+      await other.load();
+      API.startTask = async (goal, requestId, provider, owner) => {
+        writes.push([goal, !!requestId, provider, owner]);
+        return {task_id:"2"};
+      };
+      $("taskGoal").value = "新目标";
+      $("taskCreate").onsubmit({preventDefault() {}});
+      await turn();
+      return { open, closed, cleared, pagerVisible, offsets, writes,
+               listeners:listeners.map(([name]) => name), title:$("taskTitle").textContent };
+    """)
+    assert out == {
+        "open": True, "closed": False, "cleared": ["", "", "", 0],
+        "pagerVisible": True, "offsets": [0, 0, 7, 0, 0],
+        "writes": [["新目标", True, "new", "b"]], "listeners": ["visibilitychange"],
+        "title": "新目标",
+    }
 
 
 def test_after_auth_reloads_an_open_task_page_after_the_epoch_bump():
@@ -1621,7 +1683,7 @@ def test_after_auth_reloads_an_open_task_page_after_the_epoch_bump():
     src = _app_source()
     after = _js_function(src, "afterAuth")
     helper = _js_function(src, "tasksPageOpen")
-    marker = "if (tasksPageOpen()) loadTasks();"
+    marker = "if (taskCenter.isOpen()) taskCenter.load();"
 
     def reloads(code: str) -> bool:
         if marker not in code or "resetViewForIdentity();" not in code:

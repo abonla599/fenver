@@ -49,6 +49,7 @@ _BACKEND = Path(__file__).resolve().parent.parent
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 from tests.test_web_pwa import _strip_html_comments, _strip_js_comments  # noqa: E402
+from tests._admin_script_source import admin_script_source  # noqa: E402
 
 # 任务面这一组函数：静态锁与 node 行为锁都用这一份清单。
 TASK_FACE_FUNCS = ("cell", "fmtTime", "taskStatusText", "taskRow", "fillTaskQuestion",
@@ -74,7 +75,7 @@ def _text(path: Path) -> str:
 
 
 def _js() -> str:
-    return _strip_js_comments(_text(ADMIN_JS))
+    return _strip_js_comments(admin_script_source(ADMIN_DIR))
 
 
 def _html() -> str:
@@ -100,7 +101,7 @@ def _js_function(src: str, name: str) -> str:
 
 
 def _task_surface_source() -> str:
-    src = _text(ADMIN_JS)
+    src = admin_script_source(ADMIN_DIR)
     const = re.search(r"const TASK_STATUS = \{[\s\S]*?\n  \};", src)
     assert const, "TASK_STATUS 这张表不像原来的形状了，这条锁要跟着改读法"
     return const.group(0) + "\n" + "\n".join(_js_function(src, n) for n in TASK_FACE_FUNCS)

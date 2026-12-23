@@ -29,6 +29,7 @@ from app.core import stream_events as se
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 APP_JS = REPO_ROOT / "backend" / "app" / "web" / "static" / "app.js"
+TRACE_JS = APP_JS.with_name("chat-trace.js")
 CHAT_KT = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" /
            "fenever" / "assistant" / "nativeapp" / "ui" / "ChatUi.kt")
 API_KT = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" /
@@ -108,7 +109,7 @@ def _kt_code(src: str) -> str:
 
 
 def _js_function(name: str) -> str:
-    src = _text(APP_JS)
+    src = _text(TRACE_JS)
     at = src.find(f"function {name}(")
     assert at >= 0, f"app.js 里没有 function {name}()：这条判据的锚点得跟着改"
     open_at = src.index("{", src.index(")", at))
@@ -125,7 +126,7 @@ def _js_function(name: str) -> str:
 
 def _js_const(name: str) -> str:
     """`const NAME = ...;`（对象/字符串字面量，单句）。"""
-    src = _text(APP_JS)
+    src = _text(TRACE_JS)
     m = re.search(rf"const {name} = .*?;", src, re.S)
     assert m, f"app.js 里找不到 const {name}"
     return m.group(0)
@@ -196,7 +197,7 @@ def test_server_owns_the_canonical_copy():
 
 
 def test_pwa_prefix_and_labels_match_server():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS))
     m = re.search(r'const SEARCH_SOURCE_PREFIX = "([^"]*)"', js)
     assert m, "app.js 不再定义 SEARCH_SOURCE_PREFIX：双端措辞要长岔了"
     assert m.group(1) == se.SEARCH_SOURCE_PREFIX
@@ -219,9 +220,9 @@ def test_native_prefix_and_labels_match_server():
 
 def test_prefix_is_written_out_only_once_per_client():
     """连接词只许活在常量定义里一次；第二处手写就是「各端各写各的」的开端。"""
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS))
     kt = _kt_code(_text(CHAT_KT))
-    assert js.count(se.SEARCH_SOURCE_PREFIX) == 1, "app.js 里手写副本出现了第二处"
+    assert (js + _js_code(_text(APP_JS))).count(se.SEARCH_SOURCE_PREFIX) == 1, "app.js 里手写副本出现了第二处"
     assert kt.count(se.SEARCH_SOURCE_PREFIX) == 1, "ChatUi.kt 里手写副本出现了第二处"
 
 
@@ -302,7 +303,7 @@ def test_the_native_title_line_builds_the_same_sentence():
     m = re.search(r'"搜索：\$\{t\.query\}" \+ if \(src\.isEmpty\(\)\) "" else '
                   r'SEARCH_SOURCE_PREFIX \+ src', kt)
     assert m, "原生的搜索步标题不再是「搜索：q + 前缀 + 源名」这一句：双端措辞长岔了"
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS))
     assert '"搜索：" + String(s.query || "")' in js and \
         "(src ? SEARCH_SOURCE_PREFIX + src : \"\")" in js, \
         "网页的搜索步标题不再是同一句拼接：双端措辞长岔了"
@@ -324,7 +325,7 @@ def test_accumulate_keeps_source_and_omits_the_key_when_absent():
     assert "source" not in out["without"], "空 source 不许以空键的形式被回写进会话"
 
 
-def _assert_native_search_pipeline(kt: str, reducer: str, vm: str):
+def _assert_native_search_pipeline(kt: str, reducer: str, vm: str, history: str):
     # Keep the live, history, and writeback checks in their actual owner, not a
     # comment or an unmounted duplicate of the original ChatUi implementation.
     search = reducer.split("is ChatEvent.Search ->", 1)[1].split("is ChatEvent.Done ->", 1)[0]
@@ -339,7 +340,9 @@ def _assert_native_search_pipeline(kt: str, reducer: str, vm: str):
     assert "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)" in collector
     assert "val traceBuffer = StreamTraceBuffer()" in kt and "traceBuffer.settledTrace()" in kt
     assert "if (mounted && active.value && text.value != null) trace.value = value.liveSnapshot()" in vm
-    assert "trace = traceFromStored(m.trace)" in kt and "trace = traceToJson(it.trace)" in kt
+    assert "trace = traceFromStored(m.trace)" in history and "trace = traceToJson(it.trace)" in kt
+    assert "SessionReadResult(d.session_id, projectCanonicalHistory(d.messages))" in kt
+    assert "messages = projectCanonicalHistory(detail.messages)" in kt
 
 
 def test_native_search_pipes_the_source_through():
@@ -349,7 +352,8 @@ def test_native_search_pipes_the_source_through():
     kt = _kt_code(_text(CHAT_KT))
     reducer = _kt_code(_text(CHAT_KT.with_name("StreamTraceBuffer.kt")))
     vm = _kt_code(_text(CHAT_KT.with_name("StreamUiViewModel.kt")))
-    _assert_native_search_pipeline(kt, reducer, vm)
+    history = _kt_code(_text(CHAT_KT.with_name("MessageHistoryProjection.kt")))
+    _assert_native_search_pipeline(kt, reducer, vm, history)
 
 
 @pytest.mark.parametrize("owner,before,after", [
@@ -358,12 +362,15 @@ def test_native_search_pipes_the_source_through():
     (1, 'if (t.source.isNotEmpty()) put("source", t.source)', 'put("source", t.source)'),
     (0, "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)", "traceBuffer.accept(ev)"),
     (0, "trace = traceToJson(it.trace)", "trace = emptyList()"),
+    (3, "trace = traceFromStored(m.trace)", "trace = emptyList()"),
+    (0, "messages = projectCanonicalHistory(detail.messages)", "messages = emptyList()"),
     (2, "trace.value = value.liveSnapshot()", "trace.value = emptyList()"),
 ])
 def test_native_search_pipeline_detector_rejects_regressions(owner, before, after):
     sources = [_kt_code(_text(CHAT_KT)),
                _kt_code(_text(CHAT_KT.with_name("StreamTraceBuffer.kt"))),
-               _kt_code(_text(CHAT_KT.with_name("StreamUiViewModel.kt")))]
+               _kt_code(_text(CHAT_KT.with_name("StreamUiViewModel.kt"))),
+               _kt_code(_text(CHAT_KT.with_name("MessageHistoryProjection.kt")))]
     assert before in sources[owner]
     sources[owner] = sources[owner].replace(before, after)
     with pytest.raises(AssertionError):
@@ -406,11 +413,10 @@ def test_citation_rows_match_item_by_item_across_both_clients():
 
 
 def test_both_clients_render_one_row_per_hit():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS))
     kt = _kt_code(_text(CHAT_KT))
-    assert "(Array.isArray(s.results) ? s.results : []).forEach((r) => {\n" \
-        "      list.appendChild(traceResultNode(r));\n" \
-        "    });" in js, "网页不再给每条命中画一行"
+    rows = "(Array.isArray(s.results) ? s.results : []).forEach((r) => { list.appendChild(traceResultNode(r)); });"
+    assert rows in " ".join(js.split()), "网页不再给每条命中画一行"
     assert "t.results.forEach { TraceResultRow(it, onOpenUrl) }" in kt, \
         "原生不再给每条命中画一行"
 
@@ -438,7 +444,7 @@ def test_pwa_citation_link_carries_the_jump_intent():
 
 
 def test_pwa_link_attributes_are_written_once_in_source():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS))
     span = _span(js, "function traceResultNode", "function setTraceOpen")
     for token in ('title.href = url', 'title.target = "_blank"',
                   'title.rel = "noopener noreferrer"'):

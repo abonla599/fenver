@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Generator, List, Dict, Any, Optional
 
+from app.core.model_usage import empty_usage, add_usage
 from app.core.providers import store, build_client, thinking_kwargs_for
 from app.core import usage   # 账本：两条聊天路径共用一个口径，别各记一套
 from app.core import stream_events as se
@@ -213,8 +214,7 @@ def stream_chat_events(
     msgs = list(messages)
     turns = max_tool_turns if tools else 1
 
-    billed: Dict[str, int] = {k: 0 for k in ("prompt_tokens", "completion_tokens",
-                                             "total_tokens", "reasoning_tokens", "cached_tokens")}
+    billed: Dict[str, int] = empty_usage()
     rounds = 0
     ok = True
     guard = RoundGuard()
@@ -318,13 +318,7 @@ def stream_chat_events(
                     # 先读账再 continue，否则永远读不到。
                     u = getattr(chunk, "usage", None)
                     if u is not None:
-                        billed["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
-                        billed["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
-                        billed["total_tokens"] += getattr(u, "total_tokens", 0) or 0
-                        details = getattr(u, "completion_tokens_details", None)
-                        billed["reasoning_tokens"] += (getattr(details, "reasoning_tokens", 0) or 0) if details else 0
-                        pdetails = getattr(u, "prompt_tokens_details", None)
-                        billed["cached_tokens"] += (getattr(pdetails, "cached_tokens", 0) or 0) if pdetails else 0
+                        add_usage(billed, u)
                         guard.record_tokens(getattr(u, "total_tokens", 0) or 0)
                     if not getattr(chunk, "choices", None):
                         continue

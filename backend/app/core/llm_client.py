@@ -11,6 +11,7 @@ streaming 里的那份重复且互不同步，是"界面模型与实际调用不
 from typing import List, Dict, Optional, Any
 
 from app.core import task_progress, usage
+from app.core.model_usage import empty_usage, set_usage
 from app.core.providers import store, build_client, thinking_kwargs_for
 
 
@@ -56,20 +57,13 @@ def get_llm_response(
     # `none`）都得到空字典。
     params.update(thinking_kwargs_for(provider, thinking_index))
 
-    billed = {k: 0 for k in ("prompt_tokens", "completion_tokens",
-                             "total_tokens", "reasoning_tokens", "cached_tokens")}
+    billed = empty_usage()
     ok = True
     try:
         response = client.chat.completions.create(**params)
         u = getattr(response, "usage", None)
         if u is not None:
-            billed["prompt_tokens"] = getattr(u, "prompt_tokens", 0) or 0
-            billed["completion_tokens"] = getattr(u, "completion_tokens", 0) or 0
-            billed["total_tokens"] = getattr(u, "total_tokens", 0) or 0
-            details = getattr(u, "completion_tokens_details", None)
-            billed["reasoning_tokens"] = (getattr(details, "reasoning_tokens", 0) or 0) if details else 0
-            pdetails = getattr(u, "prompt_tokens_details", None)
-            billed["cached_tokens"] = (getattr(pdetails, "cached_tokens", 0) or 0) if pdetails else 0
+            set_usage(billed, u)
         return response.choices[0].message.content
     except BaseException:
         ok = False

@@ -24,6 +24,7 @@ import pytest
 
 from app.web.web_router import ADMIN_DIR
 from tests.test_web_pwa import _strip_html_comments, _strip_js_comments
+from tests._admin_script_source import admin_script_source, admin_script_paths
 
 ADMIN = Path(ADMIN_DIR)
 
@@ -57,7 +58,7 @@ def _html() -> str:
 
 
 def _js() -> str:
-    return _strip_js_comments(_raw("admin.js"))
+    return _strip_js_comments(admin_script_source(ADMIN))
 
 
 def _css() -> str:
@@ -441,11 +442,12 @@ def test_admin_js_parses_with_node_when_available():
     node = shutil.which("node")
     if not node:
         pytest.skip("这台机器上没有 node，跑不了 node --check；文本判据那几条照跑")
-    result = subprocess.run(
-        [node, "--check", str(ADMIN / "admin.js")],
-        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
-    )
-    assert result.returncode == 0, f"admin.js 语法检查失败：\n{result.stdout}\n{result.stderr}"
+    for path in admin_script_paths(ADMIN):
+        result = subprocess.run(
+            [node, "--check", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+        )
+        assert result.returncode == 0, f"{path.name} 语法检查失败：\n{result.stdout}\n{result.stderr}"
 
 
 # ---------- 7. hash 路由 ----------

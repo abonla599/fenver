@@ -5,6 +5,7 @@ from typing import List, Dict, Any
 # 导入路径统一用 app. 前缀：裸模块名（memory.*、tools.*）只在以脚本方式
 # 启动 backend/app/main.py 时恰好可用，打包后会 ImportError，并被上层的
 # try/except 静默吞掉，导致记忆与工具能力在 EXE 里悄悄失效。
+from app.core.model_usage import empty_usage, add_usage
 from app.core.providers import store, build_client, thinking_kwargs_for
 from app.core import usage   # 账本：与流式那一条同一个口径，别各记一套
 from app.core import schedule   # "今天"的口径：见 _today_line
@@ -207,8 +208,7 @@ class ChatPipeline:
         provider = store.resolve(provider_id, legacy_model=model)
         client = build_client(provider)
         rich = trace_out is not None
-        billed = {k: 0 for k in ("prompt_tokens", "completion_tokens",
-                                 "total_tokens", "reasoning_tokens", "cached_tokens")}
+        billed = empty_usage()
         rounds = 0
         ok = True
         guard = RoundGuard()
@@ -232,13 +232,7 @@ class ChatPipeline:
                 rounds += 1
                 u = getattr(response, "usage", None)
                 if u is not None:
-                    billed["prompt_tokens"] += getattr(u, "prompt_tokens", 0) or 0
-                    billed["completion_tokens"] += getattr(u, "completion_tokens", 0) or 0
-                    billed["total_tokens"] += getattr(u, "total_tokens", 0) or 0
-                    details = getattr(u, "completion_tokens_details", None)
-                    billed["reasoning_tokens"] += (getattr(details, "reasoning_tokens", 0) or 0) if details else 0
-                    pdetails = getattr(u, "prompt_tokens_details", None)
-                    billed["cached_tokens"] += (getattr(pdetails, "cached_tokens", 0) or 0) if pdetails else 0
+                    add_usage(billed, u)
                     guard.record_tokens(getattr(u, "total_tokens", 0) or 0)
                 msg = response.choices[0].message
 

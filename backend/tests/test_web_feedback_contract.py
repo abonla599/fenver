@@ -70,6 +70,8 @@ def test_entry_is_wired_to_the_page_and_the_page_posts_to_backend():
     """三处接线都得在：入口→页面、页面提交→API、API→/v1/user-feedback（相对路径）。"""
     app_js = _js("app.js")
     assert 'openSetPage("feedback")' in app_js, "rowFeedback 没有接到 openSetPage(\"feedback\")"
+    assert "feedbackPage.bind();" in app_js and "feedbackPage.reset();" in app_js
+    app_js = _js("settings-feedback.js")
     assert "API.submitUserFeedback" in app_js, "反馈页没调用 submitUserFeedback"
     assert "API.upload" in app_js, "反馈页没有把截图先上传换成 id（先传后附）"
 
@@ -83,7 +85,7 @@ def test_entry_is_wired_to_the_page_and_the_page_posts_to_backend():
 
 def test_frontend_caps_match_backend_constants():
     """正文/截图上限一处口径：前端常量直接引后端存储模块的数，杜绝各自改动。"""
-    app_js = _js("app.js")
+    app_js = _js("settings-feedback.js")
     text_max = re.search(r"FB_TEXT_MAX\s*=\s*(\d+)", app_js)
     img_max = re.search(r"FB_IMG_MAX\s*=\s*(\d+)", app_js)
     assert text_max and img_max, "前端没有把上限写成具名常量（FB_TEXT_MAX/FB_IMG_MAX）"

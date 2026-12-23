@@ -23,7 +23,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.text.DateFormat
 import java.util.Date
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -47,18 +46,17 @@ internal fun TaskCenterPage(onRequireAuth: (String) -> Unit) {
     }
     val identity = Prefs.requestIdentity()
     if (identity.owner != owner) return
-    val server = identity.server
-    key(identity) { TaskCenterContent(owner, server, identity, onRequireAuth) }
+    key(identity) { TaskCenterContent(identity, onRequireAuth) }
 }
 
 @Composable
-private fun TaskCenterContent(owner: String, server: String, identity: RenewalIdentity, onRequireAuth: (String) -> Unit) {
+private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String) -> Unit) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val reads = remember(identity, lifecycle) { TaskCenterReadCycle() }
-    val repository = remember(identity) {
-        TaskCenterReadRepository(owner, { offset, status -> Api.taskPage(offset, status) },
-            { id -> Api.getTask(id) })
+    val tasks = remember(identity) { Api.tasks(identity) }
+    val repository = remember(tasks) {
+        TaskCenterReadRepository(identity.owner, tasks::taskPage, tasks::getTask)
     }
     var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     // STOP -> START may coalesce into the same foreground value before a frame.
@@ -88,7 +86,7 @@ private fun TaskCenterContent(owner: String, server: String, identity: RenewalId
     var error by remember { mutableStateOf("") }
     var pending by remember { mutableStateOf(emptySet<String>()) }
     var goal by remember { mutableStateOf("") }
-    var requestId by remember { mutableStateOf(UUID.randomUUID().toString()) }
+    val creation = remember(identity) { TaskCreationDraft() }
     var creating by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
 
@@ -99,6 +97,7 @@ private fun TaskCenterContent(owner: String, server: String, identity: RenewalId
             detail = null
             page = null
             goal = ""
+            creation.clear()
             Prefs.forgetCurrent()
             onRequireAuth("login")
             return
@@ -161,16 +160,17 @@ private fun TaskCenterContent(owner: String, server: String, identity: RenewalId
     fun create() {
         val target = goal.trim()
         if (creating || target.isEmpty() || !current()) return
-        val provider = Prefs.currentEntry()?.providerId.orEmpty()
+        val request = creation.prepare(target, Prefs.currentEntry()?.providerId.orEmpty())
         val before = selected
         creating = true
         error = ""
         scope.launch {
             try {
-                val id = TaskCenter.acceptedId(Api.startTask(target, requestId, provider, owner, server))
+                if (!current()) return@launch
+                val id = TaskCenter.acceptedId(tasks.startTask(request.goal, request.requestId, request.provider))
                 if (!current()) return@launch
                 goal = ""
-                requestId = UUID.randomUUID().toString()
+                creation.clear()
                 if (selected == before) changePage("", 0, id) else refresh++
             } catch (e: CancellationException) {
                 throw e
@@ -222,8 +222,10 @@ private fun TaskCenterContent(owner: String, server: String, identity: RenewalId
         FenverCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 FenverTextField(goal, { input ->
-                    if (goal.trim() != input.trim()) requestId = UUID.randomUUID().toString()
-                    goal = input.take(32000)
+                    if (!creating && current()) {
+                        goal = input.take(32000)
+                        creation.edit(goal)
+                    }
                 }, "想让助手分几步做什么？", singleLine = false, minHeight = 96.dp,
                     enabled = !creating, modifier = Modifier.fillMaxWidth())
                 Text("离开后继续执行，会消耗模型额度", style = MaterialTheme.typography.bodySmall,
@@ -298,16 +300,16 @@ private fun TaskCenterContent(owner: String, server: String, identity: RenewalId
         val task = detail
         if (task != null) key(task.row.id) {
             TaskDetailCard(task, task.row.id in pending,
-                onStop = { submit(task) { Api.stopTask(task.row.id, owner, server) } },
-                onResume = { submit(task) { Api.resumeTask(task.row.id, task.checkpoint, owner, server) } },
+                onStop = { submit(task) { tasks.stopTask(task.row.id) } },
+                onResume = { submit(task) { tasks.resumeTask(task.row.id, task.checkpoint) } },
                 onDecision = { allow ->
                     if (task.canDecide) submit(task) {
-                        Api.decideTask(task.row.id, task.card.waitingSince, allow, owner, server)
+                        tasks.decideTask(task.row.id, task.card.waitingSince, allow)
                     }
                 },
                 onAnswer = { text ->
-                    submit(task, answering = true) { Api.answerTask(task.card.goal, task.row.id, text,
-                        task.card.waitingSince, owner, server, task.row.background) }
+                    submit(task, answering = true) { tasks.answerTask(task.card.goal, task.row.id, text,
+                        task.card.waitingSince, task.row.background) }
                 })
         }
     }

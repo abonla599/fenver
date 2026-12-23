@@ -200,8 +200,6 @@ import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.ReplyTarget
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
-import xyz.fenever.assistant.nativeapp.MessageMetadataIdentity
-import xyz.fenever.assistant.nativeapp.matchMessageMetadata
 import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
 import xyz.fenever.assistant.nativeapp.StreamNeedHistoryException
 import xyz.fenever.assistant.nativeapp.Usage
@@ -266,35 +264,6 @@ data class UiMsg(val role: String, val content: String,
                  val localId: Long = nextLocalMsgSeq(),
                  val messageRef: String? = null, val reaction: String? = null,
                  val replyTo: ReplyTarget? = null)
-
-/* ---------------- v0.39.x 驾驶舱 Task 6：环与账本的读数快照 ----------------
- * 单位在字段名里写死：*Tokens 一律是 estimateTokens 的 token 原值，*K 一律是
- * 千 token（显示口径）；两者之间只许在显式 ×1000 / 除 1000.0 处换算——Task 4 网页侧
- * 那个 "叫 K 存的是 token" 的命名坑不复制（Api.calibrateUsedK 的名字是沿用网页
- * 公式的例外，语义与注释都以 token 为准）。 */
-internal data class ContextRingInfo(
-    val available: Boolean,
-    val modelName: String,
-    val providerId: String,
-    val personaTokens: Int,
-    val historyTokens: Int,
-    val inputTokens: Int,
-    val knownTokens: Int,
-    val usedTokens: Int,
-    val usedK: Int,
-    val residualTokens: Int,
-    val budgetK: Int,
-    val capK: Int,
-    val pct: Int,
-    val hasUsage: Boolean,
-    val lastPromptTokens: Int,
-    val lastClientTokens: Int,
-    val dropped: Int,
-)
-
-/** clientCtx 的打包：发送截断与环读数吃同一份（同一条 .drop(drop)）。 */
-private data class ClientCtx(val personaTokens: Int, val historyTokens: Int,
-                             val msgs: List<ChatMessageDto>, val persona: String)
 
 /** token 原值 → K（四舍五入，与网页 Math.round(used/1000) 同一口径）。 */
 private fun roundK(tokens: Int): Int = Math.round(tokens / 1000.0).toInt()
@@ -626,85 +595,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         return false
     }
 
-    /* ---------------- v0.35 #99 任务卡片：读侧只有一个真相源 ----------------
-     * 1) 触发面只有两个：冷启动/换人后进来读一次；流上出现挂起前缀时再读一次。
-     *    帧上没有任务身份，所以"哪一条"由 GET /v1/tasks 的 waiting_user 现找，详情
-     *    一律 GET /v1/tasks/{id} 现读——重启后卡片还在，靠的就是这一步不靠进程内缓冲。
-     * 2) 回答是一次长阻塞 POST；提交在途时按钮与输入一起置灰（同一枚断点只许一个答案
-     *    接走，双击送出的第二枪只会拿到"没接住"）。无论回没回话，收尾都再读一次 GET：
-     *    断连时服务端照跑，唯一说得出"现在挂在哪一步"的地方还是读接口。
-     * 3) 每一枪回来先比 owner；换人之后旧请求的结果一个字段都不许落进新界面。 */
-    fun taskReadError(e: Throwable): String =
-        if (e is ApiException) TaskCard.readError(e.status, e.message.orEmpty())
-        else TaskCard.NETWORK_ERROR_TEXT
-
-    suspend fun refreshTaskCard() {
-        if (!hostCurrent()) return
-        taskCards.refresh(
-            now = Prefs::requestIdentity,
-            listRaw = { Api.listTasks(taskCardVm.identity) },
-            detailRaw = { Api.getTask(it, taskCardVm.identity) },
-            handleAuthFailure = ::logoutIf401,
-            errorText = ::taskReadError,
-        )
-    }
-
-    fun submitTaskAnswer(rendered: TaskCardUi) {
-        val cur = taskCards.rendered(rendered, Prefs.requestIdentity()) ?: return
-        if (cur.busy) return                      // 双击/连点：第二下直接丢，不送第二枪
-        val text = cur.draft.trim()
-        if (text.isEmpty()) return
-        val view = TaskCard.view(cur.detailJson, false)
-        if (!view.canAnswer || view.taskId != cur.taskId || view.owner != cur.owner ||
-            (Prefs.currentEntry()?.userId != cur.owner || Prefs.baseUrl != cur.server)) return
-        val owner = cur.owner
-        val server = cur.server
-        fun current() = hostCurrent() && taskCards.current(Prefs.requestIdentity())
-        if (!taskCards.replaceAnswerCard(cur, cur.copy(busy = true, error = ""), Prefs.requestIdentity())) return
-        scope.launch {
-            var loggedOut = false
-            var cancelled = false
-            var failure = ""
-            try {
-                if (!current()) return@launch
-                val response = Api.answerTask(view.goal, view.taskId, text, view.waitingSince, owner, server,
-                    background = TaskCard.isBackground(cur.detailJson))
-                if (TaskCard.answerRefused(response)) failure = "回答未采用，请查看最新任务状态。"
-            } catch (e: CancellationException) {
-                cancelled = true
-                throw e
-            } catch (e: Exception) {
-                // An old account response must never clear the newly selected account.
-                if (!current()) return@launch
-                if (logoutIf401(e)) {
-                    loggedOut = true
-                    taskCards.clear()
-                } else if (current()) {
-                    failure = taskReadError(e)
-                }
-            } finally {
-                if (!loggedOut && current()) {
-                    val now = taskCards.card
-                    if (now != null && now.owner == owner && now.server == server && now.taskId == view.taskId) {
-                        // 取消（整壳被换掉）也要把在途标记收回；只有真跑完的那一枪才
-                        // 需要再去 GET 一次——取消之后界面已经不归这一次组合管了。
-                        taskCards.replaceAnswerCard(now, now.copy(busy = false,
-                            draft = if (cancelled || failure.isNotEmpty() || now.questionLease !== cur.questionLease)
-                                now.draft else ""), Prefs.requestIdentity())
-                    }
-                    if (!cancelled) {
-                        refreshTaskCard()
-                        val latest = taskCards.card
-                        if (failure.isNotEmpty() && latest != null && latest.owner == owner && latest.server == server &&
-                            latest.questionLease === cur.questionLease && latest.error.isEmpty() && !latest.busy &&
-                            current()) {
-                            taskCards.replaceAnswerCard(latest, latest.copy(error = failure), Prefs.requestIdentity())
-                        }
-                    }
-                }
-            }
-        }
-    }
+    suspend fun refreshTaskCard() = taskCardVm.actions.refresh(::hostCurrent, ::logoutIf401)
 
     /* app.js 的同一组纯函数：serverDefaultProvider / currentProvider / modelCapK。
      * 选中的那条不可用（新身份 providerId 是空的）→ 退回服务端默认，不拦发送键。 */
@@ -973,13 +864,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // Correct original generation and preserve confirmed-401 recovery.
         val repository = SessionReadRepository<UiMsg> { request ->
             val d = Api.getSession(request.sessionId, catalogIdentity)
-            SessionReadResult(d.session_id, d.messages.map { m ->
-                UiMsg(m.role, m.content, m.message_id, m.model,
-                    attachments = (m.attachments ?: emptyList())
-                        .map { AttItem(it.id, it.name, it.kind, it.size) },
-                    trace = traceFromStored(m.trace), messageRef = m.message_ref,
-                    reaction = m.reaction, replyTo = m.reply_to)
-            })
+            SessionReadResult(d.session_id, projectCanonicalHistory(d.messages))
         }
         scope.launch {
             when (val outcome = navigation.load(ticket, repository, ::drawerCurrent)) {
@@ -1245,41 +1130,23 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // A quoted turn is already persisted by the server, including attachment text.
         // Take canonical history directly rather than replacing it with the local approximation.
         if (canonicalReplyScope != null) {
-            messages = detail.messages.map { m ->
-                UiMsg(m.role, m.content, m.message_id, m.model,
-                    attachments = (m.attachments ?: emptyList()).map { AttItem(it.id, it.name, it.kind, it.size) },
-                    trace = traceFromStored(m.trace), messageRef = m.message_ref,
-                    reaction = m.reaction, replyTo = m.reply_to)
-            }
+            messages = projectCanonicalHistory(detail.messages)
             awaitingReplySync = false
             metadataRefreshBlocked = false
             return true
         }
-        if (messages.filter { !it.transient } != snapshot) return false
-        val match = matchMessageMetadata(
-            snapshot.map { MessageMetadataIdentity(it.role, it.content, it.messageId, it.messageRef) },
-            detail.messages.map { MessageMetadataIdentity(it.role, it.content, it.message_id, it.message_ref) }
-        )
-        if (match == null) {
-            // Proven disagreement: stop using this stale positional snapshot for metadata.
-            // Reopening the session restores authoritative rows and resets the scope.
-            metadataRefreshBlocked = true
-            // The same stale snapshot is also unsafe for the legacy whole-history PUT.
-            historyWriteStatus()
-            messages = messages.map {
-                if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null)
+        when (val projection = reconcileMessageMetadata(snapshot, messages, detail.messages)) {
+            MetadataReconciliation.Stale -> return false
+            is MetadataReconciliation.Conflict -> {
+                // Proven disagreement: block both positional metadata and legacy
+                // whole-history PUT until an authoritative reopen.
+                metadataRefreshBlocked = true
+                historyWriteStatus()
+                messages = projection.rows
+                composerVm.reply.clearCurrent(currentQuoteOrigin())
+                return false
             }
-            composerVm.reply.clearCurrent(currentQuoteOrigin())
-            return false
-        }
-        val metadata = detail.messages.zip(snapshot).mapIndexed { index, (remote, local) ->
-            local.localId to if (match[index]) remote else null
-        }.toMap()
-        messages = messages.map { local ->
-            if (local.transient) local else {
-                val remote = metadata[local.localId]
-                local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)
-            }
+            is MetadataReconciliation.Matched -> messages = projection.rows
         }
         currentReply()?.let { selected ->
             if (messages.none { it.messageRef == selected.target.message_ref }) composerVm.reply.clear(selected)
@@ -1287,62 +1154,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         return true
     }
 
-    /* 轻量整理与发送的同一份切片：先按本会话的 drop 从最早处切掉，再滤空/瞬时条。
-     * clientCtx 与 outboundMsgs 各自 .drop( 同一张 contextDropBySession 的同一个数——
-     * 两边各维护一套 offset 迟早分叉（网页 Task 4 的同一教训）。 */
+    /* 会话/模型选择与 Prefs 读取留在屏幕；切片、估算和投影只由 ContextWindow.kt 决定。 */
     fun clientCtx(persona: String = Prefs.persona(sessionId)): ClientCtx {
-        val drop = contextDropBySession[sessionId] ?: 0
-        val msgs = messages.drop(drop).filter { it.content.isNotEmpty() && !it.transient }
-            .map { ChatMessageDto(it.role, it.content) }
-        val personaTokens = if (persona.isNotEmpty()) Api.estimateTokens(persona) + 4 else 0
-        val historyTokens = msgs.sumOf { Api.estimateTokens(it.content) + 4 }
-        return ClientCtx(personaTokens, historyTokens, msgs, persona)
+        return clientContext(messages, contextDropBySession[sessionId] ?: 0, persona)
     }
 
-    /** 实发组装：drop 之后按「这个模型的」预算截断（Prefs.contextBudgetK(pid)），
-     *  读数侧对模型上限的 min 由 Api.outbound 那层防线兜住。K→token 的 ×1000 在 Api 内。 */
     fun outboundMsgs(providerId: String): List<ChatMessageDto> {
-        val drop = contextDropBySession[sessionId] ?: 0
-        return Api.outbound(messages.drop(drop)
-            .filter { it.content.isNotEmpty() && !it.transient }
-            .map { ChatMessageDto(it.role, it.content) },
+        return outboundContext(messages, contextDropBySession[sessionId] ?: 0,
             Prefs.persona(sessionId), Prefs.contextBudgetK(providerId), modelCapK())
     }
 
-    /** 环与账本的读数（token 原值算，K 只为显示）：与 outboundMsgs 同一条 drop、
-     *  同一个 pid（currentProvider 是唯一来源）；校准锚点吃「会话:模型」那一份 usage。 */
     fun contextRingInfo(ctx: ClientCtx, inputTokens: Int): ContextRingInfo {
         ringTick   // 预算写在 SharedPreferences 里，快照看不见：每次落笔手动敲一拍
         val cm = currentProvider()
         val pid = cm?.id ?: Prefs.defaultProviderId
-        val known = ctx.personaTokens + ctx.historyTokens          // token 原值
         val last = lastUsageByKey["$sessionId:$pid"]
         val lastClient = lastClientKByKey["$sessionId:$pid"] ?: 0
-        val used = Api.calibrateUsedK(known, last?.prompt_tokens ?: 0, lastClient)
         val capK = modelCapK()
-        val budgetK = if (cm != null) minOf(Prefs.contextBudgetK(pid), capK) else 0
-        val budgetTokens = maxOf(1, budgetK * 1000)                // K → token：显式换算
-        val pct = if (cm == null) 0 else minOf(100, used * 100 / budgetTokens)
-        return ContextRingInfo(
-            available = cm != null,
-            modelName = cm?.name ?: "",
-            providerId = pid,
-            personaTokens = ctx.personaTokens,
-            historyTokens = ctx.historyTokens,
-            inputTokens = inputTokens,
-            knownTokens = known,
-            usedTokens = used,
-            usedK = Math.round(used / 1000.0).toInt(),  // token → K：显示口径显式换算
-            residualTokens = Api.contextSegments(used, ctx.personaTokens,
-                ctx.historyTokens, inputTokens),
-            budgetK = budgetK,
-            capK = capK,
-            pct = pct,
-            hasUsage = last != null,
-            lastPromptTokens = last?.prompt_tokens ?: 0,
-            lastClientTokens = lastClient,
-            dropped = contextDropBySession[sessionId] ?: 0,
-        )
+        val budgetK = if (cm != null) Prefs.contextBudgetK(pid) else 0
+        return projectContextRing(ctx, inputTokens, cm, pid, budgetK, capK, last,
+            lastClient, contextDropBySession[sessionId] ?: 0)
     }
 
     /* 轻量整理：按当前模型的预算算出要吐掉几条最早的历史，条数累加进本会话的 drop。
@@ -1351,8 +1182,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun applyContextTidy() {
         val cm = currentProvider() ?: return
         val ctx = clientCtx()
-        val kept = Api.dropOldestToBudget(ctx.msgs, Prefs.contextBudgetK(cm.id) * 1000)
-        val dropped = maxOf(0, ctx.msgs.size - kept.size)
+        val dropped = planContextTidy(ctx, Prefs.contextBudgetK(cm.id))
         if (dropped <= 0) {
             setStatus("已在预算内，无需整理")
             return
@@ -2982,7 +2812,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         busy = tc.busy,
                                         error = tc.error,
                                         onDraft = { t -> taskCards.edit(tc, t, Prefs.requestIdentity()) },
-                                        onSubmit = { submitTaskAnswer(tc) },
+                                        onSubmit = {
+                                            scope.launch {
+                                                taskCardVm.actions.submit(tc, ::hostCurrent, ::logoutIf401)
+                                            }
+                                        },
                                     )
                                 }
                             }
@@ -5246,72 +5080,6 @@ private fun ApprovalCard(state: ApprovalState,
                 kind = FenverButtonKind.Primary,
                 enabled = !resolved,
                 modifier = Modifier.weight(1f),
-            )
-        }
-    }
-}
-
-/* ---------- v0.35 #99「需要你输入」卡片 ----------
- * 形状照 v0.31 的 ApprovalCard（同一档底色/描边/圆角与字号），内容与 PWA 的
- * .msg-task 同一套文案：标题、问题原文、进度/等待那一行、回答输入、状态句与错误句。
- * 服务端文本一律当字面量渲染，不拼 HTML；按钮只有一枚「提交」，在途时输入和按钮一起
- * 置灰——同一枚断点只许一个答案接走（服务端 _claim_execution 的闸），双击送出的
- * 第二枪只会拿到一句"没接住"，白等一次长阻塞。 */
-@Composable
-internal fun TaskWaitingCard(view: TaskCard.View, draft: String, busy: Boolean,
-                            error: String, onDraft: (String) -> Unit,
-                            onSubmit: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val canSubmit = view.canAnswer && !busy && draft.trim().isNotEmpty()
-    FenverCard(
-        modifier = Modifier.fillMaxWidth(),
-        color = scheme.surfaceVariant,
-        shape = RoundedCornerShape(12.dp),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(TaskCard.TITLE, style = MaterialTheme.typography.labelLarge,
-                color = scheme.onSurface, modifier = Modifier.weight(1f))
-            if (view.state.isNotEmpty())
-                Text(view.state, style = MaterialTheme.typography.labelSmall,
-                    color = text3Color())
-        }
-        if (view.question.isNotEmpty())
-            Text(view.question, style = MaterialTheme.typography.bodyMedium,
-                color = scheme.onSurfaceVariant)
-        val meta = listOf(view.progress, view.waiting)
-            .filter { it.isNotEmpty() }.joinToString(" · ")
-        if (meta.isNotEmpty())
-            Text(meta, style = MaterialTheme.typography.labelSmall, color = text3Color())
-        Spacer(Modifier.height(4.dp))
-        BasicTextField(
-            value = draft, onValueChange = onDraft, enabled = !busy,
-            textStyle = TextStyle(fontSize = 14.sp, lineHeight = 21.sp,
-                color = scheme.onSurface),
-            cursorBrush = SolidColor(scheme.primary),
-            modifier = Modifier.fillMaxWidth()
-                .background(scheme.surface, RoundedCornerShape(12.dp))
-                .border(BorderStroke(1.dp, scheme.outline), RoundedCornerShape(12.dp))
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { if (canSubmit) onSubmit() }),
-            decorationBox = { inner ->
-                Box {
-                    if (draft.isEmpty())
-                        Text(if (busy) "正在提交…" else "在这里输入你的回答",
-                            fontSize = 14.sp, color = text3Color())
-                    inner()
-                }
-            })
-        if (error.isNotEmpty())
-            Text(error, fontSize = 11.sp, lineHeight = 16.sp, color = scheme.error)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-            FenverButton(
-                text = if (busy) "提交中…" else "提交",
-                onClick = onSubmit,
-                kind = FenverButtonKind.Primary,
-                enabled = canSubmit,
-                modifier = Modifier.width(104.dp),
             )
         }
     }

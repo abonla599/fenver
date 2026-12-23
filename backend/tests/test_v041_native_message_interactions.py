@@ -63,7 +63,8 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert "StreamResumePolicy.canResume(st.runId, st.lastEventId, st.resumable" in API
     assert "if (attempt > 0 && cursor == null) needHistory()" in API
     assert "Prefs.requestIdentity() == renewal.identity" in API
-    assert 'detail.messages.zip(snapshot)' in UI
+    assert "reconcileMessageMetadata(snapshot, messages, detail.messages)" in UI
+    assert "stored.zip(snapshot)" in (NATIVE / "ui/MessageHistoryProjection.kt").read_text()
     assert "refreshMessageMetadata(settledScope)" in UI
     assert "awaitingReplySync" in UI
 

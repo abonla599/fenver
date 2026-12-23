@@ -15,6 +15,9 @@ const NAV = ["./", "index.html"];
 const ASSETS = [
   "style.css",
   "app.js",
+  "task-center.js",
+  "chat-trace.js",
+  "settings-feedback.js",
   "api.js",
   "shell.js",
   "layers.js",
@@ -28,10 +31,31 @@ const ASSETS = [
 ];
 const SHELL = NAV.concat(ASSETS.map((p) => p + "?v=" + V));
 
+function immutableResponse(res) {
+  return !!res && res.ok &&
+    /(?:^|,\s*)immutable(?:,|$)/i.test(res.headers.get("cache-control") || "");
+}
+
 self.addEventListener("install", (evt) => {
-  evt.waitUntil(
-    caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())
-  );
+  evt.waitUntil((async () => {
+    const cache = await caches.open(CACHE);
+    // 导航页不能借 HTTP 的 30 秒旧缓存；安装可能正撞上服务端换包。
+    await cache.addAll(SHELL.map(p => new Request(new URL(p, self.location.href), { cache: "reload" })));
+    // 不同版本不能拼成一个可激活的离线包；不一致时让浏览器保留上一个 worker。
+    for (const p of NAV) {
+      const page = await cache.match(p);
+      const stamp = page && (await page.text()).match(/window\.__ASSETS__\s*=\s*"([0-9]+)"/);
+      if (!stamp || stamp[1] !== V) {
+        throw new Error("shell page version mismatch");
+      }
+    }
+    for (const p of ASSETS) {
+      if (!immutableResponse(await cache.match(p + "?v=" + V))) {
+        throw new Error("shell asset version mismatch");
+      }
+    }
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", (evt) => {
@@ -51,18 +75,31 @@ self.addEventListener("fetch", (evt) => {
   if (url.pathname.includes("/v1/")) return; // 接口永不缓存
   if (url.origin !== self.location.origin) return;
 
-  // 外壳资源：网络优先，保证改版后立即生效；离线时回退缓存
-  evt.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (res && res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() =>
-        caches.match(req).then((cached) => cached || caches.match("index.html"))
-      )
-  );
+  const scope = new URL("./", self.location.href);
+  const relative = url.pathname.slice(scope.pathname.length);
+  if (!url.pathname.startsWith(scope.pathname)) return;
+
+  // 导航联网时优先线上；离线时只回退到安装 worker 时与模块一同预缓存的那份页面。
+  // 不能把新 HTML 写进旧 worker 的外壳缓存，否则下一次离线打开会引用未缓存的新版 URL。
+  if (req.mode === "navigate" && NAV.includes(relative || "./")) {
+    evt.respondWith(fetch(req).catch(async () => {
+      const cache = await caches.open(CACHE);
+      return await cache.match(req) || await cache.match("index.html") || Response.error();
+    }));
+    return;
+  }
+
+  // 只有本 worker 的精确水印资源才能用其预缓存；旧水印/裸地址/检查新版等请求
+  // 交给浏览器正常联网，不把新版脚本存成旧版，也不拿 HTML 冒充缺失的 JS。
+  if (!ASSETS.includes(relative) || url.search !== "?v=" + V) return;
+  evt.respondWith(caches.open(CACHE).then(async (cache) => {
+    const cached = await cache.match(req);
+    if (cached) return cached;
+    const res = await fetch(req);
+    // 若源站已经升级，该旧水印地址会变成 no-cache：不可写入版本固定的缓存。
+    if (immutableResponse(res)) {
+      try { await cache.put(req, res.clone()); } catch (_) { /* 缓存写失败不影响联网读取 */ }
+    }
+    return res;
+  }).catch(() => Response.error()));
 });

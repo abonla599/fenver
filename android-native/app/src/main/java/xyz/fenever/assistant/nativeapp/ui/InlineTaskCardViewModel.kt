@@ -5,12 +5,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import xyz.fenever.assistant.nativeapp.Api
+import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 
 internal class InlineTaskCardViewModel(val identity: RenewalIdentity) : ViewModel() {
     private val _card = mutableStateOf<TaskCardUi?>(null)
     val cardState: State<TaskCardUi?> = _card
     val cards = InlineTaskCardState(identity) { _card.value = it }
+    val actions = InlineTaskCardActions(cards, Api.tasks(identity), Prefs::requestIdentity)
+
     override fun onCleared() {
         cards.dispose()
         super.onCleared()

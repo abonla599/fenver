@@ -23,7 +23,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from app.core import authz, usage
+from app.core import authz, usage, usage_readout
 from app.core import admin_reauth
 # v0.34.0 D1：限流账"住在哪儿"抽成一层后端（默认内存，Redis 那条路不落生产）。
 from app.core import ledger_backend
@@ -1114,9 +1114,8 @@ def logout(request: Request, response: Response,
     return {"status": "logged_out"}
 
 
-def _blank_totals() -> dict:
-    return {k: 0 for k in ("calls", "ok", "failed", "prompt_tokens", "completion_tokens",
-                           "total_tokens", "reasoning_tokens", "cached_tokens", "unknown_usage")}
+# Preserve the old helper name; calculation lives with the other readout projections.
+_blank_totals = usage_readout.blank_admin_totals
 
 
 def _today() -> str:
@@ -1135,12 +1134,7 @@ def admin_usage(day: str = None, _: Principal = RequireAdmin):
         raise HTTPException(status_code=400, detail="day 要写成 YYYY-MM-DD")
     target = day.strip() if day else None
     rows = usage.snapshot(target)
-    totals = {"operator": _blank_totals(), "user": _blank_totals()}
-    for row in rows:
-        bucket = totals.setdefault(row.get("paid_by") or "operator", _blank_totals())
-        for field in ("calls", "ok", "failed", "prompt_tokens", "completion_tokens",
-                      "total_tokens", "reasoning_tokens", "cached_tokens", "unknown_usage"):
-            bucket[field] += row.get(field, 0)
+    totals = usage_readout.admin_totals(rows)
     # v0.25 T5.20 管理端读面：影子积分按天、按 provider 的合计（管理员可见，
     # 用户端不出现）。语义是「免费期已垫付 N 积分」——0.00x 免费期照常算出来的
     # 那个数是垫资额的唯一来源；算不出的（未定价/per_call）如实列成 gap，
@@ -1212,17 +1206,11 @@ def my_usage(day: str = None, principal: Principal = CurrentPrincipal):
     if day is not None and not _DAY_RE.match(day.strip()):
         raise HTTPException(status_code=400, detail="day 要写成 YYYY-MM-DD")
     target = day.strip() if day else _today()
-    rows = []
-    for row in usage.snapshot_for_user(principal.user_id, target):
-        item = {"provider": {"id": row["provider_id"],
-                             "name": _my_provider_name(row["provider_id"])},
-                "paid_by": row.get("paid_by", "operator")}
-        for field in usage.FIELDS:
-            item[field] = row.get(field, 0)
-        item["tokens_are_floor"] = item["unknown_usage"] > 0
-        rows.append(item)
-    totals = {field: sum(row[field] for row in rows) for field in usage.FIELDS}
-    totals["tokens_are_floor"] = totals["unknown_usage"] > 0
+    rows, totals = usage_readout.personal_rows_and_totals(
+        usage.snapshot_for_user(principal.user_id, target),
+        provider_name=_my_provider_name,
+        fields=usage.FIELDS,
+    )
     return {"day": target, "days": usage.days_for_user(principal.user_id),
             "rows": rows, "totals": totals,
             "note": "token 数一律取上游回传的 usage；tokens_are_floor 为真的行是下限，"

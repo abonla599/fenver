@@ -39,6 +39,7 @@ const NetMinder = {
 };
 
 const API = (() => {
+  const taskPageSize = 20;
   /* 方案 C：页面不再持有任何凭据明文。
    * 会话身份来自服务端签发的 httpOnly Cookie（authz.SESSION_COOKIE），浏览器对
    * 同源请求自动附带——下面每个 fetch 都显式写 credentials:"same-origin"，是把
@@ -823,15 +824,16 @@ const API = (() => {
      * （跑完、或再次挂回断点才回话，这一枪不许改成 async），断连时服务端照跑，所以
      * 它不收 signal——没有任何客户端动作该掐掉一个已经在花钱的执行。
      *
-     * goal 必填（main.py 的 OrchestrateRequest 里 goal 那一格没有默认值，缺它整枪 422），
+     * goal 必填（task_router.py 的 OrchestrateRequest 里 goal 那一格没有默认值，缺它整枪 422），
      * 续跑判定认的却是 task_id：恢复分支从头到尾不读形参 goal。于是这里把任务自己那条
      * goal 原样带回去——留空串也能过校验，但那会把"这一枪在续哪件事"从服务端的日志与
      * Task 记录里抹掉，而它恰好是排查重复付费时唯一想看的那一行。
      */
+    taskPageSize,
     listTasks: (page) => {
       if (!page || !Number.isInteger(page.offset)) return request("/v1/tasks");
       const status = page.status ? "&status=" + encodeURIComponent(page.status) : "";
-      return request("/v1/tasks?mine=true&limit=20&offset=" + page.offset + status);
+      return request("/v1/tasks?mine=true&limit=" + taskPageSize + "&offset=" + page.offset + status);
     },
     startTask: (goal, requestId, providerId, owner) => request("/v1/tasks", {
       method: "POST", body: { goal, request_id: requestId, provider_id: providerId || null,

@@ -25,6 +25,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 STATIC = REPO_ROOT / "backend" / "app" / "web" / "static"
 APP_JS = STATIC / "app.js"
+TRACE_JS = STATIC / "chat-trace.js"
 CSS = STATIC / "style.css"
 HTML = STATIC / "index.html"
 CHAT = (REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" /
@@ -198,7 +199,7 @@ def _run_node(fn_sources: str, driver: str, scenario: dict) -> dict:
 
 
 def _js_function(name: str) -> str:
-    src = _text(APP_JS)
+    src = _text(TRACE_JS) + "\n" + _text(APP_JS)
     at = src.find(f"function {name}(")
     assert at >= 0, f"app.js 里没有 function {name}()：这一节的判据跟着改名一起失效"
     open_at = src.index("{", src.index(")", at))
@@ -221,7 +222,7 @@ HEADER_TOKENS = ["查看 ", "收起 ", " 个步骤", " 个网页"]
 
 
 def test_header_copy_is_the_same_sentence_on_both_clients():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     kt = _kotlin_code(_text(CHAT))
     for token in HEADER_TOKENS:
         assert token in js, f"网页标题行不再说 {token!r}：双端说法长岔了"
@@ -257,7 +258,7 @@ def test_web_header_counts_like_the_native_panel():
 # ==========================================================================
 
 def test_seconds_are_one_rule_on_both_clients():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     kt = _kotlin_code(_text(CHAT))
     assert "(n / 1000).toFixed(1) + \"s\"" in js, "网页的秒数口径换了：双端各报各的"
     assert '"%.1fs".format(ms / 1000.0)' in kt, "原生的秒数口径换了：双端各报各的"
@@ -278,7 +279,7 @@ def test_fmt_trace_secs_agrees_with_the_native_formatter():
 # ==========================================================================
 
 def test_panel_marks_are_not_font_glyphs():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     span = _span(js, "function traceStepNode", "function paintTrace")
     left = [g for g in PANEL_GLYPHS if g in span]
     assert not left, f"网页过程面板又拿字形当标记了（{left}）：换台设备就是方块"
@@ -315,7 +316,7 @@ def test_live_status_bar_is_wired_on_both_clients():
     html = _html_code(_text(HTML))
     for cls in ("trace-status", "trace-status-spin", "trace-status-label", "trace-status-time"):
         assert cls in html, f"模板里少了 .{cls}：状态条没有壳可画"
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     assert "setInterval(traceTickOnce, 100)" in js, "秒表不 ticks：那条状态条就是装的"
     assert "dataset.since" in js and "Date.now() - panel._liveSince" in js, \
         "秒数不是本地现算的：抄一个假进度比没有更糟"
@@ -326,7 +327,7 @@ def test_live_status_bar_is_wired_on_both_clients():
 
 def test_the_ticker_is_started_and_stopped_in_pairs():
     """心跳必须起停在同一条流里配对：泄漏一条 100ms 的 interval 比多写两行脏得多。"""
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     run = _function_body(js, "runStream")
     assert "traceTickStart()" in run and "traceTickStop()" in run, "起停不配对"
     assert run.index("traceTickStart()") < run.index("finally {"), "起点不在流上"
@@ -337,7 +338,7 @@ def test_the_ticker_is_started_and_stopped_in_pairs():
 
 
 def test_the_clock_resets_when_the_running_step_changes():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     paint = _function_body(js, "paintTrace")
     assert "panel._liveKey !== key" in paint and "panel._liveSince = Date.now()" in paint, \
         "计时起点不挂在「是哪一步」上：换步不归零，用户看到的秒数是累计的假账"
@@ -349,7 +350,7 @@ def test_the_clock_resets_when_the_running_step_changes():
 
 def test_live_bar_is_hidden_for_settled_messages():
     """落定的历史消息不许在原地自己数秒（原生同判据：liveLabel=null 时不挂状态条）。"""
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     paint = _function_body(js, "paintTrace")
     assert re.search(r'panel\.classList\.toggle\("trace-live", live && !empty\)', paint)
     assert 'bar.classList.add("hidden")' in paint, "非 live 那一支没把状态条收起来"
@@ -401,7 +402,7 @@ def test_every_new_beat_has_a_reduced_motion_way_out():
 # ==========================================================================
 
 def test_sending_blurs_the_input_only_on_touch_devices():
-    js = _js_code(_text(APP_JS))
+    js = _js_code(_text(TRACE_JS) + "\n" + _text(APP_JS))
     stash = _function_body(js, "stashKeyboardAfterSend")
     assert "isTouchPrimary()" in stash and ".blur()" in stash, "发送收键盘那一步没了"
     run = _function_body(js, "runStream")

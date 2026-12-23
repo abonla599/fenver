@@ -259,21 +259,6 @@ const state = {
   // contextSummaryBySession 是"被移出发送范围的那几条"压成的前情摘要，
   // 由 outbound 挂在 persona 之后发出去。换身份时与 contextDropBySession 一起清。
   contextSummaryBySession: {},
-  // 任务面（v0.35 #133）：tasks 是列表那一屏，taskDetail 是**唯一**的卡片真相（GET 读回来
-  // 的那一份）。列表和详情分别标记最新请求，同一账号 A → B → A 也能丢弃旧回复。
-  tasks: [],
-  taskDetail: null,
-  taskOpenId: "",
-  taskPending: new Set(),
-  taskOffset: 0,
-  taskTotal: 0,
-  taskWaitingTotal: 0,
-  taskDraft: null,         // 仅在本页保留提交编号，断网重试沿用
-  taskCreating: false,
-  taskRefreshTimer: null,
-  taskListRead: null,
-  taskDetailRead: null,
-  taskEpoch: 0,           // 换身份 +1：在途那一枪回来时认不认这个页面，看它还是不是出发时那一个
   // v0.39.x 驾驶舱（Task 4）：环与账本的两张按会话表，都是内存态、随换身份清空。
   // contextDropBySession 是"轻量整理后本轮发送从最早切掉几条"（只影响发送，不动历史原文）；
   // lastUsageBySession 记上一轮 done.usage 的校准锚点 {prompt_tokens, clientK, providerId}。
@@ -308,6 +293,51 @@ const state = {
   // 只在出发会话/身份还成立时被 streamInto 消费一次；换身份/清空队列都要归零。
   forceNext: null,
 };
+
+// 实例只在三个工厂齐备后建立。旧缓存 HTML 可能仍只有 app.js。
+let accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop;
+let feedbackPage, taskCenter;
+
+function initializePageModules() {
+  if (taskCenter) return;
+  ({
+    accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop,
+  } = createChatTrace($));
+  feedbackPage = createFeedbackPage({ $, API });
+  taskCenter = createTaskCenter({
+    $, API, NetMinder, needsAuth,
+    ownerId: () => (state.me && state.me.user_id) || pref.userId,
+    providerId: () => pref.provider,
+  });
+}
+
+/* 当前 HTML 会按序加载三个经典脚本，正常启动不额外请求。旧骨架或资源漏载时，
+   只补取本页约定的同源文件；工厂版本不匹配必须停止，不能把不兼容模块接到身份/聊天上。 */
+function pageModuleReady(factory) {
+  return typeof factory === "function" && factory.pageModuleVersion === 1;
+}
+
+async function ensurePageModules() {
+  const modules = [
+    ["task-center.js", () => typeof createTaskCenter !== "undefined" && createTaskCenter],
+    ["chat-trace.js", () => typeof createChatTrace !== "undefined" && createChatTrace],
+    ["settings-feedback.js", () => typeof createFeedbackPage !== "undefined" && createFeedbackPage],
+  ];
+  const token = String(window.__ASSETS__ || "");
+  await Promise.all(modules.map(([name, getFactory]) => {
+    if (pageModuleReady(getFactory())) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = name + (/^[0-9]+$/.test(token) ? "?v=" + token : "");
+      script.onload = () => {
+        if (pageModuleReady(getFactory())) resolve();
+        else reject(new Error(name + " incompatible"));
+      };
+      script.onerror = () => reject(new Error(name + " unavailable"));
+      document.head.appendChild(script);
+    });
+  }));
+}
 
 /* ---------------- 小工具 ---------------- */
 function setStatus(text, isErr) {
@@ -1295,13 +1325,6 @@ async function submitRecovery() {
 
 function hideAuth() { clearAuthPending(); $("authModal").classList.add("hidden"); }
 
-/** 任务页此刻是不是真的开着（#151）：设置层与二级页都不 hidden 才算。 */
-function tasksPageOpen() {
-  const page = document.querySelector('.set-page[data-page="tasks"]');
-  return !!page && !$("settings").classList.contains("hidden")
-    && !$("setPages").classList.contains("hidden") && !page.classList.contains("hidden");
-}
-
 /** 拿到令牌之后的固定动作：明文当场收编成 httpOnly Cookie、落地人名册、重取身份
  *  与数据、收起这层。adopt 是全页面对 res.token 唯一的一次消费——它失败就等
  *  失败，让异常冒到调用处：没有 Cookie 的"登录成功"是假的，绝不能继续渲染。
@@ -1328,7 +1351,7 @@ async function afterAuth(res) {
   await loadServerData();
   // #151：换身份把 taskEpoch +1 并清空任务面；若此刻任务页正开着，回来必须补读一次，
   // 否则 A→B→A 之后 A 的在途结果被 epoch 丢掉，页面停在空壳，只能手点刷新。
-  if (tasksPageOpen()) loadTasks();
+  if (taskCenter.isOpen()) taskCenter.load();
   renderMessages();
   $("registerHint").textContent = `已登录为 ${res.username}`;
 }
@@ -2719,374 +2742,6 @@ function renderSuggestions(show) {
   });
 }
 
-/* ---------------- 过程留痕（v0.29.0） ----------------
- * 流上的 thinking / tool_call / tool_result / search 四类帧在内存里累积成 holder.trace
- * （步的形状与服务端落盘的 done.trace 同一套 kind 字段），画在气泡正文上方那块可折叠
- * 面板里，历史回放走同一个渲染函数。四条纪律，都是这条特性最容易做错的地方：
- * ① 安全：服务端与模型给的每一个字符串只当文本进 DOM（createElement + textContent）。
- *    搜索结果的标题/摘要/网址是别人写的网页内容，拼进 innerHTML 就是 XSS；href 只认
- *    http(s)，服务端已经过滤过一轮，客户端再判一次（纵深防御，`javascript:` 走不到那行）。
- * ② 频率：帧来得比帧率快得多，所以累积不碰 DOM，重画统一走 runStream 那条
- *    STREAM_PAINT_MS 节流闸门（v0.39 起是固定 setTimeout，不再是 rAF）；
- *    而且每一拍只补新出现的步、只重画被帧改脏的那一步——30 条 thinking 分片不该变成
- *    30 行，也不该有 30 次整块重建。
- * ③ 默认：流式期间展开、`done` 落定后自动折叠（plan §7）。人手动点过之后
- *    panel.dataset.manual 落一枚标记，之后任何自动逻辑都不再碰它的开合。
- * ④ 收尾：`.typing`/`data-live` 那套既有清理顺带把 trace 的"进行中"呼吸态摘掉——
- *    一条已经答完的消息不该还在闪。
- */
-const TRACE_KIND_CLASS = { thinking: "trace-thinking", tool: "trace-tool",
-                           search: "trace-search", omitted: "trace-omitted" };
-
-/** 这个网址能不能当链接用：只放行 http(s)，其余（含空串）一律按纯文本画。 */
-function traceSafeUrl(url) {
-  const s = String(url == null ? "" : url).trim();
-  return /^https?:\/\/\S+$/i.test(s) ? s : "";
-}
-
-/** 毫秒 → 一位小数的秒：面板里所有时长同一个口径（与原生 fmtTraceSecs 逐字同格式）。
- *  固定一位小数不留退路：原生那边是 "%.1fs"，这里 toFixed(1) 与之逐字对齐，
- *  "18.7s" 与 "18.70s"/"18s" 两种写法各说一遍就是双端长岔的开始。 */
-function fmtTraceSecs(ms) {
-  const n = Number(ms) || 0;
-  return (n / 1000).toFixed(1) + "s";
-}
-
-/** 搜索源名的上屏口径（v0.32 W3）：三端同一张表——backend/app/core/stream_events.py
- *  的 SEARCH_SOURCE_LABELS/SEARCH_SOURCE_PREFIX 与本文件与 ChatUi.kt 逐字互锁。
- *  已知源给中文名；未知源原样显示：新源进链时不许有一端把它编没或写错。 */
-const SEARCH_SOURCE_LABELS = { bocha: "博查", tavily: "Tavily", bing: "必应" };
-const SEARCH_SOURCE_PREFIX = " · 来自 ";
-function searchSourceName(source) {
-  const s = String(source == null ? "" : source).trim();
-  if (!s) return "";
-  return SEARCH_SOURCE_LABELS[s] || s;
-}
-
-/** 折叠着也能读的那一行标题：查看 3 个步骤 · 5 个网页 / 收起 3 个步骤（v0.30 与原生同文案）。
- *  展开态换动词是原生那版定的口径（"查看/收起"），两边各写一套就是体验分裂。
- *  步数不数 omitted 那一条：它是"这里被裁过"的记账，不是一步，算进去等于虚报进度。 */
-function traceSummaryText(trace, open) {
-  const steps = Array.isArray(trace) ? trace : [];
-  let pages = 0;
-  let counted = 0;
-  steps.forEach((s) => {
-    if (s && s.kind === "search") pages += (s.results || []).length;
-    if (!s || s.kind !== "omitted") counted += 1;
-  });
-  const head = (open ? "收起 " : "查看 ") + counted + " 个步骤";
-  return pages ? head + " · " + pages + " 个网页" : head;
-}
-
-/** 一步一行。每一个值都走 textContent：这里没有任何一处字符串拼接进 HTML。 */
-function traceStepNode(step) {
-  const s = step && typeof step === "object" ? step : {};
-  const row = document.createElement("div");
-  row.className = "trace-step " + (TRACE_KIND_CLASS[s.kind] || "trace-other");
-
-  if (s.kind === "thinking") {
-    // 思考文本与答案要一眼分得开：矮一档墨色 + 左边一道竖线（v0.30 与原生同排版）。
-    // 原来靠斜体：中文没有斜体字形，浏览器只会把字拉斜，读着更累。样式在 .trace-thinking
-    row.textContent = String(s.text || "");
-    return row;
-  }
-  if (s.kind === "omitted") {
-    row.textContent = "…中间 " + (Number(s.count) || 0) + " 步已省略…";
-    return row;
-  }
-  if (s.kind === "tool") {
-    const line = document.createElement("div");
-    line.className = "trace-tool-line";
-    const pending = !!s.pending;
-    const mark = document.createElement("span");
-    mark.className = "trace-tool-status " + (pending ? "pending" : (s.ok ? "ok" : "bad"));
-    // v0.30 与原生对齐：三态（进行中/成功/失败）一律 CSS 画，这里一个字都不填。
-    // 原来填的是 ✓/✗/… 字形——浏览器基本都有这些字形所以网页没出过事，但"两套客户端
-    // 两套标记"本身就是分裂，而原生那边已经真机判过缺字变豆腐块（Icons.kt 那一族）。
-    mark.setAttribute("aria-hidden", "true");
-    const label = document.createElement("span");
-    label.className = "trace-tool-label";
-    label.textContent = String(s.label || s.name || "工具调用");
-    line.append(mark, label);
-    const ms = Number(s.elapsed_ms) || 0;
-    if (!pending && ms > 0) {
-      const time = document.createElement("span");
-      time.className = "trace-tool-time";
-      time.textContent = fmtTraceSecs(ms);
-      line.appendChild(time);
-    }
-    row.appendChild(line);
-    if (!pending && s.summary) {
-      const sum = document.createElement("div");
-      sum.className = "trace-tool-summary";
-      sum.textContent = String(s.summary);
-      row.appendChild(sum);
-    }
-    if (s.truncated) {
-      const note = document.createElement("div");
-      note.className = "trace-tool-truncated";
-      note.textContent = "输出过长，给模型的那一份已截断";
-      row.appendChild(note);
-    }
-    return row;
-  }
-  if (s.kind === "search") {
-    const q = document.createElement("div");
-    q.className = "trace-search-query";
-    // 与原生 TraceStepRow 的 search 臂同形：一枚"看见过程"的眼 + 「搜索：」那句。
-    // 眼是 CSS 画的（.trace-eye），这里只 append 一个空 span：一个字形都不往 DOM 里打。
-    const eye = document.createElement("span");
-    eye.className = "trace-eye";
-    eye.setAttribute("aria-hidden", "true");
-    // W3：帧/步带 source 时在标题行尾追加「 · 来自 X」；没有（W1 之前的历史步、
-    // 或全链空的旧帧）就连前缀一起省，与 v0.30 已锁文案逐字一致。
-    const src = searchSourceName(s.source);
-    q.append(eye, document.createTextNode("搜索：" + String(s.query || "") +
-      (src ? SEARCH_SOURCE_PREFIX + src : "")));
-    row.appendChild(q);
-    const list = document.createElement("div");
-    list.className = "trace-results";
-    (Array.isArray(s.results) ? s.results : []).forEach((r) => {
-      list.appendChild(traceResultNode(r));
-    });
-    row.appendChild(list);
-    return row;
-  }
-  // 认不出的步（服务端以后加新 kind，或被截断只剩半条）：能给字就给字，猜形状是错的方向
-  row.textContent = String(s.text || s.summary || s.label || "");
-  return row;
-}
-
-/** 一条命中网页：标题是链接（仅在 http(s) 时），摘要在下一行。 */
-function traceResultNode(r) {
-  const item = document.createElement("div");
-  item.className = "trace-result";
-  const row = document.createElement("div");
-  row.className = "trace-result-line";
-  const url = traceSafeUrl(r && r.url);
-  const title = document.createElement(url ? "a" : "span");
-  title.className = "trace-result-title";
-  // 服务端把非 http 的网址抹成了空串：那种行没有链接可给，标题按纯文本画
-  title.textContent = String((r && r.title) || url || "（无标题）");
-  if (url) {
-    title.href = url;
-    title.target = "_blank";
-    title.rel = "noopener noreferrer";
-  } else {
-    title.classList.add("trace-result-plain");
-  }
-  row.appendChild(title);
-  const host = document.createElement("span");
-  host.className = "trace-result-host";
-  let hostName = "";
-  if (url) {
-    try { hostName = new URL(url).host; } catch (_) { hostName = ""; }
-  }
-  host.textContent = hostName;
-  row.appendChild(host);
-  item.appendChild(row);
-  if (r && r.snippet) {
-    const sn = document.createElement("div");
-    sn.className = "trace-result-snippet";
-    sn.textContent = String(r.snippet);
-    item.appendChild(sn);
-  }
-  return item;
-}
-
-/** 面板的开合：`hidden` 类是本仓库既有的习惯（没有用 <details>，老 WebView 不好统一样式）。
- *  v0.30：箭头不再换 ▾/▸ 两个字形——CSS 里画一枚下箭头，`.open` 那一档转 180°，
- *  与原生 IconChevronDown + rotate(chevron) 同一做法。标题的动词跟着开合换
- *  （查看/收起），所以这里要重算一次 summary 文案。 */
-function setTraceOpen(panel, open) {
-  if (!panel) return;
-  const on = !!open;
-  panel.classList.toggle("open", on);
-  const steps = panel.querySelector(".trace-steps");
-  if (steps) steps.classList.toggle("hidden", !on);
-  const summary = panel.querySelector(".trace-summary");
-  if (summary) summary.textContent = traceSummaryText(panel._traceLast || [], on);
-  const head = panel.querySelector(".trace-head");
-  if (head) head.setAttribute("aria-expanded", on ? "true" : "false");
-}
-
-/** 现在正在跑的那一步：工具发出去了还没等到结果。没有则 null（态由调用方给的话填）。 */
-function traceRunningStep(trace) {
-  const steps = Array.isArray(trace) ? trace : [];
-  for (let i = steps.length - 1; i >= 0; i -= 1) {
-    const s = steps[i];
-    if (s && s.kind === "tool" && s.pending) return s;
-  }
-  return null;
-}
-
-/* 实时秒表：服务端只有 tool_result 帧带 elapsed_ms，"正在跑的这一步"没人报进度，
- * 只能客户端自己数（与原生 TraceLiveBar 的 elapsedRealtime + 每 100ms 一格同一判据）。
- * 全页一条 interval：同时最多一条消息在流，扫 .trace-live 那一条就够；节点被
- * renderMessages 整棵换掉也不漏——querySelectorAll 只看得见还挂在树上的那些。
- * 起停在 runStream 里配对，finally 必停：泄漏一条 100ms 的定时器比多写两行脏得多。 */
-let traceTicker = 0;
-function traceTickOnce() {
-  const host = $("messages");
-  if (!host || !host.querySelectorAll) return;
-  host.querySelectorAll(".msg-trace.trace-live .trace-status-time").forEach((el) => {
-    const since = Number(el.dataset.since) || 0;
-    if (since) el.textContent = fmtTraceSecs(Date.now() - since);
-  });
-}
-function traceTickStart() { if (!traceTicker) traceTicker = setInterval(traceTickOnce, 100); }
-function traceTickStop() { if (traceTicker) { clearInterval(traceTicker); traceTicker = 0; } }
-
-/** 把 trace 画进这一条消息的面板。
- *  full 为真整块重画（落定那一拍与历史回放），否则增量：只补新步、只重画脏步。
- *  live（= holder._traceLive）决定呼吸态与默认开合。 */
-function paintTrace(node, holder, opts) {
-  const o = opts || {};
-  const panel = node && node.querySelector ? node.querySelector(".msg-trace") : null;
-  if (!panel) return;
-  const list = panel.querySelector(".trace-steps");
-  if (!list) return;
-  const trace = Array.isArray(holder.trace) ? holder.trace : [];
-  const live = !!holder._traceLive;
-  const nodes = panel._traceNodes || (panel._traceNodes = []);
-  const dirty = holder._traceDirty;
-
-  if (o.full) { nodes.length = 0; list.textContent = ""; }
-  // 步数只会涨（done 那一拍换成服务端紧凑版时走 full 重画）；涨了之外的一致性由 full 兜
-  while (nodes.length > trace.length) { nodes.pop().remove(); }
-  for (let i = 0; i < trace.length; i += 1) {
-    const redo = i >= nodes.length || o.full || (dirty && dirty.has(i));
-    if (!redo) continue;
-    const el = traceStepNode(trace[i]);
-    if (i < nodes.length) list.replaceChild(el, nodes[i]);
-    else list.appendChild(el);
-    nodes[i] = el;
-  }
-  if (dirty) dirty.clear();
-
-  // 标题文案要随开合换动词（查看/收起），所以把这一拍的步交给面板存一份：
-  // 人点标题那一趟只走 setTraceOpen，拿不到 holder，不存就得再抄一份状态出去。
-  panel._traceLast = trace;
-  const openNow = panel.classList.contains("open");
-  const summary = panel.querySelector(".trace-summary");
-  if (summary) summary.textContent = traceSummaryText(trace, openNow);
-
-  // v0.30 与原生对齐的两条"看得见现在"：
-  // ① trace 还空着但在流——面板不能整块藏起来，否则手机上看到的就是条空气泡
-  //    （原生那边是 TraceThinkingNow）。trace-empty 那一档由 CSS 把标题行摘掉，
-  //    面板里只留「正在思考 ···」一行。
-  // ② 已经在跑的那一步——底部那条实时状态条一直在，收起着也看得见在干什么、跑了多久。
-  const empty = !trace.length;
-  panel.classList.toggle("trace-empty", empty);
-  panel.classList.toggle("hidden", empty && !live);
-  panel.classList.toggle("trace-live", live && !empty);
-  const now = panel.querySelector(".trace-now");
-  if (now) now.classList.toggle("hidden", !(live && empty));
-  const bar = panel.querySelector(".trace-status");
-  if (bar) {
-    if (live && !empty) {
-      const running = traceRunningStep(trace);
-      // 计时起点挂在"是哪一步"上：换步归零，同一步反复重画不重置。id 可能为空串，
-      // 空串是 falsy，所以要一路兜到 label/name，最后才落到 "live" 这个兜底键。
-      const key = running ? String(running.id || running.label || running.name || "step") : "live";
-      if (panel._liveKey !== key) { panel._liveKey = key; panel._liveSince = Date.now(); }
-      const lab = bar.querySelector(".trace-status-label");
-      if (lab) {
-        lab.textContent = running ? String(running.label || running.name || "处理中")
-          : (holder.content ? "正在生成" : "正在思考");
-      }
-      const secs = bar.querySelector(".trace-status-time");
-      if (secs) {
-        secs.dataset.since = String(panel._liveSince);
-        secs.textContent = fmtTraceSecs(Date.now() - panel._liveSince);
-      }
-      bar.classList.remove("hidden");
-    } else {
-      bar.classList.add("hidden");
-    }
-  }
-  if (!panel.dataset.manual) setTraceOpen(panel, o.open === undefined ? live : o.open);
-}
-
-/** 把一帧过程帧并进 holder.trace：返回是否改动过 trace。认不出的帧一律不炸。 */
-function accumulateTrace(holder, evt) {
-  if (!holder || !evt || typeof evt.type !== "string") return false;
-  const trace = holder.trace || (holder.trace = []);
-  const mark = (i) => {
-    (holder._traceDirty || (holder._traceDirty = new Set())).add(i);
-  };
-  if (evt.type === "thinking") {
-    const text = String(evt.text || "");
-    if (!text) return false;
-    const last = trace[trace.length - 1];
-    if (last && last.kind === "thinking") {
-      // 同一轮思考是一段一段 flush 过来的（服务端 120 字/0.4 秒一帧）：并进最后一步，
-      // 不然一次深回答能把面板刷成几十行"我在想"。
-      last.text = String(last.text || "") + text;
-      mark(trace.length - 1);
-    } else {
-      trace.push({ kind: "thinking", text });
-      mark(trace.length - 1);
-    }
-    return true;
-  }
-  if (evt.type === "tool_call") {
-    trace.push({ kind: "tool", id: String(evt.id || ""), name: String(evt.name || ""),
-                 label: String(evt.label || evt.name || "工具调用"), pending: true });
-    mark(trace.length - 1);
-    return true;
-  }
-  if (evt.type === "tool_result") {
-    const id = String(evt.id || "");
-    let at = -1;
-    for (let i = trace.length - 1; i >= 0; i -= 1) {
-      const s = trace[i];
-      if (s.kind !== "tool" || !s.pending) continue;
-      if (s.id === id || !id) { at = i; break; }
-    }
-    if (at < 0) {
-      trace.push({ kind: "tool", id, name: String(evt.name || "") });
-      at = trace.length - 1;
-    }
-    // 换整条而不是逐字段改：面板重画这一步，落盘的步形状与服务端 step_tool 保持一致
-    trace[at] = {
-      kind: "tool", id,
-      name: String(evt.name || trace[at].name || ""),
-      label: trace[at].label || String(evt.name || "工具调用"),
-      ok: !!evt.ok, summary: String(evt.summary || ""),
-      elapsed_ms: Number(evt.elapsed_ms) || 0, truncated: !!evt.truncated,
-    };
-    mark(at);
-    return true;
-  }
-  if (evt.type === "search") {
-    const step = { kind: "search", id: String(evt.id || ""), query: String(evt.query || ""),
-                   results: Array.isArray(evt.results) ? evt.results : [] };
-    // 与服务端 step_search 同一先例：没有 source 就不出现这个键——回写会话时
-    // 双端存回的步形状不许一端多一个空键。
-    const src = String(evt.source || "");
-    if (src) step.source = src;
-    trace.push(step);
-    mark(trace.length - 1);
-    return true;
-  }
-  return false;   // start/content/done/error/cancelled 与看不懂的帧都不进面板
-}
-
-/** 流已经不会再有 tool_result 了：把还挂着"进行中"的那几步落成一句话，别让它永远闪。 */
-function closePendingTrace(holder) {
-  const trace = Array.isArray(holder.trace) ? holder.trace : [];
-  let changed = false;
-  trace.forEach((s, i) => {
-    if (!s || s.kind !== "tool" || !s.pending) return;
-    s.pending = false; s.ok = false;
-    s.summary = s.summary || "没等到这一步的结果";
-    (holder._traceDirty || (holder._traceDirty = new Set())).add(i);
-    changed = true;
-  });
-  return changed;
-}
-
 /* ---------- v0.31 审批确认卡片 ----------
  * 服务端在流中发 approval_request 帧 → 客户端画一张确认卡片（标题 + 正文 + 允许/拒绝）。
  * 文案与原生 ApprovalCard 逐字一致（契约测试钉死）：
@@ -3162,516 +2817,6 @@ function startApprovalExpiry(holder, node) {
       paintApproval(node, holder);
     }
   }, remaining);
-}
-
-/* ---------------- v0.35 任务面：「需要你输入」卡片 ----------------
- * 状态只从一个地方来：GET /v1/tasks/{id}。SSE 帧在这一页一个字都不读，最多算"去读一次"
- * 的提示——stream_runs 的缓冲随进程没，只有"读"才让「服务重启后这张卡片还在」成为用户
- * 自己验得了的事（他关掉页面再回来，按同一个 id 问一次就看见它）。
- *
- * 后台任务受理后即返回编号。历史任务仍走原有的同步回答接口。
- * 只有任务中心在前台且有活动任务时才刷新，写请求永远不自动重发。
- *
- * 下面几个 task* 函数是纯的（不读 $、不读 API、不读 state），沿用 accumulateTrace /
- * reminderStatusCard 的规矩：渲染判据要能在 node 里真跑一遍才算数。
- */
-const TASK_CARD_TITLE = "需要你输入";
-const TASK_WRITE_UNKNOWN_TEXT = "操作结果尚未确认。请刷新任务状态，核对后再决定是否重试。";
-const TASK_WAITING_TEXT = "等你回复";
-const TASK_EXECUTING_TEXT = "执行中";
-// 非属主与不存在的 id 在服务端是同一句 404（那是归属探测的闸）。这句话要说的是"读不到"，
-// 不是"断网"——说成断网，人就守着一颗刷新键反复敲一条永远不会有的记录。
-const TASK_GONE_TEXT = "这条任务打不开，可能已经不在了，或者本来就不属于你。";
-const TASK_STATUS_TEXT = {
-  pending: "排队中", running: "执行中", waiting_user: "需要你输入",
-  completed: "办完了", failed: "没办成", cancelled: "已停止",
-};
-
-function taskStatusText(status) {
-  const key = String(status || "");
-  return TASK_STATUS_TEXT[key] || key;
-}
-
-/** 进度只在游标真的给了两个数时才说。缺任何一个就当没说：猜出来的"第 1 / 0 步"比空白更坏。 */
-function taskProgressLine(detail) {
-  const cursor = (detail && detail.resume_cursor) || {};
-  const idx = Number(cursor.subtask_index);
-  const total = Number(cursor.subtask_total);
-  if (!Number.isFinite(idx) || !Number.isFinite(total) || total <= 0) return "";
-  return "第 " + (idx + 1) + " / " + total + " 步";
-}
-
-/** 时限那一句的唯一出处：只看 waiting_expires_at 这一个已有键，不引入客户端自己的状态。
- *  默认窗口是 0，后端把 0（以及读不懂的坏值）归成"永不做废"，于是 waiting_expires_at
- *  就是 None——这一格无可数之物，既不说数字也不说"无限"，只说人该做什么。非正的剩余
- *  同理：窗口坏没坏这一页判不了，而服务端还在等，就不该替它说"时限已过"。
- *  正数剩余一律向上取整到秒：不足 1 秒说「1 秒内回复」，只有真到点才说「等你回复」。
- *  后者是"没有时限"的那句话，拿它说一个正在走的倒计时，人会以为不用急。 */
-function taskWaitingLine(detail, nowMs) {
-  const raw = detail && detail.waiting_expires_at;
-  if (!raw) return TASK_WAITING_TEXT;
-  const at = Date.parse(String(raw));
-  if (!Number.isFinite(at)) return TASK_WAITING_TEXT;
-  const left = Math.ceil((at - (nowMs === undefined ? Date.now() : nowMs)) / 1000);
-  if (left <= 0) return TASK_WAITING_TEXT;
-  if (left < 60) return left + " 秒内回复";
-  return Math.ceil(left / 60) + " 分钟内回复";
-}
-
-/** 卡片上那句"这一条在干什么"。busy 是提交在途这件事的界面表达，不是任务的状态——
- *  任务自己那一刻说什么，等这次读回来算它自己的。 */
-function taskStatusLine(detail, busy) {
-  if (!detail) return "";
-  if (busy) return TASK_EXECUTING_TEXT;
-  const label = taskStatusText(detail.status);
-  // 超时作废与用户自己取消在 status 上是同一个词，服务端用 end_reason 分开这两件事。
-  if (String(detail.status || "") === "cancelled"
-      && String(detail.end_reason || "") === "cancelled_by_timeout") {
-    return label + " · 等回复等得太久";
-  }
-  return label;
-}
-
-/** 整张卡片要画的东西，一次算完。detail 为空（没选中 / 读不到）时 visible=false，
- *  于是画出来的是一个不占位的空壳——这一页本来就没有可回答的东西。 */
-function taskCardView(detail, opts) {
-  const o = opts || {};
-  const view = { visible: false, title: "", question: "", progress: "",
-                 waiting: "", canAnswer: false, state: "", busy: !!o.busy };
-  view.state = taskStatusLine(detail, o.busy);
-  if (!detail) return view;
-  if (String(detail.status || "") !== "waiting_user") return view;
-  const cursor = detail.resume_cursor || {};
-  if (detail.approval) return view;
-  view.visible = true;
-  view.title = TASK_CARD_TITLE;
-  view.question = String(cursor.question || "");
-  view.progress = taskProgressLine(detail);
-  view.waiting = taskWaitingLine(detail, o.now);
-  // can_resume 是布尔字段、不是状态字面量（服务端 A1 的不变式：它 ⟺ waiting_user）。
-  // 这里照读它，因为"这一态"与"这一步真能接住一句话"是两件事，游标种类认不认得只有
-  // 服务端判得准——读侧不许替它猜一个能按的键。
-  view.canAnswer = detail.can_resume === true && !o.busy;
-  return view;
-}
-
-/** 把卡片画进这一页。骨架在 index.html 的 #paneTasks 里，字符串一个都不从服务端进 HTML。 */
-function paintTaskCard(node, view) {
-  const card = node && node.querySelector ? node.querySelector(".msg-task") : null;
-  if (!card || !view) return;
-  card.classList.toggle("hidden", !view.visible);
-  const put = (sel, text) => {
-    const el = card.querySelector(sel);
-    if (el) el.textContent = text || "";
-  };
-  put(".task-card-head", view.title);
-  put(".task-question", view.question);
-  put(".task-progress", view.progress);
-  put(".task-waiting", view.waiting);
-  // 状态句是这一页唯一说"它此刻在干什么"的地方。骨架里它带着 hidden（style.css 又是
-  // display:none），所以有句子就必须在这里摘掉——只写 textContent 等于没写。
-  const stateEl = card.querySelector(".task-state");
-  if (stateEl) {
-    stateEl.textContent = view.state || "";
-    stateEl.classList.toggle("hidden", !view.state);
-  }
-  // 表单跟着卡片在不在场：提交在途时只置忙（控件由提交那一侧禁用），不许收起——
-  // 收起后人就看不见自己在等什么，还以为刚才那一下没反应。
-  const form = card.querySelector(".task-answer");
-  if (form) form.classList.toggle("hidden", !view.visible);
-  card.classList.toggle("busy", !!view.busy);
-}
-
-function setTaskError(text) {
-  const el = $("taskError");
-  if (!el) return;
-  el.textContent = text || "";
-  el.classList.toggle("hidden", !text);
-}
-
-// 管理员在个人任务页也只能回复自己的任务。全量记录仍可在管理页只读查看。
-function taskBelongsToMe(row) {
-  const owner = (state.me && state.me.user_id) || pref.userId;
-  return !!owner && !!row && row.user_id === owner && !!row.task_id;
-}
-
-function renderTaskList() {
-  const box = $("taskList");
-  if (!box) return;
-  box.innerHTML = "";
-  const list = Array.isArray(state.tasks) ? state.tasks : [];
-  const count = state.taskWaitingTotal ?? list.filter(row => row.status === "waiting_user").length;
-  const offset = state.taskOffset || 0;
-  const total = state.taskTotal ?? list.length;
-  $("taskTotal").textContent = total ? (offset + 1) + "–" + (offset + list.length) + " / " + total : "";
-  $("taskPager").classList.toggle("hidden", total <= 20 && !offset);
-  $("taskPrev").disabled = offset === 0;
-  $("taskNext").disabled = offset + list.length >= total;
-  const badge = $("taskWaitingCount");
-  if (badge) badge.textContent = count ? count + " 条待回复" : "";
-  const empty = $("taskEmpty");
-  if (empty) {
-    empty.classList.toggle("hidden", list.length > 0);
-    empty.textContent = $("taskFilter").value || offset ? "这里暂时没有符合条件的任务。"
-      : "还没有任务。写下目标，交给助手分步处理。";
-  }
-  list.forEach((row) => {
-    const id = String(row.task_id || "");
-    const li = document.createElement("li");
-    li.className = "task-item";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "task-pick";
-    btn.classList.toggle("on", !!id && id === state.taskOpenId);
-    const goal = document.createElement("span");
-    goal.className = "task-goal";
-    goal.textContent = String(row.goal || "（没写目标）");
-    const meta = document.createElement("span");
-    meta.className = "task-meta-line";
-    // 列表端的进度是服务端拼好的 "已完成/总数"，照原样带出来；这一页不自己算步数。
-    const label = row.interrupted_by_restart ? "已中断"
-      : row.awaiting_approval ? "等待授权" : row.stop_requested ? "正在停止" : taskStatusText(row.status);
-    meta.textContent = [label, row.progress === "0/0" ? "" : String(row.progress || "")]
-      .filter(Boolean).join(" · ");
-    btn.appendChild(goal);
-    btn.appendChild(meta);
-    btn.onclick = () => { openTaskDetail(id); };
-    li.appendChild(btn);
-    box.appendChild(li);
-  });
-}
-
-function paintTaskInfo(detail) {
-  $("taskInfo").classList.toggle("hidden", !detail);
-  const d = detail || {};
-  const active = d.status === "running" && !d.interrupted_by_restart;
-  const busy = state.taskPending.has(d.task_id);
-  const steps = Array.isArray(d.subtasks) ? d.subtasks : [];
-  const results = d.step_results || d.results || [];
-  const done = Number(d.current_subtask || 0);
-  const phases = { plan: "正在规划", summary: "正在汇总", answer: "正在处理回答" };
-  const approval = d.background && d.status === "waiting_user" && d.approval;
-  const label = d.interrupted_by_restart ? "服务重启，任务已中断"
-    : approval ? (approval.pending ? "等待授权" : "授权已失效")
-    : d.stop_requested ? "当前步骤结束后停止"
-    : active && phases[d.phase] || taskStatusLine(detail, false);
-  $("taskTitle").textContent = String(d.goal || "");
-  $("taskSummary").textContent = label + (steps.length ? " · 已完成 " + done + " / " + steps.length + " 步" : "");
-  $("taskOutcome").textContent = String(d.final_answer || "");
-  const uncertain = (d.interrupted_by_restart || d.status === "failed") && !d.checkpoint_id
-    && (d.phase === "tool" || d.phase === "answer");
-  $("taskIssue").textContent = [d.error,
-    uncertain ? "工具可能已经执行，请先核对结果，避免重复操作。" : "",
-    d.checkpoint_id ? "继续时只重试未完成的部分，可能产生新的模型用量。" : ""]
-    .filter(Boolean).join("\n");
-  const u = d.task_usage;
-  $("taskCost").textContent = u && u.calls
-    ? u.calls + " 次模型调用 · " + (u.unknown_usage ? "已知 " : "") + u.total_tokens
-      + " token · " + (u.unknown_usage ? "部分用量未知" : u.credits == null
-        ? "积分未知" : "约 " + u.credits + " 积分") : "";
-  const box = $("taskSteps");
-  // 同一条任务刷新时保留展开的结果，切换任务时清空。
-  const expanded = new Set(box.taskId === d.task_id && box.querySelectorAll
-    ? Array.from(box.querySelectorAll("details")).filter(el => el.open).map(el => el.stepIndex) : []);
-  box.taskId = d.task_id;
-  box.innerHTML = "";
-  steps.forEach((step, i) => {
-    const item = document.createElement("li");
-    const current = i === done && (active || d.status === "waiting_user");
-    item.className = i < done ? "done" : current ? "current" : "";
-    const title = (i < done ? "已完成" : current ? label : "未完成") + " · " + step;
-    if (i < done && results[i]) {
-      const part = document.createElement("details");
-      part.stepIndex = i;
-      part.open = expanded.has(i);
-      const summary = document.createElement("summary");
-      summary.textContent = title;
-      part.appendChild(summary);
-      const result = document.createElement("p");
-      result.textContent = String(results[i]);
-      part.appendChild(result);
-      item.appendChild(part);
-    } else item.textContent = title;
-    box.appendChild(item);
-  });
-  const stop = d.status === "waiting_user" || d.interrupted_by_restart || d.status === "pending"
-    || (active && d.background && d.phase !== "summary" && d.phase !== "answer");
-  const canDecide = approval && approval.pending === true && d.waiting_since && approval.plan_summary;
-  $("taskApproval").classList.toggle("hidden", !approval);
-  $("taskApprovalPlan").textContent = approval ? String(approval.plan_summary || "") : "";
-  $("taskApprovalTime").textContent = !approval ? "" : canDecide
-    ? "仅授权这一次操作，截止 " + new Date(approval.expires_at * 1000).toLocaleTimeString()
-    : "此次授权已失效，不会自动执行。请停止任务后重新发起。";
-  $("taskAllow").disabled = $("taskReject").disabled = busy || !canDecide;
-  $("taskResume").classList.toggle("hidden", !d.checkpoint_id);
-  $("taskResume").disabled = busy || !d.checkpoint_id;
-  $("taskStop").classList.toggle("hidden", !stop || !!d.stop_requested);
-  $("taskStop").disabled = busy || !stop || !!d.stop_requested;
-}
-
-function paintTasks() {
-  paintTaskInfo(state.taskDetail);
-  const view = taskCardView(state.taskDetail, { busy: state.taskPending.has(state.taskOpenId) });
-  paintTaskCard($("paneTasks"), view);
-  $("taskAnswerBtn").disabled = !view.canAnswer;
-  $("taskAnswerInput").disabled = !view.canAnswer;
-}
-
-async function openTaskDetail(taskId, quiet = false) {
-  const id = String(taskId || "");
-  // 换身份会把 taskEpoch +1。这个函数自己也要从头记一次、落地前再比一次：await 可以被
-  // 任何一次 reset 插进来，而"上一层的收尾比过了"不代表这一枪回来时页面还是同一个人的。
-  // 对不上就整段丢掉：不写 state、不画 DOM、不动错误条与输入框。
-  const epoch = state.taskEpoch;
-  const read = state.taskDetailRead = Symbol();
-  const previous = state.taskDetail;
-  const input = $("taskAnswerInput");
-  if (state.taskOpenId !== id) input.value = "";
-  state.taskOpenId = id;
-  if (!quiet || !id || !previous || previous.task_id !== id) {
-    state.taskDetail = null;
-    setTaskError("");
-    paintTasks();
-  }
-  renderTaskList();
-  if (!id) return;
-  try {
-    const detail = await API.getTask(id);
-    if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
-    if (!taskBelongsToMe(detail) || detail.task_id !== id) {
-      throw Object.assign(new Error(TASK_GONE_TEXT), { status: 404 });
-    }
-    // 同一任务也可能已经走到下一道问题。只有原来的停点才保留未发出的草稿。
-    if (!previous || previous.task_id !== id || !taskCardView(detail).canAnswer
-        || previous.waiting_since !== detail.waiting_since
-        || JSON.stringify(previous.resume_cursor) !== JSON.stringify(detail.resume_cursor)) {
-      input.value = "";
-    }
-    state.taskDetail = detail;
-  } catch (e) {
-    if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
-    state.taskDetail = null;
-    input.value = "";
-    setTaskError(taskErrorLine(e));
-    // 404 是服务端好好回的一句话，不是"请求根本没出设备"，不该弹断网卡片；
-    // 401 由 needsAuth 落登录页，也不该在这里再说一句读不到。
-    if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
-  }
-  paintTasks();
-}
-
-/** 错误怎么说法：404 有自己那句话（归属的事），其余照服务端给的原因说，
- *  连不上（fetch 抛 TypeError）说成连不上。把前一种当网络故障重试是这一页最贵的错。 */
-function taskErrorLine(e, writing = false) {
-  if (!e) return "";
-  if (writing && (!Number.isInteger(e.status) || e.status >= 500)) return TASK_WRITE_UNKNOWN_TEXT;
-  if (e.status === 404) return TASK_GONE_TEXT;
-  if (e instanceof TypeError) return "连不上服务端，任务状态还没读到。";
-  if (e.status === 401) return "";
-  return String(e.message || "任务状态没读到。");
-}
-
-function watchTasks() {
-  clearTimeout(state.taskRefreshTimer);
-  const visible = state.taskDetail ? state.tasks.concat(state.taskDetail) : state.tasks;
-  const running = visible.some(t => !t.interrupted_by_restart
-    && (t.status === "running" || t.status === "pending"));
-  if ((!running && !visible.some(t => t.status === "waiting_user"))
-      || document.visibilityState !== "visible" || !tasksPageOpen()) return;
-  const epoch = state.taskEpoch;
-  state.taskRefreshTimer = setTimeout(() => {
-    if (epoch !== state.taskEpoch || document.visibilityState !== "visible" || !tasksPageOpen()) return;
-    if (state.taskPending.size || state.taskCreating) watchTasks();
-    else loadTasks(false, true);
-  }, running ? 3000 : 10000);
-}
-
-async function loadTasks(listOnly = false, quiet = false) {
-  clearTimeout(state.taskRefreshTimer);
-  const epoch = state.taskEpoch;
-  const read = state.taskListRead = Symbol();
-  const selection = state.taskDetailRead;
-  try {
-    const out = await API.listTasks({ offset: state.taskOffset || 0, status: $("taskFilter").value });
-    if (epoch !== state.taskEpoch || read !== state.taskListRead) return;
-    const rows = (out && Array.isArray(out.tasks)) ? out.tasks.filter(taskBelongsToMe) : [];
-    state.taskTotal = Number.isInteger(out.total) ? out.total : rows.length;
-    state.taskWaitingTotal = Number.isInteger(out.waiting_total)
-      ? out.waiting_total : rows.filter(t => t.status === "waiting_user").length;
-    state.tasks = rows.filter(t => t.status === "waiting_user")
-      .concat(rows.filter(t => t.status !== "waiting_user"));
-  } catch (e) {
-    if (epoch !== state.taskEpoch || read !== state.taskListRead
-        || selection !== state.taskDetailRead || listOnly) return;
-    setTaskError(taskErrorLine(e));
-    if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
-    return;
-  }
-  // 刷新期间用户已点过别的任务，或提交后只需更新列表时，不动正在看的问题。
-  if (listOnly || selection !== state.taskDetailRead) {
-    renderTaskList();
-    watchTasks();
-    return;
-  }
-  if (!quiet) setTaskError("");
-  // 待回复的任务会移到首屏，已经选中的任务可能因此落在下一页。轮询只刷新它，
-  // 不替用户换选择。手动刷新也不要在读取同一条记录时先销毁已展开的步骤。
-  const chosen = state.tasks.find(t => t.task_id === state.taskOpenId)
-    || (quiet && state.taskDetail) || state.tasks[0];
-  await openTaskDetail(chosen && chosen.task_id, true);
-  if (epoch === state.taskEpoch && read === state.taskListRead) {
-    // The selected task can disappear after moving off this page. Do not retry its 404,
-    // but keep watching other listed active tasks; the next read can select a surviving row.
-    if (state.taskDetail || (quiet && !state.tasks.some(t => t.task_id === state.taskOpenId))) {
-      watchTasks();
-    }
-  }
-}
-
-async function submitTaskAnswer() {
-  const detail = state.taskDetail;
-  const id = state.taskOpenId;
-  if (!taskBelongsToMe(detail) || detail.task_id !== id || state.taskPending.has(id)
-      || !taskCardView(detail).canAnswer) return;
-  const input = $("taskAnswerInput");
-  const text = String((input && input.value) || "").trim();
-  if (!text) return;
-  // 这一枪可能跨过一次换人：收尾要写回"出发时那一个页面"。记下代号，换身份把它 +1，
-  // 回来对不上就整段丢掉——否则旧请求的错误/任务 id 会落进新那个人的界面。
-  const epoch = state.taskEpoch;
-  // 同一枚断点只许一个答案接走（服务端 _claim_execution 的闸），所以这一格在途时按键：
-  // 双击送出的是两枪，后到的那一枪只会拿到一句"没接住"，白等一次长阻塞。
-  state.taskPending.add(id);
-  input.value = "";
-  setTaskError("");
-  paintTasks();
-  let failure = "";
-  try {
-    const result = detail.background
-      ? await API.resumeTask(id, { user_answer: text, expected_waiting_since: detail.waiting_since })
-      : await API.answerTask(String(detail.goal || ""), id, text, detail.waiting_since);
-    if (result && result.accepted === false) {
-      failure = result.reason === "breakpoint_taken"
-        ? "任务已更新，刚才的回答未采用。请查看最新状态。"
-        : String(result.message || "这次回答未采用，请查看最新状态。");
-    }
-  } catch (e) {
-    if (epoch === state.taskEpoch && state.taskOpenId === id) {
-      failure = taskErrorLine(e, true);
-      if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
-    }
-  } finally {
-    if (epoch === state.taskEpoch) {
-      state.taskPending.delete(id);
-      // 即使连接中断，服务端也可能已推进。只重读当前卡片，不能把人拉回旧任务。
-      if (state.taskOpenId === id) {
-        const refresh = openTaskDetail(id);
-        const read = state.taskDetailRead;
-        await refresh;
-        if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
-            && (state.taskDetail || failure === TASK_WRITE_UNKNOWN_TEXT)) setTaskError(failure);
-      }
-      if (epoch === state.taskEpoch) await loadTasks(true);
-    }
-  }
-}
-
-function taskRequestId() {
-  if (crypto.randomUUID) return crypto.randomUUID();
-  // 局域网 HTTP 也能使用 getRandomValues，重试同一请求时复用这枚编号。
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  bytes[6] = (bytes[6] & 15) | 64;
-  bytes[8] = (bytes[8] & 63) | 128;
-  const hex = Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
-  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
-}
-
-async function startBackgroundTask() {
-  const input = $("taskGoal");
-  const goal = input.value.trim();
-  const owner = (state.me && state.me.user_id) || pref.userId;
-  if (!goal || !owner || state.taskCreating) return;
-  const epoch = state.taskEpoch;
-  const selection = state.taskDetailRead;
-  state.taskCreating = true;
-  input.disabled = $("taskStart").disabled = true;
-  setTaskError("");
-  try {
-    if (!state.taskDraft || state.taskDraft.goal !== goal) {
-      state.taskDraft = { goal, id: taskRequestId(), provider: pref.provider };
-    }
-    const result = await API.startTask(goal, state.taskDraft.id, state.taskDraft.provider, owner);
-    if (epoch !== state.taskEpoch) return;
-    // A successful HTTP status without a task id is not a receipt. Keep the same
-    // request id and goal so a manual retry cannot accidentally create a second job.
-    if (!result || typeof result.task_id !== "string" || !result.task_id.trim()) {
-      throw new Error(TASK_WRITE_UNKNOWN_TEXT);
-    }
-    input.value = "";
-    state.taskDraft = null;
-    if (selection === state.taskDetailRead) {
-      $("taskFilter").value = "";
-      state.taskOffset = 0;
-      await openTaskDetail(result.task_id);
-    }
-    if (epoch === state.taskEpoch) await loadTasks(true);
-  } catch (e) {
-    if (epoch !== state.taskEpoch) return;
-    if (!needsAuth(e)) setTaskError(e.status === 405 || e.status === 404
-      ? "当前服务端尚不支持后台任务，请先更新服务端。"
-      : e.status ? taskErrorLine(e, true) : "尚未收到受理结果。可刷新列表，或保持原目标再提交一次。");
-  } finally {
-    if (epoch === state.taskEpoch) {
-      state.taskCreating = false;
-      input.disabled = $("taskStart").disabled = false;
-    }
-  }
-}
-
-async function changeBackgroundTask(action) {
-  const d = state.taskDetail;
-  const id = state.taskOpenId;
-  const stop = action === "stop";
-  const decision = action === "allow" || action === "reject";
-  if (!taskBelongsToMe(d) || d.task_id !== id || state.taskPending.has(id)) return;
-  if (stop ? $("taskStop").disabled : decision ? $("taskAllow").disabled
-      : action !== "resume" || !d.checkpoint_id) return;
-  if (action === "allow" && !confirm("仅允许本次操作？\n" + d.approval.plan_summary)) return;
-  if (stop && !confirm("确定停止这条任务？已完成的步骤会保留，正在执行的步骤可能仍会完成。")) return;
-  const epoch = state.taskEpoch;
-  state.taskPending.add(id);
-  setTaskError("");
-  paintTasks();
-  let failure = "";
-  try {
-    if (stop) await API.stopTask(id);
-    else if (decision) await API.resumeTask(id, {
-      expected_waiting_since: d.waiting_since, approval_decision: action
-    });
-    else await API.resumeTask(id, { checkpoint_id: d.checkpoint_id });
-  } catch (e) {
-    if (epoch === state.taskEpoch && !needsAuth(e)) failure = taskErrorLine(e, true);
-  } finally {
-    if (epoch === state.taskEpoch) {
-      state.taskPending.delete(id);
-      if (state.taskOpenId === id) {
-        const refresh = openTaskDetail(id);
-        const read = state.taskDetailRead;
-        await refresh;
-        if (epoch === state.taskEpoch && read === state.taskDetailRead && failure
-            && (state.taskDetail || failure === TASK_WRITE_UNKNOWN_TEXT)) setTaskError(failure);
-      }
-      if (epoch === state.taskEpoch) await loadTasks(true);
-    }
-  }
-}
-
-function changeTaskPage(offset) {
-  state.taskOffset = Math.max(0, offset);
-  state.tasks = [];
-  state.taskTotal = 0;
-  openTaskDetail("");
-  loadTasks();
 }
 
 // 消息工具只打开一条。绑定原消息对象而非只记数组下标，避免切会话后旧节点操作新消息。
@@ -4670,118 +3815,11 @@ function openSetPage(name) {
   if (name === "schedule") loadSchedule();
   // 任务面每次进来都重读一遍（v0.35 #133）：卡片状态只在 GET 里，而这一页开着的这几秒
   // 可能正好有一次编排在外面跑完了——不缓存、不猜，进来就问。
-  if (name === "tasks") loadTasks();
+  if (name === "tasks") taskCenter.load();
   if (name === "accounts") { syncConnPane(); renderAccounts(); }
   if (name === "searchkeys") loadSearchKeys();
 }
 function closeSetPage() { Layers.close("setPage"); }
-
-/* ---------------- 意见反馈（v0.27）----------------
- * 应用内的一页，提交直达 /v1/user-feedback → 管理员收集页。这一版起反馈不再跳
- * 仓库 issue，所以这里没有任何外链，也没有把仓库地址读进 JS：正文/邮箱/截图都在
- * 本机内存里攒着，点提交才组装。图片沿用「先传后附」——每张先 upload() 换成
- * upload id，再连正文一起 POST；服务端分配独立编号 FB-0000NN。 */
-const FB_TEXT_MAX = 300;   // 与后端 user_feedback_storage.TEXT_MAX 同值，别各写各的
-const FB_IMG_MAX = 4;
-const fbDraft = { images: [] };   // images: [{ file, url }]，url 是缩略图的 objectURL
-
-function fbSetStatus(text, isErr) {
-  const el = $("fbStatus");
-  el.textContent = text || "";
-  el.classList.toggle("err", !!isErr);
-}
-
-function fbRefreshCounters() {
-  $("fbTextCount").textContent = `${$("fbText").value.length}/${FB_TEXT_MAX}`;
-  $("fbImgCount").textContent = `${fbDraft.images.length}/${FB_IMG_MAX}`;
-  $("fbSubmitBtn").disabled = $("fbText").value.trim().length === 0;
-}
-
-function fbRenderThumbs() {
-  const box = $("fbThumbs");
-  box.textContent = "";
-  fbDraft.images.forEach((item, idx) => {
-    const cell = document.createElement("div");
-    cell.className = "fb-thumb";
-    const img = document.createElement("img");
-    img.src = item.url;
-    img.alt = item.file.name;
-    const rm = document.createElement("button");
-    rm.className = "fb-thumb-del";
-    rm.type = "button";
-    rm.setAttribute("aria-label", "移除这张截图");
-    rm.textContent = "×";
-    rm.onclick = () => fbRemoveImage(idx);
-    cell.appendChild(img);
-    cell.appendChild(rm);
-    box.appendChild(cell);
-  });
-  $("fbImageInput").disabled = fbDraft.images.length >= FB_IMG_MAX;
-}
-
-function fbRemoveImage(idx) {
-  const [gone] = fbDraft.images.splice(idx, 1);
-  if (gone) URL.revokeObjectURL(gone.url);
-  fbRenderThumbs();
-  fbRefreshCounters();
-}
-
-function fbPickImages(e) {
-  const picked = Array.from(e.target.files || []);
-  for (const f of picked) {
-    if (fbDraft.images.length >= FB_IMG_MAX) break;
-    if (!f.type.startsWith("image/")) continue;
-    fbDraft.images.push({ file: f, url: URL.createObjectURL(f) });
-  }
-  e.target.value = "";   // 允许再选同一张：不清空的话 onchange 不触发
-  fbRenderThumbs();
-  fbRefreshCounters();
-  if (picked.length && fbDraft.images.length >= FB_IMG_MAX) {
-    fbSetStatus(`最多 ${FB_IMG_MAX} 张截图`, true);
-  } else {
-    fbSetStatus("");
-  }
-}
-
-function fbClearDraft() {
-  fbDraft.images.forEach((it) => URL.revokeObjectURL(it.url));
-  fbDraft.images = [];
-  $("fbText").value = "";
-  $("fbEmail").value = "";
-  $("fbImageInput").value = "";
-  fbRenderThumbs();
-  fbRefreshCounters();
-}
-
-async function fbSubmit() {
-  const text = $("fbText").value.trim();
-  if (!text) { fbSetStatus("请先写点什么", true); return; }
-  const email = $("fbEmail").value.trim();
-  const btn = $("fbSubmitBtn");
-  btn.disabled = true;
-  fbSetStatus("提交中…");
-  try {
-    const ids = [];
-    for (const it of fbDraft.images) {
-      const up = await API.upload(it.file);
-      ids.push(up.id);
-    }
-    const res = await API.submitUserFeedback(text, email, ids);
-    fbClearDraft();
-    fbSetStatus(`已收到，反馈编号 ${res.id}，谢谢！`);
-  } catch (err) {
-    fbSetStatus(`提交失败：${err && err.message ? err.message : err}`, true);
-    btn.disabled = false;
-    fbRefreshCounters();
-  }
-}
-
-function wireFeedback() {
-  $("fbText").addEventListener("input", fbRefreshCounters);
-  $("fbImageInput").addEventListener("change", fbPickImages);
-  $("fbSubmitBtn").onclick = () => fbSubmit();
-  fbRefreshCounters();
-}
 
 /** 账户页的两处回显。
  *  方案 C 起这里**不再回填任何令牌**——输入框只进不出：它的值只会被 adopt
@@ -5303,32 +4341,8 @@ function resetViewForIdentity() {
   $("memoryList").innerHTML = "";
   $("personaInput").value = "";
   $("memoryQuery").value = "";
-  // 任务面同理（v0.35 #133）：那张卡片是从"这个人的任务"读出来的，换人不换掉它，
-  // 屏幕上就挂着上一个人的问题原文和一个能按的答案键——那句回答会打到他的断点上。
-  // 答案框里常是短信验证码，所以输入串、错误条、在途标记一起复位；不能等旧请求回头
-  // 再清（它可能一直不回来，而新那个人已经在看这一页了）。
-  state.taskEpoch += 1;
-  clearTimeout(state.taskRefreshTimer);
-  state.taskOffset = 0;
-  state.taskTotal = 0;
-  state.taskWaitingTotal = 0;
-  state.taskCreating = false;
-  state.taskDraft = null;
-  $("taskGoal").value = $("taskFilter").value = "";
-  $("taskStart").disabled = $("taskGoal").disabled = false;
-  state.taskPending.clear();
-  paintTaskInfo(null);
-  state.taskListRead = null;
-  state.taskDetailRead = null;
-  state.tasks = [];
-  state.taskDetail = null;
-  state.taskOpenId = "";
-  $("taskAnswerInput").value = "";
-  $("taskAnswerInput").disabled = false;
-  $("taskAnswerBtn").disabled = false;
-  setTaskError("");
-  renderTaskList();
-  paintTaskCard($("paneTasks"), taskCardView(null));
+  taskCenter.reset();
+  feedbackPage.reset();
   // 刻意不动 lastSessionId：setCurrent 之后 pref.sessionId 读到的就是新那个人自己
   // 记着的那条。把上一个人的指针一起擦掉，切回来就变成"我刚才聊的呢？"（实测）。
   renderMessages();
@@ -6130,6 +5144,7 @@ function bindVoiceHold() {
 
 /* ---------------- 事件绑定 ---------------- */
 function bind() {
+  initializePageModules();
   $("openSidebar").onclick = openSidebar;
   $("closeSidebar").onclick = closeSidebar;
   $("backdrop").onclick = closeSidebar;
@@ -6254,7 +5269,7 @@ function bind() {
   $("rowSchedule").onclick = () => openSetPage("schedule");
   $("rowFeedback").onclick = () => openSetPage("feedback");
   $("rowSearchKeys").onclick = () => openSetPage("searchkeys");
-  wireFeedback();
+  feedbackPage.bind();
   // 「添加一项」= 追加一条空事项并立刻进编辑态。空文本不进 PUT 也能被服务端拦住，
   // 但那样错误条会盖掉整张清单，不如让这一行先被写满（Esc 就撤掉，等于没加）。
   $("schedAdd").onclick = () => {
@@ -6272,21 +5287,7 @@ function bind() {
   $("calPrevMonth").onclick = () => schedMoveMonth(-1);
   $("calNextMonth").onclick = () => schedMoveMonth(1);
   $("calNextYear").onclick = () => schedMoveMonth(12);
-  // 刷新只读。后台任务的提交与续跑先返回受理结果，后续进度仍由 GET 推进。
-  $("taskRefresh").onclick = () => loadTasks();
-  $("taskCreate").onsubmit = (e) => { e.preventDefault(); startBackgroundTask(); };
-  $("taskResume").onclick = () => changeBackgroundTask("resume");
-  $("taskStop").onclick = () => changeBackgroundTask("stop");
-  $("taskAllow").onclick = () => changeBackgroundTask("allow");
-  $("taskReject").onclick = () => changeBackgroundTask("reject");
-  $("taskPrev").onclick = () => changeTaskPage(state.taskOffset - 20);
-  $("taskNext").onclick = () => changeTaskPage(state.taskOffset + 20);
-  $("taskFilter").onchange = () => changeTaskPage(0);
-  document.addEventListener("visibilitychange", () => {
-    clearTimeout(state.taskRefreshTimer);
-    if (document.visibilityState === "visible" && tasksPageOpen()) loadTasks(false, true);
-  });
-  $("taskAnswerForm").onsubmit = (e) => { e.preventDefault(); submitTaskAnswer(); };
+  taskCenter.bind();
   const calWeeks = $("schedCalWeeks");
   SCHED_WEEK_HEAD.forEach((w) => {
     const s = document.createElement("span");
@@ -6528,6 +5529,18 @@ function checkBuild(local) {
 }
 
 async function boot() {
+  // 先确认静态模块齐备：失败时保留原身份与草稿，不进行凭据迁移、API 调用或部分绑定。
+  try {
+    await ensurePageModules();
+    initializePageModules();
+  } catch (_) {
+    // 原页面已有中性遮罩；不弹登录表单，也不让未接线的聊天按钮冒充可用。
+    $("authModal").classList.add("pending");
+    $("authModal").classList.remove("hidden");
+    $("authPending").textContent = "应用组件未能加载，请联网后刷新或重新打开。无需重新登录。";
+    checkBuild(window.__ASSETS__);
+    return;
+  }
   // 必须排第一：升级（老键/清单里的明文洗成 Cookie）没做完就往下读，等于把
   // 一个还在线的人当陌生人，或者让旧明文多活一个页面生命周期。
   await upgradeIdentitiesToCookie();

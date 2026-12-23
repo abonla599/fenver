@@ -8,9 +8,11 @@ import java.util.concurrent.CancellationException
  * across legacy refresh without a canonical waiting_since. */
 internal data class TaskCardUi(
     val owner: String, val server: String, val taskId: String, val detailJson: String,
-    val draft: String = "", val busy: Boolean = false, val error: String = "",
+    val draft: String = "", val answerAttempt: Any? = null, val error: String = "",
     val questionLease: Any = Any(),
-)
+) {
+    val busy: Boolean get() = answerAttempt != null
+}
 
 /** Main-dispatcher state scoped to mounted account generation, not session. */
 internal class InlineTaskCardState(
@@ -40,10 +42,11 @@ internal class InlineTaskCardState(
         now: () -> RenewalIdentity, listRaw: suspend () -> String,
         detailRaw: suspend (String) -> String, handleAuthFailure: (Throwable) -> Boolean,
         errorText: (Throwable) -> String,
+        hostCurrent: () -> Boolean = { true },
     ) {
-        if (!current(now())) return
+        if (!hostCurrent() || !current(now())) return
         val ticket = Any().also { activeRead = it }
-        fun valid() = activeRead === ticket && current(now())
+        fun valid() = activeRead === ticket && current(now()) && hostCurrent()
         fun failed(e: Exception, expectedTask: String? = null) {
             if (!valid()) return
             if (handleAuthFailure(e)) { clear(); return }
@@ -66,7 +69,7 @@ internal class InlineTaskCardState(
         val previous = card?.takeIf { it.taskId == id }
         val same = previous?.takeIf { view.sameQuestion(TaskCard.view(it.detailJson, false)) }
         set(TaskCardUi(identity.owner, identity.server, id, detail,
-            draft = same?.draft.orEmpty(), busy = previous?.busy ?: false,
+            draft = same?.draft.orEmpty(), answerAttempt = previous?.answerAttempt,
             questionLease = same?.questionLease ?: Any()))
     }
 }

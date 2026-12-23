@@ -83,7 +83,8 @@ def test_versioned_assets_are_immutable_while_bare_and_stale_ones_revalidate():
     旧 URL 会被钉死在一年——那正好复刻 2026-09-17 那次"改版没生效"。
     """
     token = web_router.asset_token()
-    for path in ("/app/style.css", "/app/app.js", "/site/site.css", "/admin/admin.css"):
+    for path in ("/app/style.css", "/app/app.js", "/app/task-center.js", "/app/chat-trace.js",
+                 "/app/settings-feedback.js", "/site/site.css", "/admin/admin.css"):
         bare = client.get(path)
         assert bare.status_code == 200, path
         assert bare.headers["cache-control"] == "no-cache", \

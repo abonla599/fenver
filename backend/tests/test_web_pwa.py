@@ -17,7 +17,8 @@ from app.web.web_router import STATIC_DIR
 client = TestClient(app)
 
 STATIC = Path(STATIC_DIR)
-JS_FILES = ("api.js", "app.js", "markdown.js", "sw.js")
+PAGE_MODULES = ("app.js", "task-center.js", "chat-trace.js", "settings-feedback.js")
+JS_FILES = ("api.js", *PAGE_MODULES, "markdown.js", "sw.js")
 
 # 「检查更新」那颗退路的两个去向，都是**同源相对路径**：与官网「安卓版」那颗同一个口径
 # （tests/test_website.py::test_the_android_button_downloads_through_our_own_endpoint），
@@ -41,7 +42,7 @@ def test_app_serves_html_shell():
 
 
 def test_static_assets_reachable():
-    assets = ("style.css", "app.js", "api.js", "markdown.js", "sw.js",
+    assets = ("style.css", *PAGE_MODULES, "api.js", "markdown.js", "sw.js",
               "manifest.webmanifest", "icon.png",
               "vendor/marked.min.js", "vendor/purify.min.js",
               "vendor/highlight.min.js", "vendor/hljs-github-dark.min.css")
@@ -97,7 +98,7 @@ def test_all_js_element_ids_exist_in_html():
     引用已删除的元素会让 bind() 抛 TypeError，并静默打断其后所有事件绑定
     （设置页、模型服务全部失灵），而页面看上去仍正常加载，极难排查。
     """
-    js = _js()
+    js = _js(*PAGE_MODULES)
     html = _html()
     defined = set(re.findall(r'id="([^"]+)"', html))
     referenced = set(re.findall(r'\$\("([^"]+)"\)', js))
@@ -579,7 +580,7 @@ def test_registration_ui_elements_wired():
     被删掉的东西也必须真的没了：说明卡（authSide/authHost）、旧的 tab 入口、
     以及"自设一个问题"那一格的形状（authQuestion/authAnswer/rcQuestion/rcAnswer）。
     """
-    js = _js()
+    js = _js(*PAGE_MODULES)
     html = _html()
     defined = set(re.findall(r'id="([^"]+)"', html))
     for el in ("openRegister",
@@ -779,7 +780,7 @@ def test_every_api_method_the_pages_call_is_actually_exported():
     assert block, "api.js 的导出对象形状变了，这条锁要跟着改"
     exported = set(re.findall(r"^\s*([A-Za-z][A-Za-z0-9]*)\s*[:(,]", block.group(1), re.M))
     used = set(re.findall(r"\bAPI\.([A-Za-z][A-Za-z0-9]*)",
-                          _js("app.js", "shell.js", "layers.js", "markdown.js")))
+                          _js(*PAGE_MODULES, "shell.js", "layers.js", "markdown.js")))
     missing = used - exported
     assert not missing, (
         f"这些 API 方法被页面调用却没被导出，手机上是运行期 'not a function'：{sorted(missing)}")
@@ -1184,7 +1185,7 @@ def test_the_answer_boxes_follow_the_backends_question_count():
     绕过 test_all_js_element_ids_exist_in_html 那把锁，引用到不存在的 id 时
     `$()` 返回 null，而 null.textContent 抛错发生在渲染函数里——整个首屏静默失灵。
     """
-    js = _js()
+    js = _js(*PAGE_MODULES)
     html = _html()
     defined = set(re.findall(r'id="([^"]+)"', html))
     for i in range(1, len(RECOVERY_QUESTIONS) + 1):

@@ -309,8 +309,8 @@ def _run_web_stream(frames):
 
 
 def _run_web_app_js(names, driver, scenario):
-    """在 node 里跑 app.js 里的那几个纯函数（accumulateTrace / traceSafeUrl …）。"""
-    app_src = _text(STATIC / "app.js")
+    """在 node 里跑 chat-trace.js 里的那几个纯函数（accumulateTrace / traceSafeUrl …）。"""
+    app_src = _text(STATIC / "chat-trace.js")
     return _run_node("\n".join(_js_function(app_src, n) for n in names), driver, scenario)
 
 
@@ -583,7 +583,7 @@ def test_the_process_frames_are_actually_consumed_by_both_ui_layers():
         assert f"ChatEvent.{cls}" in ui_src, \
             f"原生把 {name} 解成了 ChatEvent.{cls}，但界面层从不读它：这一帧白发"
 
-    reducer = _js_function(_text(STATIC / "app.js"), "accumulateTrace")
+    reducer = _js_function(_text(STATIC / "chat-trace.js"), "accumulateTrace")
     for name in (se.FRAME_THINKING, se.FRAME_TOOL_CALL, se.FRAME_TOOL_RESULT, se.FRAME_SEARCH):
         assert f'evt.type === "{name}"' in reducer, \
             f"网页 accumulateTrace 不认 {name} 帧：过程面板上不会有这一步"
@@ -717,7 +717,7 @@ def test_search_frame_caps_count_and_length_and_drops_empty_rows():
 def test_the_web_client_checks_search_urls_itself():
     """网页自己判一遍网址协议：服务端那道过滤不算信任前提（纵深防御）。
 
-    真跑 app.js 的 `traceSafeUrl`，判据是"服务端抹掉的东西客户端也必须判成空串"（单向包含：
+    真跑 chat-trace.js 的 `traceSafeUrl`，判据是"服务端抹掉的东西客户端也必须判成空串"（单向包含：
     两边写法本来不同，服务端还封顶 500 字符）。哪天有人删掉服务端那一层，这里不替它背书；
     哪天客户端退回"给什么就当链接画"，这里当场红。
     """
@@ -896,7 +896,8 @@ def test_nobody_writes_process_text_into_a_log():
               "TracePanel", "accumulateTrace", "streamTrace"]
     log_call = re.compile(r"console\.(?:log|info|debug)\s*\(|Log\.[divwe]\s*\(|"
                           r"println[!]?\s*\(|System\.out\.print|logging\.|logger\.")
-    clients = [STATIC / "app.js", STATIC / "api.js", KOTLIN / "Api.kt", KOTLIN / "ui" / "ChatUi.kt"]
+    clients = [STATIC / "app.js", STATIC / "api.js", STATIC / "chat-trace.js",
+               KOTLIN / "Api.kt", KOTLIN / "ui" / "ChatUi.kt"]
     for path in clients:
         src = _text(path)
         for m in log_call.finditer(src):
@@ -929,7 +930,7 @@ def test_the_process_panel_only_ever_renders_text_nodes():
     服务端 `javascript:` 那道过滤救不了（被注入的可以是标签而不是协议）。原生侧对应的是
     Compose `Text(...)`：把 html() / AndroidHtmlConversionPolicy 引进这个过程面板就该红。
     """
-    app_src = _text(STATIC / "app.js")
+    app_src = _text(STATIC / "chat-trace.js")
     span = app_src[app_src.index("function traceStepNode"):app_src.index("function paintTrace")]
     assert "innerHTML" not in span and "insertAdjacentHTML" not in span, \
         "过程面板开始拼 HTML 了：第三方标题/摘要于是成了可执行入口"
@@ -983,7 +984,7 @@ def test_the_omitted_marker_says_the_same_thing_on_both_clients():
     由测试锚定（它不是契约模块给的，是两端各自写的用户可见文案），钉的是**同一个说法**：
     一端「…中间 3 步已省略…」另一端「(略过 3 步)」就是"悄悄裁了还不说"的另一种写法。
     """
-    js = _text(STATIC / "app.js")
+    js = _text(STATIC / "chat-trace.js")
     kt = _text(KOTLIN / "ui" / "ChatUi.kt")
     for src, label in ((js, "网页"), (kt, "原生")):
         assert "…中间 " in src and " 步已省略…" in src, \

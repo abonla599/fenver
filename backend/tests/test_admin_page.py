@@ -30,13 +30,14 @@ from app.main import app
 from app.web.web_router import ADMIN_DIR, STATIC_DIR
 from tests.test_auth import _code_lines                 # 只认真代码的那把尺子
 from tests.test_web_pwa import _strip_html_comments, _strip_js_comments
+from tests._admin_script_source import admin_script_source, admin_script_paths
 
 ADMIN = Path(ADMIN_DIR)
 STATIC = Path(STATIC_DIR)
 
 
 def _js() -> str:
-    return _strip_js_comments((ADMIN / "admin.js").read_text(encoding="utf-8"))
+    return _strip_js_comments(admin_script_source(ADMIN))
 
 
 def _html() -> str:
@@ -117,7 +118,7 @@ def test_admin_styles_live_in_admin_css_and_are_served(client):
     assert 'href="admin.css"' in html, "index.html 没链上 admin.css"
     # 设计系统仍然只有 PWA 那一份：本页链它 + 自己那份，不起第三套配色。
     assert 'href="/app/style.css"' in html, "丢了 PWA 那份设计系统的链接"
-    for name in ("admin.css", "admin.js"):
+    for name in ("admin.css", *(p.name for p in admin_script_paths(ADMIN))):
         res = client.get("/admin/" + name)
         assert res.status_code == 200, name
         assert res.headers.get("cache-control") == "no-cache", f"{name} 没带 revalidate"

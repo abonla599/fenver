@@ -110,20 +110,27 @@ def test_done_usage_and_budget_reach_outbound():
     assert "fun contextSegments(" in api
     chat = _c("ui/ChatUi.kt")
     assert "Prefs.contextBudgetK(" in chat, "原生发送没走 per-model 预算"
-    assert "calibrateUsedK" in chat, "原生没做 usage 校准"
+    assert "calibrateUsedK" in _c("ui/ContextWindow.kt"), "原生没做 usage 校准"
     assert "Prefs.contextTokensK" not in chat, "发送还在读旧全局滑杆键"
 
 
 def test_outbound_slice_and_ring_read_the_same_drop_and_pid():
     chat = _c("ui/ChatUi.kt")
     ob = _block(chat, "fun outboundMsgs(")
-    assert "contextDropBySession[sessionId]" in ob and ".drop(" in ob, \
+    assert "outboundContext(messages, contextDropBySession[sessionId] ?: 0," in ob, \
         "发送没有按会话切掉轻量整理的条数"
-    assert "Prefs.contextBudgetK(" in ob and "modelCapK()" in ob
-    assert "Api.outbound(" in ob
+    assert "Prefs.contextBudgetK(providerId)" in ob and "modelCapK()" in ob
     ctx = _block(chat, "fun clientCtx(")
-    assert "contextDropBySession[sessionId]" in ctx and ".drop(" in ctx, \
+    assert "clientContext(messages, contextDropBySession[sessionId] ?: 0, persona)" in ctx, \
         "环读数与发送 offset 不同源：整理就成只改显示的假功能"
+    window = _c("ui/ContextWindow.kt")
+    assert "Api.outbound(contextHistory(messages, drop), persona, budgetK, capK)" in _block(window, "fun outboundContext(")
+    assert "contextHistory(messages, drop)" in _block(window, "fun clientContext(")
+    history = _block(window, "fun contextHistory(")
+    assert "messages.drop(drop).filter { it.content.isNotEmpty() && !it.transient }" in history
+    ring = _block(chat, "fun contextRingInfo(")
+    assert 'lastUsageByKey["$sessionId:$pid"]' in ring and 'lastClientKByKey["$sessionId:$pid"]' in ring
+    assert "projectContextRing(ctx, inputTokens, cm, pid, budgetK, capK, last," in ring
     rs = _block(chat, "fun streamInto(")
     assert "val pid = currentProvider()?.id" in rs
     assert "outboundMsgs(pid" in rs, "outboundMsgs 没用发送那一个 pid：口径能分叉"
@@ -161,8 +168,11 @@ def test_native_ring_and_panel_compose():
     panel = _block(chat, "private fun ContextPanel(")
     for needle in ("轻量整理", "恢复", "Prefs.setContextBudget(", "Slider(", "Text("):
         assert needle in panel, f"账本缺件：{needle}"
-    assert "Api.dropOldestToBudget(" in chat, "整理没走 Api 的同一条截断算式"
-    info = _block(chat, "fun contextRingInfo(")
+    window = _c("ui/ContextWindow.kt")
+    tidy = _block(chat, "fun applyContextTidy(")
+    assert "planContextTidy(ctx, Prefs.contextBudgetK(cm.id))" in tidy
+    assert "Api.dropOldestToBudget(" in _block(window, "fun planContextTidy("), "整理没走 Api 的同一条截断算式"
+    info = _block(window, "fun projectContextRing(")
     assert "* 1000" in info and "/ 1000" in info, "K 与 token 原值必须显式换算"
     assert "Api.contextSegments(" in info
     assert "Prefs.migrateContextBudget()" in _block(chat, "suspend fun loadModelsNow(")
@@ -264,6 +274,7 @@ def test_native_relay_identity_and_ring_remember():
     assert "queuedK" in c and "待发 +" in c
     ring_body = _block(c, "fun contextRingInfo(")
     assert "relayQueue.items(" not in ring_body, "queuedK 混进了环读数公式：usedK/pct 不许动"
+    assert "relayQueue" not in _block(_c("ui/ContextWindow.kt"), "fun projectContextRing(")
 
 
 def test_settings_page_gives_up_the_budget_slider_to_the_model_card():

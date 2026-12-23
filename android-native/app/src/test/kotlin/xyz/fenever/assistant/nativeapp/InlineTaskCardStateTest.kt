@@ -81,7 +81,7 @@ class InlineTaskCardStateTest {
         val latest = h.shown!!
         assertNotSame(first.questionLease, latest.questionLease)
         assertEquals("", latest.draft)
-        assertTrue(h.state.replaceAnswerCard(latest, latest.copy(busy = true), a))
+        assertTrue(h.state.replaceAnswerCard(latest, latest.copy(answerAttempt = Any()), a))
         h.state.edit(latest, "stale", a)
         assertEquals("", h.shown!!.draft)
     }
