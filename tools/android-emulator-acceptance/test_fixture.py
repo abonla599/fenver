@@ -2,7 +2,9 @@
 import hashlib
 import http.client
 import json
+import os
 import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -61,6 +63,45 @@ class FixtureTest(unittest.TestCase):
         self.assertEqual(2, len(matches(root, "CTA")))
         self.assertEqual((10, 10, 60, 80), bounds(matches(root, "CTA", clickable=True)[0]))
         self.assertEqual(48, len(re.findall(r'"[^"\n]+", "([^"\n]+)",\n\s*"[^"\n]+",\n\s*HomeRecommendationKind\.', SOURCE.read_text())))
+
+    def test_sdk_path_is_exported_to_current_and_later_workflow_steps(self):
+        # Host-only shell regression. Deliberately stop at AVD creation before
+        # touching KVM, root or launching an emulator; this isn't device evidence.
+        root = Path(self.tmp.name)
+        sdk = root / "sdk"
+        tools = sdk / "cmdline-tools/latest/bin"
+        platform = sdk / "platform-tools"
+        emulator = sdk / "emulator"
+        for directory in (tools, platform, emulator):
+            directory.mkdir(parents=True)
+        def helper(path, body):
+            path.write_text("#!/bin/sh\n" + body + "\n")
+            path.chmod(0o755)
+
+        helper(tools / "sdkmanager", "exit 0")
+        helper(platform / "adb", 'test "$1" = version')
+        helper(tools / "avdmanager",
+               'test "$(command -v adb)" = "$ANDROID_HOME/platform-tools/adb" || exit 91\n'
+               'grep -Fx "$ANDROID_HOME/platform-tools" "$GITHUB_PATH" || exit 92\n'
+               'grep -Fx "$ANDROID_HOME/emulator" "$GITHUB_PATH" || exit 93\n'
+               'exit 47')
+        github_path = root / "github-path"
+        env = {**os.environ, "ANDROID_HOME": str(sdk), "RUNNER_TEMP": str(root),
+               "EVIDENCE_DIR": str(root / "evidence"), "GITHUB_PATH": str(github_path),
+               "PATH": "/usr/bin:/bin"}
+        script = Path(__file__).with_name("start_emulator.sh")
+        result = subprocess.run(["bash", str(script)], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(47, result.returncode, result.stderr)
+        self.assertEqual([str(platform), str(emulator)], github_path.read_text().splitlines())
+        # Missing SDK adb must not proceed to the AVD/emulator path.
+        (platform / "adb").unlink()
+        github_path.unlink()
+        result = subprocess.run(["bash", str(script)], env=env,
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(0, result.returncode)
+        self.assertNotEqual(47, result.returncode)
+        self.assertFalse(github_path.exists())
 
     def test_pinned_manifest_has_distinct_same_package_artifacts(self):
         m = json.loads(Path(__file__).with_name("signed-candidates.json").read_text())

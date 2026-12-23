@@ -7,6 +7,14 @@ mkdir -p "$ANDROID_AVD_HOME"
 # Tests use disposable rootable AOSP (not Google Play) so only this device trusts the fixture CA.
 image='system-images;android-30;default;x86_64'
 "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "$image" 'platforms;android-34' 'build-tools;34.0.0' emulator platform-tools
+# sdkmanager installs adb under platform-tools but does NOT update this shell's
+# PATH. The hosted runner can have no adb in its inherited PATH at all.
+test -x "$ANDROID_HOME/platform-tools/adb"
+export PATH="$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$PATH"
+[[ $(command -v adb) == "$ANDROID_HOME/platform-tools/adb" ]]
+# Subsequent workflow steps (fixture, Python exercise and diagnostics) also use adb.
+printf '%s\n' "$ANDROID_HOME/platform-tools" "$ANDROID_HOME/emulator" >> "${GITHUB_PATH:?}"
+adb version
 printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --name fenver-fixture --package "$image" --device pixel_3a --force
 # avdmanager creates both the registration .ini and config.ini; reject missing registration.
 test -f "$ANDROID_AVD_HOME/fenver-fixture.ini"
