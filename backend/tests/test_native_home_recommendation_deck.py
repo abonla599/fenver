@@ -121,7 +121,8 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert "Modifier.matchParentSize()" not in compact
     assert ".background(" not in compact and ".border(" not in compact
     assert "homeDeckCompactContentAlpha(p)" in hero
-    assert "onClick = { onRecommendation(recommendation) }" in hero
+    assert "onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.BODY) }" in hero
+    assert "onActionClick = { onRecommendation(recommendation, HomeRecommendationMode.ACTION) }" in hero
     assert "Text(recommendation.action" in hero
     assert "return homeDeckDragProgress(progress, delta, homeDeckVisualRange(range))" in STATE
     assert "expanded = homeDeckSettleExpanded" in STATE
@@ -374,12 +375,13 @@ def assert_home_focus_contract(chat, source, lease):
     assert "homeRecommendationFocus = null" in invalidate
     assert "input =" not in invalidate
 
-    choose = chat.split("fun chooseHomeRecommendation(recommendation: HomeRecommendation)", 1)[1].split("fun dismissHomeRecommendation", 1)[0]
-    assert "if (!homeStillCurrent() || preparingSend) return false" in choose
+    choose = chat.split("fun chooseHomeRecommendation(recommendation: HomeRecommendation, mode: HomeRecommendationMode)", 1)[1].split("fun sendFromComposer", 1)[0]
+    assert "if (!homeStillCurrent() || preparingSend || attachOpen || homeRecommendationFocus != null) return false" in choose
     assert "if (voiceMode) setVoiceMode(false)" in choose
-    assert "if (!chooseHomeSuggestion(recommendation.prompt)) return false" in choose
-    assert choose.index("chooseHomeSuggestion(recommendation.prompt)") < choose.index("homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation)") < choose.index("fieldPending = true")
-    assert "sendNow(" not in choose and "streamInto(" not in choose and "Api." not in choose
+    assert "if (mode == HomeRecommendationMode.ACTION && !chooseHomeSuggestion(recommendation.prompt)) return false" in choose
+    assert choose.index("chooseHomeSuggestion(recommendation.prompt)") < choose.index("homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation, mode)") < choose.index("fieldPending = true")
+    assert "sendNow(" not in choose and "sendComposer(" not in choose and "streamInto(" not in choose and "Api." not in choose
+    assert "input =" not in choose
     dismiss = chat.split("fun dismissHomeRecommendation(expected: HomeRecommendationFocus)", 1)[1].split("BackHandler", 1)[0]
     assert "!currentHomeFocusAllowed || !hostCurrent()" in dismiss
     assert "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)" in dismiss
@@ -393,24 +395,25 @@ def assert_home_focus_contract(chat, source, lease):
     assert "homeRecommendationFocus?.let { dismissHomeRecommendation(it) }" in chat
     composer = chat.split("// ---------- .composer", 1)[1]
     assert "homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)" in composer
-    assert "scope == current && !edited && text == recommendation.prompt" in lease
+    assert "mode == HomeRecommendationMode.ACTION && scope == current && !edited && text == recommendation.prompt" in lease
     assert "if (edited || before == after) this else copy(edited = true)" in lease
 
     host = source.split("internal fun HomeDeckHost(", 1)[1].split("internal fun EmptyHero(", 1)[0]
-    cb = host.split("onRecommendation = { recommendation ->", 1)[1].split("onSuggestion =", 1)[0]
+    cb = host.split("onRecommendation = { recommendation, mode ->", 1)[1].split("onSuggestion =", 1)[0]
     assert "latestInteractive && latestValidate()" in cb
-    assert "latestRecommendation(recommendation)" in cb
+    assert "latestRecommendation(recommendation, mode)" in cb
     assert "motion.setTarget" not in cb, "card preview must preserve expanded target and list scroll"
     assert "selectedRecommendationId = selectedRecommendation?.id" in host
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert "if (selectedRecommendationId == recommendation.id) Modifier.graphicsLayer { alpha = 0f }" in hero
     assert "else Modifier), enabled = fullyReady && interactive" in hero
-    assert "onClick = { onRecommendation(recommendation) }" in hero
+    assert "onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.BODY) }" in hero
+    assert "onActionClick = { onRecommendation(recommendation, HomeRecommendationMode.ACTION) }" in hero
     assert "if (!expanded && scroll.value != 0) scroll.scrollTo(0)" in hero
 
     area = chat.split("HomeDeckHost(", 1)[1].split("// ---------- .composer", 1)[0]
     assert "selectedRecommendation = selectedHomeRecommendation" in area
-    assert "card.sid == sessionId && chooseHomeRecommendation(recommendation)" in area
+    assert "card.sid == sessionId && chooseHomeRecommendation(recommendation, mode)" in area
     assert "if (focusAtRender != null && !voice.listening)" in area
     assert "HomeSuggestionFocusOverlay(focusAtRender.recommendation," in area
     assert "interactive = homeFocusInteractive" in area
@@ -432,17 +435,18 @@ def test_home_focus_preserves_scope_untouched_draft_and_scroll():
     for where, before, after in (
         ("chat", "remember(focusScope)", "remember(Unit)"),
         ("chat", "selectedHomeRecommendation == null &&", "true &&"),
-        ("chat", "if (!chooseHomeSuggestion(recommendation.prompt))", "if (!chooseHomeSuggestion(recommendation.title))"),
-        ("chat", "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)", "false"),
+        ("chat", "mode == HomeRecommendationMode.ACTION && !chooseHomeSuggestion(recommendation.prompt)", "!chooseHomeSuggestion(recommendation.prompt)"),
+        ("chat", "chooseHomeSuggestion(recommendation.prompt)", "chooseHomeSuggestion(recommendation.title)"),
+        ("chat", "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch) ||\n            homeRecommendationFocus != expected", "false ||\n            homeRecommendationFocus != expected"),
         ("chat", "homeRecommendationFocus != expected", "false"),
         ("chat", "expected.canClearDraft(focusScope, input.text)", "true"),
         ("chat", "homeFocusInteractive && !keyboardUp && !fieldPending", "homeFocusInteractive"),
         ("chat", "recordEdit(input.text, edited.text)", "copy(edited = false)"),
-        ("chat", "card.sid == sessionId && chooseHomeRecommendation(recommendation)", "chooseHomeRecommendation(recommendation)"),
-        ("deck", "if (latestInteractive && latestValidate()) latestRecommendation(recommendation)", "latestRecommendation(recommendation)"),
-        ("deck", "latestRecommendation(recommendation)", "motion.setTarget(false); latestRecommendation(recommendation)"),
+        ("chat", "card.sid == sessionId && chooseHomeRecommendation(recommendation, mode)", "chooseHomeRecommendation(recommendation, mode)"),
+        ("deck", "if (latestInteractive && latestValidate()) latestRecommendation(recommendation, mode)", "latestRecommendation(recommendation, mode)"),
+        ("deck", "latestRecommendation(recommendation, mode)", "motion.setTarget(false); latestRecommendation(recommendation, mode)"),
         ("deck", "selectedRecommendationId == recommendation.id", "false"),
-        ("lease", "scope == current && !edited && text == recommendation.prompt", "text == recommendation.prompt"),
+        ("lease", "mode == HomeRecommendationMode.ACTION && scope == current && !edited && text == recommendation.prompt", "text == recommendation.prompt"),
         ("lease", "copy(edited = true)", "copy(edited = false)"),
     ):
         original = {"chat": UI, "deck": DECK, "lease": lease}[where]
@@ -451,3 +455,72 @@ def test_home_focus_preserves_scope_untouched_draft_and_scroll():
             assert_home_focus_contract(UI.replace(before, after, 1) if where == "chat" else UI,
                                        DECK.replace(before, after, 1) if where == "deck" else DECK,
                                        lease.replace(before, after, 1) if where == "lease" else lease)
+
+def assert_body_action_contract(chat, deck, lease):
+    hero = deck.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.BODY) }" in hero
+    assert "onActionClick = { onRecommendation(recommendation, HomeRecommendationMode.ACTION) }" in hero
+    # Parent body and nested action are separately clickable; compact tap still expands.
+    card = deck.split("private fun HomeRecommendationCard(", 1)[1].split("internal fun HomeSuggestionFocusOverlay", 1)[0]
+    assert 'onClickLabel = "围绕此内容展开对话", onClick = onBodyClick' in card
+    assert 'onClickLabel = recommendation.action, onClick = onActionClick' in card
+    assert card.count("Modifier.clickable(role = Role.Button") == 2
+    assert "CompactHomeRecommendation(recommendations.first()" in hero
+    assert "onOpen = { latestChange(true) }" in hero
+    assert "bodyContext = focusAtRender.mode == HomeRecommendationMode.BODY" in chat
+    assert 'if (bodyContext) Text("发送文字时将带上此主题"' in deck
+    assert 'val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in chat
+    assert "bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY" in chat
+
+    wrapper = chat.split("fun sendFromComposer(", 1)[1].split("fun dismissHomeRecommendation", 1)[0]
+    assert "!currentFocus.sameLease(focusAtRender)" in wrapper
+    assert "currentFocus == null || currentFocus.mode != HomeRecommendationMode.BODY" in wrapper
+    for predicate in ("origin != currentQuoteOrigin()", "!hostCurrent()", "!composerVm.reply.matches(rendered, origin)",
+                      "!currentHomeFocusAllowed", "preparingSend", "historyWritesBlocked()", "messages.isNotEmpty()",
+                      "voiceMode", "voice.listening", "attachOpen", "pending.isNotEmpty()", "currentReply() != null",
+                      "rendered != null", "text != input.text",
+                      "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)"):
+        assert predicate in wrapper
+    assert "val contextualText = currentFocus.contextualBodyText(focusScope, text) ?: return" in wrapper
+    # The existing actual draft-capture acceptance path sees exactly the message
+    # that will be sent. A rejected preflight leaves a visible, retryable draft;
+    # it never appends title again on retry or bypasses quote/stream protection.
+    ordered = ("val contextualText", "input = TextFieldValue(contextualText", "homeRecommendationFocus = null", "sendComposer(input.text, rendered, origin)")
+    assert all(item in wrapper for item in ordered)
+    assert [wrapper.index(item) for item in ordered] == sorted(wrapper.index(item) for item in ordered)
+    assert "sendNow(" not in wrapper and "Api." not in wrapper and "streamInto(" not in wrapper
+    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in chat
+    assert chat.count("sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)") == 2
+    assert "if (!voiceMode) homeRecommendationFocus = null" in chat
+    assert "homeRecommendationFocus = null\n                            trySystemVoice()" in chat
+    assert "voiceHintOn = false; sendNow(t)" in chat  # external voice still sends only recognized text
+    assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
+    assert "other != null && scope == other.scope && token === other.token" in lease
+    context = lease.split("fun contextualBodyText(", 1)[1]
+    assert "mode != HomeRecommendationMode.BODY || scope != current || clean.isEmpty()" in context
+    assert "recommendation.title" in context and "recommendation.prompt" not in context and "recommendation.description" not in context
+    assert "if (clean.startsWith(prefix)) clean else prefix + clean" in context
+
+
+def test_body_tap_is_distinct_and_only_explicit_text_send_adds_visible_context():
+    lease = (DIR / "HomeRecommendationFocus.kt").read_text()
+    assert_body_action_contract(UI, DECK, lease)
+    for where, before, after in (
+        ("deck", "onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.BODY) }",
+         "onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.ACTION) }"),
+        ("deck", 'onClickLabel = recommendation.action, onClick = onActionClick',
+         'onClickLabel = recommendation.action, onClick = onBodyClick'),
+        ("chat", "!currentFocus.sameLease(focusAtRender)", "false"),
+        ("chat", "input = TextFieldValue(contextualText, selection = TextRange(contextualText.length))", "Unit"),
+        ("chat", "homeRecommendationFocus = null\n        sendComposer(input.text, rendered, origin)", "sendComposer(input.text, rendered, origin)"),
+        ("chat", "sendComposer(input.text, rendered, origin)", "sendNow(contextualText)"),
+        ("lease", "|| clean.isEmpty()", ""),
+        ("lease", "token === other.token", "true"),
+        ("lease", "recommendation.title", "recommendation.prompt"),
+    ):
+        original = {"chat": UI, "deck": DECK, "lease": lease}[where]
+        assert before in original
+        with pytest.raises(AssertionError):
+            assert_body_action_contract(UI.replace(before, after, 1) if where == "chat" else UI,
+                                        DECK.replace(before, after, 1) if where == "deck" else DECK,
+                                        lease.replace(before, after, 1) if where == "lease" else lease)

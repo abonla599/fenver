@@ -28,4 +28,34 @@ class HomeRecommendationFocusTest {
             assertFalse(focus.canClearDraft(current, item.prompt))
         }
     }
+    @Test fun bodySelectionNeverPrefillsOrClearsUserText() {
+        val body = HomeRecommendationFocus(scope, item, HomeRecommendationMode.BODY)
+        assertFalse(body.canClearDraft(scope, ""))
+        assertFalse(body.canClearDraft(scope, item.prompt))
+        assertFalse(body.recordEdit("", "输入内容").canClearDraft(scope, "输入内容"))
+        assertNull(body.contextualBodyText(scope, "   "))
+        assertNull(HomeRecommendationFocus(scope, item).contextualBodyText(scope, "问题"))
+    }
+
+    @Test fun bodyContextIsOnlyPublicTitleAndTypedTextAndCannotCrossScope() {
+        val body = HomeRecommendationFocus(scope, item, HomeRecommendationMode.BODY)
+        val expected = "围绕「示例标题」：具体问题"
+        assertEquals(expected, body.contextualBodyText(scope, "  具体问题 "))
+        assertEquals(expected, body.contextualBodyText(scope, expected))
+        assertFalse(expected.contains(item.prompt))
+        assertFalse(expected.contains(item.description))
+        for (other in listOf(scope.copy(owner = "else"), scope.copy(server = "else"),
+            scope.copy(session = "else"), scope.copy(epoch = 4))) {
+            assertNull(body.contextualBodyText(other, "问题"))
+        }
+    }
+
+    @Test fun repeatedTapHasANewTokenButEditingKeepsTheSameLease() {
+        val body = HomeRecommendationFocus(scope, item, HomeRecommendationMode.BODY)
+        val edited = body.recordEdit("", "输入内容")
+        assertTrue(body.sameLease(edited))
+        assertFalse(body.sameLease(HomeRecommendationFocus(scope, item, HomeRecommendationMode.BODY)))
+        assertFalse(body.sameLease(null))
+        assertFalse(body.sameLease(body.copy(scope = scope.copy(epoch = 4))))
+    }
 }

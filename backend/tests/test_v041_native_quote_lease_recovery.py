@@ -19,6 +19,14 @@ def test_quote_state_has_one_lease_and_rendered_send_cannot_downgrade():
     assert "replyScope?.current() == true" in chat
     assert "origin != currentQuoteOrigin() || !hostCurrent()" in chat
     assert "!composerVm.reply.matches(rendered, origin)" in chat
-    assert "onSendKey = { sendComposer(input.text, renderedReply, quoteOriginAtRender) }" in chat
-    assert "onSend = { sendComposer(input.text, renderedReply, quoteOriginAtRender) }" in chat
+    assert "onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
+    assert "onSend = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
+
+def test_body_context_materialization_preserves_quote_and_explicit_send_guard():
+    chat = (UI / "ChatUi.kt").read_text()
+    wrapper = chat.split("fun sendFromComposer(", 1)[1].split("fun dismissHomeRecommendation", 1)[0]
+    assert wrapper.index("!composerVm.reply.matches(rendered, origin)") < wrapper.index("input = TextFieldValue(contextualText")
+    assert "origin != currentQuoteOrigin() || !hostCurrent()" in wrapper
+    assert "currentReply() != null" in wrapper and "rendered != null" in wrapper
+    assert "sendComposer(input.text, rendered, origin)" in wrapper

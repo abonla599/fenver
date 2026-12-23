@@ -14,7 +14,7 @@ VOICE = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
 def assert_brand_input_placeholder(chat):
     card = chat.split("private fun InputCard(", 1)[1].split("private fun Modifier.pasteBackstop(", 1)[0]
     card = re.sub(r"//[^\n]*", "", card)
-    assert 'val inputPlaceholder = "问问 Fenver"' in card
+    assert 'val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in card
     assert 'Text(if (voiceLive) "正在听你说…" else inputPlaceholder,' in card
     assert 'Text(inputPlaceholder,' in card
     assert 'Text("按住说话"' in card
@@ -87,7 +87,7 @@ def test_recording_preserves_home_viewport_and_caps_bottom_panel():
 def test_brand_placeholder_is_shared_by_both_input_states():
     assert_brand_input_placeholder(CHAT)
     for before, after in (
-        ('val inputPlaceholder = "问问 Fenver"', 'val inputPlaceholder = "旧文字"'),
+        ('val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"', 'val inputPlaceholder = "旧文字"'),
         ('Text(inputPlaceholder,', 'Text("发消息…",'),
         ('else inputPlaceholder,', 'else "点一下打字，按住说话…",'),
     ):

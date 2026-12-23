@@ -2457,7 +2457,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())
     val showHome = homeContentReady && homeInputReady && !voice.listening
     val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
-        selectedHomeRecommendation == null &&
+        selectedHomeRecommendation == null && !attachOpen &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
     val currentHomeAllowed by rememberUpdatedState(homeDeckInteractive)
     val homeFocusInteractive = homeContentReady && !preparingSend && selectedHomeRecommendation != null &&
@@ -2542,15 +2542,43 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!voiceMode) fieldPending = true
         return true
     }
-    fun chooseHomeRecommendation(recommendation: HomeRecommendation): Boolean {
-        if (!homeStillCurrent() || preparingSend) return false
-        // The actual prompt, not the label/description, is a user-editable draft.
-        // Card selection always opens text entry, even after a prior voice-mode choice.
+    fun chooseHomeRecommendation(recommendation: HomeRecommendation, mode: HomeRecommendationMode): Boolean {
+        if (!homeStillCurrent() || preparingSend || attachOpen || homeRecommendationFocus != null) return false
+        // BODY opens an empty topic composer; ACTION fills the concrete task prompt.
+        // Both use the same scope lease and the actual keyboard-opening path.
         if (voiceMode) setVoiceMode(false)
-        if (!chooseHomeSuggestion(recommendation.prompt)) return false
-        homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation)
+        if (mode == HomeRecommendationMode.ACTION && !chooseHomeSuggestion(recommendation.prompt)) return false
+        homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation, mode)
         fieldPending = true
         return true
+    }
+    fun sendFromComposer(text: String, rendered: ReplyPresentation<ReplyTarget, QuoteOrigin>?,
+                         origin: QuoteOrigin, focusAtRender: HomeRecommendationFocus?) {
+        val currentFocus = homeRecommendationFocus
+        // A stale send control cannot replace a newer selection or silently lose one.
+        if (if (currentFocus == null) focusAtRender != null else !currentFocus.sameLease(focusAtRender)) {
+            if (hostCurrent()) setStatus("推荐内容已变化，请确认后再发送", true)
+            return
+        }
+        if (currentFocus == null || currentFocus.mode != HomeRecommendationMode.BODY) {
+            sendComposer(text, rendered, origin)
+            return
+        }
+        // Validate the same reply/navigation lease as ordinary typed sends before
+        // touching a draft. Topic body context belongs only to this empty local chat.
+        if (origin != currentQuoteOrigin() || !hostCurrent() || !composerVm.reply.matches(rendered, origin) ||
+            !currentHomeFocusAllowed || preparingSend || busy || streamVisible || sessionLoading ||
+            historyWritesBlocked() || awaitingReplySync || messages.isNotEmpty() ||
+            voiceMode || voice.listening || attachOpen || pending.isNotEmpty() || currentReply() != null ||
+            rendered != null || text != input.text ||
+            focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)) return
+        val contextualText = currentFocus.contextualBodyText(focusScope, text) ?: return
+        // Explicit send materializes the exact, visible user message first. Existing
+        // preflight captures and clears that same draft only on accepted dispatch.
+        // On failure the complete text stays editable; a retry cannot double-prefix.
+        input = TextFieldValue(contextualText, selection = TextRange(contextualText.length))
+        homeRecommendationFocus = null
+        sendComposer(input.text, rendered, origin)
     }
     fun dismissHomeRecommendation(expected: HomeRecommendationFocus) {
         if (!currentHomeFocusAllowed || !hostCurrent() ||
@@ -2976,8 +3004,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     animScaleOff = animScaleOff,
                                     validateBoundary = { card.sid == sessionId && homeStillCurrent() },
                                     selectedRecommendation = selectedHomeRecommendation,
-                                    onRecommendation = { recommendation ->
-                                        card.sid == sessionId && chooseHomeRecommendation(recommendation)
+                                    onRecommendation = { recommendation, mode ->
+                                        card.sid == sessionId && chooseHomeRecommendation(recommendation, mode)
                                     },
                                     onSuggestion = { text ->
                                         card.sid == sessionId && chooseHomeSuggestion(text)
@@ -2987,6 +3015,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             val focusAtRender = homeRecommendationFocus
                             if (focusAtRender != null && !voice.listening) {
                                 HomeSuggestionFocusOverlay(focusAtRender.recommendation,
+                                    bodyContext = focusAtRender.mode == HomeRecommendationMode.BODY,
                                     interactive = homeFocusInteractive, animScaleOff = animScaleOff,
                                     onDismiss = { dismissHomeRecommendation(focusAtRender) })
                             }
@@ -3061,13 +3090,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             fromModel = modelTurnPrompts != null, enabled = true,
                             onSuggestion = { text -> chooseTurnSuggestion(text) })
                     }
+                    val composerFocusAtRender = homeRecommendationFocus
                     InputCard(
                         input = input, onInput = { edited ->
                             homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)
                             input = edited
                         },
                         focusRequester = inputFocus,
-                        onSendKey = { sendComposer(input.text, renderedReply, quoteOriginAtRender) },
+                        bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY,
+                        onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
                         attachOpen = attachOpen,
                         onToggleAttach = { attachOpen = !attachOpen; modelMenuOpen = false },
                         status = status, statusErr = statusErr, busy = busy,
@@ -3078,11 +3109,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         ringBudgetK = ringInfo.budgetK,
                         onRingClick = { contextPanelOpen = true },
                         onStop = { stopNow() },
-                        onSend = { sendComposer(input.text, renderedReply, quoteOriginAtRender) },
+                        onSend = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
                         canSend = input.text.isNotBlank() || pending.isNotEmpty(),
                         voiceMod = voiceHoldMod,
                         voiceMode = voiceMode,
-                        onToggleVoice = { setVoiceMode(!voiceMode) },
+                        onToggleVoice = {
+                            // Explicit voice mode never inherits a typed topic lease.
+                            if (!voiceMode) homeRecommendationFocus = null
+                            setVoiceMode(!voiceMode)
+                        },
                         keyboardUp = keyboardUp,
                         openingIme = fieldPending,
                         onComposerFocus = { focused ->
@@ -3115,7 +3150,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                             }.onFailure { setStatus("跳不过去，请在系统设置里找到语音服务开麦克风") }
                         },
-                        onTrySystemVoice = { trySystemVoice() },
+                        onTrySystemVoice = {
+                            homeRecommendationFocus = null
+                            trySystemVoice()
+                        },
                         onPickEngine = { enginePickerOpen = true },
                         voiceTick = voiceGestureTick,
                         onOpenVoiceCheck = {
@@ -3717,6 +3755,7 @@ private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
 @Composable
 private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                       focusRequester: FocusRequester,
+                      bodyRecommendationFocus: Boolean,
                       onSendKey: () -> Unit,
                       attachOpen: Boolean, onToggleAttach: () -> Unit,
                       status: String, statusErr: Boolean, busy: Boolean,
@@ -3763,7 +3802,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     // 语音闸门在位就不挂文本框（第 10 轮零键盘闪机制原样保留）：没框就没焦点可抢。
     val gateOn = voiceMode || voiceArmed || voiceLive
     // 用户要求收起、展开文字输入都用简短品牌占位，长按说明只留在可访问语义。
-    val inputPlaceholder = "问问 Fenver"
+    val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"
     val pasteGuardMod = Modifier.pasteBackstop(
         toolbar = nativeToolbar,
         // 「键盘起 + 空框 + 语音闸门不在位」三条件原样保留（只在键盘竖着、文本框真的

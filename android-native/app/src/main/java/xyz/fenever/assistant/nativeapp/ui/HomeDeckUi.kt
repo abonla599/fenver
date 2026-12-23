@@ -63,6 +63,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
@@ -94,7 +95,7 @@ internal fun HomeDeckHost(
     animScaleOff: Boolean,
     validateBoundary: () -> Boolean,
     selectedRecommendation: HomeRecommendation?,
-    onRecommendation: (HomeRecommendation) -> Boolean,
+    onRecommendation: (HomeRecommendation, HomeRecommendationMode) -> Boolean,
     onSuggestion: (String) -> Boolean,
 ) {
     key(deckScope) {
@@ -176,10 +177,10 @@ internal fun HomeDeckHost(
                 motion.cancel()
                 publishBoundary()
             },
-            onRecommendation = { recommendation ->
+            onRecommendation = { recommendation, mode ->
                 // The original expanded list stays mounted and retains its scroll.
                 // Only the parent composer may acquire a selection lease.
-                if (latestInteractive && latestValidate()) latestRecommendation(recommendation)
+                if (latestInteractive && latestValidate()) latestRecommendation(recommendation, mode)
             },
             onSuggestion = { text ->
                 // The owner checks actual identity/server/session before writing the draft.
@@ -197,7 +198,7 @@ internal fun HomeDeckHost(
 internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean,
                       quickPrompts: List<String>, recommendations: List<HomeRecommendation>,
                       imeLayers: HomeImeLayers,
-                      selectedRecommendationId: String?, onRecommendation: (HomeRecommendation) -> Unit,
+                      selectedRecommendationId: String?, onRecommendation: (HomeRecommendation, HomeRecommendationMode) -> Unit,
                       onExpandedChange: (Boolean) -> Unit,
                       onDragStart: () -> Boolean, onDrag: (Float, Float) -> Unit,
                       onDragEnd: (Float, Float) -> Unit, onDragCancel: () -> Unit,
@@ -334,7 +335,8 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                                 if (selectedRecommendationId == recommendation.id) Modifier.graphicsLayer { alpha = 0f }
                                 else Modifier), enabled = fullyReady && interactive,
                             progress = progress, index = index, compactHeight = compactCardHeight,
-                            onClick = { onRecommendation(recommendation) })
+                            onBodyClick = { onRecommendation(recommendation, HomeRecommendationMode.BODY) },
+                            onActionClick = { onRecommendation(recommendation, HomeRecommendationMode.ACTION) })
                     }
                 }) { measurables, constraints ->
                     val width = constraints.maxWidth
@@ -411,7 +413,7 @@ private fun CompactHomeRecommendation(recommendation: HomeRecommendation, compac
 @Composable
 private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier: Modifier = Modifier,
                                    enabled: Boolean = true, progress: FloatState, index: Int, compactHeight: Dp,
-                                   onClick: () -> Unit) {
+                                   onBodyClick: () -> Unit, onActionClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     // One fixed-size measured card. During drag only placement and draw scopes
     // read progress. Reveal an actual rounded surface at its interpolated height
@@ -438,7 +440,9 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
                     cornerRadius = CornerRadius((r - stroke * 0.5f).coerceAtLeast(0f)), style = Stroke(stroke))
             }
         }
-    }.then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})) {
+    }.then(if (enabled) Modifier.clickable(role = Role.Button,
+        onClickLabel = "围绕此内容展开对话", onClick = onBodyClick)
+        else Modifier.clearAndSetSemantics {})) {
         Column(Modifier.fillMaxSize().graphicsLayer {
             alpha = homeDeckDetailAlpha(index, progress.floatValue)
         }.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -454,7 +458,7 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
             val actionShape = RoundedCornerShape(24.dp)
             Box(Modifier.fillMaxWidth().clip(actionShape)
                 .border(BorderStroke(1.dp, scheme.outline), actionShape)
-                .then(if (enabled) Modifier.clickable(onClickLabel = recommendation.action, onClick = onClick) else Modifier)
+                .then(if (enabled) Modifier.clickable(role = Role.Button, onClickLabel = recommendation.action, onClick = onActionClick) else Modifier)
                 .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center) {
                 Text(recommendation.action, style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
@@ -469,6 +473,7 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
  */
 @Composable
 internal fun HomeSuggestionFocusOverlay(recommendation: HomeRecommendation,
+                                       bodyContext: Boolean,
                                        interactive: Boolean,
                                        animScaleOff: Boolean,
                                        onDismiss: () -> Unit) {
@@ -512,6 +517,8 @@ internal fun HomeSuggestionFocusOverlay(recommendation: HomeRecommendation,
             }
             Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurfaceVariant)
+            if (bodyContext) Text("发送文字时将带上此主题", style = MaterialTheme.typography.labelMedium,
+                color = scheme.primary)
         }
     }
 }
