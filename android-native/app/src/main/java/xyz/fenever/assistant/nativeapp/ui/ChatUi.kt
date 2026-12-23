@@ -211,7 +211,6 @@ data class QueuedMsg(val id: String, val text: String,
 /** 插话请求：「就现在发这一条」连同出发时的会话坐标——流收尾时对不上号就把它
  *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
 private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
-private data class VoiceOrigin(val navigation: SessionReadTicket, val identity: RenewalIdentity)
 
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
 private const val QUEUE_DRAFT_KEY = "__draft__"
@@ -1662,12 +1661,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
      * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
     fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,
-                queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null) {
+                queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
+                voiceSource: VoiceOrigin? = null) {
         val queuedItem = queuedDispatch?.item
         val origin = turnScope()
-        val originNavigation = navigation.capture()
-        val requestIdentity = Prefs.requestIdentity()
+        // A delayed recognition result is not a new user send. Its exact
+        // generation/navigation ticket must survive the callback-to-send handoff.
+        val originNavigation = voiceSource?.navigation ?: navigation.capture()
+        val requestIdentity = voiceSource?.identity ?: Prefs.requestIdentity()
         fun sameRequest() = requestIdentity == Prefs.requestIdentity() && hostCurrent()
+        if (voiceSource != null && (queuedDispatch != null || !voiceSource.current(Prefs.requestIdentity()) {
+                navigation.current(it, ::identityCurrent)
+            })) return
+        fun keepVoiceDraft() {
+            if (voiceSource == null || !voiceSource.current(Prefs.requestIdentity()) {
+                    navigation.current(it, ::identityCurrent)
+                }) return
+            val retained = retainVoiceTranscript(input.text, text)
+            if (retained != input.text) input = TextFieldValue(retained, selection = TextRange(retained.length))
+        }
         // Queued dispatch is never put into the live composer pending/draft.
         // If preflight failed before any stream was accepted, restore once in
         // its ORIGINAL bucket, never auto-relay a failed preparation.
@@ -1683,6 +1695,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         if (!sameRequest() || !allowHistoryWrite()) {
+            if (voiceSource != null) { keepVoiceDraft(); return }
             if (sameRequest() && queuedItem == null && input.text.isEmpty() && text.isNotBlank())
                 input = TextFieldValue(text, selection = TextRange(text.length))
             retainUnsentQueue()
@@ -1690,20 +1703,34 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
         if (awaitingReplySync) {
             setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+            keepVoiceDraft()
             retainUnsentQueue()
             return
         }
         if (preparingSend) {
+            if (voiceSource != null) {
+                keepVoiceDraft()
+                setStatus("正在准备发送，请稍等，语音已保留在输入框")
+                return
+            }
             if (queuedItem == null && input.text.isEmpty() && text.isNotBlank())
                 input = TextFieldValue(text, selection = TextRange(text.length))
             setStatus("正在准备发送，请稍等，草稿已保留")
             retainUnsentQueue()
             return
         }
+        // A system voice result can arrive after a separate turn started.
+        // Unlike an explicit manual send, that stale action must not enqueue or
+        // consume the current composer attachments. Keep the transcript editable.
+        if (voiceSource != null && (busy || streamVisible)) {
+            keepVoiceDraft()
+            setStatus("上一轮正在运行，这条语音已保留在输入框")
+            return
+        }
         val replyLease = if (reply != null) currentReply()?.takeIf { it.target == reply } else null
         val replyScope = replyLease?.scope
         val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)
-        if (!sameRequest() || !runScope.current()) { retainUnsentQueue(); return }
+        if (!sameRequest() || runScope.renewal?.identity != requestIdentity || !runScope.current()) { retainUnsentQueue(); return }
         val replyEpoch = sessionEpoch
         val replySid = sessionId
         if (reply != null && (busy || streamVisible)) {
@@ -1967,8 +1994,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceOrigin = remember(navigationStore, sessionId, sessionEpoch) {
         VoiceOrigin(navigation.capture(), catalogIdentity)
     }
-    fun voiceCurrent(origin: VoiceOrigin) = navigation.current(origin.navigation, ::identityCurrent) &&
-        origin.identity == Prefs.requestIdentity()
+    fun voiceCurrent(origin: VoiceOrigin) = origin.current(Prefs.requestIdentity()) {
+        navigation.current(it, ::identityCurrent)
+    }
     val voice = key(voiceOrigin) { rememberVoiceRecorder() }
     val pressSlot = remember(voiceOrigin) { ExternalInputSlot<VoiceOrigin>() }
     val micSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
@@ -2011,8 +2039,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 入口按钮也带上它的名字；另给一条手动的「系统语音输入」备用通路（用户点按
     // 才拉起，不违反第 3 轮"不自动弹"的教训）。
     voice.onFinal = { t ->
-        if (takePress() != null) {
-            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendNow(t)
+        val origin = takePress()
+        if (origin != null) {
+            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendNow(t, voiceSource = origin)
         }
     }
     voice.onError = { m -> if (takePress() != null) setStatus(m, true) }
@@ -2066,7 +2095,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         rememberSystemVoiceFallback(
             onText = { t ->
                 val origin = systemVoiceSlot.consume()
-                if (origin != null && voiceCurrent(origin)) { voiceHintOn = false; sendNow(t) }
+                if (origin != null && voiceCurrent(origin)) { voiceHintOn = false; sendNow(t, voiceSource = origin) }
             },
             onFail = { m ->
                 val origin = systemVoiceSlot.consume()

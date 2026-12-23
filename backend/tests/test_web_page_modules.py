@@ -297,3 +297,91 @@ def test_schedule_put_transport_never_reauth_replays_or_follows_redirect():
     """
     result = subprocess.run([node, "-e", driver],capture_output=True,text=True,timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_provider_view_discards_previous_identity_reads_and_default_receipts():
+    result = _page(r"""
+      const account = id => { addIdentity({user_id:id,username:id}); resetViewForIdentity(); };
+      const record = id => ({id,label:id,model:id,base_url:"https://example.test",has_key:true});
+      const model = id => ({id,name:id,usable:true});
+      const data = id => ({shared:[record(id)],mine:[],default:id,presets:{}});
+      const models = id => ({models:[model(id)],default:id,presets:{}});
+      renderModelSelect = () => {};
+      account("A");
+      pref.provider = "A-choice";
+      let resolveRecords, resolveModels, resolveDefault;
+      API.myProviders = () => new Promise(done => { resolveRecords = done; });
+      API.models = () => new Promise(done => { resolveModels = done; });
+      const oldRecords = loadProviders(), oldModels = loadModels();
+      const row = providerRow(record("A-shared"), "shared");
+      const star = row.children[2].children.find(node => node.title === "设为我的默认");
+      let writes = 0;
+      API.setMyDefaultProvider = () => new Promise(done => { writes++; resolveDefault = done; });
+      const oldDefault = star.onclick();
+
+      account("B");
+      pref.provider = "B-choice";
+      API.myProviders = async () => data("B-choice");
+      API.models = async () => models("B-choice");
+      await loadProviders(); await loadModels();
+      resolveRecords(data("A-private")); resolveModels(models("A-private")); resolveDefault({});
+      await Promise.all([oldRecords,oldModels,oldDefault]);
+      await star.onclick();
+      const switched = [Object.keys(state.providerRecords), state.providers.map(p=>p.id), pref.provider, writes];
+
+      // The owner string becoming A again must not resurrect an earlier request.
+      account("A");
+      let stale;
+      API.myProviders = () => new Promise(done => { stale = done; });
+      const previous = loadProviders();
+      account("B"); account("A");
+      API.myProviders = async () => data("A-new");
+      await loadProviders();
+      stale(data("A-stale"));
+      await previous;
+      const aba = Object.keys(state.providerRecords);
+      // A current same-owner failed sync still applies the local provider choice.
+      API.setMyDefaultProvider = async () => { throw Error("offline"); };
+      API.models = async () => models("A-new");
+      const current = providerRow(record("A-new"), "shared").children[2].children.find(node=>node.title==="设为我的默认");
+      await current.onclick();
+      return {switched, aba, offline:pref.provider};
+    """)
+    assert result == {"switched": [["B-choice"], ["B-choice"], "B-choice", 1],
+                      "aba": ["A-new"], "offline": "A-new"}
+
+
+def test_provider_default_transport_never_replays_across_new_cookie():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node")
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    start, end = api.index("  async function request("), api.index("  /* 断线不重跑整轮")
+    driver = r"""
+      const assert=require("node:assert/strict"), calls=[];
+      const authHeaders=()=>({}),csrfHeaders=()=>({});
+      const NetMinder={note(){},ok(){}};
+      const parseError=async r=>Object.assign(Error("failed"),{status:r.status});
+      const sessionTick=()=>{},noteSessionExpiry=()=>{};
+      const reauthOnce=async()=>{throw Error("must not reauthenticate");};
+      const askAdminReauth=async()=>{throw Error("must not reauthenticate");};
+      const statuses=[401,428,200];
+      const fetch=async(path,opts)=>{
+        calls.push([path,opts]); const status=statuses.shift();
+        return {status,ok:status===200,json:async()=>({})};
+      };
+    """ + api[start:end] + r"""
+    (async()=>{
+      const path="/v1/me/providers/default", body={provider_id:"shared"};
+      await assert.rejects(request(path,{method:"POST",body}),e=>e.status===401);
+      await assert.rejects(request(path,{method:"POST",body}),e=>e.status===428);
+      await request(path,{method:"POST",body});
+      assert.equal(calls.length,3);
+      for(const [p,o] of calls) {
+        assert.equal(p,path); assert.equal(o.redirect,"error");
+        assert.deepEqual(JSON.parse(o.body),body);
+      }
+    })().catch(e=>{console.error(e);process.exitCode=1});
+    """
+    result = subprocess.run([node, "-e", driver], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr

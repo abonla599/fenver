@@ -493,7 +493,7 @@ def assert_body_action_contract(chat, deck, lease):
     assert chat.count("sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)") == 2
     assert "if (!voiceMode) homeRecommendationFocus = null" in chat
     assert "homeRecommendationFocus = null\n                            trySystemVoice()" in chat
-    assert "voiceHintOn = false; sendNow(t)" in chat  # external voice still sends only recognized text
+    assert "voiceHintOn = false; sendNow(t, voiceSource = origin)" in chat  # external voice still sends only recognized text
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
     assert "other != null && scope == other.scope && token === other.token" in lease
     context = lease.split("fun contextualBodyText(", 1)[1]

@@ -9,7 +9,7 @@ STATE = (DIR / "StreamTurnLifecycle.kt").read_text()
 
 def assert_preflight_contract(chat, state):
     send = chat.split("fun sendNow(", 1)[1].split("/* 接力（网页 maybeRelay", 1)[0]
-    assert "val origin = turnScope()" in send and "val originNavigation = navigation.capture()" in send
+    assert "val origin = turnScope()" in send and "val originNavigation = voiceSource?.navigation ?: navigation.capture()" in send
     assert send.index("if (preparingSend)") < send.index("if (busy) {")
     assert "val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)" in send
     assert send.index("OutgoingIntent.capture(") < send.index("outgoingPreflight.reserve(") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
@@ -76,7 +76,7 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
 
 def assert_generation_scope(chat):
     send = chat.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
-    assert send.index("val requestIdentity = Prefs.requestIdentity()") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
+    assert send.index("val requestIdentity = voiceSource?.identity ?: Prefs.requestIdentity()") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
     assert "fun sameRequest() = requestIdentity == Prefs.requestIdentity() && hostCurrent()" in send
     assert send.index("val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)") < send.index("outgoingPreflight.reserve(")
     assert "sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(" in send

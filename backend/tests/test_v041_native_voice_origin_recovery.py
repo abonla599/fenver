@@ -7,12 +7,14 @@ def test_voice_press_permission_and_system_results_use_original_origin():
     chat = (UI / "ChatUi.kt").read_text()
     voice = (UI / "VoiceUi.kt").read_text()
     assert "VoiceOrigin(navigation.capture(), catalogIdentity)" in chat
-    assert "origin.identity == Prefs.requestIdentity()" in chat
+    assert "origin.current(Prefs.requestIdentity())" in chat
+    assert "identity == currentIdentity && navigationCurrent(navigation)" in (UI / "VoiceOrigin.kt").read_text()
     assert "key(voiceOrigin) { rememberVoiceRecorder() }" in chat
     assert "ExternalInputSlot<VoiceOrigin>()" in chat
     assert "pressSlot.dispose()" in chat and "micSlot.dispose(); systemVoiceSlot.dispose()" in chat
     assert "fun takePress() = pressSlot.consume()?.takeIf(::voiceCurrent)" in chat
-    assert "if (takePress() != null)" in chat
+    assert "val origin = takePress()" in chat
+    assert chat.count("sendNow(t, voiceSource = origin)") == 2
     assert "if (takePress() == null) return@denied" in chat
     assert "if (takePress() == null) return@dead" in chat
     assert "if (!pressSlot.begin(voiceOrigin)) return@start" in chat
@@ -27,3 +29,28 @@ def test_voice_press_permission_and_system_results_use_original_origin():
         assert f"val {name} = {name}Ref.value" in voice
     assert "finish(cancelling || !released)" in voice
     assert "if (started && !settled) finish(true)" in voice
+
+
+def test_origin_to_send_preserves_generation_and_navigation_before_any_draft_or_queue():
+    chat = (UI / "ChatUi.kt").read_text()
+    send = chat.split("fun sendNow(", 1)[1].split("fun sendComposer(", 1)[0]
+    assert "val originNavigation = voiceSource?.navigation ?: navigation.capture()" in send
+    assert "val requestIdentity = voiceSource?.identity ?: Prefs.requestIdentity()" in send
+    rejection = "!voiceSource.current(Prefs.requestIdentity())"
+    assert send.index(rejection) < send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("relayQueue.enqueue(")
+    assert "navigation.current(it, ::identityCurrent)" in send
+    assert "runScope.renewal?.identity != requestIdentity" in send
+    assert "sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish" in send
+    assert "requestIdentity = requestIdentity, runScope = runScope" in send
+
+
+def test_late_voice_result_never_enters_busy_relay_or_consumes_another_draft_attachments():
+    chat = (UI / "ChatUi.kt").read_text()
+    send = chat.split("fun sendNow(", 1)[1].split("fun sendComposer(", 1)[0]
+    busy = send.split("if (voiceSource != null && (busy || streamVisible))", 1)[1].split("val replyLease", 1)[0]
+    assert "keepVoiceDraft()" in busy and "return" in busy
+    assert "relayQueue" not in busy and "pending =" not in busy
+    assert send.index("if (voiceSource != null && (busy || streamVisible))") < send.index("relayQueue.enqueue(")
+    retained = send.split("fun keepVoiceDraft()", 1)[1].split("// Queued dispatch", 1)[0]
+    assert "!voiceSource.current(Prefs.requestIdentity())" in retained
+    assert "retainVoiceTranscript(input.text, text)" in retained and "pending" not in retained

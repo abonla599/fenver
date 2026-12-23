@@ -269,6 +269,7 @@ const state = {
   // 缓存）——PUT 是全量语义，拿 /v1/models 的目录项凑等于把 base_url 洗掉。随身份清：
   // 上一个人的 base_url/记录不许跟着下一次保存发出去。
   providerRecords: {},
+  providerViewEpoch: 0, // invalidates in-flight model reads and receipts on identity reset
   modelDetailId: "",        // 右栏现在画的是哪张卡（hover/点击/保存后都只改这一格）
   modelPinned: "",          // 桌面点行钉住的那张卡；非空时 hover 别的行不抢走它
   modelCardOpen: false,     // 手机（无 hover）：点行展开/收起同一张卡
@@ -1447,8 +1448,19 @@ async function submitPwChange() {
 }
 
 /* ---------------- 模型服务 ---------------- */
+function providerViewScope() {
+  return { owner: pref.userId, epoch: state.providerViewEpoch };
+}
+function sameProviderView(scope) {
+  return scope.owner === pref.userId && scope.epoch === state.providerViewEpoch;
+}
+
 async function loadModels() {
-  const data = await API.models();
+  const scope = providerViewScope();
+  let data;
+  try { data = await API.models(); }
+  catch (e) { if (!sameProviderView(scope)) return; throw e; }
+  if (!sameProviderView(scope)) return;
   state.providers = data.models || [];
   // "默认是哪个"只有服务端知道答案（providers.ProviderStore.default() 已经只在
   // 可用的里面挑）。这里抄下来就用它，不再自己按 usable 顺序挑一遍——两侧各挑一次
@@ -1738,6 +1750,7 @@ async function ensureProviderRecord(recordId) {
 /* 能力/上限的写口：成功重读两份真值（清单 + 完整记录），让卡片和清单都跟着
  * 服务端说话；失败把服务端那句人话写在卡上——弹窗会盖掉他正在读的那几个字段。 */
 async function saveModelCapabilities(recordId, patch) {
+  const scope = providerViewScope();
   const rec = state.providerRecords[recordId];
   if (!rec) {
     state.modelDetailError = "没拿到这条模型的完整记录，保存已禁用：模型目录里没有 base_url，"
@@ -1748,15 +1761,19 @@ async function saveModelCapabilities(recordId, patch) {
   try {
     await API.updateProviderCapabilities(providerCapabilityScope(rec), recordId,
       providerCapabilityBody(rec, patch));
+    if (!sameProviderView(scope)) return false;
     state.modelDetailError = "";
     state.modelSaved = { id: recordId, text: `${rec.label} 的能力已保存` };
     // 先重读记录、再重读清单：反过来的话 renderModelChip 会在新缓存落地之前重画卡片，
     // 于是卡片再自己去发一次 /v1/me/providers（第三枪），而两处真值短暂不一致。
     await loadProviders();
+    if (!sameProviderView(scope)) return false;
     await loadModels();
+    if (!sameProviderView(scope)) return false;
     setStatus("模型能力已保存", false);
     return true;
   } catch (e) {
+    if (!sameProviderView(scope)) return false;
     state.modelDetailError = (e && e.message) ? e.message : "保存失败：服务端没给理由";
     await showModelDetail(recordId);
     return false;
@@ -1800,6 +1817,7 @@ function closeModelManage() {
 
 /* 一行的可操作性由服务端的 can_edit 决定，不由"看起来像谁的"决定。 */
 async function renderModelDetail(id) {
+  const scope = providerViewScope();
   const box = $("modelDetail");
   if (!box) return;
   clearNode(box);
@@ -1822,6 +1840,7 @@ async function renderModelDetail(id) {
   const needRecord = canEdit && (state.modelManage
     || !menu || !menu.classList.contains("hidden"));
   const rec = needRecord ? await ensureProviderRecord(pid) : null;
+  if (!sameProviderView(scope) || state.modelDetailId !== id) return;
   const ctl = thinkingControlState(item);
   const choice = thinkingChoice(pid, item);
   const capK = Math.max(1, Number(item.max_context_k) || 64);
@@ -2222,7 +2241,11 @@ function budgetProviderId() {
 }
 
 async function loadProviders() {
-  const data = await API.myProviders();
+  const scope = providerViewScope();
+  let data;
+  try { data = await API.myProviders(); }
+  catch (e) { if (!sameProviderView(scope)) return; throw e; }
+  if (!sameProviderView(scope)) return;
   const admin = isAdmin();
   // 完整记录按 id 缓存这一份（shared + mine）：它是模型卡那次全量 PUT 的**唯一**来源。
   // /v1/models 的目录项不够——那里没有 base_url/api_key_masked/priced 之外的连接字段，
@@ -2255,6 +2278,7 @@ async function loadProviders() {
    mine   = 这个人自己的私有条目，走 /v1/me/providers。
    ★「我的默认」人人可点（含共享条目）——它写的是这个人的偏好，不动别人的配置。 */
 function providerRow(p, scope) {
+  const view = providerViewScope();
   const el = document.createElement("div");
   el.className = "prov";
 
@@ -2281,7 +2305,7 @@ function providerRow(p, scope) {
     btn.textContent = text;
     btn.title = title;
     btn.setAttribute("aria-label", title);
-    btn.onclick = fn;
+    btn.onclick = () => { if (sameProviderView(view)) return fn(); };
     return btn;
   };
   const reload = () => Promise.all([loadProviders(), loadModels()]);
@@ -2302,9 +2326,10 @@ function providerRow(p, scope) {
     ops.append(mk("★", "设为我的默认", async () => {
       try { await API.setMyDefaultProvider(p.id); }
       catch (e) { /* 服务端存不住也要本机先生效：localStorage 是那台设备的答案 */ }
+      if (!sameProviderView(view)) return;
       pref.provider = p.id;
       await reload();
-      renderModelSelect();
+      if (sameProviderView(view)) renderModelSelect();
     }));
   }
   if (scope === "admin") {
@@ -4321,7 +4346,20 @@ function resetViewForIdentity() {
   state.lastUsageBySession = {};
   // 模型卡的记录缓存与卡片本机态同理（Task 9）：那份缓存是全量 PUT 的唯一来源，
   // 换人不清空的话，下一次"保存能力"会把上一个人的 base_url 发到新身份的那扇门里。
+  state.providerViewEpoch += 1;
   state.providerRecords = {};
+  state.providers = [];
+  state.serverDefault = null;
+  state.myDefault = null;
+  state.presets = {};
+  $("sharedProvList").innerHTML = "";
+  $("myProvList").innerHTML = "";
+  $("presetRow").innerHTML = "";
+  $("modelList").innerHTML = "";
+  $("modelDetail").innerHTML = "";
+  $("modelSel").innerHTML = "";
+  $("modelChip").classList.add("hidden");
+  $("modelMenu").classList.add("hidden");
   state.modelDetailId = "";
   state.modelPinned = "";
   state.modelCardOpen = false;
