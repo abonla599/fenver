@@ -241,99 +241,6 @@ private fun canRelay(normal: Boolean, sameSession: Boolean, foreground: Boolean,
 private fun relayImageBlocked(atts: List<AttItem>, vision: Boolean): Boolean =
     atts.any { it.kind == "image" } && !vision
 
-/* ---------------- 过程留痕（v0.29.0） ----------------
- * 步的形状与服务端 core/stream_events.py 的 step_* 同构（kind 分 thinking/tool/
- * search/omitted），网页 accumulateTrace 的 UI 原生化：流上四类过程帧并进一份列表，
- * 历史回放（StoredMessage.trace / done.trace）翻译成同一模型，面板只渲染一份。
- * 安全纪律与网页逐条对齐：所有字段一律纯文本渲染，绝不从不安全文本里造可点区间；
- * 链接只在客户端复查 http(s) 前缀之后才挂点击（服务端那道过滤不算信任前提）。 */
-data class TraceHit(val title: String, val url: String, val snippet: String)
-
-data class TraceItem(
-    val kind: String,                 // thinking / tool / search / omitted（认不出的原样留 kind）
-    val text: String = "",            // thinking 正文；认不出的步的回退文案
-    val id: String = "",              // tool_call ↔ tool_result 的配对键
-    val name: String = "",
-    val label: String = "",
-    val pending: Boolean = false,     // tool_call 已发、tool_result 还没等到
-    val ok: Boolean = false,
-    val summary: String = "",
-    val elapsedMs: Int = 0,
-    val truncated: Boolean = false,
-    val query: String = "",
-    val results: List<TraceHit> = emptyList(),
-    val source: String = "",          // 降级链实际出结果的源名（v0.32 W3 上屏；老步没有）
-    val omitted: Int = 0,
-)
-
-/* v0.31 审批卡片状态。与 PWA holder._approval 同一份形状。
- * 文案与 backend/app/core/approval.py 的 APPROVAL_TITLE 等逐字对齐（契约测试钉死）。 */
-/* 落盘步 → UI 步：全量读法（缺键给空值），认不出的 kind 不猜形状、只把能给的字留下。 */
-private fun jtStr(o: JsonObject, k: String): String =
-    (o[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
-private fun jtBool(o: JsonObject, k: String): Boolean =
-    (o[k] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull() ?: false
-private fun jtInt(o: JsonObject, k: String): Int =
-    (o[k] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0
-
-internal fun traceFromStored(steps: List<JsonObject>?): List<TraceItem> =
-    (steps ?: emptyList()).mapNotNull { o ->
-        val kind = jtStr(o, "kind")
-        if (kind.isEmpty()) return@mapNotNull null
-        when (kind) {
-            "thinking" -> TraceItem(kind, text = jtStr(o, "text"))
-            "omitted" -> TraceItem(kind, omitted = jtInt(o, "count"))
-            "tool" -> TraceItem(kind, id = jtStr(o, "id"), name = jtStr(o, "name"),
-                label = jtStr(o, "label"), pending = jtBool(o, "pending"),
-                ok = jtBool(o, "ok"), summary = jtStr(o, "summary"),
-                elapsedMs = jtInt(o, "elapsed_ms"), truncated = jtBool(o, "truncated"))
-            "search" -> TraceItem(kind, id = jtStr(o, "id"), query = jtStr(o, "query"),
-                source = jtStr(o, "source"),
-                results = (o["results"] as? JsonArray)?.mapNotNull { r ->
-                    val rj = r as? JsonObject ?: return@mapNotNull null
-                    TraceHit(jtStr(rj, "title"), jtStr(rj, "url"), jtStr(rj, "snippet"))
-                } ?: emptyList())
-            else -> TraceItem(kind, text = jtStr(o, "text")
-                .ifEmpty { jtStr(o, "summary") }.ifEmpty { jtStr(o, "label") })
-        }
-    }
-
-/* UI 步 → 落盘步：PUT 全量替换会把不带 trace 的消息在服务端抹平，这里必须把
- * 四型步原样写回（未知 kind 退化成 kind+text 回环，不再丢整步）。 */
-internal fun traceToJson(steps: List<TraceItem>): List<JsonObject> = steps.map { t ->
-    buildJsonObject {
-        put("kind", t.kind)
-        when (t.kind) {
-            "thinking" -> put("text", t.text)
-            "omitted" -> put("count", t.omitted)
-            "tool" -> {
-                put("id", t.id); put("name", t.name); put("label", t.label)
-                put("ok", t.ok); put("summary", t.summary)
-                put("elapsed_ms", t.elapsedMs); put("truncated", t.truncated)
-            }
-            "search" -> {
-                put("id", t.id); put("query", t.query)
-                // 与服务端 step_search 同一先例：没有 source 就不出现这个键
-                if (t.source.isNotEmpty()) put("source", t.source)
-                put("results", JsonArray(t.results.map { r ->
-                    buildJsonObject {
-                        put("title", r.title); put("url", r.url); put("snippet", r.snippet)
-                    }
-                }))
-            }
-            else -> put("text", t.text)
-        }
-    }
-}
-
-/** 流已经不会再有 tool_result 了：把还挂着"进行中"的步收落成一句话，别让它永远悬着。 */
-private fun closePendingTrace(steps: List<TraceItem>): List<TraceItem> = steps.map {
-    if (it.kind == "tool" && it.pending)
-        it.copy(pending = false, ok = false,
-            summary = it.summary.ifEmpty { "没等到这一步的结果" })
-    else it
-}
-
 /* 一条已落地的消息。transient = 网页 runStream 失败那条 ⚠️ 气泡：看得见，
  * 但 replaceMessages/outbound 都把它滤掉，不发给服务端、不混进上下文。
  * trace/traceExpanded（v0.29.0）：这条回答的过程步与面板开合。开合记在消息上
@@ -1612,16 +1519,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()
             fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()
             val acc = StringBuilder()
-            // 过程步的本地累积（网页 holder.trace 的原生对位）：只 append 不重排，
-            // 每帧发布一份快照给组合读（思考帧服务端已按 120 字/0.4 秒攒片，频率可控）。
-            val traceAcc = ArrayList<TraceItem>()
-            fun publishTrace() { streamUi.publishTrace(traceAcc) }
-            var doneTrace = emptyList<JsonObject>()   // done 带回的权威步序（服务端裁过）
-            // 落定形状：done.trace 是含 omitted 的权威版，优先用它——屏幕上的过程与
-            // 重开会话后看到的才是同一份；没有（老服务端/半途断）就用本地累积收掉未决步。
-            fun settledTrace(): List<TraceItem> =
-                if (doneTrace.isNotEmpty()) closePendingTrace(traceFromStored(doneTrace))
-                else closePendingTrace(traceAcc.toList())
+            // One reducer per run, never shared across navigation generations.
+            val traceBuffer = StreamTraceBuffer()
+            fun settledTrace(): List<TraceItem> = traceBuffer.settledTrace()
             // 面板开合：用户点过就带走他的选择；没点过，落定即自动折叠。
             fun settledExpanded(): Boolean = streamUi.settledExpanded()
             var doneId: String? = null
@@ -1638,9 +1538,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             var staleSwept = false
             // v0.39 性能 A 包：发布 ticker（try 内启动、finally 先 cancel 再清槽）。
             var publishJob: Job? = null
-            // v0.35 #99：流上出现挂起前缀 = "去读一次任务"。它只是触发器，不是状态；
-            // 帧上没有任务身份，真正在等哪一条由列表 + 详情两个 GET 回答。
-            var sawSuspend = false
             // v0.39 修复批：pid/atts/payload 的构造三行整体挪进 try 内的第一段。
             // 留在 try 外时任一抛错（provider 恰好被删、消息体形状意外）都会绕过
             // catch/finally——busy、streamText、streamActive 永久卡在真值上：busy
@@ -1706,55 +1603,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     when (ev) {
                         is ChatEvent.Start -> actions.observeRun(control, ev.runId)
                         is ChatEvent.Content -> acc.append(ev.text)
-                        // v0.29.0 过程帧：与网页 accumulateTrace 同规则 —— 连续 thinking
-                        // 并进最后一步（30 个分片不许变 30 行）、tool_result 按 id 认领它的
-                        // tool_call（id 对不上就退化成配最近的 pending）、search 一步一行。
-                        is ChatEvent.Thinking -> {
-                            val text = ev.text
-                            if (text.isNotEmpty()) {
-                                val last = traceAcc.lastIndex
-                                if (last >= 0 && traceAcc[last].kind == "thinking")
-                                    traceAcc[last] = traceAcc[last].copy(
-                                        text = traceAcc[last].text + text)
-                                else traceAcc.add(TraceItem("thinking", text = text))
-                                publishTrace()
-                            }
-                        }
-                        is ChatEvent.ToolCall -> {
-                            // 参数（arguments/arguments_text）这一版不占行：网页面板也没画，
-                            // 折叠着读的是 label；帧照收不误，界面上多一格是一期的事。
-                            traceAcc.add(TraceItem("tool", id = ev.id, name = ev.name,
-                                label = ev.label.ifEmpty { ev.name }, pending = true))
-                            publishTrace()
-                        }
-                        is ChatEvent.ToolResult -> {
-                            // 挂起这一枪只说明"值得去读一次任务"：逐字前缀取自
-                            // backend/app/tools/response.py，判据仍只认 GET 回来的状态。
-                            if (ev.summary.startsWith(TaskCard.SUSPEND_PREFIX)) sawSuspend = true
-                            val at = traceAcc.indexOfLast {
-                                it.kind == "tool" && it.pending &&
-                                    (ev.id.isEmpty() || it.id == ev.id)
-                            }
-                            if (at < 0) {
-                                traceAcc.add(TraceItem("tool", id = ev.id, name = ev.name,
-                                    label = ev.name.ifEmpty { "工具调用" },
-                                    ok = ev.ok, summary = ev.summary,
-                                    elapsedMs = ev.elapsedMs, truncated = ev.truncated))
-                            } else {
-                                traceAcc[at] = traceAcc[at].copy(pending = false,
-                                    name = ev.name.ifEmpty { traceAcc[at].name },
-                                    ok = ev.ok, summary = ev.summary,
-                                    elapsedMs = ev.elapsedMs, truncated = ev.truncated)
-                            }
-                            publishTrace()
-                        }
-                        is ChatEvent.Search -> {
-                            traceAcc.add(TraceItem("search", id = ev.id, query = ev.query,
-                                source = ev.source,
-                                results = ev.results.map {
-                                    TraceHit(it.title, it.url, it.snippet)
-                                }))
-                            publishTrace()
+                        is ChatEvent.Thinking, is ChatEvent.ToolCall,
+                        is ChatEvent.ToolResult, is ChatEvent.Search -> {
+                            if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)
                         }
                         // v0.31 审批帧：不进 trace 面板，单独显示确认卡片。
                         is ChatEvent.ApprovalRequest -> {
@@ -1770,7 +1621,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             doneId = ev.messageId; doneModel = ev.model
                             doneStatus = ev.status
                             if (ev.fullText.isNotEmpty()) doneFullText = ev.fullText
-                            if (ev.trace.isNotEmpty()) doneTrace = ev.trace
+                            traceBuffer.accept(ev)
                             // done.usage 落账（含 cancelled 终帧——服务端 billed 照发）：
                             // mine() 为假（切了会话）就不落，别让这一轮的用量记到新会话
                             // 头上；环读数吃快照 map，落账即自动跟上，不另起刷新链。
@@ -1890,7 +1741,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 取消态下它自己会再抛 CancellationException——必须 runCatching 接住并留在
                 // NonCancellable 块内：裸调一抛，后面的 afterStreamEnd 就被截掉，
                 // forceNext 插话隐身（用户点了「立即插话」却什么都没有）。
-                if (sawSuspend && sameIdentity())
+                if (traceBuffer.sawSuspend && sameIdentity())
                     runCatching { refreshTaskCard() }
                 if (!historyWritesBlocked()) {
                     if (mine() && !failed && !stopped && !needHistory && !awaitingReplySync) setStatus("")

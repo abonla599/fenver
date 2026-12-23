@@ -76,13 +76,40 @@ python -m pytest -q backend/tests/test_task_center.py \
 
 Android pure Java 任务状态、旧/新服务列表和身份绑定可用 JDK17 本地 JVM 跑；项目的 Gradle 单元测试包含 Kotlin/OkHttp loopback fixture（307、503、401、响应丢失、身份切换），它不需要真设备或真实模型。模块编译和网络替身只能证明受测代码/契约，服务端并发由 ASGI fixture 证明；D01–D15 真机/UI/跨真实客户端与签名升级均需独立记录。
 
-## 4. 验收回执模板
+## 4. 交互性能专项：键盘、首页叠卡和长会话（待实测）
+
+这里的目标是提升实际真机手感，而不只是让 MVVM 或 JVM 测试通过。录屏仅用于确认界面移动的先后、跳变、回弹和遮挡；录制帧率、编码器与设备刷新率不同，不能从录屏宣称 App 达到了某个 FPS。
+
+在同一测试机、同一 Android/输入法版本、同一刷新率及动画倍率、相同测试账号/隔离服务和相同数据下，比较旧预览与新候选。保持相同构建类型；正式性能验收另用两份同等优化、可 profile 的非 debug 构建（测试签名，不使用正式密钥）。先预热，再交错进行至少三轮；避免低电量/过热、后台下载、录屏和调试器影响测量。录屏作为独立的视觉验收轮。仅使用不含真实个人信息的测试数据。
+
+| ID | 固定操作 | 视觉与功能验收 |
+|---|---|---|
+| P01 | 空白会话，短点输入框打开键盘、系统返回收起；连续十组，上下转换中交替触发 | 输入框与 IME 同步移动，不先跳双行再跟随；首页平滑退出/恢复，无长时间空白、闪动、露底；旧 hide/focus 请求不关闭新键盘 |
+| P02 | 长会话底部/阅读历史中部，打开键盘、输入多行、粘贴、收键盘，再切语音与附件 | 输入框不被遮挡；消息列表尊重阅读位置，草稿/引用/附件保持；按住语音拖动取消、松手发送仍各自触发一次，聊天内容可见 |
+| P03 | 收起叠卡，从卡片、标题以上的空白处及屏幕中下部各做五个短上滑，再分别短下滑 | 卡片、标题和下方建议随同一手势连续展开和收合；手势结束到正确终点，无反弹到错误状态；展开卡片等宽等高；输入框始终稳定 |
+| P04 | 完全展开后连续滚动到列表末尾，再下滑回顶部并继续拖动 | 展开后内容可自然滚动；回到顶部才继续收合；卡片不跳换、不截断 CTA；输入框/建议状态正确 |
+| P05 | 同一假 provider 的长文本分段流式回复、阅读历史、停止、重新进入会话 | 滚动和输入响应不被流式更新卡住；停止一次、不会重复发送；回复和引用仍正确 |
+
+有授权的专用测试设备可先用 adb 做快速回归。每个测试项每轮先重置、立即做该项目、立即收集一次（最近帧窗口有限，单项不要混合多种交互）：
+
+```bash
+adb -s <test_serial> shell dumpsys gfxinfo <tested_package> reset
+# 实际完成 P01 / P02 / P03 / P04 / P05 中的一项，立即收集
+adb -s <test_serial> shell dumpsys gfxinfo <tested_package> > run-summary.txt
+adb -s <test_serial> shell dumpsys gfxinfo <tested_package> framestats > run-frames.txt
+```
+
+记录每轮 Total frames rendered、Janky frames（使用相同 Android 统计口径）、提供的 P50/P95/P99、测试项和实际屏幕刷新率；缺字段则注明，不填零。固定刷新率下帧预算约为 60 Hz 16.67 ms、90 Hz 11.11 ms、120 Hz 8.33 ms，不能与不同系统/刷新率混比，不把 gfxinfo 的统计当作整个屏幕合成或 IME 进程的测量。更正式的 Android Macrobenchmark 在 API 31+ 记录 frameOverrunMs 的 P50/P95/P99（正值代表超过该帧时限），结合 frameDurationCpuMs 及 Perfetto 系统跟踪区分应用主线程、RenderThread、输入法及窗口合成。目标为在匹配轮次中降低高百分位和卡顿占比且无 P01–P05 视觉/功能回退，而不是任意固定 FPS 声明；如高百分位仍差，先查系统跟踪再决定下一次重构。
+
+参考：[Android dumpsys](https://developer.android.com/tools/dumpsys) / [Macrobenchmark 指标](https://developer.android.com/topic/performance/benchmarking/macrobenchmark-metrics)。没有真机或隔离服务时，记录 BLOCKED；CI 的 Kotlin/JVM 用例或成功打包不能代替上述实测。
+
+## 5. 验收回执模板
 
 - 候选 commit / APK SHA-256 / cert SHA-256 / applicationId / versionName、versionCode：
 - 旧 APK 来源 / SHA-256 / cert SHA-256 / versionName、versionCode：
 - Android 型号与系统（设备序列号掩码）、浏览器版本 / 测试服务 commit 与临时数据根：
 - 隔离/HTTPS/出网闸证明、假模型/工具调用计数：
-- D01–D15：PASS/FAIL/BLOCKED（附每项可复现证据）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
+- D01–D15、P01–P05：PASS/FAIL/BLOCKED（附每项可复现证据及性能基线/候选三轮统计）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
 - 未通过项和阻碍：不能用“未发现问题”替代成功证据。
 - 清理确认：测试服务、临时权限和测试账号；生产未改动。
 

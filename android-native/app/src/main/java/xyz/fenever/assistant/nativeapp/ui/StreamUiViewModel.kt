@@ -44,8 +44,8 @@ internal class StreamUiViewModel : ViewModel() {
     fun publishText(value: String) {
         if (mounted && active.value && text.value != null && text.value != value) text.value = value
     }
-    fun publishTrace(value: List<TraceItem>) {
-        if (mounted && active.value && text.value != null) trace.value = value.toList()
+    fun publishTrace(value: StreamTraceBuffer) {
+        if (mounted && active.value && text.value != null) trace.value = value.liveSnapshot()
     }
     fun toggleTrace() {
         if (!mounted || !active.value || text.value == null) return

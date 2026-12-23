@@ -81,9 +81,9 @@ class HomeDeckStateTest {
         val intent = HomeDeckDragIntent().apply { start(false); record(-20f, 100f) }
         assertEquals(1f, homeDeckDragProgress(0.98f, -20f, 100f), 0.001f)
         assertTrue(homeDeckSettleExpanded(intent, 0f, 500f))
-        assertEquals(120, homeDeckSettleDurationMs(1f, 1f))
-        assertEquals(260, homeDeckSettleDurationMs(0f, 1f))
-        assertEquals(190, homeDeckSettleDurationMs(0.5f, 0f))
+        assertEquals(150, homeDeckSettleDurationMs(1f, 1f))
+        assertEquals(390, homeDeckSettleDurationMs(0f, 1f))
+        assertEquals(270, homeDeckSettleDurationMs(0.5f, 0f))
         assertTrue(homeDeckSettleDurationMs(0.9f, 1f) < homeDeckSettleDurationMs(0.4f, 1f))
     }
     @Test fun curatedStartersAreStableDistinctAndRotate() {
@@ -114,6 +114,43 @@ class HomeDeckStateTest {
         assertEquals(0.7f, homeDeckLayerScale(0.4f, 0.5f), 0.001f)
         assertEquals(1f, homeDeckLayerScale(0.4f, 1f), 0.001f)
     }
+    @Test fun shortIntentCommitsWithoutTeleportingDeckGeometry() {
+        val m = HomeDeckMotion()
+        assertTrue(m.begin(true))
+        val partial = m.move(0f, -100f, 100f, true)
+        assertEquals(100f / 220f, partial, 0.001f)
+        assertTrue(partial < 0.5f)
+        m.finish(0f, 500f, true)
+        assertTrue(m.expanded)
+        assertTrue(m.begin(true))
+        val reverse = m.move(1f, 20f, 100f, true)
+        assertTrue(reverse > 0.90f)
+        m.finish(0f, 500f, true)
+        assertFalse(m.expanded)
+    }
+
+    @Test fun opaqueSurfaceRevealsNativeScaleAndStaggeredContent() {
+        assertEquals(72f, homeDeckVisibleHeight(72f, 160f, 0f), 0.001f)
+        assertEquals(116f, homeDeckVisibleHeight(72f, 160f, 0.5f), 0.001f)
+        assertEquals(160f, homeDeckVisibleHeight(72f, 160f, 1f), 0.001f)
+        assertEquals(52f, homeDeckVisibleHeight(72f, 52f, 0.5f), 0.001f)
+        assertEquals(0f, homeDeckVisibleHeight(72f, 0f, 0.5f), 0.001f)
+        assertEquals(1f, homeDeckCompactContentAlpha(0f), 0.001f)
+        assertEquals(0f, homeDeckCompactContentAlpha(0.4f), 0.001f)
+        repeat(3) { i ->
+            assertEquals(0f, homeDeckDetailAlpha(i, 0f), 0.001f)
+            assertEquals(1f, homeDeckDetailAlpha(i, 1f), 0.001f)
+        }
+        var previous = -1f
+        for (i in 0..100) {
+            val p = i / 100f
+            val front = homeDeckDetailAlpha(0, p)
+            assertTrue(front >= previous)
+            assertTrue(front >= homeDeckDetailAlpha(1, p))
+            assertTrue(homeDeckDetailAlpha(1, p) >= homeDeckDetailAlpha(2, p))
+            previous = front
+        }
+    }
     @Test fun localMotionRejectsIneligibleAndCancelledGestures() {
         val m = HomeDeckMotion()
         assertFalse(m.begin(false))
@@ -121,7 +158,7 @@ class HomeDeckStateTest {
         assertTrue(m.begin(true))
         assertFalse(m.begin(true))
         val p = m.move(0f, -25f, 100f, true)
-        assertEquals(0.25f, p, 0.001f)
+        assertEquals(25f / 220f, p, 0.001f)
         assertEquals(p, m.move(p, -30f, 100f, false), 0.001f)
         m.finish(-700f, 500f, false)
         assertFalse(m.dragging)

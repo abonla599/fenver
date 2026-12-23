@@ -42,6 +42,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
@@ -60,14 +69,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 // Upper deck suggestions are independently curated conversation templates, not service integrations.
-private data class HomeRecommendation(val title: String, val description: String, val prompt: String)
+private data class HomeRecommendation(val title: String, val description: String, val prompt: String, val icon: FenverIcon)
 private val HOME_RECOMMENDATIONS = listOf(
     HomeRecommendation("整理今天的任务", "列清优先级，找出今天最值得先做的事。",
-        "帮我整理今天的任务。先问我有哪些待办、截止时间和可用时间，再给出优先级和可执行计划。"),
+        "帮我整理今天的任务。先问我有哪些待办、截止时间和可用时间，再给出优先级和可执行计划。", FenverIcon.Schedule),
     HomeRecommendation("读一份资料", "把资料中的结论、要点和疑问梳理清楚。",
-        "我想读一份资料。请等我提供资料，再帮我提炼核心结论、重点和需要进一步确认的问题。"),
+        "我想读一份资料。请等我提供资料，再帮我提炼核心结论、重点和需要进一步确认的问题。", FenverIcon.File),
     HomeRecommendation("继续推进一个项目", "回顾目标和阻塞，明确下一步行动。",
-        "帮我推进一个项目。先问我项目目标、当前进度和遇到的阻塞，再一起确定下一步行动。"),
+        "帮我推进一个项目。先问我项目目标、当前进度和遇到的阻塞，再一起确定下一步行动。", FenverIcon.StepDone),
 )
 
 /** Visual interaction belongs to the currently mounted empty viewport, not ChatScreen.
@@ -251,6 +260,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         // composer differently. The centre and all final card endpoints stay fixed.
         val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
         val compactSpace = 158f * fontScale
+        val compactCardHeight = (72f * fontScale).dp
         val quickHeight = minOf(150f * fontScale, (maxHeight.value - compactSpace).coerceAtLeast(0f))
         val collapsedLift = ((maxHeight.value - quickHeight - compactSpace) * 0.5f)
             .coerceAtLeast(0f).dp
@@ -289,6 +299,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                     HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
                         HomeRecommendationCard(recommendation,
                             modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady && interactive,
+                            progress = progress, index = index, compactHeight = compactCardHeight,
                             onClick = { onSuggestion(recommendation.prompt) })
                     }
                 }) { measurables, constraints ->
@@ -297,7 +308,6 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                     val cardHeight = measurables.maxOf { it.minIntrinsicHeight(width) }.coerceAtLeast(1)
                     val gap = 8.dp.roundToPx()
                     val peek = 8.dp.toPx()
-                    val compactScale = (72.dp.toPx() / cardHeight).coerceIn(0.25f, 1f)
                     val cards = measurables.map { it.measure(Constraints.fixed(width, cardHeight)) }
                     val expandedHeight = cardHeight * count + gap * (count - 1)
                     layout(width, expandedHeight.coerceIn(constraints.minHeight, constraints.maxHeight)) {
@@ -307,21 +317,20 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                                 val p = progress.floatValue.coerceIn(0f, 1f)
                                 val collapsedY = liftPx + peek * index
                                 translationY = homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)
-                                scaleX = homeDeckLayerScale(1f - index * 0.045f, p)
-                                scaleY = homeDeckLayerScale(compactScale, p)
-                                alpha = p
-                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(0.5f, 0f)
+                                // Shape reveal is draw-only inside the card. Never scale
+                                // glyphs or the CTA with the surface geometry.
                             }
                         }
                     }
                 }
-                // Keep this lightweight compact tree mounted. Alpha and translation
-                // crossfade without inserting/removing a layout at the animation endpoint.
-                CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(),
+                // Only the compact summary is overlaid; the actual measured cards above
+                // supply the visible surfaces and rear peeks throughout the transition.
+                // Never crossfade the complete card stack into a second stack.
+                CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(), compactCardHeight,
                     modifier = Modifier.fillMaxWidth().testTag("home-deck-compact").graphicsLayer {
                         val p = progress.floatValue.coerceIn(0f, 1f)
                         translationY = liftPx * (1f - p)
-                        alpha = 1f - p
+                        alpha = homeDeckCompactContentAlpha(p)
                     },
                     enabled = compactReady && interactive,
                     onOpen = { latestChange(true) })
@@ -339,56 +348,80 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
 }
 
 @Composable
-private fun CompactHomeRecommendation(recommendation: HomeRecommendation, modifier: Modifier,
-                                      enabled: Boolean, onOpen: () -> Unit) {
+private fun CompactHomeRecommendation(recommendation: HomeRecommendation, compactHeight: Dp,
+                                      modifier: Modifier, enabled: Boolean, onOpen: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(18.dp)
-    Box(modifier.widthIn(max = 440.dp)) {
-        // Only the surfaces peek out. No duplicate semantics or repeated CTA in collapsed mode.
-        Box(Modifier.matchParentSize().padding(start = 20.dp, end = 20.dp, top = 12.dp)
-            .background(scheme.surfaceVariant, shape)
-            .border(BorderStroke(1.dp, scheme.outline), shape))
-        Box(Modifier.matchParentSize().padding(start = 10.dp, end = 10.dp, top = 6.dp, bottom = 5.dp)
-            .background(scheme.surfaceVariant, shape)
-            .border(BorderStroke(1.dp, scheme.outline), shape))
-        Row(Modifier.fillMaxWidth().padding(bottom = 12.dp).clip(shape)
-            .background(scheme.surface, shape).border(BorderStroke(1.dp, scheme.outline), shape)
-            .then(if (enabled) Modifier.clickable(onClickLabel = "展开推荐", onClick = onOpen)
-                else Modifier.clearAndSetSemantics {})
-            .heightIn(min = 64.dp).padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
-                    color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(recommendation.description, style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
-            FenverIcon(FenverIcon.ChevronDown, scheme.onSurfaceVariant, Modifier.size(16.dp))
+    // This overlay is text and click target only: the actual front card supplies
+    // the shape, fill and border, and the other actual cards supply the peeks.
+    Row(modifier.widthIn(max = 440.dp).fillMaxWidth()
+        .clip(RoundedCornerShape(20.dp))
+        .then(if (enabled) Modifier.clickable(onClickLabel = "展开推荐", onClick = onOpen)
+            else Modifier.clearAndSetSemantics {})
+        .heightIn(min = compactHeight).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        FenverIcon(recommendation.icon, scheme.primary, Modifier.size(22.dp))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(recommendation.description, style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        FenverIcon(FenverIcon.ChevronDown, scheme.onSurfaceVariant, Modifier.size(16.dp))
     }
 }
 
 @Composable
 private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier: Modifier = Modifier,
-                                   enabled: Boolean = true, onClick: () -> Unit) {
+                                   enabled: Boolean = true, progress: FloatState, index: Int, compactHeight: Dp,
+                                   onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val shape = RoundedCornerShape(20.dp)
-    Column(modifier.clip(shape).background(scheme.surface, shape)
-        .border(BorderStroke(1.dp, scheme.outline), shape)
-        .then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})
-        .padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text(recommendation.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-        Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
-            color = scheme.onSurfaceVariant)
-        Spacer(Modifier.weight(1f))
-        Box(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-            .background(scheme.surfaceVariant)
-            .then(if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick) else Modifier)
-            .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
-            contentAlignment = Alignment.Center) {
-            Text("填入输入框", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
+    // One fixed-size measured card. During drag only placement and draw scopes
+    // read progress. Reveal an actual rounded surface at its interpolated height
+    // and width rather than scaling the layer (and squashing all of its glyphs).
+    Box(modifier.drawWithCache {
+        val outline = Path()
+        val radius = 20.dp.toPx()
+        val stroke = 1.dp.toPx()
+        val compactHeightPx = compactHeight.toPx()
+        onDrawWithContent {
+            val p = progress.floatValue.coerceIn(0f, 1f)
+            val width = size.width * homeDeckLayerScale(1f - index * 0.045f, p)
+            val height = homeDeckVisibleHeight(compactHeightPx, size.height, p)
+            val inset = (size.width - width) * 0.5f
+            val r = radius.coerceAtMost(height * 0.5f)
+            outline.reset()
+            outline.addRoundRect(RoundRect(Rect(inset, 0f, inset + width, height), radiusX = r, radiusY = r))
+            clipPath(outline) {
+                drawRoundRect(scheme.surface, topLeft = Offset(inset, 0f),
+                    size = Size(width, height), cornerRadius = CornerRadius(r))
+                this@onDrawWithContent.drawContent()
+                drawRoundRect(scheme.outline, topLeft = Offset(inset + stroke * 0.5f, stroke * 0.5f),
+                    size = Size((width - stroke).coerceAtLeast(0f), (height - stroke).coerceAtLeast(0f)),
+                    cornerRadius = CornerRadius((r - stroke * 0.5f).coerceAtLeast(0f)), style = Stroke(stroke))
+            }
+        }
+    }.then(if (enabled) Modifier else Modifier.clearAndSetSemantics {})) {
+        Column(Modifier.fillMaxSize().graphicsLayer {
+            alpha = homeDeckDetailAlpha(index, progress.floatValue)
+        }.padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FenverIcon(recommendation.icon, scheme.primary, Modifier.size(22.dp))
+                Text(recommendation.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+            }
+            Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant)
+            Spacer(Modifier.weight(1f))
+            val actionShape = RoundedCornerShape(24.dp)
+            Box(Modifier.fillMaxWidth().clip(actionShape)
+                .border(BorderStroke(1.dp, scheme.outline), actionShape)
+                .then(if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick) else Modifier)
+                .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center) {
+                Text("填入输入框", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
+            }
         }
     }
 }

@@ -64,7 +64,16 @@ def assert_layer_only_contract(source):
     assert "val finalY = (cardHeight + gap) * index" in geometry
     assert "progress.floatValue.coerceIn(0f, 1f)" in layers
     assert "homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)" in layers
-    assert "homeDeckLayerScale(compactScale, p)" in layers
+    assert "scaleY =" not in layers and "scaleX =" not in layers
+    assert "alpha = p" not in layers
+    card = source.split("private fun HomeRecommendationCard", 1)[1].split("/** Empty-chat starters", 1)[0]
+    assert "drawWithCache {" in card
+    draw = card.split("drawWithCache {", 1)[1].split("onDrawWithContent {", 1)
+    assert "progress.floatValue" not in draw[0]
+    assert "homeDeckVisibleHeight(compactHeightPx, size.height, p)" in draw[1]
+    assert "clipPath(outline)" in draw[1] and "drawRoundRect(scheme.surface" in draw[1]
+    assert "homeDeckDetailAlpha(index, progress.floatValue)" in card
+    assert "scaleY =" not in card and "scaleX =" not in card
     quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
     assert "progress.floatValue" not in quick
@@ -78,6 +87,8 @@ def test_deck_measurement_and_quick_rows_do_not_follow_progress():
         ("val width = constraints.maxWidth", "val p = progress.floatValue; val width = constraints.maxWidth"),
         ("heightIn(max = maxHeight)", "heightIn(max = maxHeight * progress.floatValue)"),
         ("it.measure(Constraints.fixed(width, cardHeight))", "it.measure(Constraints.fixed(width, cardHeight)); it.measure(Constraints.fixed(width, cardHeight))"),
+        ("// Shape reveal is draw-only inside the card.", "scaleY = p // Shape reveal is draw-only inside the card."),
+        ("val outline = Path()", "val outline = Path(); val p = progress.floatValue"),
     ):
         # Restrict width mutation to the actual deck measure block.
         if before.startswith("val width"):
@@ -107,10 +118,12 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     compact = hero.split("private fun CompactHomeRecommendation", 1)[1].split("private fun HomeRecommendationCard", 1)[0]
     assert compact.count("maxLines = 1, overflow = TextOverflow.Ellipsis") == 2
     assert "填入输入框" not in compact
-    assert compact.count("Modifier.matchParentSize()") == 2
+    assert "Modifier.matchParentSize()" not in compact
+    assert ".background(" not in compact and ".border(" not in compact
+    assert "homeDeckCompactContentAlpha(p)" in hero
     assert "onSuggestion(recommendation.prompt)" in hero
     assert 'Text("填入输入框"' in hero
-    assert "return homeDeckDragProgress(progress, delta, range)" in STATE
+    assert "return homeDeckDragProgress(progress, delta, homeDeckVisualRange(range))" in STATE
     assert "expanded = homeDeckSettleExpanded" in STATE
     assert "animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target)" in DECK
     assert "if (animScaleOff) progress.floatValue = target" in DECK

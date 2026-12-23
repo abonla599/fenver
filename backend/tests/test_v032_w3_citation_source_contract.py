@@ -324,15 +324,50 @@ def test_accumulate_keeps_source_and_omits_the_key_when_absent():
     assert "source" not in out["without"], "空 source 不许以空键的形式被回写进会话"
 
 
+def _assert_native_search_pipeline(kt: str, reducer: str, vm: str):
+    # Keep the live, history, and writeback checks in their actual owner, not a
+    # comment or an unmounted duplicate of the original ChatUi implementation.
+    search = reducer.split("is ChatEvent.Search ->", 1)[1].split("is ChatEvent.Done ->", 1)[0]
+    assert "source = event.source" in search, "原生的流内累积丢了 source"
+    assert 'source = jtStr(o, "source")' in reducer, "原生的历史回放丢了 source"
+    assert 'if (t.source.isNotEmpty()) put("source", t.source)' in reducer, \
+        "原生回写会话的键纪律变了（应与服务端 step_search 同：没有就不写）"
+    assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()" in kt
+    collector = kt.split(").collect { ev ->", 1)[1]
+    assert collector.index("if (!mine())") < collector.index("return@collect") < collector.index("when (ev)")
+    assert "is ChatEvent.ToolResult, is ChatEvent.Search ->" in collector
+    assert "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)" in collector
+    assert "val traceBuffer = StreamTraceBuffer()" in kt and "traceBuffer.settledTrace()" in kt
+    assert "if (mounted && active.value && text.value != null) trace.value = value.liveSnapshot()" in vm
+    assert "trace = traceFromStored(m.trace)" in kt and "trace = traceToJson(it.trace)" in kt
+
+
 def test_native_search_pipes_the_source_through():
     api = _kt_code(_text(API_KT))
-    kt = _kt_code(_text(CHAT_KT))
     assert 'ChatEvent.Search(sOf(o, "id"), sOf(o, "query"), hits,' in api \
         and 'sOf(o, "source")' in api, "Api.kt 不读 search 帧的 source 键了"
-    assert "source = ev.source" in kt, "原生的流内累积丢了 source"
-    assert 'source = jtStr(o, "source")' in kt, "原生的历史回放丢了 source"
-    assert 'if (t.source.isNotEmpty()) put("source", t.source)' in kt, \
-        "原生回写会话的键纪律变了（应与服务端 step_search 同：没有就不写）"
+    kt = _kt_code(_text(CHAT_KT))
+    reducer = _kt_code(_text(CHAT_KT.with_name("StreamTraceBuffer.kt")))
+    vm = _kt_code(_text(CHAT_KT.with_name("StreamUiViewModel.kt")))
+    _assert_native_search_pipeline(kt, reducer, vm)
+
+
+@pytest.mark.parametrize("owner,before,after", [
+    (1, "source = event.source", 'source = ""'),
+    (1, 'source = jtStr(o, "source")', 'source = ""'),
+    (1, 'if (t.source.isNotEmpty()) put("source", t.source)', 'put("source", t.source)'),
+    (0, "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)", "traceBuffer.accept(ev)"),
+    (0, "trace = traceToJson(it.trace)", "trace = emptyList()"),
+    (2, "trace.value = value.liveSnapshot()", "trace.value = emptyList()"),
+])
+def test_native_search_pipeline_detector_rejects_regressions(owner, before, after):
+    sources = [_kt_code(_text(CHAT_KT)),
+               _kt_code(_text(CHAT_KT.with_name("StreamTraceBuffer.kt"))),
+               _kt_code(_text(CHAT_KT.with_name("StreamUiViewModel.kt")))]
+    assert before in sources[owner]
+    sources[owner] = sources[owner].replace(before, after)
+    with pytest.raises(AssertionError):
+        _assert_native_search_pipeline(*sources)
 
 
 # ==========================================================================

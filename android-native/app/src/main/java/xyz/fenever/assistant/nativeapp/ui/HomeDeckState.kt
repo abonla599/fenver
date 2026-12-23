@@ -56,9 +56,26 @@ internal fun homeDeckSettleExpanded(intent: HomeDeckDragIntent, velocityY: Float
     return if (accepted) !intent.wasExpanded else intent.wasExpanded
 }
 
-/** Finish from the actual release position, not a fixed full-duration animation. */
+/** A short purposeful swipe still commits at 20dp, but visual travel spans a
+ * larger distance than intent. A 100dp gesture must not teleport the entire deck. */
+internal fun homeDeckVisualRange(intentRangePx: Float): Float = intentRangePx * 2.2f
+
+/** Finish from the actual release position, without bouncing or skipping the
+ * card separation phase on a short swipe. Longer remaining travel gets more time. */
 internal fun homeDeckSettleDurationMs(start: Float, target: Float): Int =
-    (120f + 140f * abs(target - start).coerceIn(0f, 1f)).toInt()
+    (150f + 240f * abs(target - start).coerceIn(0f, 1f)).toInt()
+
+/** Reveal interior content only as cards have room to separate. The actual
+ * opaque card surfaces stay visible from start to finish. Rear cards reveal
+ * their text later, avoiding overlaid ghost text in the compact stack. */
+internal fun homeDeckDetailAlpha(index: Int, progress: Float): Float {
+    val start = 0.16f + index.coerceIn(0, 2) * 0.09f
+    val end = 0.72f + index.coerceIn(0, 2) * 0.09f
+    return ((progress.coerceIn(0f, 1f) - start) / (end - start)).coerceIn(0f, 1f)
+}
+
+internal fun homeDeckCompactContentAlpha(progress: Float): Float =
+    (1f - progress.coerceIn(0f, 1f) / 0.40f).coerceIn(0f, 1f)
 
 /** Non-secret identity of one mounted empty chat. Never shared across a scope change. */
 internal data class HomeDeckScope(val owner: String, val server: String, val session: String, val epoch: Int)
@@ -82,7 +99,7 @@ internal class HomeDeckMotion {
     fun move(progress: Float, delta: Float, range: Float, allowed: Boolean): Float {
         if (!dragging || !allowed) return progress
         intent.record(delta, range)
-        return homeDeckDragProgress(progress, delta, range)
+        return homeDeckDragProgress(progress, delta, homeDeckVisualRange(range))
     }
 
     fun finish(velocity: Float, threshold: Float, allowed: Boolean) {
@@ -147,3 +164,10 @@ internal fun homeDeckLayerTranslation(collapsedY: Float, finalY: Float, progress
 
 internal fun homeDeckLayerScale(compactScale: Float, progress: Float): Float =
     compactScale + (1f - compactScale) * progress.coerceIn(0f, 1f)
+
+/** Reveal a real surface at native glyph scale. No geometry is read in measure. */
+internal fun homeDeckVisibleHeight(compactHeight: Float, expandedHeight: Float, progress: Float): Float {
+    val end = expandedHeight.coerceAtLeast(0f)
+    val start = compactHeight.coerceIn(0f, end)
+    return start + (end - start) * progress.coerceIn(0f, 1f)
+}
