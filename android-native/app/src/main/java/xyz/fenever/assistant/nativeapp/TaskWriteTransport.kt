@@ -15,7 +15,10 @@ internal class TaskWriteScopeChanged : IllegalStateException()
  * tests can exercise the real OkHttp transport.
  */
 internal class TaskWriteTransport(baseClient: OkHttpClient) {
-    data class Result(val code: Int, val text: String)
+    data class Result(val code: Int, val text: String, val cacheControl: String? = null) {
+        // Avoid accidental debug stringification of one-shot private response bodies.
+        override fun toString() = "TaskWriteTransport.Result(code=$code)"
+    }
 
     private val client = baseClient.newBuilder()
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false).build()
@@ -25,7 +28,23 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
         exchangeMethod(path, body, server, token, "POST", current)
 
     fun exchangeMethod(path: String, body: String?, server: String, token: String,
-                       method: String, current: () -> Boolean): Result {
+                       method: String, current: () -> Boolean): Result =
+        exchangeBound(path, body, server, token, method, null, null, null, current)
+
+    /** Device context verifies the captured authenticated owner on the server.
+     * A bare header is not identity: the server compares it to the verified token.
+     * Ordinary message/task calls preserve their exact legacy wire shape. */
+    fun exchangeExpectedOwner(path: String, body: String?, server: String, token: String,
+                              method: String, expectedOwner: String, deviceId: String? = null,
+                              maxResponseBytes: Long? = null, current: () -> Boolean): Result {
+        require(expectedOwner.isNotBlank() && expectedOwner.all { it.code in 0x21..0x7e })
+        require(deviceId == null || (method == "DELETE" && xyz.fenever.assistant.core.DeviceContextPayload.validDeviceId(deviceId)))
+        require(maxResponseBytes == null || maxResponseBytes in 1..(1024L * 1024L))
+        return exchangeBound(path, body, server, token, method, expectedOwner, deviceId, maxResponseBytes, current)
+    }
+
+    private fun exchangeBound(path: String, body: String?, server: String, token: String,
+                              method: String, expectedOwner: String?, deviceId: String?, maxResponseBytes: Long?, current: () -> Boolean): Result {
         fun ensureCurrent() {
             if (!current()) throw TaskWriteScopeChanged()
         }
@@ -40,12 +59,20 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
         }
         val req = Request.Builder().url(server.trimEnd('/') + path)
             .header("Authorization", "Bearer " + token)
+            .apply {
+                if (expectedOwner != null) header("X-Fenver-Expected-Owner", expectedOwner)
+                if (deviceId != null) header("X-Fenver-Device-Id", deviceId)
+            }
             .method(method, if (method == "GET") null else oneShot).build()
         ensureCurrent()
         return client.newCall(req).execute().use { response ->
-            val text = response.body?.string().orEmpty()
+            val responseBody = response.body
+            if (maxResponseBytes != null && responseBody != null &&
+                (responseBody.contentLength() > maxResponseBytes || responseBody.source().request(maxResponseBytes + 1)))
+                throw IllegalStateException("响应超过上限")
+            val text = responseBody?.string().orEmpty()
             ensureCurrent()
-            Result(response.code, text)
+            Result(response.code, text, response.header("Cache-Control"))
         }
     }
 }

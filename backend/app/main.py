@@ -351,6 +351,11 @@ class ChatRequest(BaseModel):
     messages: list[dict]
     session_id: Optional[str] = None
     reply_to: Optional[str] = Field(None, min_length=1, max_length=128)
+    # Explicit foreground one-turn screen reference; never a history field,
+    # model argument, log value, or automatic device lookup.
+    device_context_ref: Optional[str] = Field(
+        None, strict=True, min_length=43, max_length=43,
+        pattern=r"^[A-Za-z0-9_-]{43}$", repr=False)
     # v0.39.1 Task 12B：思考**档位标签**（UI 上那几个管理员自填的名字，不是布尔开关）。
     # 这一格从今天起存在，但生产登记表里只有 `none`，所以任何请求都换不出序号、也就
     # 一个字节都发不出去——那是判据不是巧合，锁在 §13 那两格（verified 会带 / 出厂表不带）。
@@ -760,8 +765,100 @@ def _shadow_gate(principal: Principal) -> None:
         raise HTTPException(status_code=402, detail=credits.SHADOW_STOP_MESSAGE)
 
 
+from app.core import private_screen_turn
+
+
+def _private_screen_chat(request: ChatRequest, http: Request, principal: Principal):
+    """Explicit foreground-only read, one paid call, no tools or durable reply."""
+    # Optional client scope fence, never an authentication credential.
+    expected_owner = http.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(409, "登录身份已变更，请刷新后重试。")
+    question = private_screen_turn.validate_question(request)
+    # Screen disclosure targets the exact user-selected provider/model.
+    # Ordinary chat's legacy alias/default fallback must not reroute this data.
+    if not request.provider or not request.model:
+        raise HTTPException(400, "请选择模型服务后重新共享。")
+    _throttle_chat(http, principal)
+    _require_session_owner(request.session_id, principal)
+    _shadow_gate(principal)
+    reference = request.device_context_ref
+    try:
+        provider, _, _, thinking_index = _prepare_chat(request, principal)
+    except (ProviderError, UploadError):
+        raise HTTPException(400, private_screen_turn.SCREEN_TURN_FAILED) from None
+    if provider["id"] != request.provider or provider["model"] != request.model:
+        raise HTTPException(400, "模型服务已变更，请重新选择后共享。")
+    binding = private_screen_turn.require_binding(
+        principal.user_id, request.provider, request.model, store=provider_store)
+    private_screen_turn.validate_reference(principal.user_id, reference, binding=binding)
+    admission_error = None
+
+    def remember_admission_error(exc):
+        nonlocal admission_error
+        # Only locally generated status is used, never arbitrary details.
+        if exc.status_code == 404:
+            admission_error = HTTPException(404, private_screen_turn.SCREEN_REF_UNAVAILABLE)
+        elif exc.status_code == 402:
+            admission_error = HTTPException(402, credits.SHADOW_STOP_MESSAGE)
+        elif exc.status_code == 503:
+            admission_error = HTTPException(503, private_screen_turn.SCREEN_TURN_FAILED)
+        else:
+            admission_error = HTTPException(502, private_screen_turn.SCREEN_TURN_FAILED)
+        raise admission_error from None
+
+    def private_gate():
+        try:
+            _require_session_owner(request.session_id, principal)
+            _shadow_gate(principal)
+            private_screen_turn.validate_dispatch_binding(
+                principal.user_id, request.provider, request.model, binding, store=provider_store)
+        except HTTPException as exc:
+            remember_admission_error(exc)
+
+    def private_messages():
+        # Recheck immediately before claiming the bound grant. The same
+        # gate runs after rendering immediately before upstream dispatch.
+        private_gate()
+        try:
+            return private_screen_turn.consume_messages(
+                principal.user_id, reference, question, binding=binding)
+        except HTTPException as exc:
+            remember_admission_error(exc)
+
+    try:
+        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+            # Existing single-call path preserves admitted provider identity
+            # and usage. The factory runs at the actual paid call boundary,
+            # with no tools or transport retry and no earlier raw content.
+            reply = get_llm_response(
+                model=provider["model"], messages=[],
+                temperature=0.7, tools=None, provider_id=provider["id"],
+                user_id=principal.user_id, thinking_index=thinking_index,
+                max_tokens=private_screen_turn.SCREEN_OUTPUT_TOKENS,
+                timeout=private_screen_turn.SCREEN_TIMEOUT_SECONDS,
+                expected_provider=provider, private_messages_factory=private_messages,
+                private_dispatch_gate=private_gate)
+    except Exception:
+        if admission_error is not None:
+            raise admission_error from None
+        # Provider exceptions can reflect the complete prompt. Never log,
+        # propagate, or call _fail_reason even on HTTP-shaped errors.
+        raise HTTPException(502, private_screen_turn.SCREEN_TURN_FAILED) from None
+    if not isinstance(reply, str) or not reply:
+        raise HTTPException(502, private_screen_turn.SCREEN_TURN_FAILED)
+    # The provider could repeat screen text verbatim. Hence even the reply is
+    # explicitly ephemeral, not added to session, traces or long-term memory.
+    return JSONResponse(content={"reply": reply, "message_id": str(uuid.uuid4()),
+                                 "provider": provider["id"], "model": provider["model"],
+                                 "trace": [], "ephemeral": True, "device_context_used": True},
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+
 @app.post("/v1/chat")
 def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrincipal):
+    if request.device_context_ref is not None:
+        return _private_screen_chat(request, http, principal)
     quote = _resolve_reply(request, principal)
     _throttle_chat(http, principal)
     _require_session_owner(request.session_id, principal)
@@ -828,6 +925,8 @@ def chat_summarize(request: ChatRequest, http: Request, principal: Principal = C
     它只回答一段文本。调用方（app.js 的 compactWithModel）对任何非 2xx 都退回
     本地抽取式摘要，所以这里的失败路径不需要对用户说人话——它永远不会被看见。
     """
+    if request.device_context_ref is not None:
+        raise HTTPException(400, private_screen_turn.SCREEN_UNSUPPORTED)
     if request.reply_to is not None:
         raise HTTPException(400, detail="摘要请求不支持引用消息")
     _throttle_chat(http, principal)
@@ -1123,6 +1222,11 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     410 cannot_resume——这句话的含义就是"别自动重发原文"。续播不计入付费限流
     账：它不出网，只读这一进程的内存（防刷屏靠保留窗与缓冲上限，不靠钱闸门）。
     """
+    # Until the owner-only private stream lifecycle is implemented, refuse
+    # screen references even on Last-Event-ID replay. Never silently ignore a
+    # reference or start a model call that could expose screen-derived frames.
+    if request.device_context_ref is not None:
+        raise HTTPException(400, private_screen_turn.SCREEN_UNSUPPORTED)
     raw = http.headers.get("last-event-id")
     if raw:
         run_id, cursor = _parse_last_event_id(raw)

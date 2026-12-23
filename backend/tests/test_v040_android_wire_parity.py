@@ -57,7 +57,7 @@ def _java_sensitive_pattern(src: str) -> str:
     code = _strip_java_comments(src)
     m = re.search(r"\bSENSITIVE\b\s*=\s*Pattern\.compile\(\s*\"(\(\?i\)\([^\"]+\))\"", code)
     assert m, "Java 侧没找到敏感词表：SENSITIVE = Pattern.compile(\"(?i)(...)\"...)"
-    return m.group(1)
+    return m.group(1).replace("\\\\", "\\")
 
 
 def _keywords(pattern: str) -> list:
@@ -71,18 +71,12 @@ def _java_put_keys(src: str, receiver: str) -> list:
     return re.findall(re.escape(receiver) + r'\.put\(\s*"([^"]+)"', src)
 
 
-# ---------------------------------------------------------------- 三字段谓词对照
-# 裁决口径：package=形状闸，device_id/window_title=敏感词。键序锁只抓键名不管值
-# 表达式，把 cleanText(pkg) 换成 fieldText(pkg) 不会红——这一节补的就是那个洞。
-# 两个探针即可区分「形状闸 / 敏感词 / 只清洗」三种谓词：
-#   com.passwordvault.app —— 合法形状 + 含敏感词（形状闸放行、敏感词替换）
-#   not-a-package         —— 非法形状 + 无敏感词（形状闸替换、敏感词放行）
-_FIELD_PREDICATE = {"device_id": "sensitive", "package": "shape", "window_title": "sensitive"}
+# ---------------------------------------------------------------- A3.1 exact opaque ID and field predicates
+_FIELD_PREDICATE = {"package": "shape", "window_title": "sensitive"}
 _PROBE_SHAPE_OK_SENSITIVE = "com.passwordvault.app"
 _PROBE_SHAPE_BAD_PLAIN = "not-a-package"
 _PROBE_SENSITIVE_TEXT = "验证码 123456"
 _PROBES = (_PROBE_SHAPE_OK_SENSITIVE, _PROBE_SHAPE_BAD_PLAIN, _PROBE_SENSITIVE_TEXT)
-
 _SERVER_EXPECTED = {
     "shape": {_PROBE_SHAPE_OK_SENSITIVE: _PROBE_SHAPE_OK_SENSITIVE,
               _PROBE_SHAPE_BAD_PLAIN: device_context.REDACTED,
@@ -91,61 +85,54 @@ _SERVER_EXPECTED = {
                   _PROBE_SHAPE_BAD_PLAIN: _PROBE_SHAPE_BAD_PLAIN,
                   _PROBE_SENSITIVE_TEXT: device_context.REDACTED},
 }
-_JAVA_FIELD_HELPER = {"sensitive": "fieldText", "shape": "packageText"}
-# put 值表达式不仅判助手名，还判参数名：fieldText(windowTitle) 喂给 device_id 是
-# 参数调包——助手名照对、键名键序全不动，只判助手名的判据看不见（实际参数名现读 build）。
-_FIELD_PUT_PARAM = {"device_id": "id", "package": "pkg", "window_title": "windowTitle"}
 
 
-def _server_field_outcomes(monkeypatch) -> dict:
-    """服务端一侧真 ingest 一遍取快照值（运行时行为，不啃源码排版）。"""
+def _server_field_outcomes(monkeypatch):
     monkeypatch.setenv("FENVER_DEVICE_CONTEXT_ENABLED", "1")
     store = device_context.DeviceContextStore()
     out = {}
     for field in _FIELD_PREDICATE:
         out[field] = {}
         for probe in _PROBES:
-            kw = {"device_id": "probe-device", "permission": "accessibility"}
-            kw[field] = probe
+            kw = {"device_id": "opaque-probe-device-001", "permission": "accessibility",
+                  "share_intent": True, field: probe}
             payload = device_context.DeviceContextPayload(**kw)
-            ok, reason, _ = store.ingest(payload, "probe-owner")
-            assert ok, reason
-            snap = store.lookup("probe-owner", payload.device_id)
+            result = store.ingest(payload, "probe-owner")
+            assert result.ok, result.reason
+            snap = store.consume("probe-owner", result.context_ref)
+            assert "device_id" not in snap and "context_ref" not in snap
             out[field][probe] = snap[field]
     return out
 
 
 def _java_put_exprs(src: str, receiver: str) -> dict:
-    """键 -> 值表达式。值里可能套一层调用括号，吃到 `);` 才算完整。"""
     return dict(re.findall(re.escape(receiver) + r'\.put\(\s*"([^"]+)"\s*,\s*(.+?)\)\s*;', src))
 
 
 def _java_method_body(src: str, name: str) -> str:
-    m = re.search(r"static\s+String\s+" + re.escape(name)
-                  + r"\(\s*String\s+\w+\s*\)\s*\{([\s\S]*?)\n    \}", src)
+    code = _strip_java_comments(src)
+    m = re.search(r"static\s+(?:String|boolean)\s+" + re.escape(name)
+                  + r"\(\s*String\s+\w+\s*\)\s*\{([\s\S]*?)\n    \}", code)
     return m.group(1) if m else ""
 
 
-def _java_shape_pattern(src: str) -> str:
-    m = re.search(r'PACKAGE_SHAPE\s*=\s*Pattern\.compile\(\s*"([^"]+)"', src)
-    assert m, "Java 侧没找到 package 形状闸：PACKAGE_SHAPE = Pattern.compile(...)"
+def _java_pattern(src, name):
+    code = _strip_java_comments(src)
+    m = re.search(r"\b" + re.escape(name) + r'\s*=\s*Pattern\.compile\(\s*"([^"]+)"', code)
+    assert m, f"missing Java pattern {name}"
     return m.group(1).replace("\\\\", "\\")
 
 
-# 真 SENSITIVE 声明前缀与完整词表字面量（与 Java 源码逐字同；read_text 已归一为 LF）。
+# Decoy mutation still starts from the server-authoritative table, not from
+# the Java source under test (a malicious decoy cannot become its own oracle).
 _SENSITIVE_DECL = "private static final Pattern SENSITIVE = Pattern.compile("
-_FULL_TABLE = '"(?i)(密码|口令|验证码|动态码|卡号|身份证|password|passwd|otp|cvv|card.?no|id.?card)"'
+_FULL_TABLE = '"' + device_context._SENSITIVE_RE.pattern.replace("\\", "\\\\") + '"'
 
 
 def _decoy_then_drop(src: str, word: str) -> str:
-    """在真 SENSITIVE 前插一枚字面量完全正确的诱饵，再从真表抽走 word。
-
-    锚定常量名的键表锁必须读到被抽词的真表（与服务端不等 ⇒ 红）；旧的 first-match
-    会读到排在前面的诱饵（完整词表 ⇒ 与服务端相等 ⇒ 绿），这正是 G3 的缴械路径。
-    """
     dropped = _FULL_TABLE.replace("|" + word, "", 1)
-    assert dropped != _FULL_TABLE, f"词表里没有 {word}，抽词变异没生效"
-    s = src.replace(_FULL_TABLE, dropped, 1)          # 先抽真表（此时全文件仅一处）
+    assert dropped != _FULL_TABLE
+    s = src.replace(_FULL_TABLE, dropped, 1)
     decoy = ("private static final Pattern SENSITIVE_LOCK_DECOY = Pattern.compile(\n"
              "            " + _FULL_TABLE + ",\n"
              "            Pattern.UNICODE_CASE);\n    ")
@@ -153,46 +140,59 @@ def _decoy_then_drop(src: str, word: str) -> str:
 
 
 def _comment_decoy_then_drop(src: str, word: str) -> str:
-    """在真 SENSITIVE 前插一段「全表注释」（注释里写字面量正确的词表），再从真表抽走 word。
-
-    剥注释前：正则第一枚匹配落在注释里的全表 ⇒ 与服务端相等 ⇒ 绿（键表锁被缴械，
-    且不改任何可编译语义，比常量诱饵更隐蔽）。剥注释后：注释不算声明，正则读到被抽词
-    的真表 ⇒ 与服务端不等 ⇒ 红。这一格钉的就是「匹配前先剥注释」那道加固。
-    """
     dropped = _FULL_TABLE.replace("|" + word, "", 1)
-    assert dropped != _FULL_TABLE, f"词表里没有 {word}，抽词变异没生效"
-    s = src.replace(_FULL_TABLE, dropped, 1)          # 先抽真表（此时全文件仅一处）
+    assert dropped != _FULL_TABLE
+    s = src.replace(_FULL_TABLE, dropped, 1)
     comment = "// SENSITIVE = Pattern.compile(" + _FULL_TABLE + ");\n    "
     return s.replace(_SENSITIVE_DECL, comment + _SENSITIVE_DECL, 1)
 
 
-def _java_field_predicate_problems(src: str) -> list[str]:
+def _java_field_predicate_problems(src: str):
     problems = []
-    exprs = _java_put_exprs(src, "payload")
-    bodies = {h: _java_method_body(src, h) for h in _JAVA_FIELD_HELPER.values()}
-    for field, pred in _FIELD_PREDICATE.items():
-        helper = _JAVA_FIELD_HELPER[pred]
-        param = _FIELD_PUT_PARAM[field]
-        expr = exprs.get(field, "").strip()
-        if not re.fullmatch(re.escape(helper) + r"\(\s*" + re.escape(param) + r"\s*\)", expr):
-            problems.append(f"{field} 的 put 值不是 {helper}({param})：{expr!r}")
-    for helper, matcher, other in (("fieldText", "SENSITIVE.matcher", "PACKAGE_SHAPE"),
-                                   ("packageText", "PACKAGE_SHAPE.matcher", "SENSITIVE.matcher")):
-        body = bodies[helper]
-        if matcher not in body or "REDACTED" not in body or "cleanText(" not in body:
-            problems.append(f"{helper} 本体缺清洗/判定/替换")
-        if other in body:
-            problems.append(f"{helper} 混进了另一套谓词 {other}")
-        # 子串判据会被死代码喂饱：if(false){真脱敏} 照样含全部子串。本体必须是
-        # 直白的条件脱敏——不许分支/循环，返回必须是唯一一条含判定与替换的三元表达式。
+    code = _strip_java_comments(src)
+    exprs = _java_put_exprs(code, "payload")
+    expected = {"device_id": "id", "package": "packageText(pkg)",
+                "window_title": "fieldText(windowTitle)", "share_intent": "true"}
+    for field, expression in expected.items():
+        if exprs.get(field, "").strip() != expression:
+            problems.append(f"{field} put must be {expression}")
+    for marker in ("validDeviceId(deviceId)", "String id = deviceId"):
+        if marker not in code:
+            problems.append("opaque device ID validation/pass-through missing")
+    if _java_pattern(code, "DEVICE_ID_SHAPE") != device_context._DEVICE_ID_RE.pattern:
+        problems.append("opaque device ID shape differs")
+    for helper, predicate, other in (
+            ("fieldText", "sensitiveText(raw)", "PACKAGE_SHAPE"),
+            ("packageText", "PACKAGE_SHAPE.matcher(pkg)", "SENSITIVE.matcher")):
+        body = _java_method_body(code, helper)
+        if predicate not in body or "REDACTED" not in body or other in body:
+            problems.append(f"{helper} missing or mixed predicate")
         if re.search(r"\b(if|else|switch|for|while|do)\b", body):
-            problems.append(f"{helper} 本体出现分支/循环，脱敏被藏进了控制流")
+            problems.append(f"{helper} contains hidden branch")
         rets = re.findall(r"\breturn\b([^;]*);", body)
-        if (len(rets) != 1 or "?" not in rets[0] or ":" not in rets[0]
-                or matcher not in rets[0] or "REDACTED" not in rets[0]):
-            problems.append(f"{helper} 的返回不是唯一的直接三元脱敏表达式")
-    if _java_shape_pattern(src) != device_context._PACKAGE_RE.pattern:
-        problems.append("package 形状闸正则两侧不同值")
+        if not (len(rets) == 1 and "?" in rets[0] and predicate in rets[0] and "REDACTED" in rets[0]):
+            problems.append(f"{helper} not a direct conditional projection")
+    sensitive = _java_method_body(code, "sensitiveText")
+    if not all(marker in sensitive for marker in ("normalized(raw)", "SENSITIVE.matcher(full)", "NUMERIC_SENSITIVE.matcher(full)")):
+        problems.append("sensitiveText does not scan full normalized raw value")
+    if _java_pattern(code, "PACKAGE_SHAPE") != device_context._PACKAGE_RE.pattern:
+        problems.append("package shape differs")
+    if _java_pattern(code, "NUMERIC_SENSITIVE") != "|".join(p.pattern for p in device_context._NUMERIC_RE):
+        problems.append("numeric sensitive-pattern mismatch")
+    if not all(marker in code for marker in ("adjacentSensitiveLabel || n.editable", "sensitiveLabelOnly(n.text)", "sensitiveResourceLabelOnly(n.resourceId)")):
+        problems.append("editable/adjacent-label redaction missing")
+    if _java_pattern(code, "LABEL_PREFIX") != device_context._LABEL_PREFIX_RE.pattern:
+        problems.append("sensitive label prefix mismatch")
+    if _java_pattern(code, "LABEL_SUFFIX") != device_context._LABEL_SUFFIX_RE.pattern:
+        problems.append("sensitive label suffix mismatch")
+    label_body = _java_method_body(code, "sensitiveLabelOnly")
+    if not all(marker in label_body for marker in ("normalized(raw)", "LABEL_PREFIX.matcher(full)",
+                                                     "LABEL_SUFFIX.matcher(stripped)",
+                                                     "SENSITIVE.matcher(stripped).matches()")):
+        problems.append("compound label classifier missing")
+    resource_body = _java_method_body(code, "sensitiveResourceLabelOnly")
+    if not all(marker in resource_body for marker in ("sensitiveLabelOnly", "lastIndexOf('/')")):
+        problems.append("resource label suffix path handling missing")
     return problems
 
 
@@ -203,6 +203,8 @@ SERVER_INTS = {
     "MAX_DEPTH": device_context.MAX_DEPTH,
     "MAX_TEXT_CHARS": device_context.MAX_TEXT_CHARS,
     "MAX_DEVICE_ID_CHARS": device_context.MAX_DEVICE_ID_CHARS,
+    "MIN_DEVICE_ID_CHARS": device_context.MIN_DEVICE_ID_CHARS,
+    "MAX_PACKAGE_CHARS": device_context.MAX_PACKAGE_CHARS,
     "TTL_SECONDS": int(device_context.DEVICE_CONTEXT_TTL_SECONDS),
 }
 SERVER_STRS = {
@@ -241,6 +243,29 @@ def test_sensitive_keyword_table_is_the_same_ordered_list():
         "服务端第二道虽然还会拦，但设备侧那道已经名存实亡" % (server, device))
 
 
+def _java_binding_problems(src: str) -> list[str]:
+    """Private triple must be conditional, exact and complete, not legacy defaulting."""
+    code = _strip_java_comments(src)
+    problems = []
+    shape = re.search(r"if \(bound\) \{([^}]+)\}", code)
+    if not shape or _java_put_exprs(shape.group(1), "payload") != {
+            "provider": "provider", "model": "model", "binding_ref": "bindingRef"}:
+        problems.append("绑定字段没有同一条件下完整传递")
+    if ("boolean bound = provider != null || model != null || bindingRef != null;" not in code
+            or not re.search(r"if \(bound && \(!validRouteField\(provider\) \|\| "
+                             r"!validRouteField\(model\) \|\| !validBindingRef\(bindingRef\)\)\)\s+return refuse", code)):
+        problems.append("绑定字段部分缺失没有拒绝")
+    route = _java_method_body(code, "validRouteField")
+    if (f"raw.codePointCount(0, raw.length()) <= {device_context.MAX_PROVIDER_CHARS}" not in route
+            or "raw != null && !raw.trim().isEmpty()" not in route):
+        problems.append("模型字段长度或空值闸漂移")
+    ref = _java_method_body(code, "validBindingRef")
+    if ("raw.length() == 43" not in ref or "DEVICE_ID_SHAPE.matcher(raw).matches()" not in ref
+            or _java_pattern(code, "DEVICE_ID_SHAPE") != device_context._DEVICE_ID_RE.pattern):
+        problems.append("绑定令牌格式闸漂移")
+    return problems
+
+
 def test_wire_key_names_and_order_match_the_server_models():
     """payload 与节点的键名、键序都要对得上：键序也是这份 schema 的一部分。"""
     src = _java_text()
@@ -248,6 +273,10 @@ def test_wire_key_names_and_order_match_the_server_models():
     server_node = list(device_context._redact_node(device_context.DeviceNode()).keys())
     assert _java_put_keys(src, "payload") == server_payload
     assert _java_put_keys(src, "m") == server_node
+    assert server_payload[-3:] == ["provider", "model", "binding_ref"]
+    assert all(not device_context.DeviceContextPayload.model_fields[key].is_required()
+               for key in server_payload[-3:])
+    assert _java_binding_problems(src) == []
 
 
 def test_field_predicates_match_on_both_sides(monkeypatch):
@@ -291,32 +320,45 @@ def test_device_side_class_stays_free_of_android_imports():
     (lambda s: s.replace("MAX_NODES = 400;", "MAX_NODES = 300;"), "int", "MAX_NODES"),
     (lambda s: s.replace("|card.?no", ""), "kw", "card"),
     (lambda s: s.replace('payload.put("window_title"', 'payload.put("window"'), "key", "window"),
-    (lambda s: s.replace('"clipboard", ', ""), "perm", "clipboard"),
+    (lambda s: s.replace('Arrays.asList("accessibility")', 'Arrays.asList("clipboard")'), "perm", "clipboard"),
     (lambda s: s.replace("public final class DeviceContextPayload {",
                          "import android.os.Build;\npublic final class DeviceContextPayload {"),
      "android", "android."),
     (lambda s: s.replace('payload.put("package", packageText(pkg))',
                          'payload.put("package", cleanText(pkg))'), "pred", "package"),
-    (lambda s: s.replace('payload.put("device_id", fieldText(id))',
+    (lambda s: s.replace('payload.put("device_id", id)',
                          'payload.put("device_id", packageText(id))'), "pred", "device_id"),
     (lambda s: s.replace('payload.put("window_title", fieldText(windowTitle))',
                          'payload.put("window_title", cleanText(windowTitle))'), "pred", "window_title"),
-    (lambda s: s.replace("return SENSITIVE.matcher(cleaned).find() ? REDACTED : cleaned;",
-                         "return cleaned;"), "pred", "fieldText-body"),
-    (lambda s: s.replace("PACKAGE_SHAPE.matcher(cleaned).matches()",
-                         "SENSITIVE.matcher(cleaned).find()"), "pred", "packageText-body"),
-    # G1：死代码掏空 fieldText（保留全部判据子串）——本体判据必须仍报红。
+    (lambda s: s.replace("return sensitiveText(raw) ? REDACTED : cleanText(raw);",
+                         "return cleanText(raw);"), "pred", "fieldText-body"),
+    (lambda s: s.replace("PACKAGE_SHAPE.matcher(pkg).matches()",
+                         "SENSITIVE.matcher(pkg).find()"), "pred", "packageText-body"),
     (lambda s: s.replace(
-        "        String cleaned = cleanText(raw);\n"
-        "        return SENSITIVE.matcher(cleaned).find() ? REDACTED : cleaned;",
-        "        String cleaned = cleanText(raw);\n"
-        '        if (Boolean.parseBoolean("false")) {\n'
-        "            return SENSITIVE.matcher(cleaned).find() ? REDACTED : cleaned;\n"
-        "        }\n"
-        "        return cleaned;"), "pred", "dead-code"),
-    # G2：参数调包 device_id←windowTitle（助手名照对）——put 判据必须判参数名。
-    (lambda s: s.replace('payload.put("device_id", fieldText(id))',
-                         'payload.put("device_id", fieldText(windowTitle))'), "pred", "param-swap"),
+        "return sensitiveText(raw) ? REDACTED : cleanText(raw);",
+        'if (Boolean.parseBoolean("false")) { return sensitiveText(raw) ? REDACTED : cleanText(raw); } return cleanText(raw);'),
+     "pred", "dead-code"),
+    (lambda s: s.replace('payload.put("device_id", id)', 'payload.put("device_id", windowTitle)'),
+     "pred", "param-swap"),
+    (lambda s: s.replace('payload.put("share_intent", true)', 'payload.put("share_intent", false)'),
+     "pred", "consent"),
+    (lambda s: s.replace("adjacentSensitiveLabel || n.editable", "adjacentSensitiveLabel"),
+     "pred", "editable"),
+    (lambda s: s.replace("SENSITIVE.matcher(full).find() || NUMERIC_SENSITIVE.matcher(full).find()",
+                         "SENSITIVE.matcher(full).find()"), "pred", "numeric"),
+    (lambda s: s.replace("LABEL_PREFIX.matcher(full).replaceFirst", "LABEL_SUFFIX.matcher(full).replaceFirst"),
+     "pred", "qualified-prefix"),
+    (lambda s: s.replace("LABEL_SUFFIX.matcher(stripped).replaceFirst", "LABEL_PREFIX.matcher(stripped).replaceFirst"),
+     "pred", "qualified-suffix"),
+    (lambda s: s.replace("sensitiveResourceLabelOnly(n.resourceId)", "sensitiveLabelOnly(n.resourceId)"),
+     "pred", "resource-label"),
+    (lambda s: s.replace("if (bound) {", "if (true) {"), "binding", "unconditional-triple"),
+    (lambda s: s.replace("!validRouteField(model) || ", ""), "binding", "partial-triple"),
+    (lambda s: s.replace('payload.put("binding_ref", bindingRef)', 'payload.put("binding_ref", provider)'),
+     "binding", "swapped-token"),
+    (lambda s: s.replace("raw.length() == 43", "raw.length() == 42"), "binding", "token-length"),
+    (lambda s: s.replace("raw.codePointCount(0, raw.length()) <= 512",
+                         "raw.codePointCount(0, raw.length()) <= 513"), "binding", "provider-length"),
     # G3：干净诱饵 + 真表抽走「口令」——键表锁锚定常量名才读得到被抽词的真表。
     (lambda s: _decoy_then_drop(s, "口令"), "kw", "decoy-drop"),
     # 注释诱饵 + 真表抽走「口令」——匹配前先剥注释才读得到被抽词的真表（剥注释前会绿）。
@@ -344,6 +386,8 @@ def test_parity_checks_can_go_red(mutate, detector, hint):
             device_context.VALID_PERMISSIONS)
     elif detector == "pred":
         assert _java_field_predicate_problems(bad), "谓词漂移没被报出来"
+    elif detector == "binding":
+        assert _java_binding_problems(bad), "绑定漂移没被报出来"
     else:
         assert hint in bad, "变异没落进源码里"
         assert "import android." in bad

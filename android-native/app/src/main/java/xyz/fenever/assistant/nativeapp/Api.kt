@@ -510,6 +510,61 @@ object Api {
         return response.text
     }
 
+    // Dormant one-shot context wire API. No capture or automatic caller exists.
+    internal val deviceContext = DeviceContextApi(json, ::deviceContextRequest)
+
+    private var contextAuthority: DeviceContextConsent? = null
+
+    @Synchronized internal fun deviceContextConsent(scope: MessageScope): DeviceContextConsent? {
+        val identity = scope.renewal?.identity ?: return null
+        if (!scope.current()) return null
+        contextAuthority?.let { old ->
+            if (old.scope.renewal?.identity == identity && old.scope.token == scope.token && old.scope.current())
+                return old
+            old.disable()
+            if (!old.idle()) return null
+        }
+        val id = Prefs.deviceContextDeviceId(identity) ?: return null
+        if (!scope.current()) return null
+        return DeviceContextConsent(scope, id).also { contextAuthority = it }
+    }
+
+    private suspend fun deviceContextRequest(path: String, body: String?, method: String,
+                                             scope: MessageScope, deviceId: String?, stillCurrent: () -> Boolean): PrivateDeviceResponse {
+        fun current() = scope.current() && stillCurrent()
+        val response = try {
+            withContext(Dispatchers.IO) {
+                taskWriteTransport.exchangeExpectedOwner(path, body, scope.server, scope.token, method, scope.owner, deviceId,
+                    maxResponseBytes = 4096L, current = ::current)
+            }
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "设备上下文操作已失效")
+        }
+        if (!current()) throw ApiException(409, "设备上下文操作已失效")
+        if (response.code !in 200..299) throw ApiException(response.code, "设备上下文请求失败")
+        return PrivateDeviceResponse(response.text, response.cacheControl)
+    }
+
+    // Separate synchronous ephemeral chat adapter; never the normal chat or stream path.
+    internal val privateDeviceQuestions = PrivateDeviceQuestionApi(json, ::privateDeviceQuestionRequest)
+
+    private suspend fun privateDeviceQuestionRequest(body: String, scope: MessageScope,
+                                                      stillCurrent: () -> Boolean): PrivateDeviceResponse {
+        fun current() = scope.current() && stillCurrent()
+        val response = try {
+            withContext(Dispatchers.IO) {
+                taskWriteTransport.exchangeExpectedOwner("/v1/chat", body, scope.server, scope.token, "POST", scope.owner,
+                    maxResponseBytes = 256L * 1024L, current = ::current)
+            }
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "本次私密问题已失效")
+        }
+        if (!current()) throw ApiException(409, "本次私密问题已失效")
+        if (response.code !in 200..299) throw ApiException(response.code,
+            if (response.code == 404) "分享已失效，请重新分享" else "私密问题请求失败")
+        return PrivateDeviceResponse(response.text, response.cacheControl)
+    }
+
     internal suspend fun getMessageMetadata(id: String, scope: MessageScope): SessionDetail =
         sessionApi.getMessageMetadata(id, scope)
 

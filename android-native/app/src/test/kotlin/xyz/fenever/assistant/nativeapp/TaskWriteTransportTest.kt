@@ -193,4 +193,50 @@ class TaskWriteTransportTest {
         }
     }
 
+    @Test fun deviceContextUploadAndRevokePinExpectedOwnerWithoutReplay() {
+        for ((method, path, body) in listOf(
+            Triple("POST", "/v1/device/context", "{\"share_intent\":true}"),
+            Triple("DELETE", "/v1/device/context", null)
+        )) {
+            for ((status, headers) in listOf(
+                "200 OK" to "", "307 Temporary Redirect" to "Location: /elsewhere\r\n",
+                "503 Service Unavailable" to "Retry-After: 0\r\n", "401 Unauthorized" to "",
+                "409 Conflict" to "")) {
+                Loopback({ response(status, headers) }).use { server ->
+                    val result = transport.exchangeExpectedOwner(path, body, server.origin,
+                        "fixture-a", method, "captured-owner", if (method == "DELETE") "fixture-device-id-01" else null) { true }
+                    assertEquals(status.substringBefore(' ').toInt(), result.code)
+                    val sent = server.received.single()
+                    assertEquals("$method $path HTTP/1.1", sent.line)
+                    assertEquals("captured-owner", sent.headers["x-fenver-expected-owner"])
+                    assertEquals(if (method == "DELETE") "fixture-device-id-01" else null, sent.headers["x-fenver-device-id"])
+                    assertEquals("Bearer fixture-a", sent.headers["authorization"])
+                    assertEquals(body.orEmpty(), sent.body)
+                }
+            }
+        }
+    }
+
+    @Test fun privateSyncTransportPreservesNoStoreAndCapsResponseWithoutReplaying() {
+        val privateBody = "{\"reply\":\"private answer\"}"
+        Loopback({ response("200 OK", "Cache-Control: no-store\r\n", privateBody) }).use { server ->
+            val result = transport.exchangeExpectedOwner("/v1/chat", "{}", server.origin,
+                "fixture-a", "POST", "captured-owner", maxResponseBytes = 1024L) { true }
+            assertEquals("no-store", result.cacheControl)
+            assertEquals(privateBody, result.text)
+            assertFalse(result.toString().contains("private answer"))
+            val req = server.received.single()
+            assertEquals("POST /v1/chat HTTP/1.1", req.line)
+            assertEquals("captured-owner", req.headers["x-fenver-expected-owner"])
+            assertNull(req.headers["x-fenver-device-id"])
+        }
+        Loopback({ response("200 OK", "Cache-Control: no-store\r\n", privateBody) }).use { server ->
+            assertThrows(IllegalStateException::class.java) {
+                transport.exchangeExpectedOwner("/v1/chat", "{}", server.origin,
+                    "fixture-a", "POST", "captured-owner", maxResponseBytes = 8L) { true }
+            }
+            assertEquals(1, server.received.size)
+        }
+    }
+
 }

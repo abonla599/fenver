@@ -1,5 +1,7 @@
 package xyz.fenever.assistant.core;
 
+import java.security.SecureRandom;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -10,157 +12,123 @@ import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
 
-/**
- * 设备上下文（只读）的**设备侧**口径：本地脱敏、上限、wire JSON（v0.40 A 轨）。
- *
- * <p>为什么收在 core 而不是直接写在无障碍服务里：设备侧这一层是"第一道脱敏"，
- * 服务端 {@code core/device_context.py} 是第二道。两边要判同一件事——哪些文本算敏感、
- * 截到多长、节点数/深度/字节数的上限是多少——如果各写一份，漂移时没有任何测试会红，
- * 而这类漂移的后果是"服务端以为客户端已经删干净了"。所以：纯 JVM、无 android 依赖，
- * 一份 Java 实现 + 一份 JUnit 台架（CI 的 {@code testDebugUnitTest} 会跑），
- * 再加后端一条两面对照锁（{@code backend/tests/test_v040_android_wire_parity.py}）
- * 逐字比常量、比关键词表、比 JSON 键名。同 {@link ExportName} 的接缝纪律。
- *
- * <p>镜像的行为（逐条对位 {@code _clean_text} 与 {@code _redact_node}）：
- * <ol>
- *   <li>控制字符先删（保留 \t \n \r），再把 {@code & < >} 实体化，
- *       <b>最后</b>才截到 500 个码点——顺序不能颠倒：先截再转义会让一条 500 字的
- *       文本膨胀成一两千字节，而服务端是在转义之后截的；</li>
- *   <li>敏感判定吃的是<b>转义后</b>的文本与 {@code resource_id}，命中就把整段换成
- *       {@code [已脱敏]}——留一半反而更容易把原值拼回来；</li>
- *   <li>节点出口只有 8 个键，<b>不含 resource_id</b>：它只用于敏感判定，不往外送。</li>
- * </ol>
- *
- * <p>射程边界（别读成"设备侧全都验过了"）：本类只判形状与脱敏，不采集。
- * 真正的节点树来自 AccessibilityService，采集侧一行 {@code performAction} 都不许有
- * （锁：{@code backend/tests/test_v040_android_read_only.py} 扫整棵 android 树）。
- *
- * <p>既有跨端不对称（先于本轮存在，只登记不改）：
- * <ul>
- *   <li>device_id 长度：这里 {@code id.length()} 数 UTF-16 单元，服务端 pydantic 数码点，
- *       含增补平面字符时两端长度判定不一致；</li>
- *   <li>package 长度：服务端 pydantic ≤200，这里无 200 闸（只有 {@code cleanText} 的 500 截断）。</li>
- * </ul>
- */
+/** First privacy boundary for a caller-supplied, one-shot, read-only context
+ * preview. This class does not obtain screen data, start a service, persist
+ * a snapshot or send a request. A redacted serialized preview is immutable;
+ * the separate client consent authority must confirm that exact preview before
+ * sending it. Raw values are evaluated before truncation, and never logged. */
 public final class DeviceContextPayload {
+    private DeviceContextPayload() { }
 
-    private DeviceContextPayload() {
-    }
-
-    // ---------- 与服务端逐字同值的上限（backend/app/core/device_context.py） ----------
-
-    /**
-     * 单次负载上限。两端量法不同（登记为可接受残留，本轮不对齐）：服务端在**脱敏前**
-     * 的 model_dump 上量，这里量的是**脱敏组装后**的成品。同一条临界输入可能这里放行、
-     * 服务端仍回 413。方向 fail-safe：服务端是权威闸且未动，超大负载进不了暂存。
-     */
     public static final int MAX_PAYLOAD_BYTES = 128 * 1024;
-
-    /** 节点数上限。 */
     public static final int MAX_NODES = 400;
-
-    /** 节点深度上限（含）。 */
     public static final int MAX_DEPTH = 30;
-
-    /** 单枚节点文本出口长度（码点数，转义之后截）。 */
     public static final int MAX_TEXT_CHARS = 500;
-
-    /** 设备标识长度上限。 */
+    public static final int MIN_DEVICE_ID_CHARS = 16;
     public static final int MAX_DEVICE_ID_CHARS = 64;
-
-    /** 服务端暂存 TTL（秒）。设备侧状态条与"再过多久要重报"按这个数显示。 */
     public static final int TTL_SECONDS = 300;
-
-    /** 脱敏后替换进去的整段占位符，与服务端同字。 */
+    public static final int MAX_PACKAGE_CHARS = 200;
     public static final String REDACTED = "[已脱敏]";
-
-    /** 未授予任何权限：服务端一律拒收，客户端也不该发。 */
     public static final String NO_PERMISSION = "none";
-
-    /** 服务端认的权限取值，其余一律 403。 */
     public static final Set<String> VALID_PERMISSIONS = Collections.unmodifiableSet(
-            new LinkedHashSet<>(Arrays.asList("accessibility", "notification",
-                                              "clipboard", "screenshot")));
+            new LinkedHashSet<>(Arrays.asList("accessibility")));
 
-    // ---------- 敏感词与清洗 ----------
-
-    /**
-     * 与服务端 {@code _SENSITIVE_RE} 同一份关键词表（锁逐条比）。
-     *
-     * <p>{@code (?i)} 只管 ASCII 大小写，{@code UNICODE_CASE} 把土耳其无点 i 那一类
-     * 也拉齐——Python 的 {@code re.IGNORECASE} 在 str 上是 Unicode 感知的，
-     * 只写 {@code (?i)} 会让 {@code PASSWORD} 的某些非常规写法两边判得不一样。
-     */
+    // Preserve the random opaque ID exactly. Do not redact or derive it from
+    // hardware identifiers, user names, passwords, or other screen values.
+    private static final Pattern DEVICE_ID_SHAPE = Pattern.compile("^[A-Za-z0-9_-]{16,64}$");
     private static final Pattern SENSITIVE = Pattern.compile(
-            "(?i)(密码|口令|验证码|动态码|卡号|身份证|password|passwd|otp|cvv|card.?no|id.?card)",
+            "(?i)(密码|口令|验证码|动态码|卡号|身份证|授权码|password|passwd|passcode|otp|cvv|card.?no|card.?number|id.?card|verification.?code|one.?time.?code|\\bpin\\b|access.?token|secret)",
             Pattern.UNICODE_CASE);
-
-    /** C0 控制字符（保留 \t \n \r）。 */
-    private static final Pattern CONTROL =
-            Pattern.compile("[\\x00-\\x08\\x0B\\x0C\\x0E-\\x1F\\x7F]");
-
-    /** package 形状闸（与服务端 {@code _PACKAGE_RE} 逐字同值）：至少两段、字母开头。 */
+    private static final Pattern NUMERIC_SENSITIVE = Pattern.compile(
+            "(?<!\\d)\\d{4,8}(?!\\d)|(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d)|(?<!\\d)\\d{17}[\\dXx](?!\\w)",
+            Pattern.UNICODE_CHARACTER_CLASS);
+    private static final Pattern CONTROL = Pattern.compile("[\\p{Cc}\\p{Cf}&&[^\\t\\n\\r]]");
     private static final Pattern PACKAGE_SHAPE = Pattern.compile(
             "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$");
+    private static final Pattern LABEL_EDGE = Pattern.compile("^[ :：\\-－*•·]+|[ :：\\-－*•·]+$");
+    private static final Pattern LABEL_PREFIX = Pattern.compile(
+            "(?i)^(?:(?:请输入|请填写|您的|你的|登录|登入|账号|账户|支付|交易|银行卡|手机|短信|动态|确认|重复|再次|输入|新|旧|原|login|log[-_ ]?in|account|payment|transaction|bank|card|sms|mobile|confirm|current|new|old)[ _-]*)+", Pattern.UNICODE_CASE);
+    private static final Pattern LABEL_SUFFIX = Pattern.compile(
+            "(?i)(?:[ _-]*(?:label|title|hint|caption|field|name|提示|标签|标题))+$", Pattern.UNICODE_CASE);
+    private static final Pattern DETECTION_CONTROL = Pattern.compile("[\\p{Cc}\\p{Cf}]");
 
-    /**
-     * 控制字符删掉 → {@code & < >} 实体化 → 截到 {@link #MAX_TEXT_CHARS} 码点。
-     *
-     * <p>实体化是为了让屏幕上的 {@code </device_context>} 变成
-     * {@code &lt;/device_context&gt;}，伪造不了服务端那层 untrusted 标签的边界。
-     */
+    public static boolean validDeviceId(String id) {
+        return id != null && DEVICE_ID_SHAPE.matcher(id).matches();
+    }
+
+    public static boolean validRouteField(String raw) {
+        return raw != null && !raw.trim().isEmpty() && raw.codePointCount(0, raw.length()) <= 512;
+    }
+
+    private static boolean validBindingRef(String raw) {
+        return raw != null && raw.length() == 43 && DEVICE_ID_SHAPE.matcher(raw).matches();
+    }
+
+    /** 192 random bits, ASCII hex is URL-safe on all supported Android versions. */
+    public static String newDeviceId() {
+        byte[] random = new byte[24];
+        new SecureRandom().nextBytes(random);
+        char[] chars = new char[48];
+        final String hex = "0123456789abcdef";
+        for (int i = 0; i < random.length; i++) {
+            chars[2 * i] = hex.charAt((random[i] & 0xff) >>> 4);
+            chars[2 * i + 1] = hex.charAt(random[i] & 0x0f);
+        }
+        return new String(chars);
+    }
+
+    private static String normalized(String raw) {
+        return DETECTION_CONTROL.matcher(Normalizer.normalize(raw == null ? "" : raw, Normalizer.Form.NFKC)).replaceAll("");
+    }
+
+    /** Output uses original ordinary text, but drops format/bidi and C0/C1 controls. */
     public static String cleanText(String raw) {
-        String s = raw == null ? "" : raw;
-        s = CONTROL.matcher(s).replaceAll("");
+        String s = CONTROL.matcher(raw == null ? "" : raw).replaceAll("");
         s = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
         return limitCodePoints(s, MAX_TEXT_CHARS);
     }
 
-    /** 敏感判定：密码位、resource_id 命中、或（已清洗的）文本命中，三选一即敏感。 */
-    public static boolean isSensitive(String resourceId, String cleanedText, boolean password) {
-        if (password) {
-            return true;
-        }
-        if (resourceId != null && SENSITIVE.matcher(resourceId).find()) {
-            return true;
-        }
-        return cleanedText != null && SENSITIVE.matcher(cleanedText).find();
+    private static boolean sensitiveText(String raw) {
+        String full = normalized(raw);
+        return SENSITIVE.matcher(full).find() || NUMERIC_SENSITIVE.matcher(full).find();
     }
 
-    /**
-     * device_id / window_title 的出口谓词：敏感词（与服务端 {@code _redact_field} 同口径）。
-     * 判定吃清洗后的文本、与节点树同一份词表，命中整段换 {@link #REDACTED}。
-     */
+    private static boolean sensitiveLabelOnly(String raw) {
+        String full = LABEL_EDGE.matcher(normalized(raw).trim()).replaceAll("");
+        if (SENSITIVE.matcher(full).matches()) return true;
+        String stripped = LABEL_PREFIX.matcher(full).replaceFirst("");
+        stripped = LABEL_SUFFIX.matcher(stripped).replaceFirst("");
+        return SENSITIVE.matcher(stripped).matches();
+    }
+
+    private static boolean sensitiveResourceLabelOnly(String raw) {
+        String value = raw == null ? "" : raw;
+        return sensitiveLabelOnly(value.substring(value.lastIndexOf('/') + 1));
+    }
+
+    /** Full raw input (not the already truncated output) drives all predicates. */
+    public static boolean isSensitive(String resourceId, String rawText, boolean password) {
+        return password || sensitiveText(resourceId) || sensitiveText(rawText);
+    }
+
     public static String fieldText(String raw) {
-        String cleaned = cleanText(raw);
-        return SENSITIVE.matcher(cleaned).find() ? REDACTED : cleaned;
+        return sensitiveText(raw) ? REDACTED : cleanText(raw);
     }
 
-    /**
-     * package 的出口谓词：形状闸（与服务端 {@code _package_field} 同口径）。
-     * 不走敏感词——密码管理器/银行 app 的合法包名里就有 password/otp，
-     * 整段脱敏会打掉头部用例；形状不合法才换 {@link #REDACTED}。
-     * 空串没有包名可脱敏，渲染为空而非 {@link #REDACTED}（后者是对模型说假话）。
-     * 写成单条三元、不引入分支：本体判据禁分支，死代码掏空会把真脱敏藏进条件块。
-     */
     public static String packageText(String raw) {
-        String cleaned = cleanText(raw);
-        return PACKAGE_SHAPE.matcher(cleaned).matches() || cleaned.isEmpty() ? cleaned : REDACTED;
+        String pkg = raw == null ? "" : raw;
+        return pkg.isEmpty() || (pkg.length() <= MAX_PACKAGE_CHARS && PACKAGE_SHAPE.matcher(pkg).matches())
+                ? pkg : REDACTED;
     }
 
     private static String limitCodePoints(String s, int limit) {
-        if (s.codePointCount(0, s.length()) <= limit) {
-            return s;
-        }
+        if (s.codePointCount(0, s.length()) <= limit) return s;
         return s.substring(0, s.offsetByCodePoints(0, limit));
     }
 
-    // ---------- 采集侧交给本类的形状 ----------
-
-    /** 一枚节点。字段与 AccessibilityNodeInfo 上真要读的那几项一一对应，不多收。 */
+    /** Caller-supplied preview node; no Android accessibility access here. */
     public static final class Node {
         public String text = "";
-        /** 屏幕矩形：left, top, right, bottom。多给的会被截到前四个。 */
         public int[] bounds = new int[0];
         public boolean clickable;
         public boolean editable;
@@ -170,12 +138,11 @@ public final class DeviceContextPayload {
         public String resourceId = "";
     }
 
-    /** 构造结果：{@code ok=false} 时 {@code reason} 说清为什么不该发，{@code json} 为空。 */
+    /** Immutable already-redacted preview bytes; not itself consent to transmit. */
     public static final class Built {
         public final boolean ok;
         public final String json;
         public final String reason;
-
         private Built(boolean ok, String json, String reason) {
             this.ok = ok;
             this.json = json;
@@ -183,67 +150,78 @@ public final class DeviceContextPayload {
         }
     }
 
-    private static Built refuse(String reason) {
-        return new Built(false, "", reason);
-    }
+    private static Built refuse(String reason) { return new Built(false, "", reason); }
 
-    /**
-     * 校验上限 → 逐节点脱敏 → 出 wire JSON。
-     *
-     * <p>判据顺序与服务端 {@code ingest()} 对齐（权限 → 节点数 → 深度 → 字节数），
-     * 这样同一条坏快照在两端被拒的理由是同一个，排障时不用猜是哪一层先拦的。
-     * 拒绝时**一个字都不发**：宁可让用户看到"这次没上传"，也不让半份快照过去。
-     */
+    /** Legacy callers without explicit share intent cannot build an upload. */
+    @Deprecated
     public static Built build(String deviceId, long capturedAt, String pkg, String windowTitle,
                               String permission, List<Node> nodes) {
-        String id = deviceId == null ? "" : deviceId.trim();
-        if (id.isEmpty() || id.length() > MAX_DEVICE_ID_CHARS) {
-            return refuse("设备标识为空或过长（上限 " + MAX_DEVICE_ID_CHARS + " 字符）");
-        }
-        String perm = permission == null ? NO_PERMISSION : permission;
-        if (!VALID_PERMISSIONS.contains(perm)) {
-            return refuse("设备侧未授予有效权限，这次不上传");
-        }
-        List<Node> list = nodes == null ? Collections.<Node>emptyList() : nodes;
-        if (list.size() > MAX_NODES) {
-            return refuse("节点数超过上限（" + list.size() + " > " + MAX_NODES + "）");
-        }
-        for (Node n : list) {
-            if (n.depth < 0 || n.depth > MAX_DEPTH) {
-                return refuse("节点深度超过上限（" + n.depth + " 不在 0–" + MAX_DEPTH + "）");
-            }
-        }
+        return refuse("本次分享意图未确认，不上传");
+    }
 
-        List<Object> outNodes = new ArrayList<>(list.size());
+    /** The boolean is the wire intent only. Actual user confirmation must be
+     * obtained by the consent authority for the exact immutable preview bytes. */
+    public static Built build(String deviceId, long capturedAt, String pkg, String windowTitle,
+                              String permission, List<Node> nodes, boolean shareIntent) {
+        return build(deviceId, capturedAt, pkg, windowTitle, permission, nodes, shareIntent, null, null, null);
+    }
+
+    /** Private mode attaches the exact metadata-only route binding to the immutable
+     * preview body. Unbound legacy C3.1 metadata grants still build, but cannot
+     * dispatch a private model question. The binding triple is all-or-none. */
+    public static Built build(String deviceId, long capturedAt, String pkg, String windowTitle,
+                              String permission, List<Node> nodes, boolean shareIntent,
+                              String provider, String model, String bindingRef) {
+        boolean bound = provider != null || model != null || bindingRef != null;
+        if (bound && (!validRouteField(provider) || !validRouteField(model) || !validBindingRef(bindingRef)))
+            return refuse("模型分享绑定无效");
+        if (!shareIntent) return refuse("本次分享意图未确认，不上传");
+        if (!validDeviceId(deviceId)) return refuse("设备标识无效");
+        String id = deviceId;
+        String perm = permission == null ? NO_PERMISSION : permission;
+        if (!VALID_PERMISSIONS.contains(perm)) return refuse("设备侧未授予有效权限，这次不上传");
+        List<Node> list = nodes == null ? Collections.<Node>emptyList() : nodes;
+        if (list.size() > MAX_NODES) return refuse("节点数超过上限");
+        // Raw limits also prevent adversarial normalization/regex of huge data.
+        long rawBytes = (long) utf8Length(id) + utf8Length(pkg) + utf8Length(windowTitle)
+                + utf8Length(provider) + utf8Length(model) + utf8Length(bindingRef);
         for (Node n : list) {
-            outNodes.add(nodeMap(n));
+            if (n == null || n.depth < 0 || n.depth > MAX_DEPTH) return refuse("节点深度或形状无效");
+            rawBytes += (long) utf8Length(n.text) + utf8Length(n.resourceId);
+            if (rawBytes > MAX_PAYLOAD_BYTES) return refuse("单次负载超过上限");
+        }
+        if (rawBytes > MAX_PAYLOAD_BYTES) return refuse("单次负载超过上限");
+        List<Object> outNodes = new ArrayList<>(list.size());
+        boolean redactNext = false;
+        for (Node n : list) {
+            outNodes.add(nodeMap(n, redactNext));
+            redactNext = sensitiveLabelOnly(n.text) || sensitiveResourceLabelOnly(n.resourceId);
         }
         Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("device_id", fieldText(id));
+        payload.put("device_id", id);
         payload.put("captured_at", capturedAt);
         payload.put("package", packageText(pkg));
         payload.put("window_title", fieldText(windowTitle));
         payload.put("permission", perm);
         payload.put("nodes", outNodes);
-
-        String json = MiniJson.encode(payload);
-        int bytes = utf8Length(json);
-        if (bytes > MAX_PAYLOAD_BYTES) {
-            return refuse("单次负载超过上限（" + bytes + " > " + MAX_PAYLOAD_BYTES + " 字节）");
+        payload.put("share_intent", true);
+        if (bound) {
+            payload.put("provider", provider);
+            payload.put("model", model);
+            payload.put("binding_ref", bindingRef);
         }
+        String json = MiniJson.encode(payload);
+        if (utf8Length(json) > MAX_PAYLOAD_BYTES) return refuse("单次负载超过上限");
         return new Built(true, json, "");
     }
 
-    /** 一枚节点出口的形状：8 个键，顺序与服务端 {@code _redact_node} 的 dict 同序。 */
-    private static Map<String, Object> nodeMap(Node n) {
-        String text = cleanText(n.text);
-        boolean sensitive = isSensitive(n.resourceId, text, n.password);
+    private static Map<String, Object> nodeMap(Node n, boolean adjacentSensitiveLabel) {
+        boolean sensitive = adjacentSensitiveLabel || n.editable || isSensitive(n.resourceId, n.text, n.password);
+        String text = sensitive ? REDACTED : cleanText(n.text);
         Map<String, Object> m = new LinkedHashMap<>();
-        m.put("text", sensitive ? REDACTED : text);
+        m.put("text", text);
         List<Object> b = new ArrayList<>(4);
-        for (int i = 0; i < n.bounds.length && i < 4; i++) {
-            b.add(n.bounds[i]);
-        }
+        if (n.bounds != null) for (int i = 0; i < n.bounds.length && i < 4; i++) b.add(n.bounds[i]);
         m.put("bounds", b);
         m.put("clickable", n.clickable);
         m.put("editable", n.editable);
@@ -254,11 +232,14 @@ public final class DeviceContextPayload {
         return m;
     }
 
-    private static int utf8Length(String s) {
+    private static int utf8Length(String value) {
+        if (value == null) return 0;
+        // Saturate at the cap rather than overflow on very large strings.
         int bytes = 0;
-        for (int i = 0; i < s.length(); ) {
-            int cp = s.codePointAt(i);
+        for (int i = 0; i < value.length();) {
+            int cp = value.codePointAt(i);
             bytes += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+            if (bytes > MAX_PAYLOAD_BYTES) return MAX_PAYLOAD_BYTES + 1;
             i += Character.charCount(cp);
         }
         return bytes;

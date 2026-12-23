@@ -18,7 +18,7 @@ def _page(driver, mode="normal"):
     scripts = [name for name in re.findall(r'<script src="([^"]+\.js)"', html)
                if not name.startswith("vendor/")]
     assert scripts[-1] == "app.js"
-    for name in ("api.js", "task-center.js", "settings-feedback.js", "chat-trace.js", "schedule-page.js"):
+    for name in ("api.js", "task-center.js", "settings-feedback.js", "chat-trace.js", "schedule-page.js", "device-context-page.js"):
         assert scripts.count(name) == 1
     payload = {"scripts": scripts, "ids": re.findall(r'\bid="([^"]+)"', html), "driver": driver, "mode": mode}
     result = subprocess.run(
@@ -53,13 +53,16 @@ function element() {
   };
 }
 const nodes = new Map(ids.map(id => [id, element()]));
+if (mode === "old-device-markup") {
+  for (const id of ids.filter(id=>id.startsWith("deviceContext") || id==="rowDeviceContext" || id==="paneDeviceContext")) nodes.delete(id);
+}
 const document = Object.assign(element(), {
   visibilityState:"hidden", body:element(), documentElement:element(),
   getElementById(id) { return nodes.get(id) || null; }, createElement:element,
 });
 const timers = new Set(), revoked = [], inserted = [];
 const modules = ["task-center.js", "chat-trace.js", "settings-feedback.js", "schedule-page.js"];
-const missing = mode === "stale" ? modules : mode === "partial" || mode === "unavailable" ? ["schedule-page.js"] : [];
+const missing = mode === "stale" ? modules : mode === "partial" || mode === "unavailable" ? ["schedule-page.js"] : mode === "missing-device-module" ? ["device-context-page.js"] : [];
 document.head = {appendChild(script) {
   inserted.push(script.src);
   const name = script.src.split("?")[0];
@@ -70,6 +73,7 @@ document.head = {appendChild(script) {
 const local = new Map();
 const page = vm.createContext({
   document, window:{__ASSETS__:"1234",history:{replaceState(){}}, addEventListener(){}},
+  performance:{now:()=>0},
   navigator:{}, localStorage:{getItem:k=>local.get(k)||null,setItem:(k,v)=>local.set(k,String(v)),removeItem:k=>local.delete(k)}, location:{protocol:"https:"},
   URL:{createObjectURL:file => "blob:" + file.name, revokeObjectURL:url => revoked.push(url)},
   timers, revoked, inserted,
@@ -380,6 +384,202 @@ def test_provider_default_transport_never_replays_across_new_cookie():
       for(const [p,o] of calls) {
         assert.equal(p,path); assert.equal(o.redirect,"error");
         assert.deepEqual(JSON.parse(o.body),body);
+      }
+    })().catch(e=>{console.error(e);process.exitCode=1});
+    """
+    result = subprocess.run([node, "-e", driver], capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
+
+
+def test_device_context_settings_uses_actual_optional_factory_and_clears_on_reset():
+    result = _page(r"""
+      addIdentity({user_id:"A",username:"A"});
+      state.me = {user_id:"A"};
+      let reads = 0;
+      API.deviceContextStatus = async () => {
+        reads++;
+        return {enabled:true,active:true,snapshot_count:1,last_received_age_seconds:12,expires_in_seconds:288};
+      };
+      await deviceContextPage.show();
+      const visible = [$("deviceContextState").textContent, $("deviceContextAge").textContent, $("deviceContextScope").textContent];
+      resetViewForIdentity();
+      return {visible, reads, cleared:$("deviceContextState").textContent, scope:$("deviceContextScope").textContent,
+        bound:typeof $("rowDeviceContext").onclick, refreshDisabled:$("deviceContextRefresh").disabled};
+    """)
+    assert result["reads"] == 1
+    assert result["bound"] == "function"
+    assert result["refreshDisabled"] is True
+    assert "并非实时连接" in result["visible"][0]
+    assert "12 秒前" in result["visible"][1]
+    assert "当前手机权限未知" in result["visible"][2]
+    assert result["cleared"] == "尚未查询"
+    assert result["scope"] == "当前授权状态未知"
+
+
+@pytest.mark.parametrize("mode", ["old-device-markup", "missing-device-module"])
+def test_device_optional_page_does_not_block_old_cached_shell_or_login(mode):
+    result = _page(r"""
+      bind();
+      return [typeof deviceContextPage, typeof $("chatForm").onsubmit, typeof $("taskCreate").onsubmit];
+    """, mode=mode)
+    assert result == ["undefined", "function", "function"]
+
+
+def test_device_context_view_no_poll_expiry_unsupported_invalid_and_owner_revoke_boundaries():
+    result = _page(r"""
+      let owner = "A", tick = 0, reads = 0, writes = 0, next, consent = true;
+      const readOwners=[], writeOwners=[];
+      let timeout;
+      const api = {
+        deviceContextStatus: async captured => { reads++; readOwners.push(captured); return await next(); },
+        revokeDeviceContext: async captured => { writes++; writeOwners.push(captured); return await next(); },
+      };
+      const page = createDeviceContextPage({
+        $, API:api, ownerId:()=>owner, confirmRevoke:()=>consent, now:()=>tick,
+        schedule:(fn,delay)=>{timeout={fn,delay};return 1;}, cancel:()=>{timeout=null;}
+      });
+      const snap = (count=1) => ({enabled:true,active:true,snapshot_count:count,last_received_age_seconds:20,expires_in_seconds:5,nodes:[{text:"NEVER SHOW"}]});
+      const empty = {enabled:true,active:false,snapshot_count:0,last_received_age_seconds:null,expires_in_seconds:null};
+      const view = () => [$("deviceContextState").textContent,$("deviceContextAge").textContent,$("deviceContextScope").textContent];
+      page.bind();
+      next = async () => snap();
+      await page.show();
+      const active = view(), expiryDelay=timeout.delay;
+      tick += 5001;
+      timeout.fn();
+      const expired = view(), noPoll = reads;
+      next = async () => ({...empty,enabled:false});
+      await $("deviceContextRefresh").onclick();
+      const disabled = view();
+      next = async () => empty;
+      await $("deviceContextRefresh").onclick();
+      const noSnapshot = view();
+      next = async () => { throw Object.assign(Error("private"),{status:405}); };
+      await $("deviceContextRefresh").onclick();
+      const unsupported = view();
+      next = async () => ({...snap(),expires_in_seconds:100000});
+      await $("deviceContextRefresh").onclick();
+      const malformed = view();
+      next=async()=>snap();
+      await $("deviceContextRefresh").onclick();
+      page.pause();
+      const background=view(), backgroundTimer=timeout;
+      next=async()=>{throw Object.assign(Error("private"),{status:404});};
+      await $("deviceContextRefresh").onclick();
+      const oldServer=view();
+      await $("deviceContextRevoke").onclick();
+      const legacyRevokeDisabled=$("deviceContextRevoke").disabled, legacyWrites=writes;
+
+      // Late A response must never populate B (or a later A epoch).
+      let release;
+      next = () => new Promise(done=>{release=done;});
+      const old = $("deviceContextRefresh").onclick();
+      owner="B";
+      next=async()=>empty;
+      await page.show();
+      owner="A";
+      await page.show();
+      release(snap(3));
+      await old;
+      const aba = view();
+      consent=false;
+      await $("deviceContextRevoke").onclick();
+      const deniedWrites=writes;
+      consent=true;
+      next=()=>new Promise(done=>{release=done;});
+      const pending=$("deviceContextRevoke").onclick();
+      await $("deviceContextRevoke").onclick();
+      owner="B";
+      next=async()=>empty;
+      await page.show();
+      owner="A";
+      await page.show();
+      const waiting=view();
+      release({ok:true,revoked:9});
+      await pending;
+      const late=view(), retryEnabled=!$("deviceContextRevoke").disabled;
+      next=async()=>empty;
+      await $("deviceContextRefresh").onclick();
+      next=async()=>({ok:true,revoked:0});
+      await $("deviceContextRevoke").onclick();
+      const zero=view();
+      await $("deviceContextRevoke").onclick();
+      const receiptRevokeDisabled=$("deviceContextRevoke").disabled;
+      next=async()=>empty;
+      await $("deviceContextRefresh").onclick();
+      next=async()=>{throw Error("response lost");};
+      await $("deviceContextRevoke").onclick();
+      const lost=view();
+      await $("deviceContextRevoke").onclick();
+      const lostRevokeDisabled=$("deviceContextRevoke").disabled;
+      next=async()=>{throw Object.assign(Error("private"),{status:409});};
+      await $("deviceContextRefresh").onclick();
+      const mismatch=view(), mismatchRevokeDisabled=$("deviceContextRevoke").disabled;
+      owner="B";
+      page.expireIfDue();
+      const reset=view(), stopped=$("deviceContextRevoke").disabled;
+      page.reset();
+      return {active,expiryDelay,expired,noPoll,disabled,noSnapshot,unsupported,malformed,background,backgroundTimer,oldServer,legacyRevokeDisabled,legacyWrites,aba,deniedWrites,waiting,late,retryEnabled,zero,receiptRevokeDisabled,lost,lostRevokeDisabled,mismatch,mismatchRevokeDisabled,reset,stopped,writes,reads,readOwners,writeOwners};
+    """)
+    assert "可用快照" in result["active"][0]
+    assert all("NEVER SHOW" not in line for line in result["active"])
+    assert result["expiryDelay"] == 4000
+    assert "有效期已到" in result["expired"][0] and result["noPoll"] == 1
+    assert "未开启" in result["disabled"][0]
+    assert result["noSnapshot"][0] == "当前没有可用快照"
+    assert "不支持状态查询" in result["unsupported"][0]
+    assert "无法识别" in result["malformed"][0]
+    assert "请刷新" in result["background"][0] and result["backgroundTimer"] is None
+    assert "不支持状态查询" in result["oldServer"][0]
+    assert result["legacyRevokeDisabled"] and result["legacyWrites"] == 0
+    assert result["aba"][0] == "当前没有可用快照"
+    assert result["deniedWrites"] == 0
+    assert "撤销请求尚未确认" in result["waiting"][0]
+    assert result["late"] == result["waiting"] and not result["retryEnabled"]
+    assert "撤销 0 份" in result["zero"][0] and result["receiptRevokeDisabled"]
+    assert "未能确认撤销结果" in result["lost"][0] and result["lostRevokeDisabled"]
+    assert "账号身份无法确认" in result["mismatch"][0] and result["mismatchRevokeDisabled"]
+    assert result["reset"][0] == "尚未查询" and result["stopped"]
+    assert result["writes"] == 3 and result["writeOwners"] == ["A", "A", "A"]
+    assert len(result["readOwners"]) == result["reads"] and set(result["readOwners"]) == {"A", "B"}
+
+
+def test_device_context_metadata_and_revoke_are_no_store_nonreplaying_same_origin_requests():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node")
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    start, end = api.index("  async function request("), api.index("  /* 断线不重跑整轮")
+    driver = r"""
+      const assert=require("node:assert/strict"),calls=[];
+      const authHeaders=()=>({}),csrfHeaders=()=>({});
+      const NetMinder={note(){},ok(){}};
+      const parseError=async r=>Object.assign(Error("failed"),{status:r.status});
+      const sessionTick=()=>{},noteSessionExpiry=()=>{};
+      const reauthOnce=async()=>{throw Error("must not reauthenticate");};
+      const askAdminReauth=async()=>{throw Error("must not reauthenticate");};
+      const statuses=[401,428,409,200,401,428,409,200];
+      const fetch=async(path,opts)=>{
+        calls.push([path,opts]); const status=statuses.shift();
+        return {status,ok:status===200,json:async()=>({})};
+      };
+    """ + api[start:end] + r"""
+    (async()=>{
+      const path="/v1/device/context";
+      for (const method of ["GET","DELETE"]) {
+        await assert.rejects(request(path,{method}),e=>e.status===409);
+        await assert.rejects(request(path,{method,expectedOwner:" "}),e=>e.status===409);
+        await assert.rejects(request(path,{method,expectedOwner:"A"}),e=>e.status===401);
+        await assert.rejects(request(path,{method,expectedOwner:"A"}),e=>e.status===428);
+        await assert.rejects(request(path,{method,expectedOwner:"A"}),e=>e.status===409);
+        await request(path,{method,expectedOwner:"A"});
+      }
+      assert.equal(calls.length,8);
+      for(const [p,o] of calls) {
+        assert.equal(p,path); assert.equal(o.redirect,"error");
+        assert.equal(o.cache,"no-store"); assert.equal(o.credentials,"same-origin");
+        assert.equal(o.body,undefined);
+        assert.equal(o.headers["X-Fenver-Expected-Owner"],"A");
       }
     })().catch(e=>{console.error(e);process.exitCode=1});
     """

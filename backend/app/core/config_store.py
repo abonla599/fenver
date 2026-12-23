@@ -210,6 +210,8 @@ def _value_ok(key: str, value) -> bool:
 
 _lock = threading.RLock()
 _config = dict(DEFAULTS)
+# Memory-only invalidation of prior screen grants; never serialized.
+_device_context_generation = 0
 
 
 def _default_path() -> str:
@@ -272,8 +274,10 @@ def _type_ok(value, default, key: str = None) -> bool:
 
 def restore(path: str = None) -> int:
     """从盘上读回配置（启动时一次；测试用它等价于"重启进程"）。返回读到的条数。"""
+    global _device_context_generation
     target = os.path.abspath(path or _default_path())
     with _lock:
+        _device_context_generation += 1  # restore is equivalent to restarting consent
         _config.clear()
         _config.update(DEFAULTS)
         try:
@@ -343,6 +347,11 @@ def read() -> dict:
     if env_open is not None:
         out["registration_open"] = env_open
     return out
+
+
+def device_context_generation() -> int:
+    with _lock:
+        return _device_context_generation
 
 
 def registration_open() -> bool:
@@ -705,6 +714,7 @@ def apply_update(partial: dict) -> Tuple[dict, list]:
     "这一键没被接受"。非秒格（影子护栏）不按这条秒线拒，`1e12` 这类额度照收；超出
     float 范围的整数（`10**400`）仍然是 `_type_ok` 的 OverflowError 关拒收。
     """
+    global _device_context_generation
     rejected = []
     with _lock:
         for key, value in (partial or {}).items():
@@ -720,7 +730,10 @@ def apply_update(partial: dict) -> Tuple[dict, list]:
             # 校验过了也要过消毒：JSON 的 `1e400` / `Infinity` 会被解析成 inf，
             # `_type_ok` 收（它判的是形状，inf 是 float），原样存进缓存就是让
             # `POST /v1/admin/config` 的响应与下一次 `GET /v1/config` 一起 500。
-            _config[key] = _sanitize_loaded(key, value)
+            cleaned = _sanitize_loaded(key, value)
+            if key == "device_context_enabled" and _config.get(key) != cleaned:
+                _device_context_generation += 1
+            _config[key] = cleaned
         _write()
         out = dict(_config)
         out[MCP_SERVERS_KEY] = _copy_servers(out.get(MCP_SERVERS_KEY))

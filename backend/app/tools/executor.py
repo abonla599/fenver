@@ -458,6 +458,11 @@ def _dispatch(tool_name: str, arguments: dict, user_id: str = None,
         resp.tool_ran = ran          # 唯一赋值点：ran=True 只在真调用 func 的那一段给
         return resp
 
+    # The old screen tool is permanently denied at the actual dispatch
+    # boundary, even when a model fabricates an unadvertised tool call.
+    if tool_name == "device_context":
+        return _ret(ToolResponse(False, error="当前没有可用的屏幕上下文；请通过明确的一次前台分享读取。"), ran=False)
+
     # 只取一次：`in` 后再 `[]` 是两次独立快照，整源刷新/注销恰好插在中间会 KeyError。
     info = tools_registry.get(tool_name)
     if info is None:
