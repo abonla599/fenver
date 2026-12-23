@@ -332,15 +332,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val sessionCatalog = catalogVm.catalog
     val sessions by catalogVm.sessionsState
     var messages by navigation.messages
-    // Suggestions are only eligible after a successfully settled/read turn.
-    var suggestionReady by remember(identityId, Prefs.baseUrl) {
-        mutableStateOf<Triple<String, Int, Long>?>(null)
-    }
-    // A reopened history can lack terminal status on older servers. Never spend a
-    // model request on an ambiguous historical partial answer.
-    var suggestionModelReady by remember(identityId, Prefs.baseUrl) {
-        mutableStateOf<Triple<String, Int, Long>?>(null)
-    }
+    // Same mounted owner/server lifetime as the former continuation state.
+    val followUps = remember(identityId, Prefs.baseUrl) { TurnFollowUpCoordinator() }
     // v0.36.1 动效批：会话切换「挤入卡片」的转场快照（见 SwapTarget 注释）——
     // 换会话/换消息/换加载态都会生成新实例，但 AnimatedContent 的 contentKey 只认
     // sid：流式 token 与消息增长不触发转场，只有真正的切换才换卡。
@@ -844,7 +837,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         val current = turnScope()
                         outgoingPreflight.resolveHistory(current, current, id, verifiedSettled = true)
                     }
-                    suggestionReady = messages.lastOrNull()?.let { Triple(id, ticket.epoch, it.localId) }
+                    followUps.recordReopened(id, ticket.epoch, messages.lastOrNull())
                     if (outgoingPreflight.historyLocked(turnScope())) historyWriteStatus()
                     else if (status.startsWith("会话历史未确认")) setStatus("")
                 }
@@ -1533,8 +1526,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !control.detachRequested && !control.stopClaimed && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 if (mine() && normal && suggestionHistoryReady) {
-                    suggestionReady = messages.lastOrNull()?.let { Triple(sidAtSend, epochAtSend, it.localId) }
-                    suggestionModelReady = suggestionReady
+                    followUps.recordSettled(sidAtSend, epochAtSend, messages.lastOrNull())
                 }
                 verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()
                 } catch (_: Exception) {
@@ -2250,11 +2242,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!homeContentReady || pending.isNotEmpty() || replyDraft != null || voice.listening)
             homeRecommendationFocus = null
     }
-    val finalAssistant = messages.lastOrNull()?.takeIf {
-        suggestionReady == Triple(sessionId, sessionEpoch, it.localId) &&
-            completedAssistantForFollowUp(it.role, it.content, it.transient)
-    }
-    val finalUser = if (finalAssistant != null) messages.dropLast(1).lastOrNull { it.role == "user" } else null
+    val finalAssistant = followUps.finalAssistant(sessionId, sessionEpoch, messages)
+    val finalUser = followUps.finalUser(messages, finalAssistant)
     val showTurnFollowUps = finalAssistant != null && finalUser != null &&
         !sessionLoading && !busy && !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
         !keyboardUp && !fieldPending && !hardwareTyping && input.text.isEmpty() && pending.isEmpty() && replyDraft == null &&
@@ -2267,12 +2256,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     // Paid prediction is opt-in, one-shot and non-blocking. Local phrases are immediate.
     val modelSuggestionsOn = Prefs.followUpModelEnabled(identityId, homeServer)
-    val predictionAttempted = remember(identityId, homeServer) { mutableSetOf<String>() }
-    val predictionCache = remember(identityId, homeServer) { mutableStateMapOf<String, List<String>>() }
-    val turnPredictionKey = if (suggestionModelReady == suggestionReady) {
-        finalAssistant?.messageRef?.takeIf { it.isNotBlank() }
-            ?.let { ref -> "turn:$sessionId:$ref" }
-    } else null
+    val turnPredictionKey = followUps.modelKey(sessionId, sessionEpoch, finalAssistant)
     val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null &&
         !modelMenuOpen && drawerState.currentValue == DrawerValue.Closed) {
         if (showTurnFollowUps) turnPredictionKey else null
@@ -2282,26 +2266,27 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val key = predictionRequestKey ?: return@LaunchedEffect
         val ref = finalAssistant?.messageRef?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         val sid = sessionId.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        if (!modelSuggestionsOn || !predictionAttempted.add(key)) return@LaunchedEffect
-        val requestScope = Api.messageScope(identityId, homeServer)
-        if (!requestScope.current()) return@LaunchedEffect
-        val reply = try {
-            Api.followUpSuggestions(
-                sid, ref, java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY), requestScope)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (_: Exception) {
-            return@LaunchedEffect // Unsupported/old server/offline: keep local suggestions.
-        }
-        if (currentPredictionKey != key || !requestScope.current() ||
-            !Prefs.followUpModelEnabled(identityId, homeServer)) return@LaunchedEffect
-        val clean = safeFollowUpPhrases(reply.suggestions)
-        if (reply.source == "model" && clean.size >= 2) {
-            if (predictionCache.size >= 64) predictionCache.keys.firstOrNull()?.let { predictionCache.remove(it) }
-            predictionCache[key] = clean
-        }
+        val predictionTicket = navigation.capture()
+        followUps.requestPrediction<MessageScope>(key, sid, ref, modelSuggestionsOn,
+            captureScope = { Api.messageScope(identityId, homeServer) },
+            scopeCurrent = { requestScope ->
+                // An old host or generation must not borrow fresh credentials, even
+                // if the account and server strings still match after relogin.
+                drawerCurrent() && navigation.current(predictionTicket, ::identityCurrent) &&
+                    predictionTicket.sessionId == sid && requestScope.renewal?.identity == catalogIdentity &&
+                    requestScope.current() &&
+                    followUps.modelKey(sid, predictionTicket.epoch,
+                        followUps.finalAssistant(sid, predictionTicket.epoch, messages)) == key
+            },
+            request = { session, messageRef, requestScope ->
+                Api.followUpSuggestions(session, messageRef,
+                    java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY), requestScope)
+            },
+            currentPredictionKey = { currentPredictionKey },
+            modelEnabledNow = { Prefs.followUpModelEnabled(identityId, homeServer) },
+        )
     }
-    val modelTurnPrompts = if (modelSuggestionsOn && turnPredictionKey != null) predictionCache[turnPredictionKey] else null
+    val modelTurnPrompts = followUps.cachedModelPrompts(modelSuggestionsOn, turnPredictionKey)
     fun chooseTurnSuggestion(text: String) {
         if (!currentTurnAllowed || fieldPending || homeEpoch != sessionEpoch ||
             identityId != Prefs.currentEntry()?.userId.orEmpty() || homeServer != Prefs.baseUrl ||

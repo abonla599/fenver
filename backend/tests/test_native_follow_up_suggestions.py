@@ -3,6 +3,7 @@ from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 UI = (NATIVE / "ui/ChatUi.kt").read_text()
+COORDINATOR = (NATIVE / "ui/TurnFollowUpCoordinator.kt").read_text()
 DECK = (NATIVE / "ui/HomeDeckUi.kt").read_text()
 API = (NATIVE / "Api.kt").read_text()
 SESSION_API = (NATIVE / "SessionApi.kt").read_text()
@@ -25,20 +26,46 @@ def test_prediction_opt_in_and_scoped_request_contract():
     assert 'messageRequest("/v1/chat/suggestions", body, "POST", scope)' in method
     assert "callJson" not in method and "clientHistory" not in method
     assert "modelSuggestionsOn && foreground" in UI
-    assert "remember(identityId, homeServer) { mutableSetOf<String>() }" in UI
-    assert "!predictionAttempted.add(key)" in UI
-    assert "if (currentPredictionKey != key || !requestScope.current()" in UI
-    assert "!Prefs.followUpModelEnabled(identityId, homeServer)" in UI
-    assert 'reply.source == "model" && clean.size >= 2' in UI
+    assert "remember(identityId, Prefs.baseUrl) { TurnFollowUpCoordinator() }" in UI
+    assert "private val predictionAttempted = mutableSetOf<String>()" in COORDINATOR
+    assert "private val predictionCache = mutableStateMapOf<String, List<String>>()" in COORDINATOR
+    assert "followUps.requestPrediction<MessageScope>(key, sid, ref, modelSuggestionsOn," in UI
+    assert "captureScope = { Api.messageScope(identityId, homeServer) }" in UI
+    prediction = UI.split("LaunchedEffect(predictionRequestKey, identityId, homeServer)", 1)[1].split("val modelTurnPrompts", 1)[0]
+    assert prediction.index("val predictionTicket = navigation.capture()") < prediction.index("followUps.requestPrediction<MessageScope>(")
+    scope_guard = prediction.split("scopeCurrent = { requestScope ->", 1)[1].split("request = {", 1)[0]
+    for guard in ("drawerCurrent()", "navigation.current(predictionTicket, ::identityCurrent)",
+                  "predictionTicket.sessionId == sid", "requestScope.renewal?.identity == catalogIdentity",
+                  "requestScope.current()", "followUps.modelKey(sid, predictionTicket.epoch,",
+                  "followUps.finalAssistant(sid, predictionTicket.epoch, messages)) == key"):
+        assert guard in scope_guard
+    assert COORDINATOR.index("if (!scopeCurrent(requestScope)) return") < COORDINATOR.index("request(sid, ref, requestScope)")
+
+    assert "currentPredictionKey = { currentPredictionKey }" in UI
+    assert "modelEnabledNow = { Prefs.followUpModelEnabled(identityId, homeServer) }" in UI
+    assert "!predictionAttempted.add(key)" in COORDINATOR
+    assert "if (currentPredictionKey() != key || !scopeCurrent(requestScope) || !modelEnabledNow()) return" in COORDINATOR
+    assert 'reply.source == "model" && clean.size >= 2' in COORDINATOR
+    assert "safeFollowUpPhrases(reply.suggestions)" in COORDINATOR
 
 
 def test_followups_only_for_canonical_completed_turn():
-    assert "suggestionReady == Triple(sessionId, sessionEpoch, it.localId)" in UI
-    assert "completedAssistantForFollowUp(it.role, it.content, it.transient)" in UI
-    assert "mine() && normal && suggestionHistoryReady" in UI
-    assert "finalAssistant?.messageRef?.takeIf { it.isNotBlank() }" in UI
-    assert "if (suggestionModelReady == suggestionReady)" in UI
-    assert "suggestionModelReady = suggestionReady" in UI
+    assert "followUps.finalAssistant(sessionId, sessionEpoch, messages)" in UI
+    assert "ready.local == Triple(sessionId, sessionEpoch, it.localId)" in COORDINATOR
+    assert "completedAssistantForFollowUp(it.role, it.content, it.transient)" in COORDINATOR
+    assert "if (mine() && normal && suggestionHistoryReady) {\n                    followUps.recordSettled" in UI
+    assert "fun sameIdentity() = requestIdentity == Prefs.requestIdentity() && runScope.identityCurrent() && hostCurrent()" in UI
+    assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent) && sameIdentity()" in UI
+    opened = UI.split("fun openSession(id: String)", 1)[1].split("// 抽屉拉开", 1)[0]
+    assert opened.index("navigation.load(ticket, repository, ::drawerCurrent)") < opened.index("SessionReadOutcome.Applied -> {") < opened.index("followUps.recordReopened(")
+    assert "fun drawerCurrent() = hostCurrent() && catalogIdentity == Prefs.requestIdentity()" in UI
+    assert "candidate.messageRef?.takeIf { it.isNotBlank() }" in COORDINATOR
+    assert "followUps.modelKey(sessionId, sessionEpoch, finalAssistant)" in UI
+    assert "if (ready.model != proof || ready.local != proof ||" in COORDINATOR
+    assert "followUps.recordSettled(sidAtSend, epochAtSend, messages.lastOrNull())" in UI
+    assert "followUps.recordReopened(id, ticket.epoch, messages.lastOrNull())" in UI
+    assert "ready = Ready(local = proof, model = proof)" in COORDINATOR
+    assert "ready = ready.copy(local = last?.let" in COORDINATOR
     gate = UI.split("val showTurnFollowUps =", 1)[1].split("val currentTurnAllowed", 1)[0]
     for predicate in ("!sessionLoading", "!busy", "!streamVisible", "!awaitingReplySync",
                       "!historyWritesBlocked()", "!keyboardUp", "input.text.isEmpty()",
@@ -58,7 +85,9 @@ def test_local_suggestions_are_contextual_and_compact_taps_only_fill():
     prediction = UI.split("val predictionRequestKey", 1)[1].split("val modelTurnPrompts", 1)[0]
     assert "if (showTurnFollowUps) turnPredictionKey else null" in prediction
     assert "showHome" not in prediction and "startPredictionKey" not in UI
-    assert "sid, ref, java.util.Calendar" in prediction
+    assert "followUps.requestPrediction<MessageScope>(key, sid, ref, modelSuggestionsOn," in prediction
+    assert "Api.followUpSuggestions(session, messageRef," in prediction
+    assert "java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY), requestScope" in prediction
     assert "modelTurnPrompts ?: localTurnPrompts" in UI
     choose = UI.split("fun chooseTurnSuggestion(text: String)", 1)[1].split("}", 1)[0]
     for guard in ("!currentTurnAllowed", "homeEpoch != sessionEpoch", "input.text.isNotEmpty()",
