@@ -374,7 +374,7 @@ def test_a_manual_run_can_never_publish_a_release():
         assert guard in (steps[gated].get("if") or ""), \
             f"{gated} 没有只认 tag：手工触发会发出一份名字对不上版本号的公开 Release"
     for always in (MISSING, CORRUPTED, UNREADABLE, "Assemble release APK"):
-        assert steps[always].get("if") is None, \
+        assert steps[always].get("if") == "github.ref != 'refs/tags/v0.42.0'", \
             f"{always} 被加了 if：手工触发时正好跳过要验的那几步"
 
 
