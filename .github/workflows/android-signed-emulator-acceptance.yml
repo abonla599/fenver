@@ -35,6 +35,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python tools/android-emulator-acceptance/fetch_signed.py
       - name: Install ephemeral synthetic TLS and recognizer fixture
+        timeout-minutes: 15
         run: bash tools/android-emulator-acceptance/boot_fixture.sh
       - name: Exercise real signed install, upgrade, home gestures, keyboard and voice UI
         run: |
@@ -46,10 +47,10 @@ jobs:
         if: always()
         run: |
           mkdir -p "$EVIDENCE_DIR"
-          adb exec-out screencap -p > "$EVIDENCE_DIR/final-screen.png" || true
-          adb logcat -d -t 500 -s AndroidRuntime:E > "$EVIDENCE_DIR/crash.log" || true
-          adb shell dumpsys gfxinfo xyz.fenever.assistant.native framestats > emulator-evidence/emulator-frames-advisory.txt || true
-          adb emu kill || true
+          timeout --kill-after=5s 15s adb exec-out screencap -p > "$EVIDENCE_DIR/final-screen.png" || true
+          timeout --kill-after=5s 20s adb logcat -d -t 500 -s AndroidRuntime:E > "$EVIDENCE_DIR/crash.log" || true
+          timeout --kill-after=5s 20s adb shell dumpsys gfxinfo xyz.fenever.assistant.native framestats > emulator-evidence/emulator-frames-advisory.txt || true
+          timeout --kill-after=5s 15s adb emu kill || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

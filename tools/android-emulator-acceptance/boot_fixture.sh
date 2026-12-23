@@ -5,6 +5,11 @@ set -euo pipefail
 work="$RUNNER_TEMP/fenver-emulator-private"
 mkdir -p "$work" "$EVIDENCE_DIR"
 chmod 700 "$work"
+source "$(dirname "${BASH_SOURCE[0]}")/adb_fixture.sh"
+trap 'rc=$?; fixture_failure_diagnostics "$rc"; exit "$rc"' EXIT
+fixture_checkpoint "require sole disposable emulator"
+fixture_select_emulator
+fixture_checkpoint "generate ephemeral TLS material"
 # Fresh ephemeral localhost root and leaf. Never publish these keys or add them to the host trust store.
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Fenver disposable emulator CA' \
   -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
@@ -17,37 +22,34 @@ hash=$(openssl x509 -in "$work/ca.pem" -subject_hash_old -noout)
 cp "$work/ca.pem" "$work/$hash.0"
 
 # Root is required only on the synthetic emulator (never a private physical phone).
-adb root
-adb wait-for-device
-[[ $(adb shell id -u | tr -d '\r') == 0 ]]
-adb disable-verity
-adb reboot
-adb wait-for-device
-for i in $(seq 1 90); do [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break; sleep 2; done
-[[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
-adb root
-adb wait-for-device
-adb remount
-adb push "$work/$hash.0" "/system/etc/security/cacerts/$hash.0"
-adb shell chmod 644 "/system/etc/security/cacerts/$hash.0"
-adb shell chown root:root "/system/etc/security/cacerts/$hash.0"
-adb shell restorecon "/system/etc/security/cacerts/$hash.0"
-adb reboot
-adb wait-for-device
-for i in $(seq 1 90); do [[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]] && break; sleep 2; done
-[[ $(adb shell getprop sys.boot_completed | tr -d '\r') == 1 ]]
-adb root
-adb wait-for-device
-[[ $(adb shell id -u | tr -d '\r') == 0 ]]
-adb shell test -f "/system/etc/security/cacerts/$hash.0"
-adb shell input keyevent KEYCODE_WAKEUP
-adb shell input keyevent 82
-adb shell settings put global window_animation_scale 1
-adb shell settings put global transition_animation_scale 1
-adb shell settings put global animator_duration_scale 1
-adb shell settings put secure show_ime_with_hard_keyboard 1
+fixture_checkpoint "root UID proof"
+fixture_root
+fixture_checkpoint "disable verity"
+fixture_adb 45s disable-verity
+fixture_checkpoint "reboot after disable verity and verify changed boot ID"
+fixture_reboot
+fixture_checkpoint "root and remount disposable system"
+fixture_root
+fixture_adb 120s remount
+fixture_checkpoint "install synthetic CA"
+fixture_adb 45s push "$work/$hash.0" "/system/etc/security/cacerts/$hash.0"
+fixture_adb 20s shell chmod 644 "/system/etc/security/cacerts/$hash.0"
+fixture_adb 20s shell chown root:root "/system/etc/security/cacerts/$hash.0"
+fixture_adb 20s shell restorecon "/system/etc/security/cacerts/$hash.0"
+fixture_checkpoint "reboot after CA install and verify changed boot ID"
+fixture_reboot
+fixture_checkpoint "root and confirm ephemeral CA retained"
+fixture_root
+fixture_adb 20s shell test -f "/system/etc/security/cacerts/$hash.0"
+fixture_adb 20s shell input keyevent KEYCODE_WAKEUP
+fixture_adb 20s shell input keyevent 82
+fixture_adb 20s shell settings put global window_animation_scale 1
+fixture_adb 20s shell settings put global transition_animation_scale 1
+fixture_adb 20s shell settings put global animator_duration_scale 1
+fixture_adb 20s shell settings put secure show_ime_with_hard_keyboard 1
 
 # Build a separate test-only recognition service; the app's own APK remains byte-identical.
+fixture_checkpoint "build separate recognizer fixture"
 SDK="$ANDROID_HOME/platforms/android-34/android.jar"
 BT="$ANDROID_HOME/build-tools/34.0.0"
 mkdir -p "$work/recognizer-classes" "$work/recognizer-dex"
@@ -64,15 +66,17 @@ keytool -genkeypair -keystore "$work/recognizer-test.jks" -storepass "$FIXTURE_K
    -alias synthetic -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=Temporary emulator fixture' > /dev/null 2>&1
 "$BT/apksigner" sign --ks "$work/recognizer-test.jks" --ks-pass env:FIXTURE_KEY_PASSWORD \
   --key-pass env:FIXTURE_KEY_PASSWORD --out "$work/recognizer.apk" "$work/recognizer-aligned.apk"
-adb install "$work/recognizer.apk"
-adb shell settings put secure voice_recognition_service xyz.fenever.qa.recognizer/.FixtureRecognitionService
+fixture_checkpoint "install separate recognizer fixture"
+fixture_adb 120s install "$work/recognizer.apk"
+fixture_adb 20s shell settings put secure voice_recognition_service xyz.fenever.qa.recognizer/.FixtureRecognitionService
 
 # Local HTTPS only; no calls from the synthetic server to any outside host.
-python tools/android-emulator-acceptance/fixture_server.py --cert "$work/server.pem" --key "$work/server.key" \
-  --log "$EVIDENCE_DIR/fixture-requests.jsonl" > "$work/server.log" 2>&1 &
+fixture_checkpoint "start isolated local TLS fixture"
+nohup python tools/android-emulator-acceptance/fixture_server.py --cert "$work/server.pem" --key "$work/server.key" \
+  --log "$EVIDENCE_DIR/fixture-requests.jsonl" > "$work/server.log" 2>&1 < /dev/null &
 echo $! > "$work/server.pid"
 for i in $(seq 1 30); do
-  if curl --silent --noproxy '*' --cacert "$work/ca.pem" --resolve 10.0.2.2:8443:127.0.0.1 https://10.0.2.2:8443/v1/update/info > /dev/null; then exit 0; fi
+  if curl --fail --silent --connect-timeout 2 --max-time 5 --noproxy '*' --cacert "$work/ca.pem" --resolve 10.0.2.2:8443:127.0.0.1 https://10.0.2.2:8443/v1/update/info > /dev/null; then fixture_checkpoint "fixture ready"; exit 0; fi
   sleep 1
 done
 exit 1

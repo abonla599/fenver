@@ -103,6 +103,55 @@ class FixtureTest(unittest.TestCase):
         self.assertNotEqual(47, result.returncode)
         self.assertFalse(github_path.exists())
 
+    def test_fixture_adb_requires_sole_emulator_changed_boot_and_bounded_call(self):
+        # Mock executable verifies shell orchestration only; no actual ADB,
+        # device root, KVM or network operations occur in this unit test.
+        root = Path(self.tmp.name)
+        adb_stub = root / "adb"
+        adb_stub.write_text("""#!/bin/sh
+if [ "$1" = devices ]; then
+  printf 'List of devices attached\n%s\n' "$FAKE_DEVICES"
+  exit 0
+fi
+test "$1" = -s && test "$2" = emulator-5554 || exit 90
+shift 2
+case "$*" in
+  "shell cat /proc/sys/kernel/random/boot_id") printf '%s\n' "$FAKE_BOOT_ID" ;;
+  "shell getprop sys.boot_completed") echo 1 ;;
+  "wait-for-device") sleep 4 ;;
+  *) exit 91 ;;
+esac
+""")
+        adb_stub.chmod(0o755)
+        helper = Path(__file__).with_name("adb_fixture.sh")
+        prior = "11111111-1111-1111-1111-111111111111"
+        current = "22222222-2222-2222-2222-222222222222"
+        env = {**os.environ, "PATH": str(root) + ":/usr/bin:/bin",
+               "GITHUB_ENV": str(root / "github-env"),
+               "FAKE_DEVICES": "emulator-5554 device product:sdk",
+               "FAKE_BOOT_ID": current}
+
+        def run(body, **changes):
+            return subprocess.run(["bash", "-ec", 'source "$1"; ' + body,
+                                   "fixture-probe", str(helper), prior],
+                                  env={**env, **changes}, capture_output=True,
+                                  text=True, timeout=8)
+
+        result = run('fixture_select_emulator; fixture_wait_for_new_boot "$2" 1')
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn("ANDROID_SERIAL=emulator-5554", (root / "github-env").read_text())
+        self.assertNotEqual(0, run("fixture_select_emulator",
+                                 FAKE_DEVICES="physical-device device").returncode)
+        self.assertNotEqual(0, run("fixture_select_emulator",
+                                 FAKE_DEVICES="emulator-5554 device\nphysical-device device").returncode)
+        stale = run('fixture_select_emulator; fixture_wait_for_new_boot "$2" 1',
+                    FAKE_BOOT_ID=prior)
+        self.assertNotEqual(0, stale.returncode)
+        self.assertIn("changed boot ID", stale.stderr)
+        # A stuck wait is a failure, not a successful synthetic device result.
+        bounded = run('fixture_select_emulator; fixture_adb 1s wait-for-device')
+        self.assertEqual(124, bounded.returncode)
+
     def test_pinned_manifest_has_distinct_same_package_artifacts(self):
         m = json.loads(Path(__file__).with_name("signed-candidates.json").read_text())
         self.assertEqual("xyz.fenever.assistant.native", m["package"])
