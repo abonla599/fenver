@@ -2452,8 +2452,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val selectedHomeRecommendation = homeRecommendationFocus?.recommendation
     // Keep the expanded list mounted behind the selected draft, but disallow a
     // second prompt or gestures until the focus lease is dismissed.
-    val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||
-        (selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null))
+    // An otherwise empty conversation keeps its one heading while typing or retaining a draft.
+    val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))
+    val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())
     val showHome = homeContentReady && homeInputReady && !voice.listening
     val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
         selectedHomeRecommendation == null &&
@@ -2962,13 +2963,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         if (live && renderHome && !card.loading) {
                             HomeImeViewport(
                                 typing = typingSurface && !voice.listening,
-                                interactive = homeDeckInteractive,
+                                headingOnly = homeHeadingOnly,
                                 focusMode = selectedHomeRecommendation != null && !voice.listening,
+                                reduceMotion = animScaleOff,
                                 imeBottomPx = { imeInsets.getBottom(density) },
-                            ) {
+                            ) { imeLayers ->
                                 HomeDeckHost(
                                     deckScope = HomeDeckScope(identityId, homeServer, card.sid, homeEpoch),
                                     starterRotation = homeStarterRotation,
+                                    imeLayers = imeLayers,
                                     interactive = homeDeckInteractive,
                                     animScaleOff = animScaleOff,
                                     validateBoundary = { card.sid == sessionId && homeStillCurrent() },

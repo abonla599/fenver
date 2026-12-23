@@ -38,9 +38,9 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     hero = DECK.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert 'BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()' in hero
     assert '.verticalScroll(scroll, enabled = expanded && interactive)' in hero
-    assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,' in hero
+    assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady && interactive,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
-    assert '.graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) }' in hero
+    assert 'alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()' in hero
     quick = DECK.split("private fun HomeStarterRows(", 1)[1]
     assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
     assert "prompts.take(3).forEach" in quick
@@ -77,7 +77,7 @@ def assert_layer_only_contract(source):
     quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
     assert "progress.floatValue" not in quick
-    assert "graphicsLayer { alpha = (1f - progress.floatValue)" in hero
+    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()" in hero
 
 
 def test_deck_measurement_and_quick_rows_do_not_follow_progress():
@@ -291,7 +291,7 @@ def assert_light_home_frame_contract(chat, source, state):
     assert "data class HomeDeckScope(val owner: String, val server: String, val session: String, val epoch: Int)" in state
     hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
     assert "if (!fullyReady)" not in hero and "if (interactive && !fullyReady" not in hero
-    assert "if (interactive && quickHeight >= 48f)" in hero
+    assert "if ((interactive || imeLayers.keepsStartersMounted) && quickHeight >= 48f)" in hero
     assert 'CustomAccessibilityAction("收起推荐")' in hero and "home-deck-close" not in hero
     quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
@@ -305,7 +305,8 @@ def test_light_home_frame_keeps_identity_boundaries_and_stable_tree():
         ("deck", "motion.move(progress.floatValue, delta, range, latestInteractive)", "motion.move(progress.floatValue, delta, range, latestValidate())"),
         ("deck", "motion.finish(velocity, threshold, latestInteractive && latestValidate())", "motion.finish(velocity, threshold, true)"),
         ("state", "if (!dragging || !allowed) return progress", "if (!dragging) return progress"),
-        ("deck", "if (interactive && quickHeight >= 48f)", "if (interactive && !fullyReady && quickHeight >= 48f)"),
+        ("deck", "if ((interactive || imeLayers.keepsStartersMounted) && quickHeight >= 48f)",
+         "if (interactive && !fullyReady && quickHeight >= 48f)"),
         ("deck", 'CustomAccessibilityAction("收起推荐")', 'CustomAccessibilityAction("其他")'),
         ("deck", "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}", "Modifier.verticalScroll(scroll, enabled = enabled)"),
     ):
@@ -358,8 +359,8 @@ def assert_home_focus_contract(chat, source, lease):
     gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
     assert "val focusScope = HomeDeckScope(identityId, homeServer, sessionId, homeEpoch)" in gate
     assert "remember(focusScope) { mutableStateOf<HomeRecommendationFocus?>(null) }" in gate
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in gate
-    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))" in gate
+    assert "val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())" in gate
     assert "val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&" in gate
     assert "selectedHomeRecommendation == null &&" in gate
     focusgate = gate.split("val homeFocusInteractive =", 1)[1].split("val currentHomeFocusAllowed", 1)[0]

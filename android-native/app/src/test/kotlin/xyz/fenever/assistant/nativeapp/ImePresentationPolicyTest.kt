@@ -65,4 +65,41 @@ class ImePresentationPolicyTest {
         assertEquals(0.5f, homeImeOpacity(true, 0, 160, 160f), 0f)
         assertEquals(1f, homeImeOpacity(true, 0, 80, 160f), 0f)
     }
+    @Test fun onlyRecommendationsFadeAndFocusOrRetainedDraftWins() {
+        assertEquals(0.5f, homeRecommendationOpacity(true, false, false, false, 80, 130, 160f), 0f)
+        assertEquals(0f, homeRecommendationOpacity(true, false, false, false, 200, 250, 160f), 0f)
+        assertEquals(1f, homeRecommendationOpacity(false, false, false, false, 0, 0, 160f), 0f)
+        assertEquals(0f, homeRecommendationOpacity(false, true, false, false, 0, 0, 160f), 0f)
+        assertEquals(0f, homeRecommendationOpacity(true, false, false, true, 0, 0, 160f), 0f)
+        assertEquals(1f, homeRecommendationOpacity(true, true, true, true, 300, 350, 160f), 0f)
+        // Resize-only fallback remains continuous.
+        assertEquals(0.5f, homeRecommendationOpacity(true, false, false, false, 0, 160, 160f), 0f)
+    }
+
+    @Test fun oneHeadingTracksVisibleViewportInBothDirections() {
+        val opening = listOf(700f to 1f, 640f to .75f, 570f to .5f, 510f to .25f, 400f to 0f)
+        val ys = opening.map { (available, alpha) ->
+            val y = 14f + homeHeadingTranslation(200f, 14f, 0f, 60f, available, 700f, alpha, true, true, false)
+            assertTrue(y >= 0f && y + 60f <= available)
+            y
+        }
+        assertEquals(214f, ys.first(), 0f)
+        assertEquals(170f, ys.last(), 0f)
+        assertTrue(ys.zipWithNext().all { (before, after) -> after <= before })
+        opening.asReversed().map { (available, alpha) ->
+            14f + homeHeadingTranslation(200f, 14f, 0f, 60f, available, 700f, alpha, true, true, false)
+        }.forEachIndexed { index, y -> assertEquals(ys.asReversed()[index], y, 0f) }
+        // Draft kept after keyboard closes centers instead of restoring the hidden cards.
+        assertEquals(320f, 14f + homeHeadingTranslation(200f, 14f, 0f, 60f, 700f, 700f, 0f, true, true, true), 0f)
+    }
+
+    @Test fun headingCompensatesScrolledDeckAndFitsShortViewportAtLargeFont() {
+        // Normal expanded list scrolling remains untouched until typing.
+        assertEquals(0f, homeHeadingTranslation(0f, 14f, 300f, 80f, 700f, 700f, 1f, false, false, false), 0f)
+        val scrolledOrigin = 14f - 300f
+        assertEquals(100f, scrolledOrigin + homeHeadingTranslation(0f, 14f, 300f, 80f, 280f, 700f, 0f, true, false, false), 0f)
+        // A very small landscape viewport clips at its top instead of putting text under IME.
+        assertEquals(0f, 14f + homeHeadingTranslation(70f, 14f, 0f, 100f, 60f, 700f, 0f, true, true, false), 0f)
+        assertEquals(0f, 14f + homeHeadingTranslation(70f, 14f, 0f, 100f, 0f, 700f, 0f, true, true, false), 0f)
+    }
 }

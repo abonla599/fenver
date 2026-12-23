@@ -28,8 +28,8 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
     assert "val homeInputEmpty = input.text.isEmpty() && pending.isEmpty() && replyDraft == null" in gate
     assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in gate
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in gate
-    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))" in gate
+    assert "val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())" in gate
     assert "val showHome = homeContentReady && homeInputReady && !voice.listening" in gate
     assert "rememberUpdatedState(homeDeckInteractive)" in gate
     assert "key(deckScope)" in deck
@@ -39,7 +39,8 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     messages = chat.split("val areaListState", 1)[1].split("// ---------- .composer", 1)[0]
     assert "if (live && renderHome && !card.loading) {" in messages
     assert "typing = typingSurface && !voice.listening" in messages
-    assert messages.count("interactive = homeDeckInteractive") == 2
+    assert messages.count("interactive = homeDeckInteractive") == 1
+    assert "headingOnly = homeHeadingOnly" in messages
     assert "HomeImeViewport(" in messages and "HomeDeckHost(" in messages
     assert "userScrollEnabled = !voice.listening" in messages
     assert "active = live && !voice.listening" in messages
@@ -55,7 +56,7 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     assert "verticalScroll(scroll, enabled = expanded && interactive)" in hero
     assert "enabled = fullyReady && interactive" in hero
     assert "enabled = compactReady && interactive" in hero
-    assert "if (interactive && quickHeight >= 48f)" in hero
+    assert "if ((interactive || imeLayers.keepsStartersMounted) && quickHeight >= 48f)" in hero
     screen = voice.split("fun VoiceScreen(", 1)[1].split("private fun WaveBars(", 1)[0]
     assert "BoxWithConstraints(modifier.fillMaxWidth())" in screen
     assert "val panelMaxHeight = minOf(176.dp, maxHeight * 0.36f)" in screen
@@ -68,7 +69,8 @@ def test_recording_preserves_home_viewport_and_caps_bottom_panel():
     assert_voice_home_contract(CHAT, VOICE)
     for before, after in (
         ("if (live && renderHome && !card.loading)", "if (live && showHome && !card.loading)"),
-        ("homeContentReady && (voice.listening || homeInputEmpty ||", "homeContentReady && (homeInputReady ||"),
+        ("homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))",
+         "homeContentReady && homeInputReady"),
         ("HomeDeckScope(identityId, homeServer, card.sid, homeEpoch)", "HomeDeckScope(identityId, homeServer, card.sid, 0)"),
         ("typing = typingSurface && !voice.listening", "typing = typingSurface"),
         ("val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty", "val homeInputReady = homeInputEmpty"),

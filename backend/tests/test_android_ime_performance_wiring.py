@@ -9,6 +9,7 @@ UI = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz
 CHAT = (UI / "ChatUi.kt").read_text()
 VOICE = (UI / "VoiceUi.kt").read_text()
 VIEWPORT = (UI / "HomeImeViewport.kt").read_text()
+DECK = (UI / "HomeDeckUi.kt").read_text()
 
 
 def test_keyboard_pixels_are_not_observed_by_parent_composition():
@@ -46,39 +47,63 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
     assert "!keyboardUp && !fieldPending && !hardwareTyping" in CHAT
 
 
-def assert_home_ime_geometry(chat, viewport):
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in chat
-    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in chat
+def assert_home_ime_geometry(chat, viewport, deck):
+    assert "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))" in chat
+    assert "val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())" in chat
     assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in chat
     assert "if (live && renderHome && !card.loading)" in chat
     assert "typing = typingSurface && !voice.listening" in chat
-    assert "heightCache.resolve(width, viewportHeight, typing || focusMode)" in viewport
+    assert "headingOnly = homeHeadingOnly" in chat and "reduceMotion = animScaleOff" in chat
+    assert "heightCache.resolve(width, viewportHeight, typing || headingOnly || focusMode)" in viewport
     assert "Constraints.fixed(width, stableHeight)" in viewport
-    assert ".clipToBounds()" in viewport and "Modifier.clearAndSetSemantics" in viewport
-    measure, layer = viewport.split("child.placeRelativeWithLayer(0, 0)", 1)
-    assert "imeBottomPx()" not in measure
-    assert "alpha = if (focusMode) 1f else homeImeOpacity(typing, imeBottomPx()" in layer
+    assert ".clipToBounds()" in viewport
+    measure, placement = viewport.split("layout(width, viewportHeight)", 1)
+    measure = measure.split("Layout(", 1)[1]
+    assert "imeBottomPx()" not in measure and "geometry.value" not in measure
+    assert "geometry.value = HomeImeGeometry(viewportHeight, stableHeight)" in placement
+    assert "child.placeRelative(0, 0)" in placement
+    assert "alpha =" not in viewport, "never fade the whole home, including its heading"
     assert "focusMode = selectedHomeRecommendation != null && !voice.listening" in chat
-    assert "CompositingStrategy.ModulateAlpha" in layer
+    assert "imeLayers = imeLayers" in chat
+    assert "homeRecommendationOpacity(typing, headingOnly, focusMode, reduceMotion, imeBottomPx()" in viewport
+    assert "homeHeadingTranslation(normalPx, topPx, scrollPx, heightPx, current.viewportHeight.toFloat()" in viewport
+    assert "active = !focusMode && (typing || headingOnly), compact = compact, retainedDraft = headingOnly" in viewport
+    hero = deck.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    heading = hero.split('testTag("home-deck-handle")', 1)[1].split("One composed tree.", 1)[0]
+    assert hero.count('Text("今天，想推进哪件事？"') == 1
+    assert hero.count("Text(weekdayGreeting") == 1
+    assert "translationY = imeLayers.headingTranslation(normalPx, 14.dp.toPx()," in heading
+    assert "scroll.value.toFloat(), size.height, progress.floatValue <= 0.001f)" in heading, "previous scroll must not hide the heading during typing"
+    assert "alpha =" not in heading.split("Box(Modifier.widthIn", 1)[0]
+    assert "if (imeLayers.focusMode) Modifier.clearAndSetSemantics {}" in heading
+    assert "alpha = imeLayers.recommendationOpacity()" in hero
+    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()" in hero
+    assert "enabled = compactReady && interactive" in hero
+    assert "CompositingStrategy.ModulateAlpha" in hero
 
 
-def test_home_is_measured_at_stable_height_and_inset_alpha_is_layer_only():
-    assert_home_ime_geometry(CHAT, VIEWPORT)
+def test_home_is_measured_at_stable_height_and_only_cards_fade_with_ime():
+    assert_home_ime_geometry(CHAT, VIEWPORT, DECK)
     for where, before, after in (
-        ("viewport", "typing || focusMode", "typing"),
-        ("viewport", "if (focusMode) 1f else homeImeOpacity", "homeImeOpacity"),
+        ("viewport", "typing || headingOnly || focusMode", "typing"),
+        ("viewport", "child.placeRelative(0, 0)", "child.placeRelativeWithLayer(0,0) { alpha = 0f }"),
         ("viewport", "val viewportHeight = constraints.maxHeight",
          "val viewportHeight = constraints.maxHeight - imeBottomPx()"),
         ("chat", "focusMode = selectedHomeRecommendation != null && !voice.listening",
          "focusMode = true"),
-        ("chat", "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)",
-         "(selectedHomeRecommendation != null)"),
+        ("chat", "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))",
+         "val renderHome = homeContentReady && (voice.listening || pending.isEmpty())"),
+        ("deck", "translationY = imeLayers.headingTranslation(normalPx, 14.dp.toPx(),",
+         "translationY = fixedHeadingPosition(normalPx, 14.dp.toPx(),"),
+        ("deck", "alpha = imeLayers.recommendationOpacity()", "alpha = 1f"),
+        ("deck", 'Text("今天，想推进哪件事？"', 'Text("今天，想推进哪件事？"); Text("今天，想推进哪件事？"'),
     ):
-        original = CHAT if where == "chat" else VIEWPORT
+        original = {"chat": CHAT, "viewport": VIEWPORT, "deck": DECK}[where]
         assert before in original
         with pytest.raises(AssertionError):
             assert_home_ime_geometry(CHAT.replace(before, after, 1) if where == "chat" else CHAT,
-                                     VIEWPORT.replace(before, after, 1) if where == "viewport" else VIEWPORT)
+                                     VIEWPORT.replace(before, after, 1) if where == "viewport" else VIEWPORT,
+                                     DECK.replace(before, after, 1) if where == "deck" else DECK)
 
 
 def test_keyboard_geometry_does_not_recompose_chat_for_popup_or_arrow():

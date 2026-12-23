@@ -52,6 +52,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
@@ -70,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 
 private fun HomeRecommendationKind.icon(): FenverIcon = when (this) {
     HomeRecommendationKind.PLAN -> FenverIcon.Schedule
@@ -87,6 +89,7 @@ private fun HomeRecommendationKind.icon(): FenverIcon = when (this) {
 internal fun HomeDeckHost(
     deckScope: HomeDeckScope,
     starterRotation: HomeStarterRotation,
+    imeLayers: HomeImeLayers,
     interactive: Boolean,
     animScaleOff: Boolean,
     validateBoundary: () -> Boolean,
@@ -146,6 +149,7 @@ internal fun HomeDeckHost(
         }
         EmptyHero(expanded, progress, dragging, quickPrompts,
             recommendations = recommendations,
+            imeLayers = imeLayers,
             selectedRecommendationId = selectedRecommendation?.id,
             interactive = interactive,
             onExpandedChange = { target ->
@@ -192,6 +196,7 @@ internal fun HomeDeckHost(
 @Composable
 internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean,
                       quickPrompts: List<String>, recommendations: List<HomeRecommendation>,
+                      imeLayers: HomeImeLayers,
                       selectedRecommendationId: String?, onRecommendation: (HomeRecommendation) -> Unit,
                       onExpandedChange: (Boolean) -> Unit,
                       onDragStart: () -> Boolean, onDrag: (Float, Float) -> Unit,
@@ -293,15 +298,18 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
             .padding(top = 14.dp, bottom = 12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Box(Modifier.fillMaxWidth().testTag("home-deck-handle")
-                .then(if (expanded && interactive) Modifier.semantics(mergeDescendants = true) {
+            Box(Modifier.fillMaxWidth().testTag("home-deck-handle").zIndex(1f)
+                .then(if (imeLayers.focusMode) Modifier.clearAndSetSemantics {}
+                else if (expanded && interactive) Modifier.semantics(mergeDescendants = true) {
                     customActions = listOf(CustomAccessibilityAction("收起推荐") {
                         latestChange(false)
                         true
                     })
                 } else Modifier)) {
                 Column(Modifier.fillMaxWidth().graphicsLayer {
-                    translationY = liftPx * (1f - progress.floatValue)
+                    val normalPx = liftPx * (1f - progress.floatValue)
+                    translationY = imeLayers.headingTranslation(normalPx, 14.dp.toPx(),
+                        scroll.value.toFloat(), size.height, progress.floatValue <= 0.001f)
                 }, horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(weekdayGreeting, style = MaterialTheme.typography.bodyMedium,
@@ -310,7 +318,11 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                         color = scheme.onSurface, textAlign = TextAlign.Center)
                 }
             }
-            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()) {
+            Box(Modifier.widthIn(max = 440.dp).fillMaxWidth()
+                .graphicsLayer {
+                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                    alpha = imeLayers.recommendationOpacity()
+                }.then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})) {
                 // One composed tree. Resolve the common natural height from width-dependent
                 // intrinsics, then measure each actual card once. Progress is read only by
                 // the placement layers, not composition, measurement, or geometry.
@@ -360,10 +372,13 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         }
         // Quick questions are a bottom-aligned overlay in the same fixed viewport.
         // They never alter composerPx or the deck's available height during a gesture.
-        if (interactive && quickHeight >= 48f) {
-            HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady,
+        if ((interactive || imeLayers.keepsStartersMounted) && quickHeight >= 48f) {
+            HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady && interactive,
                 modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")
-                    .graphicsLayer { alpha = (1f - progress.floatValue).coerceIn(0f, 1f) },
+                    .graphicsLayer {
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
+                        alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()
+                    },
                 onSuggestion = onSuggestion)
         }
     }
