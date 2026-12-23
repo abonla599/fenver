@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 CHAT = (ROOT / "ui/ChatUi.kt").read_text()
 API = (ROOT / "Api.kt").read_text()
+SESSION_API = (ROOT / "SessionApi.kt").read_text()
 PREFS = (ROOT / "Prefs.kt").read_text()
 STATE = (ROOT / "ui/SessionCatalogState.kt").read_text()
 DRAWER = (ROOT / "ui/SessionListUi.kt").read_text()
@@ -33,7 +34,9 @@ def test_drawer_projection_and_confirmed_delete_scope():
     assert "Prefs.latestRenewalScope(ticket.identity)" in delete
     assert delete.index("sessionCatalog.claimDelete(ticket") < delete.index("Api.deleteSession(ticket.sessionId, requestScope)") < delete.index("sessionCatalog.completeDelete(ticket")
     assert "intent.shouldResetSelection(navigation, Prefs.requestIdentity())" in delete
-    assert 'messageRequest("/v1/sessions/" + enc(id), null, "DELETE", scope)' in API
+    assert 'sessionApi.deleteSession(id, scope)' in API
+    assert 'messageRequest = ::messageRequest' in API
+    assert 'messageRequest("/v1/sessions/" + enc(id), null, "DELETE", scope)' in SESSION_API
 
 
 def test_create_reserve_before_post_and_publish_confirmed_row_before_refresh():
@@ -44,6 +47,8 @@ def test_create_reserve_before_post_and_publish_confirmed_row_before_refresh():
     assert create.index("sessionCatalog.beginCreation(catalogIdentity)") < create.index("Api.createSession(currentProvider()?.id, creation.identity)")
     assert create.index("created.session_id.isBlank()") < create.index("sessionCatalog.recordCreated") < create.index("Api.listSessions(listTicket.identity)")
     assert "sessionCatalog.finishCreation(creation)" in create
-    assert "expectedIdentity = identity" in API.split("internal suspend fun createSession(", 1)[1].split("suspend fun getSession", 1)[0]
+    assert "sessionApi.createSession(model, identity)" in API.split("internal suspend fun createSession(", 1)[1].split("suspend fun getSession", 1)[0]
+    assert "call(path, method, expectedIdentity = identity)" in API
+    assert 'enc(model)), "POST", identity)' in SESSION_API.split("suspend fun createSession(", 1)[1].split("suspend fun getSession", 1)[0]
     record = STATE.split("fun recordCreated(", 1)[1].split("fun finishCreation", 1)[0]
     assert "latest = null" in record and "proof =" not in record

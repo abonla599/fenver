@@ -1335,52 +1335,16 @@ replace_session_messages = _session_routes.replace_session_messages
 set_message_reaction = _session_routes.set_message_reaction
 
 
-# ---------- 日程（"今天该干什么"那份清单） ----------
-# 归属人一律从凭据里取（principal.user_id），请求体与查询串里都没有 user_id 这个口子：
-# 与记忆/会话/附件同一口径，见 app/core/schedule.py 的模块注释。
+# ---------- 日程 ----------
+# 仅挂载独立 HTTP 模块，与工具继续共享原 schedule 存储服务。
 from app.core import audit, schedule
+from app.core.schedule_router import ScheduleItem, ScheduleRequest, ScheduleRoutes
 
-
-class ScheduleItem(BaseModel):
-    text: str
-    at: Optional[str] = None            # 24 小时的 HH:MM，或干脆不填
-    done: bool = False
-
-
-class ScheduleRequest(BaseModel):
-    day: Optional[str] = None           # 空 = 服务端本地日期的今天
-    # 与 schedule.set_plan 的落盘上限同一个数：模型层先拒，存储层仍是最后一道闸
-    # （工具那条路不经过这个模型）。
-    items: List[ScheduleItem] = Field(default_factory=list,
-                                      max_length=schedule.MAX_ITEMS_PER_DAY)
-
-
-@app.get("/v1/schedule")
-def get_schedule(day: Optional[str] = None, principal: Principal = CurrentPrincipal):
-    """这一天的清单，外加这个人有过安排的那些天（给日期选择器用）。
-
-    坏日期回 400，不回"一份空清单"：后者与"那天确实没安排"长得一模一样，界面会把
-    一句问错了的话渲染成一句真话。
-    """
-    try:
-        target = schedule.normalize_day(day)
-        return {"day": target,
-                "items": schedule.plan(principal.user_id, target),
-                "days": schedule.days_for(principal.user_id)}
-    except schedule.ScheduleError as e:
-        raise HTTPException(status_code=400, detail=hide_paths(str(e)))
-
-
-@app.put("/v1/schedule")
-def put_schedule(req: ScheduleRequest, principal: Principal = CurrentPrincipal):
-    """整天一次替换（幂等）。为什么不是逐条增删，写在 schedule.set_plan 的注释里。"""
-    try:
-        target = schedule.normalize_day(req.day)
-        rows = schedule.set_plan(principal.user_id,
-                                 [item.model_dump() for item in req.items], day=target)
-    except schedule.ScheduleError as e:
-        raise HTTPException(status_code=400, detail=hide_paths(str(e)))
-    return {"day": target, "items": rows, "count": len(rows)}
+_schedule_routes = ScheduleRoutes(lambda: schedule)
+app.include_router(_schedule_routes.router)
+# 保留原 Python 导入引用并指向实际注册的端点。
+get_schedule = _schedule_routes.get_schedule
+put_schedule = _schedule_routes.put_schedule
 
 
 # ---------- 导出下载（一次性票据） ----------

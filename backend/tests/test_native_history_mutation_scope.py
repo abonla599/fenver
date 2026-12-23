@@ -3,6 +3,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 CHAT = (ROOT / "ui/ChatUi.kt").read_text()
 API = (ROOT / "Api.kt").read_text()
+SESSION_API = (ROOT / "SessionApi.kt").read_text()
 LIFE = (ROOT / "ui/StreamTurnLifecycle.kt").read_text()
 
 
@@ -16,7 +17,10 @@ def test_manual_history_write_uses_existing_preparation_and_scoped_transport():
     assert mutation.index("lockHistoryAfterMutation(operation)") < mutation.index("outgoingPreflight.abandonPreparation(operation)")
     assert "relayQueue.pause(queueKeyOf(operation.scope.sessionId))" in mutation
     assert "persist(next)" not in CHAT
-    put = API.split("internal suspend fun replaceMessages(", 1)[1].split("/* 导出", 1)[0]
+    facade = API.split("internal suspend fun replaceMessages(", 1)[1].split("/* 导出", 1)[0]
+    assert "sessionApi.replaceMessages(id, messages, scope)" in facade
+    assert "messageRequest = ::messageRequest" in API
+    put = SESSION_API.split("suspend fun replaceMessages(", 1)[1].split("/* 导出", 1)[0]
     assert "scope: MessageScope)" in put and 'messageRequest(path, body, "PUT", scope)' in put
     assert 'call(path, "PUT", body)' not in put
 

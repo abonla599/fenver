@@ -645,7 +645,10 @@ def test_the_history_field_name_is_the_same_on_server_and_both_clients():
     stored_header = _kotlin_header(api_src, "data class StoredMessage", "Api.kt StoredMessage")
     assert re.search(r"\bval\s+%s\b" % re.escape(key), stored_header), \
         f"原生 StoredMessage 没有 {key} 字段：重开会话时服务端落好的过程读不回来"
-    put_region = _kotlin_body(api_src, "suspend fun replaceMessages", "Api.kt replaceMessages")
+    assert "sessionApi.replaceMessages(id, messages, scope)" in api_src
+    assert "messageRequest = ::messageRequest" in api_src
+    put_region = _kotlin_body(_text(KOTLIN / "SessionApi.kt"), "suspend fun replaceMessages",
+                              "SessionApi.kt replaceMessages")
     assert f'put("{key}"' in put_region, \
         f"原生回写没带 {key}：同一个坑，只是换了个客户端"
 

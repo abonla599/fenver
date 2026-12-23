@@ -636,23 +636,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* 全量 PUT 的原料：/v1/me/providers 的 shared + mine 两段按 id 建一份缓存。
      * 只在需要编辑时读一次（缓存为空才发这一枪），读不到就让保存键禁用并在卡上明说。 */
     suspend fun loadProviderRecordsNow() {
-        if (!hostCurrent()) return
-        val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return
-        if (!modelRecords.provenFor(active) && providerRecords.isNotEmpty()) invalidateProviderRecords()
-        val ticket = modelRecords.begin(active) ?: return
-        val identity = RenewalIdentity(active.owner, active.server, active.generation)
-        runCatching { Api.myProviders(identity) }.onSuccess { data ->
-            if (!hostCurrent() || !modelRecords.current(ticket, currentProviderScope())) return
-            val out = mutableMapOf<String, JsonObject>()
-            for (section in listOf("shared", "mine")) {
-                ((data[section] as? JsonArray) ?: JsonArray(emptyList())).forEach { el ->
-                    val o = el as? JsonObject ?: return@forEach
-                    val rid = o["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                    if (rid.isNotEmpty()) out[rid] = o
-                }
-            }
-            if (hostCurrent() && modelRecords.publish(ticket, currentProviderScope())) providerRecords = out
-        }.onFailure { if (it is CancellationException) throw it }
+        loadFullProviderRecords(bootProviderScope, modelRecords, ::hostCurrent,
+            ::currentProviderScope, recordsPresent = { providerRecords.isNotEmpty() },
+            invalidateProviderRecords = ::invalidateProviderRecords,
+            onPublished = { providerRecords = it })
     }
     fun loadProviderRecords() { scope.launch { loadProviderRecordsNow() } }
 

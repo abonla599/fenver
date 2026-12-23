@@ -3,6 +3,7 @@ from pathlib import Path
 
 NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 API = (NATIVE / "Api.kt").read_text()
+SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 UI = (NATIVE / "ui/SettingsUi.kt").read_text()
 TRACKER = (NATIVE / "export/ExportTracker.kt").read_text()
 TRANSPORT = (NATIVE / "export/TicketRedeemTransport.kt").read_text()
@@ -39,7 +40,9 @@ def test_api_sign_and_redeem_are_origin_scoped_one_use():
     call = API.split("private suspend fun call(path:", 1)[1].split("private suspend fun callOnce", 1)[0]
     assert call.index("Prefs.requestIdentity() != expectedIdentity") < call.index("Prefs.requestCapture()")
     assert "requestCapture.identity != expectedIdentity" in call
-    assert "expectedIdentity = identity" in API.split("internal suspend fun exportTicket(", 1)[1].split("private fun enc(", 1)[0]
+    assert "sessionApi.exportTicket(id, identity)" in API
+    assert "call(path, method, expectedIdentity = identity)" in API
+    assert 'call("/v1/sessions/" + enc(id) + "/export-ticket", "POST", identity)' in SESSION_API
     fetch = API.split("internal suspend fun fetchTicketBytes(", 1)[1].split("private fun enc(", 1)[0]
     assert "ticketRedeemTransport.fetch(identity.server, path, ::current)" in fetch
     assert "Prefs.requestIdentity() == identity" in fetch

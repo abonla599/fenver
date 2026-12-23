@@ -101,10 +101,10 @@ def test_user_visible_exception_text_goes_through_path_masking():
     task = code(app / "task_router.py")
     service = code(app / "task_service.py")
     modules = [main, task, service]
-    # 后续会话 API 拆分时同样保留原有防护计数，不因模块移动而漏扫。
-    session = app / "session" / "session_router.py"
-    if session.is_file():
-        modules.append(code(session))
+    # 会话、日程 API 如今由独立路由实际处理；两份真身都进入原有防护计数，
+    # 不能因迁移漏扫，也不能靠不存在的文件或注释满足旧阈值。
+    modules.extend([code(app / "session" / "session_router.py"),
+                    code(app / "core" / "schedule_router.py")])
     all_routes = "\n".join(modules)
     assert "detail=str(e)" not in all_routes
     assert all_routes.count("detail=hide_paths(str(e))") >= 15

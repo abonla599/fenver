@@ -18,7 +18,7 @@ def _page(driver, mode="normal"):
     scripts = [name for name in re.findall(r'<script src="([^"]+\.js)"', html)
                if not name.startswith("vendor/")]
     assert scripts[-1] == "app.js"
-    for name in ("api.js", "task-center.js", "settings-feedback.js", "chat-trace.js"):
+    for name in ("api.js", "task-center.js", "settings-feedback.js", "chat-trace.js", "schedule-page.js"):
         assert scripts.count(name) == 1
     payload = {"scripts": scripts, "ids": re.findall(r'\bid="([^"]+)"', html), "driver": driver, "mode": mode}
     result = subprocess.run(
@@ -33,8 +33,9 @@ const fs = require("node:fs"), vm = require("node:vm");
 const {scripts, ids, driver, mode} = JSON.parse(fs.readFileSync(0, "utf8"));
 function element() {
   const names = new Set();
+  let markup = "";
   return {
-    value:"", textContent:"", style:{}, dataset:{}, children:[], events:{},
+    value:"", textContent:"", style:{}, dataset:{}, children:[], events:{}, firstChild:{nodeValue:""},
     classList:{
       add(...keys) { keys.forEach(k => names.add(k)); },
       remove(...keys) { keys.forEach(k => names.delete(k)); },
@@ -42,6 +43,8 @@ function element() {
       toggle(key, force) { force ? names.add(key) : names.delete(key); },
     },
     setAttribute() {}, removeAttribute() {}, getAttribute() { return null; },
+    get innerHTML(){return markup;}, set innerHTML(v){markup=v;if(v==="")this.children=[];},
+    get lastElementChild(){return this.children.at(-1)||null;}, focus(){},
     addEventListener(type, fn) { this.events[type] = fn; },
     appendChild(child) { this.children.push(child); return child; },
     append(...children) { this.children.push(...children); },
@@ -55,8 +58,8 @@ const document = Object.assign(element(), {
   getElementById(id) { return nodes.get(id) || null; }, createElement:element,
 });
 const timers = new Set(), revoked = [], inserted = [];
-const modules = ["task-center.js", "chat-trace.js", "settings-feedback.js"];
-const missing = mode === "stale" ? modules : mode === "partial" || mode === "unavailable" ? ["chat-trace.js"] : [];
+const modules = ["task-center.js", "chat-trace.js", "settings-feedback.js", "schedule-page.js"];
+const missing = mode === "stale" ? modules : mode === "partial" || mode === "unavailable" ? ["schedule-page.js"] : [];
 document.head = {appendChild(script) {
   inserted.push(script.src);
   const name = script.src.split("?")[0];
@@ -64,9 +67,10 @@ document.head = {appendChild(script) {
   if (mode !== "incompatible") vm.runInContext(fs.readFileSync(name,"utf8"), page, {filename:name});
   script.onload();
 }};
+const local = new Map();
 const page = vm.createContext({
   document, window:{__ASSETS__:"1234",history:{replaceState(){}}, addEventListener(){}},
-  navigator:{}, localStorage:{getItem:()=>null}, location:{protocol:"https:"},
+  navigator:{}, localStorage:{getItem:k=>local.get(k)||null,setItem:(k,v)=>local.set(k,String(v)),removeItem:k=>local.delete(k)}, location:{protocol:"https:"},
   URL:{createObjectURL:file => "blob:" + file.name, revokeObjectURL:url => revoked.push(url)},
   timers, revoked, inserted,
   setInterval(fn) { timers.add(fn); return fn; }, clearInterval(fn) { timers.delete(fn); },
@@ -148,7 +152,7 @@ def test_feedback_retry_preserves_draft_and_discards_previous_account_receipt():
     assert result["text"] == "" and "FB-2" in result["status"]
 
 
-@pytest.mark.parametrize("mode,count", [("normal", 0), ("stale", 3), ("partial", 1)])
+@pytest.mark.parametrize("mode,count", [("normal", 0), ("stale", 4), ("partial", 1)])
 def test_page_module_recovery_before_binding(mode, count):
     result = _page(r"""
       await ensurePageModules();
@@ -161,8 +165,8 @@ def test_page_module_recovery_before_binding(mode, count):
         trace: typeof paintTrace,
       };
     """, mode)
-    expected = ["task-center.js?v=1234", "chat-trace.js?v=1234", "settings-feedback.js?v=1234"]
-    assert result["loads"] == ([] if count == 0 else expected if count == 3 else [expected[1]])
+    expected = ["task-center.js?v=1234", "chat-trace.js?v=1234", "settings-feedback.js?v=1234", "schedule-page.js?v=1234"]
+    assert result["loads"] == ([] if count == 0 else expected if count == 4 else [expected[3]])
     assert (result["task"], result["feedback"], result["trace"]) == ("function",) * 3
 
 
@@ -181,4 +185,115 @@ def test_module_failure_does_not_migrate_auth_or_bind_partial_ui(mode):
     assert result["calls"] == ["check:1234"]
     assert "无需重新登录" in result["text"] and result["pending"]
     assert result["draft"] == "keep this" and result["task"] == "undefined"
-    assert result["inserted"] == ["chat-trace.js?v=1234"]
+    assert result["inserted"] == ["schedule-page.js?v=1234" if mode == "unavailable" else "chat-trace.js?v=1234"]
+
+
+def test_schedule_keeps_same_owner_draft_and_rejects_old_owner_reads_and_writes():
+    result = _page(r"""
+      const day="2026-12-23", writes=[], reads=[];
+      const activate = id => {
+        saveIdentities([{userId:id,username:id}]); setCurrent(id); state.me={user_id:id};
+      };
+      const data = text => ({day, count:1, items:[{text,at:"",done:false}], days:[day]});
+      const names = () => $("schedItems").children.map(r => r.children[1].textContent);
+      activate("A");
+      API.getSchedule=async()=>{reads.push("A");return data("A-private");};
+      await schedulePage.load();
+      $("schedAdd").onclick();
+      $("schedItems").children.at(-1).children[0].value="未提交草稿";
+      // 点击另一行的勾选不等 blur timer，也不能丢掉输入中的草稿。
+      $("schedItems").children[0].children[0].onclick();
+      const checked=$("schedItems").children[0].className.includes("done");
+      // 同一个账号回到该页：先收未失焦的一行，再保留草稿，不发 GET 覆写。
+      await schedulePage.load();
+      const sameOwner=[names(),reads.length];
+      schedulePage.reset();
+      const sameOwnerReset=names();
+      $("schedAdd").onclick();
+      $("schedItems").children.at(-1).children[0].onkeydown({key:"Escape",preventDefault(){}});
+      $("schedAdd").onclick(); // blank row must also cancel if flushed before the save
+      API.putSchedule=async(day,items)=>{writes.push(items.map(i=>i.text));throw Error("offline");};
+      await $("schedSaveBtn").onclick();
+      const failure=[$("schedDirty").textContent,$("schedSaveBtn").disabled];
+      API.putSchedule=async(day,items)=>{writes.push(items.map(i=>i.text));return {day,items,count:items.length};};
+      await $("schedSaveBtn").onclick();
+      const saved=names();
+      let releaseRead, rejectRead;
+      API.getSchedule=()=>new Promise((resolve,reject)=>{releaseRead=resolve;rejectRead=reject;});
+      const oldRead=schedulePage.load("2026-12-24");
+      activate("B"); resetViewForIdentity();
+      API.getSchedule=async()=>data("B-private");
+      await schedulePage.load();
+      releaseRead(data("old A response"));
+      await oldRead;
+      const afterRead=names();
+      let releaseWrite;
+      $("schedAdd").onclick();
+      $("schedItems").children.at(-1).children[0].value="B draft";
+      API.putSchedule=(day,items)=>new Promise(resolve=>{writes.push(items.map(i=>i.text));releaseWrite=resolve;});
+      const oldWrite=$("schedSaveBtn").onclick();
+      activate("A"); resetViewForIdentity();
+      API.getSchedule=async()=>data("A-new");
+      await schedulePage.load();
+      releaseWrite(data("obsolete B receipt"));
+      await oldWrite;
+      const afterWrite=names();
+      let oldFailure, authCalls=0;
+      needsAuth=()=>{authCalls++;return true;};
+      // A's delayed auth failure must not take B back to login.
+      API.getSchedule=()=>new Promise((resolve,reject)=>{oldFailure=reject;});
+      const pendingFailure=schedulePage.load("2026-12-24");
+      activate("B"); resetViewForIdentity();
+      API.getSchedule=async()=>data("B-new");
+      await schedulePage.load();
+      oldFailure(Object.assign(Error("A expired"),{status:401}));
+      await pendingFailure;
+      return {sameOwner,sameOwnerReset,checked,failure,saved,afterRead,afterWrite,writes,authCalls,final:names()};
+    """)
+    assert result["sameOwner"] == [["A-private", "未提交草稿"], 1] and result["checked"]
+    assert result["sameOwnerReset"] == ["A-private", "未提交草稿"]
+    assert "有未保存修改" in result["failure"][0] and result["failure"][1] is False
+    assert result["saved"] == ["A-private", "未提交草稿"]
+    assert result["afterRead"] == ["B-private"]
+    assert result["afterWrite"] == ["A-new"]
+    assert result["writes"] == [["A-private", "未提交草稿"], ["A-private", "未提交草稿"], ["B-private", "B draft"]]
+    assert result["authCalls"] == 0 and result["final"] == ["B-new"]
+
+
+def test_schedule_put_transport_never_reauth_replays_or_follows_redirect():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("需要 Node")
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    start, end = api.index("  async function request("), api.index("  /* 断线不重跑整轮")
+    driver = r"""
+      const assert=require("node:assert/strict"), calls=[];
+      const authHeaders=()=>({}), csrfHeaders=()=>({});
+      const NetMinder={note(){},ok(){}};
+      const parseError=async r=>Object.assign(Error("failed"),{status:r.status});
+      const sessionTick=()=>{}, noteSessionExpiry=()=>{};
+      const reauthOnce=async()=>{throw Error("must never reauth");};
+      const askAdminReauth=async()=>{throw Error("must never ask admin reauth");};
+      const statuses=[401,428,200];
+      const fetch=async(path,opts)=>{
+        calls.push([path,opts]);
+        const status=statuses.shift();
+        return {status,ok:status===200,json:async()=>({saved:true})};
+      };
+    """ + api[start:end] + r"""
+    (async()=>{
+      const body={day:"2026-12-23",items:[{text:"private",at:"",done:false}]};
+      await assert.rejects(request("/v1/schedule",{method:"PUT",body}),e=>e.status===401);
+      await assert.rejects(request("/v1/schedule",{method:"PUT",body}),e=>e.status===428);
+      assert.equal(calls.length,2);
+      await request("/v1/schedule",{method:"PUT",body});
+      assert.equal(calls.length,3);
+      for(const [path,opts] of calls){
+        assert.equal(path,"/v1/schedule");
+        assert.equal(opts.redirect,"error");
+        assert.deepEqual(JSON.parse(opts.body),body);
+      }
+    })().catch(e=>{console.error(e);process.exitCode=1});
+    """
+    result = subprocess.run([node, "-e", driver],capture_output=True,text=True,timeout=15)
+    assert result.returncode == 0, result.stderr

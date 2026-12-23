@@ -32,8 +32,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tests.test_apk_release_discipline import _code                       # noqa: E402
-from tests.test_web_pwa import (STATIC, _const_object, _css, _html, _js,  # noqa: E402
+from tests.test_web_pwa import (STATIC, _const_object, _css, _html, _js as _read_js,  # noqa: E402
                               _js_fn)
+
+def _js(*names):
+    return _read_js(*(names or ("app.js", "schedule-page.js")))
+
 
 REPO = Path(__file__).resolve().parents[2]
 # v0.24 T0.2 快照决议：设计稿移出开源快照，留档在 docs-internal/（未被 git 跟踪）。
@@ -81,7 +85,7 @@ SCHED_JS_FNS = ("schedParse", "schedIso", "schedShift", "schedWeek", "schedFullD
 
 
 def _sched_js_fns() -> str:
-    js = _js("app.js")
+    js = _js()
     return "\n".join(_js_fn(js, name) for name in SCHED_JS_FNS)
 
 
@@ -152,7 +156,7 @@ MOCK_COPY = ["日程", "「今天」取服务端日期", "今日安排", "这天
 
 @pytest.fixture(scope="module")
 def web_corpus():
-    return _js("app.js") + "\n" + _html()
+    return _js() + "\n" + _html()
 
 
 @pytest.fixture(scope="module")
@@ -356,7 +360,7 @@ def test_both_ends_keep_the_draft_on_failure_and_clear_it_on_success():
 
 def test_calendar_is_disabled_while_loading_on_both_ends():
     js = _js()
-    assert 'calbar.classList.toggle("busy", sched.loading)' in _js_fn(js, "renderSchedule")
+    assert 'calbar.classList.toggle("busy", sched.loading || sched.saving)' in _js_fn(js, "renderSchedule")
     css = _css()
     assert ".calbar.busy" in css, "禁用态要有样式，不然只是改了个 class 名"
     kt = _code(_native("nativeapp/ui/ScheduleUi.kt"))
@@ -392,11 +396,11 @@ def test_loading_keeps_the_list_visible_on_both_ends():
     render = _js_fn(_js(), "renderSchedule")
     assert 'items.classList.toggle("hidden", hasErr);' in render, \
         "清单区只许被错误态收起；加载中整块 hidden 就是那一帧『闪一下』"
-    assert 'items.classList.toggle("busy", sched.loading)' in render
+    assert 'items.classList.toggle("busy", sched.loading || sched.saving)' in render
     assert 'items.classList.toggle("hidden", hasErr || sched.loading)' not in render
     assert 'empty.classList.toggle("hidden", hasErr || !!sched.items.length || (sched.loading && !sched.day))' in render, \
         "空态只许被错误态、有清单、或『首屏连锚点都没有』收起；换天在途藏掉它就是空白闪"
-    assert 'empty.classList.toggle("busy", sched.loading)' in render
+    assert 'empty.classList.toggle("busy", sched.loading || sched.saving)' in render
     css = _css()
     assert "#schedItems.busy" in css, "busy 要有样式（置灰 + 禁点），不然只是改了个 class 名"
     assert "#schedEmpty.busy" in css, "空态在途也要有同款置灰样式"
@@ -549,9 +553,9 @@ def _run_sched_js() -> dict:
     node = shutil.which("node")
     if not node:
         pytest.skip("这台机器上没有 node，跑不了这段 JS")
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    consts = re.search(r"^const SCHED_WEEK = .*$", js, flags=re.M)
-    head_const = re.search(r"^const SCHED_WEEK_HEAD = .*$", js, flags=re.M)
+    js = (STATIC / "schedule-page.js").read_text(encoding="utf-8")
+    consts = re.search(r"^  const SCHED_WEEK = .*$", js, flags=re.M)
+    head_const = re.search(r"^  const SCHED_WEEK_HEAD = .*$", js, flags=re.M)
     assert consts and head_const, "app.js 里那两张星期表改了名：这张判据表跟着失效"
     fns = "\n".join(_js_fn(js, name) for name in SCHED_MATH_FNS)
     harness = f"""
@@ -604,7 +608,7 @@ def test_web_date_math_matches_the_table():
         f"这些串都不该被当成合法日期：{out['bad']}"
 
 
-CAL_RUNTIME_FNS = SCHED_MATH_FNS + ("schedCell", "schedCalSignature", "renderCal",
+CAL_RUNTIME_FNS = SCHED_MATH_FNS + ("scheduleLease", "currentSchedule", "schedCell", "schedCalSignature", "renderCal",
                                     "schedMonthFloor", "schedMoveMonth", "syncCalHead")
 
 _CAL_JS = """
@@ -628,7 +632,8 @@ const loadCalls = [];
 function loadSchedule(day) { loadCalls.push(day); }
 let renderCount = 0;
 function renderSchedule() { renderCount++; renderCal($("schedCalGrid")); syncCalHead(); }
-let schedCalDrawn = "";
+let schedCalDrawn = "", activeEditor = null;
+const schedOwner = "owner", schedEpoch = 0, ownerId = () => "owner";
 const sched = { day: "2026-09-27", today: "2026-09-27", days: ["2026-09-25", "2026-10-01"],
   viewYear: 2026, viewMonth: 8, loading: false };
 __FNS__
@@ -686,9 +691,9 @@ def _run_cal_js() -> None:
     node = shutil.which("node")
     if not node:
         pytest.skip("这台机器上没有 node，跑不了这段 JS")
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    consts = re.search(r"^const SCHED_WEEK = .*$", js, flags=re.M)
-    head_const = re.search(r"^const SCHED_WEEK_HEAD = .*$", js, flags=re.M)
+    js = (STATIC / "schedule-page.js").read_text(encoding="utf-8")
+    consts = re.search(r"^  const SCHED_WEEK = .*$", js, flags=re.M)
+    head_const = re.search(r"^  const SCHED_WEEK_HEAD = .*$", js, flags=re.M)
     assert consts and head_const, "app.js 里那两张星期表改了名：这条运行时用例跟着失效"
     fns = "\n".join(_js_fn(js, name) for name in CAL_RUNTIME_FNS)
     harness = _CAL_JS.replace("__FNS__", f"{consts.group(0)}\n{head_const.group(0)}\n{fns}")
@@ -752,7 +757,7 @@ def test_second_level_page_key_and_title_match():
     assert re.search(r'val SET_PAGES = mapOf\([^)]*"schedule" to "日程"', kt, flags=re.S), \
         "原生 SET_PAGES 少了 schedule 这一条"
     assert '"schedule" -> SchedulePage(' in kt, "原生 when 分派没接上日程页"
-    assert 'if (name === "schedule") loadSchedule();' in js, "网页进页没拉数据"
+    assert 'if (name === "schedule") schedulePage.load();' in js, "网页进页没拉数据"
 
 
 def test_unsaved_changes_are_asked_before_leaving_on_web():
@@ -774,7 +779,7 @@ def test_unsaved_changes_are_asked_before_leaving_on_web():
         "网页同理：这一页的草稿必须挡住一次新的 GET"
     for handler in ('$("closeSettings").onclick', '$("setBack").onclick', '$("settings").onclick'):
         at = js.index(handler)
-        assert "schedCanLeave()" in js[at:at + 200], f"{handler} 没过未保存这道门"
+        assert "schedulePage.canLeave()" in js[at:at + 200], f"{handler} 没过未保存这道门"
 
 # ---------- 运行时判据：把"顺序对就够了"升级成"结果必须对" ----------
 #
@@ -799,7 +804,7 @@ def _run_save_js(outcome: str) -> dict:
     # 否则切出来的那份在第一个 `await` 上直接 SyntaxError，harness 连门都进不去。
     body = ("async " if "async function saveSchedule(" in js else "") + _js_fn(js, "saveSchedule")
     snap = _js_fn(js, "schedSnapshot")
-    state = _const_object(js, "sched")
+    state = _js_fn(js, "initialScheduleState") + "\nconst sched = initialScheduleState();\n" + "\n".join(_js_fn(js, n) for n in ("scheduleLease", "currentSchedule"))
     harness = """
 "use strict";
 const API = { putSchedule: async (day, payload) => {
@@ -810,6 +815,8 @@ const API = { putSchedule: async (day, payload) => {
 function renderSchedule() { global.__renders++; }
 function flashSaved() { global.__flashes++; }
 function needsAuth(e) { return !!e && e.status === 401; }
+const schedOwner = "owner", schedEpoch = 0, ownerId = () => "owner";
+let activeEditor = null;
 $STATE
 $SNAP
 $BODY

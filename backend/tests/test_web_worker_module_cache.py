@@ -59,7 +59,7 @@ function req(path,mode="same-origin",method="GET"){return {url:origin+path,metho
   assert.equal(skipped,0);
   await event("install");
   assert.equal(skipped,1);
-  const modules=["task-center.js","chat-trace.js","settings-feedback.js","app.js","vendor/highlight.min.js"];
+  const modules=["task-center.js","chat-trace.js","settings-feedback.js","schedule-page.js","app.js","vendor/highlight.min.js"];
   for(const p of modules) assert.ok(data.has(key(p+"?v=1234")),p);
 
   generation="5678"; // online HTML advances but old worker's offline bundle must not change.

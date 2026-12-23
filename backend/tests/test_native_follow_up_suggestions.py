@@ -5,6 +5,7 @@ NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java
 UI = (NATIVE / "ui/ChatUi.kt").read_text()
 DECK = (NATIVE / "ui/HomeDeckUi.kt").read_text()
 API = (NATIVE / "Api.kt").read_text()
+SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 PREFS = (NATIVE / "Prefs.kt").read_text()
 SETTINGS = (NATIVE / "ui/SettingsUi.kt").read_text()
 
@@ -13,7 +14,10 @@ def test_prediction_opt_in_and_scoped_request_contract():
     assert 'sp.getBoolean(followUpModelKey(owner, server), false)' in PREFS
     assert 'currentEntry()?.userId == owner && baseUrl == server' in PREFS
     assert "智能追问建议" in SETTINGS and "可能额外消耗少量模型额度" in SETTINGS
-    method = API.split("internal suspend fun followUpSuggestions(", 1)[1].split("internal suspend fun reactToMessage(", 1)[0]
+    facade = API.split("internal suspend fun followUpSuggestions(", 1)[1].split("internal suspend fun reactToMessage(", 1)[0]
+    assert "sessionApi.followUpSuggestions(sessionId, messageRef, localHour, scope)" in facade
+    assert "messageRequest = ::messageRequest" in API
+    method = SESSION_API.split("suspend fun followUpSuggestions(", 1)[1].split("suspend fun reactToMessage(", 1)[0]
     assert 'put("session_id", JsonPrimitive(sessionId))' in method
     assert "require(sessionId.isNotBlank() && messageRef.isNotBlank())" in method
     assert 'put("message_ref", JsonPrimitive(messageRef))' in method

@@ -17,7 +17,7 @@ from app.web.web_router import STATIC_DIR
 client = TestClient(app)
 
 STATIC = Path(STATIC_DIR)
-PAGE_MODULES = ("app.js", "task-center.js", "chat-trace.js", "settings-feedback.js")
+PAGE_MODULES = ("app.js", "task-center.js", "chat-trace.js", "settings-feedback.js", "schedule-page.js")
 JS_FILES = ("api.js", *PAGE_MODULES, "markdown.js", "sw.js")
 
 # 「检查更新」那颗退路的两个去向，都是**同源相对路径**：与官网「安卓版」那颗同一个口径

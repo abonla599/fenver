@@ -900,6 +900,7 @@ def _identity_source() -> str:
     adapters = """
     const taskCenter = { reset: resetTasks };
     const feedbackPage = { reset() {} };
+    const schedulePage = { reset() {} }; // schedule state is tested through the real page module
     const ownerId = () => (state.me && state.me.user_id) || pref.userId;
     const providerId = () => pref.provider;
     """

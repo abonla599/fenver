@@ -191,19 +191,22 @@ def test_rejections_are_bounded_by_their_own_ledger_and_never_touch_the_paid_one
     tid = _park(client)                       # 用掉 1 次尝试、1 笔付费
     assert ts.claim_execution(tid) is True
 
-    for i in range(ar.MAX_ORCHESTRATE_ATTEMPTS_PER_WINDOW - 1):
-        res = _answer(client, tid)
-        assert res.status_code == 200, f"第 {i + 2} 次尝试不该被挡：{res.text}"
-        assert res.json()["accepted"] is False, res.json()
+    try:
+        for i in range(ar.MAX_ORCHESTRATE_ATTEMPTS_PER_WINDOW - 1):
+            res = _answer(client, tid)
+            assert res.status_code == 200, f"第 {i + 2} 次尝试不该被挡：{res.text}"
+            assert res.json()["accepted"] is False, res.json()
 
-    blocked = _answer(client, tid)
-    assert blocked.status_code == 429, (
-        f"被拒了 {ar.MAX_ORCHESTRATE_ATTEMPTS_PER_WINDOW} 次还放行：免费侧没有闸")
-    assert "Retry-After" in blocked.headers
-    assert _paid() == 1, "刷被拒把付费账本也刷动了"
-    assert ar.chat_allowed(_IP, _UID) is True, (
-        "19 次聊天预算被一堆没花钱的拒绝顶掉了")
-    assert stub == ["plan", "task"], f"刷的过程中有人叫了模型：{stub}"
+        blocked = _answer(client, tid)
+        assert blocked.status_code == 429, (
+            f"被拒了 {ar.MAX_ORCHESTRATE_ATTEMPTS_PER_WINDOW} 次还放行：免费侧没有闸")
+        assert "Retry-After" in blocked.headers
+        assert _paid() == 1, "刷被拒把付费账本也刷动了"
+        assert ar.chat_allowed(_IP, _UID) is True, (
+            "19 次聊天预算被一堆没花钱的拒绝顶掉了")
+        assert stub == ["plan", "task"], f"刷的过程中有人叫了模型：{stub}"
+    finally:
+        ts.release_execution(tid)  # this test owns the simulated in-flight claim
 
 
 # ---------- 钱闸没被搬软：两处 429 都发生在花钱之前 ----------

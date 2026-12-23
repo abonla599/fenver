@@ -342,7 +342,8 @@ const API = (() => {
     // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
     const taskWrite = method === "POST" && (path === "/v1/tasks"
       || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
-    const scopedWrite = taskWrite || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
+    const scopedWrite = taskWrite || (method === "PUT" && path === "/v1/schedule")
+      || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
     let res;
     try {
       res = await fetch(path, {

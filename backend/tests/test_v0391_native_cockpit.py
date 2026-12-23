@@ -485,9 +485,12 @@ def test_capability_put_body_comes_from_the_full_record():
     assert "capabilityBody(rec" in save
     assert "Api.updateProvider(" in save and "Api.updateMyProvider(" in save
     loader = _block(chat, "suspend fun loadProviderRecordsNow(")
-    assert "Api.myProviders(identity)" in loader, "记录不是来自 /v1/me/providers"
+    assert "loadFullProviderRecords(bootProviderScope, modelRecords, ::hostCurrent," in loader
+    assert "onPublished = { providerRecords = it }" in loader
+    full_loader = _c("ui/ProviderRecordLoader.kt")
+    assert "Api.myProviders(identity)" in full_loader, "记录不是来自 /v1/me/providers"
     for section in ('"shared"', '"mine"'):
-        assert section in loader, f"没把 {section} 那一栏并进缓存"
+        assert section in full_loader, f"没把 {section} 那一栏并进缓存"
     assert "remember(navigationStore) { mutableStateOf(mapOf<String, JsonObject>()) }" in chat, \
         "记录缓存不随身份复位：换账号会拿着上一个人的 base_url 往新账号的门里 PUT"
 

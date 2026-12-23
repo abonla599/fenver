@@ -20,7 +20,21 @@ def test_model_form_tests_and_writes_capture_origin_before_launch():
 
 def test_model_card_uses_proven_latest_record_and_immediate_local_choice():
     load = CHAT.split("suspend fun loadProviderRecordsNow()", 1)[1].split("fun loadProviderRecords()", 1)[0]
-    assert "Api.myProviders(identity)" in load and "modelRecords.publish(ticket, currentProviderScope())" in load
+    assert "loadFullProviderRecords(bootProviderScope, modelRecords, ::hostCurrent," in load
+    assert "::currentProviderScope, recordsPresent = { providerRecords.isNotEmpty() }" in load
+    assert "invalidateProviderRecords = ::invalidateProviderRecords" in load
+    assert "onPublished = { providerRecords = it }" in load
+    loader = (PKG / "ui/ProviderRecordLoader.kt").read_text()
+    src = loader.split("internal suspend fun loadFullProviderRecords(", 1)[1]
+    assert "Api.myProviders(identity)" in src
+    assert "if (!hostCurrent()) return" in src
+    assert "currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return" in src
+    assert "if (!modelRecords.provenFor(active) && recordsPresent()) invalidateProviderRecords()" in src
+    assert src.index("modelRecords.begin(active)") < src.index("fetch(identity)")
+    assert "RenewalIdentity(active.owner, active.server, active.generation)" in src
+    assert src.index("if (!hostCurrent() || !modelRecords.current(ticket, currentProviderScope())) return") < src.index("val out =")
+    assert "if (hostCurrent() && modelRecords.publish(ticket, currentProviderScope())) onPublished(out)" in src
+    assert "if (it is CancellationException) throw it" in src
     save = CHAT.split("fun saveModelCapabilities(", 1)[1].split("fun currentCatalog(", 1)[0]
     assert "modelRecords.provenFor(active)" in save and "if (item.shared) return" in save
     assert save.index("val body =") < save.index("scope.launch")

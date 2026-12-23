@@ -4,6 +4,7 @@ from pathlib import Path
 NATIVE = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 UI = (NATIVE / "ui/ChatUi.kt").read_text()
 API = (NATIVE / "Api.kt").read_text()
+SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 
 
 def test_assistant_messages_cannot_edit_or_delete():
@@ -48,11 +49,13 @@ def test_completed_message_menu_and_text_selection():
 
 def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert 'listOf("❤️", "👍", "👎", "‼️", "😂", "✅")' in API
-    assert 'put("emoji", emoji?.let { JsonPrimitive(it) } ?: JsonNull)' in API
-    assert '"/messages/" + enc(ref) + "/reaction", body, "PUT", scope' in API
+    assert 'sessionApi.reactToMessage(id, ref, emoji, scope)' in API
+    assert 'messageRequest = ::messageRequest' in API
+    assert 'put("emoji", emoji?.let { JsonPrimitive(it) } ?: JsonNull)' in SESSION_API
+    assert '"/messages/" + enc(ref) + "/reaction", body, "PUT", scope' in SESSION_API
     assert 'taskWriteTransport.exchangeMethod(path, body, scope.server, scope.token, method, scope::current)' in API
     assert 'emoji.takeUnless { it == messages[index].reaction }' in UI
-    assert 'message_ref?.let { put("message_ref", JsonPrimitive(it)) }' in API
+    assert 'message_ref?.let { put("message_ref", JsonPrimitive(it)) }' in SESSION_API
     assert '"reply_to" to s(replyTo)' in API
     assert 'replyTo = replyRef' in UI
     assert 'replyScope?.current() == true' in UI

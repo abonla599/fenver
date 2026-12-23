@@ -6,6 +6,7 @@ from collections import defaultdict
 from typing import NamedTuple, Optional
 
 from app.tools.registry import tools_registry
+from app.tools.invocation_arguments import prepare_model_arguments
 from app.tools.response import ToolResponse, ToolSuspended
 
 # 按调用者频控的工具闸门。
@@ -511,16 +512,13 @@ def _dispatch(tool_name: str, arguments: dict, user_id: str = None,
     # 只放行 schema 里声明过的参数。函数签名上的形参（比如 execute_code 的
     # max_retries）模型一律不许给——否则传个 max_retries=100 就能串行拉起
     # 上百个容器。schema 是模型能碰的唯一契约。
-    schema_props = (info.get("parameters") or {}).get("properties") or {}
-    kwargs = {k: v for k, v in arguments.items() if k in schema_props}
-    dropped = [k for k in arguments if k not in schema_props]
-    if dropped:
-        print(f"[Tools] {tool_name} 收到 schema 外的参数 {dropped}，已丢弃")
-    if info.get("needs_user"):
-        if not (user_id or "").strip():
-            return _ret(ToolResponse(False, error="缺少身份：这条工具只查得到某个具体人的数据",
-                                     hint="请从已登录的会话里调用"), ran=False)
-        kwargs["user_id"] = user_id
+    prepared = prepare_model_arguments(arguments, info, user_id)
+    if prepared.dropped:
+        print(f"[Tools] {tool_name} 收到 schema 外的参数 {prepared.dropped}，已丢弃")
+    if prepared.missing_owner:
+        return _ret(ToolResponse(False, error="缺少身份：这条工具只查得到某个具体人的数据",
+                                 hint="请从已登录的会话里调用"), ran=False)
+    kwargs = prepared.kwargs
     # ⭐ v0.35 A3：续跑（"从断点接上"）的判据放在频控**之前**。
     # 理由与下面那句"被闸门挡下的调用不该已经拉起过容器"同源：一次形状不对的续跑
     # 根本没资格消耗这个人的频控额度，更不该已经把容器拉起来了。

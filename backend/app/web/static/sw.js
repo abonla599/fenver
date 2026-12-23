@@ -18,6 +18,7 @@ const ASSETS = [
   "task-center.js",
   "chat-trace.js",
   "settings-feedback.js",
+  "schedule-page.js",
   "api.js",
   "shell.js",
   "layers.js",
