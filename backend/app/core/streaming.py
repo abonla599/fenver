@@ -15,6 +15,7 @@ import time
 from typing import Generator, List, Dict, Any, Optional
 
 from app.core.model_usage import empty_usage, add_usage
+from app.core.provider_continuity import resolve_call_provider, require_current_route
 from app.core.providers import store, build_client, thinking_kwargs_for
 from app.core import usage   # 账本：两条聊天路径共用一个口径，别各记一套
 from app.core import stream_events as se
@@ -204,7 +205,7 @@ def stream_chat_events(
     execute_tool_detailed 那一份实现（纯文本消费者只投影它的 .text），因为只读文本分不出
     "失败"和"停在断点问用户"，记账判据必须是结构化那一格。两条都真跑、都带 user_id，绝不双跑。
     """
-    provider = store.resolve(provider_id, legacy_model=model)
+    provider = resolve_call_provider(store, provider_id, legacy_model=model, user_id=user_id)
     client = build_client(provider)
 
     sink = _sink()
@@ -264,6 +265,7 @@ def stream_chat_events(
             # 空字典，出网形状与本行存在之前逐字节相同。
             kwargs.update(thinking_kwargs_for(provider, thinking_index))
 
+            require_current_route(store)
             stream = client.chat.completions.create(**kwargs)
             # 把手里的连接交给要停它的人（交接失败不影响本轮内容，吞掉即可）；
             # create 与首块之间也可能正好被取消，交完句柄立刻查一次。

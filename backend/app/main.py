@@ -64,6 +64,7 @@ except ImportError as e:
     print(f"⚠️ 反馈存储/偏好分析模块未找到: {e}")
 
 # ---------- 其他核心导入 ----------
+from app.core.provider_continuity import bind_provider
 try:
     from app.core.llm_client import get_llm_response
     from app.pipeline import ChatPipeline
@@ -773,21 +774,22 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
     try:
         used_memory_ids = []
         trace = []
-        if USE_PIPELINE:
-            # Preserve original user input for memory signals, not the referenced excerpt.
-            kwargs = {"user_input_override": ChatPipeline.text_of(messages[-1]["content"])} if quote else {}
-            result = ChatPipeline(user_id=principal.user_id).process(
-                provider["model"], _with_reply_context(messages, quote), provider_id=provider["id"],
-                thinking_index=thinking_index, **kwargs)
-            reply = result.get("reply", "")
-            used_memory_ids = result.get("used_memory_ids") or []
-            trace = result.get("trace") or []
-        else:
-            reply = get_llm_response(
-                model=provider["model"], messages=_with_reply_context(messages, quote),
-                temperature=0.7, provider_id=provider["id"],
-                user_id=principal.user_id,   # 账要落在叫它的人头上
-                thinking_index=thinking_index)
+        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+            if USE_PIPELINE:
+                # Preserve original user input for memory signals, not the referenced excerpt.
+                kwargs = {"user_input_override": ChatPipeline.text_of(messages[-1]["content"])} if quote else {}
+                result = ChatPipeline(user_id=principal.user_id).process(
+                    provider["model"], _with_reply_context(messages, quote), provider_id=provider["id"],
+                    thinking_index=thinking_index, **kwargs)
+                reply = result.get("reply", "")
+                used_memory_ids = result.get("used_memory_ids") or []
+                trace = result.get("trace") or []
+            else:
+                reply = get_llm_response(
+                    model=provider["model"], messages=_with_reply_context(messages, quote),
+                    temperature=0.7, provider_id=provider["id"],
+                    user_id=principal.user_id,   # 账要落在叫它的人头上
+                    thinking_index=thinking_index)
     except HTTPException:
         raise
     except Exception as e:
@@ -838,9 +840,10 @@ def chat_summarize(request: ChatRequest, http: Request, principal: Principal = C
     except ProviderError as e:
         raise HTTPException(status_code=400, detail=hide_paths(str(e))) from None
     try:
-        reply = get_llm_response(
-            model=provider["model"], messages=list(request.messages),
-            temperature=0.3, provider_id=provider["id"], user_id=principal.user_id)
+        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+            reply = get_llm_response(
+                model=provider["model"], messages=list(request.messages),
+                temperature=0.3, provider_id=provider["id"], user_id=principal.user_id)
     except Exception as e:
         reason = _fail_reason(e)
         print(f"摘要调用失败: {reason}", file=sys.stderr, flush=True)
@@ -1029,18 +1032,19 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 的那几十秒里一个字节都不上屏，"等半天，思考过程和答案一起蹦出来"，
         # 而在这段时间里他没有任何判断依据去按停止。改成逐帧即产即发之后，
         # 思考/工具/搜索在发生的那一刻就进 run 缓冲。
-        for frame in stream_chat_events(provider["model"], messages,
-                                        provider_id=provider["id"],
-                                        tools=pipe.tools_schema if pipe else None,
-                                        user_id=principal.user_id,        # 账本要落在人头上
-                                        cancel_event=run.cancel_event,    # 停止的主判据
-                                        on_upstream_start=run.attach_upstream,  # 供当场关闭
-                                        before_round=before_round,       # R3b 轮次边界的钱闸
-                                        usage_out=usage_out,             # done 帧回传 usage
-                                        thinking_index=thinking_index):   # 档位序号（12B）
-            if frame.get("type") == se.FRAME_CONTENT:
-                full_text += frame.get("text") or ""
-            run.append(frame)
+        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+            for frame in stream_chat_events(provider["model"], messages,
+                                            provider_id=provider["id"],
+                                            tools=pipe.tools_schema if pipe else None,
+                                            user_id=principal.user_id,        # 账本要落在人头上
+                                            cancel_event=run.cancel_event,    # 停止的主判据
+                                            on_upstream_start=run.attach_upstream,  # 供当场关闭
+                                            before_round=before_round,       # R3b 轮次边界的钱闸
+                                            usage_out=usage_out,             # done 帧回传 usage
+                                            thinking_index=thinking_index):   # 档位序号（12B）
+                if frame.get("type") == se.FRAME_CONTENT:
+                    full_text += frame.get("text") or ""
+                run.append(frame)
 
         # 全程过程步收拢成可落盘的 trace（封顶步数/字数在 compact_trace 里）
         trace = se.compact_trace(collect_steps())

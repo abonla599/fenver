@@ -4,6 +4,7 @@
 支持任务状态持久化，可断点续传，支持任务取消
 """
 from typing import List, Optional, Dict, Any, Tuple
+from contextlib import ExitStack
 from .task_store import (IllegalTaskTransition, Task, TaskStatus, can_transition,
                          checkpoint, claim_execution, expire_parked_task, is_executing,
                          is_waiting_timed_out, release_execution, save,
@@ -22,8 +23,9 @@ from .executor import Executor
 from .task_agent import TaskNeedsUser
 from .task_approval import ApprovalNeeded, TaskApproval
 from ..core.llm_client import get_llm_response
+from ..core.provider_continuity import bind_provider, capture_saved_provider
 from ..core.pathmask import hide_paths
-from ..core.providers import scrub_secrets
+from ..core.providers import scrub_secrets, store as provider_store
 from app.tools.executor import execute_tool_detailed, _can_resume
 from app.tools.registry import tools_registry
 
@@ -77,7 +79,8 @@ class Orchestrator:
             provider_id: Optional[str] = None,
             user_answer: Optional[str] = None,
             charge_upstream=None, *,
-            expected_waiting_since: Optional[str] = None) -> Dict[str, Any]:
+            expected_waiting_since: Optional[str] = None,
+            admitted_provider: Optional[dict] = None) -> Dict[str, Any]:
         """
         执行任务的主方法
         Args:
@@ -117,6 +120,7 @@ class Orchestrator:
             包含任务状态和结果的字典
         """
         task = None
+        plan_binding = None
         # ⭐ 工单 #38：一次 run 至多记一笔。两个记账点（规划前 / 认领后）共用这一个
         # 开关：新建任务走完 ① 之后还会经过 ②，没有它就会双扣。
         _charged = {"done": False}
@@ -255,6 +259,13 @@ class Orchestrator:
                           f"第 {task.current_subtask + 1} 步的那个工具")
             else:
                 print(f"[Orchestrator] 恢复任务: {task.task_id}, 进度: {task.current_subtask}/{len(task.subtasks)}")
+            # Only after the owned-candidate readback/refusal checks. Capturing
+            # is a read, not a claim: a losing concurrent attempt still returns
+            # the original refusal, and no charge/transition moves earlier.
+            # The route is memory-only and reused by execute_claimed.
+            if admitted_provider is not None and task.provider_id:
+                plan_binding = capture_saved_provider(
+                    provider_store, task.user_id, task.provider_id, admitted_provider)
         elif expected_waiting_since is not None:
             # 删除、换账号和不存在给同一个响应。过期表单不能触发新一轮付费规划。
             return {"task_id": None, "status": "failed", "accepted": False,
@@ -271,7 +282,8 @@ class Orchestrator:
             # "这一趟根本没被允许花钱"。
             _charge_once()
             try:
-                plan = self.planner.plan(goal, user_id=user_id, provider_id=provider_id)
+                with bind_provider(user_id, provider_id, admitted=admitted_provider) as plan_binding:
+                    plan = self.planner.plan(goal, user_id=user_id, provider_id=provider_id)
             except Exception as e:
                 error_msg = scrub_secrets(f"{type(e).__name__}: {e}")
                 print(f"[Orchestrator] 计划生成失败: {error_msg}")
@@ -312,11 +324,16 @@ class Orchestrator:
         if refused is not None:
             return refused          # 一个字节都没改、一次调用都没发、一分钱都没花
 
-        return self.execute_claimed(task, pending_resume)
+        return self.execute_claimed(task, pending_resume, prior_binding=plan_binding)
 
-    def execute_claimed(self, task: Task, pending_resume=None) -> Dict[str, Any]:
+    def execute_claimed(self, task: Task, pending_resume=None, *, prior_binding=None) -> Dict[str, Any]:
         """同步和后台入口共用同一个执行循环，调用前必须已经占住执行权。"""
+        scope = ExitStack()
         try:
+            # Reuse the admitted worker scope or the synchronous plan binding.
+            # For an existing task only its persisted ID is durable. No credentials
+            # are written to task state, and every model call checks that exact ID.
+            scope.enter_context(bind_provider(task.user_id, task.provider_id, prior=prior_binding))
             if task.phase == "plan":
                 plan = self.planner.plan(task.goal, user_id=task.user_id,
                                          provider_id=task.provider_id)
@@ -533,6 +550,7 @@ class Orchestrator:
             # 执行权必须跟着这一趟一起还，不管它是跑完了、跑坏了、还是半路停在新的
             # 问题上——漏还的症状不是报错，是这条任务在本进程里**永远**"有人在跑"，
             # 于是谁也续不动它（见 _claim_execution 那份表）。
+            scope.close()
             self._release_execution(task.task_id)
 
     def _claim_execution(self, task: Task,

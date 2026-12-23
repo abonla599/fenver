@@ -15,6 +15,7 @@ from typing import Iterator, List, Dict, Optional, Any
 
 from app.core import task_progress, usage
 from app.core.model_usage import empty_usage, set_usage
+from app.core.provider_continuity import resolve_call_provider, require_current_route
 from app.core.providers import store, build_client, thinking_kwargs_for
 
 
@@ -74,7 +75,7 @@ def get_llm_response(
     同一个口径：数取上游回传的 usage，上游没回就 0 并留 unknown_usage，
     抛出去的异常也要落一行 failed。
     """
-    provider = store.resolve(provider_id, legacy_model=model, user_id=user_id)
+    provider = resolve_call_provider(store, provider_id, legacy_model=model, user_id=user_id)
     if expected_provider is not None and provider != expected_provider:
         raise ValueError("model configuration changed")
     client = (build_client(provider) if timeout is None else
@@ -99,6 +100,7 @@ def get_llm_response(
     usage_reported = False
     ok = True
     try:
+        require_current_route(store)
         response = client.chat.completions.create(**params)
         u = getattr(response, "usage", None)
         if u is not None:

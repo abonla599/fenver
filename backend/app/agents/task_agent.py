@@ -11,6 +11,7 @@ from app.agents.task_approval import ApprovalNeeded, check_tool
 from app.core import task_progress
 from app.core.guardrails import RoundGuard
 from app.core.llm_client import capture_model_receipt, get_llm_response
+from app.core.provider_continuity import bind_provider
 from app.tools.executor import execute_tool_detailed
 from app.tools.registry import is_available
 
@@ -76,7 +77,8 @@ class TaskAgent:
         看到的上下文与挂起前接得上——提案 §四 判据 1 那句"全上下文不丢"落在这里。
         不给就是全新的一次，行为与本格加入之前逐字相同。
         """
-        return self._run_fallback(task, resumed_tool)
+        with bind_provider(self.user_id, self.provider_id):
+            return self._run_fallback(task, resumed_tool)
 
     def _run_fallback(self, task: str, resumed_tool: dict = None) -> str:
         """降级方案：用纯文本提示，让模型决定是否调用工具（基于规则）"""

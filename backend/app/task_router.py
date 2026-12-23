@@ -11,6 +11,7 @@ from app.core.authz import CurrentPrincipal, Principal
 from app.core.limits import MAX_MESSAGE_CHARS
 from app.core.pathmask import hide_paths
 from app.core.providers import ProviderError, scrub_secrets, store as provider_store
+from app.core.provider_continuity import bind_provider, ProviderContinuityError
 from app.task_service import TaskService
 
 if TYPE_CHECKING:
@@ -115,13 +116,16 @@ def run_agent(request: AgentRequest, http: Request,
         )
         # user_id 必须往下传：needs_user 类工具（查日程/查记忆）靠执行器用服务端
         # 身份覆盖模型参数；provider_id 带上解析结果——统一出口按人记账。
-        result = agent.run(
-            task=request.task,
-            max_duration=request.max_duration,
-            user_id=principal.user_id,
-            provider_id=provider["id"],
-        )
+        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+            result = agent.run(
+                task=request.task,
+                max_duration=request.max_duration,
+                user_id=principal.user_id,
+                provider_id=provider["id"],
+            )
         return {"result": result}
+    except ProviderContinuityError as e:
+        raise HTTPException(502, str(e)) from None
     except ImportError:
         return {"result": "智能体模块尚未就绪，请稍后再试"}
 
@@ -136,6 +140,7 @@ def orchestrate_task(request: OrchestrateRequest, http: Request,
         task_id=request.task_id,
         user_id=principal.user_id,
         provider_id=provider["id"],
+        admitted_provider=provider,  # in memory; only the ID enters Task storage
         # ⭐ v0.35 A3：答案原样递给编排器，判"能不能接"的闸在执行器 + Orchestrator 里。
         # 这一格不写进日志、不写进游标（里面可能是验证码），也不参与归属判断——
         # 归属在 orchestrator.run 开头那道"是不是你的任务"里已经判完了。
@@ -155,7 +160,7 @@ def start_background_task(request: BackgroundTaskRequest, http: Request,
         raise HTTPException(409, "登录账号已变更，请刷新任务后重新提交。")
     return runtime.service.center.pool.start(
         runtime.engine, principal.user_id, str(request.request_id), request.goal,
-        resolve=lambda: _resolve_agent_provider(principal, request.provider_id)["id"],
+        resolve=lambda: _resolve_agent_provider(principal, request.provider_id),
         charge=lambda: runtime.charge(http, principal), provider_id=request.provider_id)
 
 

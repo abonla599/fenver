@@ -2893,19 +2893,11 @@ def test_the_same_label_on_a_record_that_is_not_verified_sends_nothing(client, b
 
 def test_a_record_swapped_between_validation_and_send_sends_nothing(client, b3_records,
                                                                    b3_wire, monkeypatch):
-    """I-1 §判据 2（时序那一格，本单真正的牙）：校验与发送是**两次解析**，发送点必须自己重判。
+    """v0.42: post-admission host mutation rejects the entire call.
 
-    `main.py:699` 在请求线程里用带 `user_id` 的那一次解析换算序号；流式引擎随后在
-    **生产者线程**里又解析了一次（`main.py:938-946` → `streaming.py:206`，那一次不带
-    `user_id`）。两次之间一次管理员 PUT 就能把这条记录换成"同一个在册且 verified 的配方、
-    但这条 host+model 从没进过它的 `verified_for`"——换算点看不见这次改动，只有发送点
-    重判才看得见。上面 §判据 1 那一格证不了这一段：那里没有生产者线程，也没有第二次解析，
-    送进去的是同一个对象；真把两次解析拆开跑，BASE 上 `thinking_kwargs_for` 无条件发参数。
-
-    做法是在 `store.resolve` 外面套一层：带 `user_id` 的那一次（校验点）先把**改动前**那份
-    交给调用方，随后就地做一次真实的 `upsert`（PUT 的落库动作，走 `_validate`，DNS 已被
-    conftest 桩成公网地址，零出站）；生产者线程那次不带 `user_id` 的重解析读到的就是改过的记录。
-    判据是出网**零思考键**——不是状态码，400 那一族由上面那格管。
+    Earlier I-1 accepted a different host but omitted the thinking key. That
+    would still transmit admitted private context to an unapproved route.
+    Same-host thinking-only mutations remain tested below (I-3).
     """
     monkeypatch.setitem(providers.THINKING_PROFILES, _B3_PROFILE, _b3_entry())
     b3_records(_b3_record())                       # 校验那一刻它确实在作用域内（序号换得出来）
@@ -2929,11 +2921,11 @@ def test_a_record_swapped_between_validation_and_send_sends_nothing(client, b3_r
         "thinking_level": _B3_LEVELS[1]})
     assert res.status_code == 200, res.text[:200]
     assert swapped, "两次解析之间那次 PUT 没发生 = 这一格什么都没测"
-    assert b3_wire, "根本没出网 = 下面两条断言是空的"
-    for sent in b3_wire:
-        assert _B3_KEY not in sent, \
-            f"发送点把'配方在册'读成'这条记录已核实'，把另一段作用域的结论发了出去：{sorted(sent)}"
-        assert not (_B3_THINKING_KEYS & set(sent)), sorted(sent)
+    assert b3_wire == [], "路由已改变，任何正文/档位都不得出网"
+    frames = [json.loads(line[6:]) for line in res.text.splitlines()
+              if line.startswith("data: ")]
+    assert frames[-1]["type"] == "error"
+    assert "模型服务配置已变更" in json.dumps(frames, ensure_ascii=False)
 
 
 # ---- 修复轮 2 · F2（审查 M-R2-2）：非流式两支的时序格子收进仓库 ----
@@ -2968,17 +2960,17 @@ def _b3_swap_after_first_resolve(monkeypatch, b3_records):
     return calls
 
 
-def _b3_assert_no_thinking_on_the_wire(wire, leg):
-    """两支共用的判据：先证明真的出过网，再逐条断言零思考键（不带 = 判据不空转）。"""
-    assert wire, f"{leg} 根本没出网 = 下面两条断言是空的"
-    for sent in wire:
-        assert _B3_KEY not in sent, f"{leg} 把另一段作用域的结论发了出去：{sorted(sent)}"
-        assert not (_B3_THINKING_KEYS & set(sent)), sorted(sent)
+def _b3_assert_no_send_after_host_swap(wire, response, calls):
+    assert response.status_code == 502, response.text[:200]
+    assert "模型服务配置已变更" in response.json()["detail"]
+    assert len(calls) >= 2, calls
+    assert all(owner is not None for owner in calls), calls
+    assert wire == [], "路由已改变，任何正文/档位都不得出网"
 
 
 def test_the_pipeline_leg_rejudges_when_the_record_changes_before_send(client, b3_records,
                                                                        b3_wire, monkeypatch):
-    """F2 站点 2（`USE_PIPELINE=True`）：校验与发送之间换掉记录 ⇒ 出网零思考键。"""
+    """F2 pipeline: post-admission host change must reject all outbound data."""
     import app.main as main
 
     monkeypatch.setattr(main, "USE_PIPELINE", True)
@@ -2986,14 +2978,12 @@ def test_the_pipeline_leg_rejudges_when_the_record_changes_before_send(client, b
     res = client.post("/v1/chat", json={
         "provider": _B3_ID, "messages": [{"role": "user", "content": "你好"}],
         "thinking_level": _B3_LEVELS[1]})
-    assert res.status_code == 200, res.text[:200]
-    assert len(calls) >= 2, f"pipeline 支没有第二次解析：{calls}"
-    _b3_assert_no_thinking_on_the_wire(b3_wire, "pipeline 支")
+    _b3_assert_no_send_after_host_swap(b3_wire, res, calls)
 
 
 def test_the_llm_client_leg_rejudges_when_the_record_changes_before_send(client, b3_records,
                                                                          b3_wire, monkeypatch):
-    """F2 站点 3（`USE_PIPELINE=False`，走 `get_llm_response`）：同一形状也必须零思考键。"""
+    """F2 legacy client: post-admission host change must reject all outbound data."""
     import app.main as main
 
     monkeypatch.setattr(main, "USE_PIPELINE", False)
@@ -3001,9 +2991,7 @@ def test_the_llm_client_leg_rejudges_when_the_record_changes_before_send(client,
     res = client.post("/v1/chat", json={
         "provider": _B3_ID, "messages": [{"role": "user", "content": "你好"}],
         "thinking_level": _B3_LEVELS[1]})
-    assert res.status_code == 200, res.text[:200]
-    assert len(calls) >= 2, f"llm_client 支没有第二次解析：{calls}"
-    _b3_assert_no_thinking_on_the_wire(b3_wire, "llm_client 支")
+    _b3_assert_no_send_after_host_swap(b3_wire, res, calls)
 
 
 # ---- 修复轮 2 · F3（审查 I-R2-3，主控已裁"要重判"）与 F4（I-R2-4 回落要看得见） ----

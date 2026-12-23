@@ -10,6 +10,7 @@ from app.agents.orchestrator import _trusted_failed_breakpoint
 from app.agents.task_approval import TaskApproval, is_approval
 from app.agents.task_store import Task, TaskStatus
 from app.core import task_progress
+from app.core.provider_continuity import bind_provider
 
 
 def recovery_key(task):
@@ -86,10 +87,12 @@ class TaskPool:
                     if old.goal != goal.strip() or (provider_id and provider_id != old.provider_id):
                         raise HTTPException(409, "该提交编号已用于其他目标或模型，请刷新任务。")
                     return _accepted(old, replayed=True)
-            task = Task(goal.strip(), user_id=user_id, provider_id=resolve())
+            admitted = resolve()
+            provider_id = admitted["id"] if isinstance(admitted, dict) else admitted
+            task = Task(goal.strip(), user_id=user_id, provider_id=provider_id)
             task.request_id = request_id
             task.phase = "plan"
-            return self._launch(engine, task, charge)
+            return self._launch(engine, task, charge, admitted=admitted if isinstance(admitted, dict) else None)
 
     def resume(self, engine, user_id, task_id, body, resolve, charge):
         with store._lock:
@@ -141,10 +144,14 @@ class TaskPool:
                     if reason != "resumable":
                         raise HTTPException(409, "当前问题已无法继续，请检查工具是否可用。")
                     pending = (suspension, answer)
-            resolve(task.provider_id)
-            return self._launch(engine, task, charge, pending=pending)
+            admitted = resolve(task.provider_id)
+            if isinstance(admitted, dict) and task.provider_id and admitted["id"] != task.provider_id:
+                raise HTTPException(409, "模型服务配置已变更，请重新选择模型后重试。")
+            # Old tasks with no provider ID retain their original default behavior.
+            snapshot = admitted if isinstance(admitted, dict) and task.provider_id else None
+            return self._launch(engine, task, charge, pending=pending, admitted=snapshot)
 
-    def _launch(self, engine, task, charge, *, pending=None):
+    def _launch(self, engine, task, charge, *, pending=None, admitted=None):
         # 调用方持有存储锁。这个锁只串行化认领和落盘，不横跨实际执行。
         if (len(self._active) >= self.workers
                 or sum(owner == task.user_id for owner in self._active.values()) >= self.per_user):
@@ -163,7 +170,7 @@ class TaskPool:
             # 工作者在同一把锁外等待。先确认线程池能接收，再落盘；任何一步失败，
             # 原来的问题和断点都仍然有效，不用额外写一笔回滚记录。
             try:
-                self._pool.submit(self._run, engine, task, pending, attempt)
+                self._pool.submit(self._run, engine, task, pending, attempt, admitted)
             except RuntimeError as exc:
                 raise HTTPException(503, "后台暂时不可用，请稍后重试。") from exc
             store.task_store[task.task_id] = task
@@ -176,13 +183,15 @@ class TaskPool:
                 raise HTTPException(503, "未能保存任务，本次没有启动，请稍后重试。") from exc
             raise
 
-    def _run(self, engine, task, pending, attempt):
+    def _run(self, engine, task, pending, attempt, admitted=None):
         with store._lock:
             if task.attempt_id != attempt or store.get_task(task.task_id) is not task:
                 return  # 提交后写盘失败，不能执行，也不能归还下一次认领的执行权。
         try:
             with task_progress.track(task):
-                engine.execute_claimed(task, pending)
+                # The admitted configuration stays in this worker call only.
+                with bind_provider(task.user_id, task.provider_id, admitted=admitted):
+                    engine.execute_claimed(task, pending)
         except Exception:
             # 编排器会处理常规执行失败。若连失败记录本身都写不下来，至少在
             # 本进程结束“正在运行”的假象。重启时仍以最后一次落盘的进度为准。

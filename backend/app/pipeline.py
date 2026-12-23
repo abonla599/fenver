@@ -6,6 +6,7 @@ from typing import List, Dict, Any
 # 启动 backend/app/main.py 时恰好可用，打包后会 ImportError，并被上层的
 # try/except 静默吞掉，导致记忆与工具能力在 EXE 里悄悄失效。
 from app.core.model_usage import empty_usage, add_usage
+from app.core.provider_continuity import resolve_call_provider, require_current_route
 from app.core.providers import store, build_client, thinking_kwargs_for
 from app.core import usage   # 账本：与流式那一条同一个口径，别各记一套
 from app.core import schedule   # "今天"的口径：见 _today_line
@@ -205,7 +206,8 @@ class ChatPipeline:
         "停在断点问用户"这一格，会把挂起记成一次失败退避；两支都把服务端算出的 user_id
         递到工具底层、各自只跑一次，绝不双跑。默认 None 保证既有直连调用方行为逐字不变。
         """
-        provider = store.resolve(provider_id, legacy_model=model)
+        provider = resolve_call_provider(store, provider_id, legacy_model=model,
+                                         user_id=self.user_id)
         client = build_client(provider)
         rich = trace_out is not None
         billed = empty_usage()
@@ -228,6 +230,7 @@ class ChatPipeline:
                 # 思考参数只有一个写者（Task 12B B3 站点 2）：序号由 `_prepare_chat` 唯一
                 # 换算，这里不重算；登记表只有 `none` 的那天这一格恒为空字典。
                 kwargs.update(thinking_kwargs_for(provider, thinking_index))
+                require_current_route(store)
                 response = client.chat.completions.create(**kwargs)
                 rounds += 1
                 u = getattr(response, "usage", None)

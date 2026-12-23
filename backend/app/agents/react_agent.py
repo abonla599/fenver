@@ -11,6 +11,7 @@ import json
 from typing import List, Dict, Any, Optional
 
 from app.core.model_usage import empty_usage, add_usage
+from app.core.provider_continuity import resolve_call_provider, require_current_route
 from app.core.providers import store, build_client, scrub_secrets, thinking_kwargs_for
 from app.core import usage
 from app.core.guardrails import RoundGuard
@@ -77,8 +78,8 @@ class ReActAgent:
         Returns:
             最终答案字符串
         """
-        provider = store.resolve(provider_id, legacy_model=self.model,
-                                 user_id=user_id)
+        provider = resolve_call_provider(store, provider_id, legacy_model=self.model,
+                                         user_id=user_id)
         client = build_client(provider)
 
         # --- 超时控制 ---
@@ -148,6 +149,7 @@ class ReActAgent:
                     # 叫模型吃档位；超时兜底那次 `_force_summarize` 是另一件事，不许拿
                     # 用户的档位去改它的输出（判据见 test_v0391_thinking_mapping.py §13）。
                     kwargs.update(thinking_kwargs_for(provider, thinking_index))
+                    require_current_route(store)
                     response = client.chat.completions.create(**kwargs)
                     # 记账：与 pipeline/streaming 同口径，取上游回传的 usage
                     u = getattr(response, "usage", None)
@@ -294,6 +296,7 @@ class ReActAgent:
         summarize_messages = messages.copy()
         summarize_messages.append({"role": "user", "content": summary_prompt})
 
+        require_current_route(store)
         response = client.chat.completions.create(
             model=provider["model"],
             messages=summarize_messages,
