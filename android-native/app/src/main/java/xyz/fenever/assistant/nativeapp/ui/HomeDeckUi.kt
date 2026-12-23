@@ -10,6 +10,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -43,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -68,16 +71,14 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-// Upper deck suggestions are independently curated conversation templates, not service integrations.
-private data class HomeRecommendation(val title: String, val description: String, val prompt: String, val icon: FenverIcon)
-private val HOME_RECOMMENDATIONS = listOf(
-    HomeRecommendation("整理今天的任务", "列清优先级，找出今天最值得先做的事。",
-        "帮我整理今天的任务。先问我有哪些待办、截止时间和可用时间，再给出优先级和可执行计划。", FenverIcon.Schedule),
-    HomeRecommendation("读一份资料", "把资料中的结论、要点和疑问梳理清楚。",
-        "我想读一份资料。请等我提供资料，再帮我提炼核心结论、重点和需要进一步确认的问题。", FenverIcon.File),
-    HomeRecommendation("继续推进一个项目", "回顾目标和阻塞，明确下一步行动。",
-        "帮我推进一个项目。先问我项目目标、当前进度和遇到的阻塞，再一起确定下一步行动。", FenverIcon.StepDone),
-)
+private fun HomeRecommendationKind.icon(): FenverIcon = when (this) {
+    HomeRecommendationKind.PLAN -> FenverIcon.Schedule
+    HomeRecommendationKind.DOCUMENT -> FenverIcon.File
+    HomeRecommendationKind.PROJECT -> FenverIcon.StepDone
+    HomeRecommendationKind.COMMUNICATION -> FenverIcon.Mail
+    HomeRecommendationKind.DECISION -> FenverIcon.TraceEye
+    HomeRecommendationKind.ADMIN -> FenverIcon.License
+}
 
 /** Visual interaction belongs to the currently mounted empty viewport, not ChatScreen.
  * Key the complete composition, including the pointer coroutine, by the session scope.
@@ -88,6 +89,8 @@ internal fun HomeDeckHost(
     interactive: Boolean,
     animScaleOff: Boolean,
     validateBoundary: () -> Boolean,
+    selectedRecommendation: HomeRecommendation?,
+    onRecommendation: (HomeRecommendation) -> Boolean,
     onSuggestion: (String) -> Boolean,
 ) {
     key(deckScope) {
@@ -99,8 +102,16 @@ internal fun HomeDeckHost(
         val latestInteractive by rememberUpdatedState(interactive)
         val latestValidate by rememberUpdatedState(validateBoundary)
         val latestSuggestion by rememberUpdatedState(onSuggestion)
+        val latestRecommendation by rememberUpdatedState(onRecommendation)
+        // Snapshot once for the mounted session; recomposition, scrolling and IME
+        // cannot reshuffle cards or move a focused card under the user's finger.
+        val now = remember { java.util.Calendar.getInstance() }
+        val recommendations = remember {
+            homeRecommendations(now.get(java.util.Calendar.HOUR_OF_DAY),
+                now.get(java.util.Calendar.DAY_OF_WEEK), now.get(java.util.Calendar.DAY_OF_YEAR),
+                deckScope.epoch)
+        }
         val quickPrompts = remember {
-            val now = java.util.Calendar.getInstance()
             // No conversation text or account data is read for new-chat local suggestions.
             homeQuickPrompts(now.get(java.util.Calendar.HOUR_OF_DAY),
                 now.get(java.util.Calendar.DAY_OF_WEEK), now.get(java.util.Calendar.DAY_OF_YEAR),
@@ -135,6 +146,8 @@ internal fun HomeDeckHost(
             publishBoundary()
         }
         EmptyHero(expanded, progress, dragging, quickPrompts,
+            recommendations = recommendations,
+            selectedRecommendationId = selectedRecommendation?.id,
             interactive = interactive,
             onExpandedChange = { target ->
                 if (latestInteractive && latestValidate()) {
@@ -160,6 +173,11 @@ internal fun HomeDeckHost(
                 motion.cancel()
                 publishBoundary()
             },
+            onRecommendation = { recommendation ->
+                // The original expanded list stays mounted and retains its scroll.
+                // Only the parent composer may acquire a selection lease.
+                if (latestInteractive && latestValidate()) latestRecommendation(recommendation)
+            },
             onSuggestion = { text ->
                 // The owner checks actual identity/server/session before writing the draft.
                 if (latestInteractive && latestSuggestion(text)) {
@@ -174,7 +192,9 @@ internal fun HomeDeckHost(
  * conversation list and measured composer never participate in the animation. */
 @Composable
 internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolean,
-                      quickPrompts: List<String>, onExpandedChange: (Boolean) -> Unit,
+                      quickPrompts: List<String>, recommendations: List<HomeRecommendation>,
+                      selectedRecommendationId: String?, onRecommendation: (HomeRecommendation) -> Unit,
+                      onExpandedChange: (Boolean) -> Unit,
                       onDragStart: () -> Boolean, onDrag: (Float, Float) -> Unit,
                       onDragEnd: (Float, Float) -> Unit, onDragCancel: () -> Unit,
                       interactive: Boolean = true, onSuggestion: (String) -> Unit) {
@@ -296,11 +316,14 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                 // intrinsics, then measure each actual card once. Progress is read only by
                 // the placement layers, not composition, measurement, or geometry.
                 Layout(modifier = Modifier.fillMaxWidth(), content = {
-                    HOME_RECOMMENDATIONS.forEachIndexed { index, recommendation ->
+                    recommendations.forEachIndexed { index, recommendation ->
                         HomeRecommendationCard(recommendation,
-                            modifier = Modifier.testTag("home-deck-card-$index"), enabled = fullyReady && interactive,
+                            modifier = Modifier.testTag("home-deck-card-$index").then(
+                                // The selected card is redrawn only in the responsive focus layer.
+                                if (selectedRecommendationId == recommendation.id) Modifier.graphicsLayer { alpha = 0f }
+                                else Modifier), enabled = fullyReady && interactive,
                             progress = progress, index = index, compactHeight = compactCardHeight,
-                            onClick = { onSuggestion(recommendation.prompt) })
+                            onClick = { onRecommendation(recommendation) })
                     }
                 }) { measurables, constraints ->
                     val width = constraints.maxWidth
@@ -326,7 +349,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                 // Only the compact summary is overlaid; the actual measured cards above
                 // supply the visible surfaces and rear peeks throughout the transition.
                 // Never crossfade the complete card stack into a second stack.
-                CompactHomeRecommendation(HOME_RECOMMENDATIONS.first(), compactCardHeight,
+                CompactHomeRecommendation(recommendations.first(), compactCardHeight,
                     modifier = Modifier.fillMaxWidth().testTag("home-deck-compact").graphicsLayer {
                         val p = progress.floatValue.coerceIn(0f, 1f)
                         translationY = liftPx * (1f - p)
@@ -360,7 +383,7 @@ private fun CompactHomeRecommendation(recommendation: HomeRecommendation, compac
         .heightIn(min = compactHeight).padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        FenverIcon(recommendation.icon, scheme.primary, Modifier.size(22.dp))
+        FenverIcon(recommendation.kind.icon(), scheme.primary, Modifier.size(22.dp))
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(recommendation.title, style = MaterialTheme.typography.titleMedium,
                 color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -408,7 +431,7 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                FenverIcon(recommendation.icon, scheme.primary, Modifier.size(22.dp))
+                FenverIcon(recommendation.kind.icon(), scheme.primary, Modifier.size(22.dp))
                 Text(recommendation.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
             }
             Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
@@ -417,11 +440,64 @@ private fun HomeRecommendationCard(recommendation: HomeRecommendation, modifier:
             val actionShape = RoundedCornerShape(24.dp)
             Box(Modifier.fillMaxWidth().clip(actionShape)
                 .border(BorderStroke(1.dp, scheme.outline), actionShape)
-                .then(if (enabled) Modifier.clickable(onClickLabel = "使用推荐", onClick = onClick) else Modifier)
+                .then(if (enabled) Modifier.clickable(onClickLabel = recommendation.action, onClick = onClick) else Modifier)
                 .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 8.dp),
                 contentAlignment = Alignment.Center) {
-                Text("填入输入框", style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
+                Text(recommendation.action, style = MaterialTheme.typography.labelLarge, color = scheme.onSurface)
             }
+        }
+    }
+}
+
+/** The focus card is measured inside the live, IME-resized message viewport.
+ * The list underneath is a stable sibling, not remounted or blurred every frame.
+ * A tap outside dismisses; the card itself has no second action or send affordance.
+ */
+@Composable
+internal fun HomeSuggestionFocusOverlay(recommendation: HomeRecommendation,
+                                       interactive: Boolean,
+                                       animScaleOff: Boolean,
+                                       onDismiss: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val latestDismiss by rememberUpdatedState(onDismiss)
+    val reveal = remember(recommendation.id) { mutableFloatStateOf(if (animScaleOff) 1f else 0f) }
+    LaunchedEffect(recommendation.id, animScaleOff) {
+        if (animScaleOff) reveal.floatValue = 1f
+        else animate(reveal.floatValue, 1f, animationSpec = tween(180,
+            easing = CubicBezierEasing(0.2f, 0f, 0.2f, 1f))) { value, _ ->
+            reveal.floatValue = value.coerceIn(0f, 1f)
+        }
+    }
+    Box(Modifier.fillMaxSize().clipToBounds().testTag("home-recommendation-focus")
+        .then(if (interactive) Modifier else Modifier.clearAndSetSemantics {})) {
+        Box(Modifier.fillMaxSize()
+            .drawBehind { drawRect(scheme.background.copy(alpha = 0.78f * reveal.floatValue)) }
+            .then(if (interactive) Modifier.clickable(
+                interactionSource = remember { MutableInteractionSource() }, indication = null,
+                onClickLabel = "返回推荐列表", onClick = { latestDismiss() })
+            else Modifier.clearAndSetSemantics {}))
+        val shape = RoundedCornerShape(20.dp)
+        Column(Modifier.align(Alignment.Center).padding(horizontal = 12.dp, vertical = 8.dp)
+            .widthIn(max = 440.dp).fillMaxWidth()
+            .graphicsLayer {
+                alpha = reveal.floatValue
+                translationY = 12.dp.toPx() * (1f - reveal.floatValue)
+            }
+            .clip(shape).background(scheme.surface)
+            .border(BorderStroke(1.dp, scheme.outline), shape)
+            // A tap on the focused card is not a tap on the backdrop.
+            .pointerInput(recommendation.id) { detectTapGestures(onTap = {}) }
+            .verticalScroll(rememberScrollState(), enabled = interactive)
+            .padding(horizontal = 16.dp, vertical = 18.dp)
+            .testTag("home-focused-recommendation-card"),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                FenverIcon(recommendation.kind.icon(), scheme.primary, Modifier.size(28.dp))
+                Text(recommendation.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+            }
+            Text(recommendation.description, style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant)
         }
     }
 }

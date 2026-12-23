@@ -89,17 +89,19 @@ Android pure Java 任务状态、旧/新服务列表和身份绑定可用 JDK17 
 | P03 | 收起叠卡，从卡片、标题以上的空白处及屏幕中下部各做五个短上滑，再分别短下滑 | 卡片、标题和下方建议随同一手势连续展开和收合；手势结束到正确终点，无反弹到错误状态；展开卡片等宽等高；输入框始终稳定 |
 | P04 | 完全展开后连续滚动到列表末尾，再下滑回顶部并继续拖动 | 展开后内容可自然滚动；回到顶部才继续收合；卡片不跳换、不截断 CTA；输入框/建议状态正确 |
 | P05 | 同一假 provider 的长文本分段流式回复、阅读历史、停止、重新进入会话 | 滚动和输入响应不被流式更新卡住；停止一次、不会重复发送；回复和引用仍正确 |
+| P06 | 连续创建十个新会话，分别查看完整首页推荐与输入框附近的灵感；同一会话反复展开、收合、开关键盘 | 相邻新会话的推荐内容不复用同一任务，展开不换卡；上方是具体可执行的任务，下方是轻量灵感，非同义复述；不读取其他会话标题、不发送模型请求 |
+| P07 | 从完整首页列表选择第二张卡的 CTA；键盘弹出后修改草稿，再收起键盘、退出选中状态、返回列表；测试横竖屏和切换账号/会话、语音/附件限制 | 选中卡明确可见、其余内容退至背景；输入框填入完整指令但不自动发送；选中状态在收键盘时稳定；未编辑时返回原列表位置，编辑后退出时保留草稿，不跨账号泄漏；不以沉重全屏模糊换取效果 |
 
 有授权的专用测试设备可先用 adb 做快速回归。每个测试项每轮先重置、立即做该项目、立即收集一次（最近帧窗口有限，单项不要混合多种交互）：
 
 ```bash
 adb -s <test_serial> shell dumpsys gfxinfo <tested_package> reset
-# 实际完成 P01 / P02 / P03 / P04 / P05 中的一项，立即收集
+# 实际完成 P01 / P02 / P03 / P04 / P05 / P06 / P07 中的一项，立即收集
 adb -s <test_serial> shell dumpsys gfxinfo <tested_package> > run-summary.txt
 adb -s <test_serial> shell dumpsys gfxinfo <tested_package> framestats > run-frames.txt
 ```
 
-记录每轮 Total frames rendered、Janky frames（使用相同 Android 统计口径）、提供的 P50/P95/P99、测试项和实际屏幕刷新率；缺字段则注明，不填零。固定刷新率下帧预算约为 60 Hz 16.67 ms、90 Hz 11.11 ms、120 Hz 8.33 ms，不能与不同系统/刷新率混比，不把 gfxinfo 的统计当作整个屏幕合成或 IME 进程的测量。更正式的 Android Macrobenchmark 在 API 31+ 记录 frameOverrunMs 的 P50/P95/P99（正值代表超过该帧时限），结合 frameDurationCpuMs 及 Perfetto 系统跟踪区分应用主线程、RenderThread、输入法及窗口合成。目标为在匹配轮次中降低高百分位和卡顿占比且无 P01–P05 视觉/功能回退，而不是任意固定 FPS 声明；如高百分位仍差，先查系统跟踪再决定下一次重构。
+记录每轮 Total frames rendered、Janky frames（使用相同 Android 统计口径）、提供的 P50/P95/P99、测试项和实际屏幕刷新率；缺字段则注明，不填零。固定刷新率下帧预算约为 60 Hz 16.67 ms、90 Hz 11.11 ms、120 Hz 8.33 ms，不能与不同系统/刷新率混比，不把 gfxinfo 的统计当作整个屏幕合成或 IME 进程的测量。更正式的 Android Macrobenchmark 在 API 31+ 记录 frameOverrunMs 的 P50/P95/P99（正值代表超过该帧时限），结合 frameDurationCpuMs 及 Perfetto 系统跟踪区分应用主线程、RenderThread、输入法及窗口合成。目标为在匹配轮次中降低高百分位和卡顿占比且无 P01–P07 视觉/功能回退，而不是任意固定 FPS 声明；如高百分位仍差，先查系统跟踪再决定下一次重构。
 
 参考：[Android dumpsys](https://developer.android.com/tools/dumpsys) / [Macrobenchmark 指标](https://developer.android.com/topic/performance/benchmarking/macrobenchmark-metrics)。没有真机或隔离服务时，记录 BLOCKED；CI 的 Kotlin/JVM 用例或成功打包不能代替上述实测。
 
@@ -109,7 +111,7 @@ adb -s <test_serial> shell dumpsys gfxinfo <tested_package> framestats > run-fra
 - 旧 APK 来源 / SHA-256 / cert SHA-256 / versionName、versionCode：
 - Android 型号与系统（设备序列号掩码）、浏览器版本 / 测试服务 commit 与临时数据根：
 - 隔离/HTTPS/出网闸证明、假模型/工具调用计数：
-- D01–D15、P01–P05：PASS/FAIL/BLOCKED（附每项可复现证据及性能基线/候选三轮统计）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
+- D01–D15、P01–P07：PASS/FAIL/BLOCKED（附每项可复现证据及性能基线/候选三轮统计）；正式签名覆盖升级：PASS/FAIL/BLOCKED。
 - 未通过项和阻碍：不能用“未发现问题”替代成功证据。
 - 清理确认：测试服务、临时权限和测试账号；生产未改动。
 

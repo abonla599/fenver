@@ -2443,15 +2443,31 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         !historyWritesBlocked() && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val homeInputEmpty = input.text.isEmpty() && pending.isEmpty() && replyDraft == null
     val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty
-    // The home remains mounted for the IME transition; only its interaction gate
-    // changes on tap. HomeImeViewport reads the animated inset in the draw layer.
-    val renderHome = homeContentReady && (voice.listening || homeInputEmpty)
-    val showHome = homeContentReady && homeInputReady && !voice.listening
-    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
-        drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
-    val currentHomeAllowed by rememberUpdatedState(homeDeckInteractive)
     val homeEpoch = sessionEpoch
     val homeServer = Prefs.baseUrl
+    val focusScope = HomeDeckScope(identityId, homeServer, sessionId, homeEpoch)
+    var homeRecommendationFocus by remember(focusScope) { mutableStateOf<HomeRecommendationFocus?>(null) }
+    val selectedHomeRecommendation = homeRecommendationFocus?.recommendation
+    // Keep the expanded list mounted behind the selected draft, but disallow a
+    // second prompt or gestures until the focus lease is dismissed.
+    val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||
+        (selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null))
+    val showHome = homeContentReady && homeInputReady && !voice.listening
+    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
+        selectedHomeRecommendation == null &&
+        drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
+    val currentHomeAllowed by rememberUpdatedState(homeDeckInteractive)
+    val homeFocusInteractive = homeContentReady && !preparingSend && selectedHomeRecommendation != null &&
+        pending.isEmpty() && replyDraft == null && !voice.listening &&
+        !modelMenuOpen && !attachOpen && settingsPage == null &&
+        drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
+    val currentHomeFocusAllowed by rememberUpdatedState(homeFocusInteractive)
+    LaunchedEffect(homeContentReady, pending.isEmpty(), replyDraft, voice.listening) {
+        // Never clear the composer's text here: dispatch, attachment, voice and
+        // history/navigation transitions invalidate only the preview lease.
+        if (!homeContentReady || pending.isNotEmpty() || replyDraft != null || voice.listening)
+            homeRecommendationFocus = null
+    }
     val finalAssistant = messages.lastOrNull()?.takeIf {
         suggestionReady == Triple(sessionId, sessionEpoch, it.localId) &&
             completedAssistantForFollowUp(it.role, it.content, it.transient)
@@ -2522,6 +2538,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         input = TextFieldValue(text, selection = TextRange(text.length))
         if (!voiceMode) fieldPending = true
         return true
+    }
+    fun chooseHomeRecommendation(recommendation: HomeRecommendation): Boolean {
+        if (!homeStillCurrent() || preparingSend) return false
+        // The actual prompt, not the label/description, is a user-editable draft.
+        // Card selection always opens text entry, even after a prior voice-mode choice.
+        if (voiceMode) setVoiceMode(false)
+        if (!chooseHomeSuggestion(recommendation.prompt)) return false
+        homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation)
+        fieldPending = true
+        return true
+    }
+    fun dismissHomeRecommendation(expected: HomeRecommendationFocus) {
+        if (!currentHomeFocusAllowed || !hostCurrent() ||
+            focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch) ||
+            homeRecommendationFocus != expected) return
+        // Only the exact untouched generated draft can be cleared. A user edit
+        // (even if reverted), pasted text, or attachment can never be discarded.
+        if (expected.canClearDraft(focusScope, input.text) && pending.isEmpty() && currentReply() == null)
+            input = TextFieldValue("")
+        homeRecommendationFocus = null
+        stashIme()
+    }
+    BackHandler(enabled = homeFocusInteractive && !keyboardUp && !fieldPending) {
+        homeRecommendationFocus?.let { dismissHomeRecommendation(it) }
     }
 
     // 第 11 轮改判（对齐 DeepSeek/豆包）：输入框恢复系统默认文字工具条——键盘起着
@@ -2932,6 +2972,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             HomeImeViewport(
                                 typing = typingSurface && !voice.listening,
                                 interactive = homeDeckInteractive,
+                                focusMode = selectedHomeRecommendation != null && !voice.listening,
                                 imeBottomPx = { imeInsets.getBottom(density) },
                             ) {
                                 HomeDeckHost(
@@ -2939,10 +2980,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     interactive = homeDeckInteractive,
                                     animScaleOff = animScaleOff,
                                     validateBoundary = { card.sid == sessionId && homeStillCurrent() },
+                                    selectedRecommendation = selectedHomeRecommendation,
+                                    onRecommendation = { recommendation ->
+                                        card.sid == sessionId && chooseHomeRecommendation(recommendation)
+                                    },
                                     onSuggestion = { text ->
                                         card.sid == sessionId && chooseHomeSuggestion(text)
                                     },
                                 )
+                            }
+                            val focusAtRender = homeRecommendationFocus
+                            if (focusAtRender != null && !voice.listening) {
+                                HomeSuggestionFocusOverlay(focusAtRender.recommendation,
+                                    interactive = homeFocusInteractive, animScaleOff = animScaleOff,
+                                    onDismiss = { dismissHomeRecommendation(focusAtRender) })
                             }
                         }
                     }
@@ -3016,7 +3067,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             onSuggestion = { text -> chooseTurnSuggestion(text) })
                     }
                     InputCard(
-                        input = input, onInput = { input = it },
+                        input = input, onInput = { edited ->
+                            homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)
+                            input = edited
+                        },
                         focusRequester = inputFocus,
                         onSendKey = { sendComposer(input.text, renderedReply, quoteOriginAtRender) },
                         attachOpen = attachOpen,

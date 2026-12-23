@@ -3,6 +3,7 @@
 This does not claim a frame-time result. Device instrumentation is still needed.
 """
 from pathlib import Path
+import pytest
 
 UI = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
 CHAT = (UI / "ChatUi.kt").read_text()
@@ -45,18 +46,39 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
     assert "!keyboardUp && !fieldPending && !hardwareTyping" in CHAT
 
 
-def test_home_is_measured_at_stable_height_and_inset_alpha_is_layer_only():
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty)" in CHAT
-    assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in CHAT
-    assert "if (live && renderHome && !card.loading)" in CHAT
-    assert "typing = typingSurface && !voice.listening" in CHAT
-    assert "heightCache.resolve(width, viewportHeight, typing)" in VIEWPORT
-    assert "Constraints.fixed(width, stableHeight)" in VIEWPORT
-    assert ".clipToBounds()" in VIEWPORT and "Modifier.clearAndSetSemantics" in VIEWPORT
-    measure, layer = VIEWPORT.split("child.placeRelativeWithLayer(0, 0)", 1)
+def assert_home_ime_geometry(chat, viewport):
+    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in chat
+    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in chat
+    assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in chat
+    assert "if (live && renderHome && !card.loading)" in chat
+    assert "typing = typingSurface && !voice.listening" in chat
+    assert "heightCache.resolve(width, viewportHeight, typing || focusMode)" in viewport
+    assert "Constraints.fixed(width, stableHeight)" in viewport
+    assert ".clipToBounds()" in viewport and "Modifier.clearAndSetSemantics" in viewport
+    measure, layer = viewport.split("child.placeRelativeWithLayer(0, 0)", 1)
     assert "imeBottomPx()" not in measure
-    assert "alpha = homeImeOpacity(typing, imeBottomPx()" in layer
+    assert "alpha = if (focusMode) 1f else homeImeOpacity(typing, imeBottomPx()" in layer
+    assert "focusMode = selectedHomeRecommendation != null && !voice.listening" in chat
     assert "CompositingStrategy.ModulateAlpha" in layer
+
+
+def test_home_is_measured_at_stable_height_and_inset_alpha_is_layer_only():
+    assert_home_ime_geometry(CHAT, VIEWPORT)
+    for where, before, after in (
+        ("viewport", "typing || focusMode", "typing"),
+        ("viewport", "if (focusMode) 1f else homeImeOpacity", "homeImeOpacity"),
+        ("viewport", "val viewportHeight = constraints.maxHeight",
+         "val viewportHeight = constraints.maxHeight - imeBottomPx()"),
+        ("chat", "focusMode = selectedHomeRecommendation != null && !voice.listening",
+         "focusMode = true"),
+        ("chat", "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)",
+         "(selectedHomeRecommendation != null)"),
+    ):
+        original = CHAT if where == "chat" else VIEWPORT
+        assert before in original
+        with pytest.raises(AssertionError):
+            assert_home_ime_geometry(CHAT.replace(before, after, 1) if where == "chat" else CHAT,
+                                     VIEWPORT.replace(before, after, 1) if where == "viewport" else VIEWPORT)
 
 
 def test_keyboard_geometry_does_not_recompose_chat_for_popup_or_arrow():

@@ -28,7 +28,8 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
     assert "val homeInputEmpty = input.text.isEmpty() && pending.isEmpty() && replyDraft == null" in gate
     assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in gate
-    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty)" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in gate
+    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in gate
     assert "val showHome = homeContentReady && homeInputReady && !voice.listening" in gate
     assert "rememberUpdatedState(homeDeckInteractive)" in gate
     assert "key(deckScope)" in deck
@@ -67,7 +68,7 @@ def test_recording_preserves_home_viewport_and_caps_bottom_panel():
     assert_voice_home_contract(CHAT, VOICE)
     for before, after in (
         ("if (live && renderHome && !card.loading)", "if (live && showHome && !card.loading)"),
-        ("homeContentReady && (voice.listening || homeInputEmpty)", "homeContentReady && homeInputReady && !voice.listening"),
+        ("homeContentReady && (voice.listening || homeInputEmpty ||", "homeContentReady && (homeInputReady ||"),
         ("HomeDeckScope(identityId, homeServer, card.sid, homeEpoch)", "HomeDeckScope(identityId, homeServer, card.sid, 0)"),
         ("typing = typingSurface && !voice.listening", "typing = typingSurface"),
         ("val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty", "val homeInputReady = homeInputEmpty"),

@@ -121,8 +121,8 @@ def test_deck_continuous_drag_velocity_cancel_and_equal_expanded_cards():
     assert "Modifier.matchParentSize()" not in compact
     assert ".background(" not in compact and ".border(" not in compact
     assert "homeDeckCompactContentAlpha(p)" in hero
-    assert "onSuggestion(recommendation.prompt)" in hero
-    assert 'Text("填入输入框"' in hero
+    assert "onClick = { onRecommendation(recommendation) }" in hero
+    assert "Text(recommendation.action" in hero
     assert "return homeDeckDragProgress(progress, delta, homeDeckVisualRange(range))" in STATE
     assert "expanded = homeDeckSettleExpanded" in STATE
     assert "animationSpec = tween(durationMillis = homeDeckSettleDurationMs(start, target)" in DECK
@@ -146,15 +146,53 @@ def test_suggestion_select_only_fills_existing_composer():
     pill = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
     assert ".heightIn(min = 48.dp)" in pill
 
-def test_upper_recommendations_distinct_from_four_quick_suggestions():
-    deck = DECK.split("private val HOME_RECOMMENDATIONS = listOf(", 1)[1].split("/** Visual interaction", 1)[0]
-    assert deck.count("HomeRecommendation(") == 3
-    for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"):
-        assert title in deck
-    pool = (Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/HomeDeckState.kt").read_text()
-    prompts = pool.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Exactly three", 1)[0]
+def assert_scoped_catalog_contract(source, catalog, state):
+    """Kotlin catalog tests cover rotation; bind that tested selector to the real home."""
+    host = source.split("internal fun HomeDeckHost(", 1)[1].split("internal fun EmptyHero(", 1)[0]
+    assert "key(deckScope)" in host
+    assert "homeRecommendations(" in host, "the visible deck must consume the rotating catalog"
+    assert "homeQuickPrompts(" in host, "keep distinct compact starter selection"
+    assert "val now = remember { java.util.Calendar.getInstance() }" in host
+    assert "val recommendations = remember {" in host
+    assert "val quickPrompts = remember {" in host
+    assert host.count("deckScope.epoch)") == 2
+    selector = host.split("val recommendations = remember {", 1)[1].split("fun publishBoundary()", 1)[0]
+    for forbidden in ("sessions", "title", "Api.", "Prefs.", "localStartFollowUps"):
+        assert forbidden not in selector
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "recommendations = recommendations" in host
+    assert "recommendations.forEachIndexed" in hero
+    assert "CompactHomeRecommendation(recommendations.first()" in hero
+    assert "private val HOME_RECOMMENDATIONS" not in source
+    assert "HOME_RECOMMENDATIONS" not in source, "do not bypass the rotating selector on screen"
+    assert "internal fun homeRecommendations(" in catalog
+    assert "internal enum class HomeRecommendationKind" in catalog
+    assert catalog.count("HomeRecommendation(") >= 48
+    prompts = state.split("internal val HOME_QUICK_PROMPT_GROUPS = listOf(", 1)[1].split("/** Exactly three", 1)[0]
     assert prompts.count('"') >= 48
-    assert all(title not in prompts for title in ("整理今天的任务", "读一份资料", "继续推进一个项目"))
+    # This catalog must not query private account information or consume paid models.
+    for forbidden in ("Api.", "Prefs.", "localStartFollowUps(", "java.net.", "android.content.", "sessionId"):
+        assert forbidden not in catalog
+    for generic in ("整理今天的任务", "读一份资料", "继续推进一个项目"):
+        assert generic not in catalog
+
+
+def test_upper_deck_rotates_independently_of_quick_suggestions():
+    catalog = (DIR / "HomeRecommendationCatalog.kt").read_text()
+    assert_scoped_catalog_contract(DECK, catalog, STATE)
+    for before, after in (
+        ("key(deckScope)", "key(Unit)"),
+        ("homeRecommendations(", "fixedRecommendations("),
+        ("homeQuickPrompts(", "reuseDeckPrompts("),
+        ("val recommendations = remember {", "val recommendations = run {"),
+        ("recommendations.forEachIndexed", "fixedCards.forEachIndexed"),
+        ("CompactHomeRecommendation(recommendations.first()", "CompactHomeRecommendation(fixed.first()"),
+    ):
+        assert before in DECK
+        with pytest.raises(AssertionError):
+            assert_scoped_catalog_contract(DECK.replace(before, after, 1), catalog, STATE)
+    with pytest.raises(AssertionError):
+        assert_scoped_catalog_contract(DECK, catalog + "\nval paid = Api.model()", STATE)
 
 
 def assert_full_home_viewport_drag(source):
@@ -289,3 +327,102 @@ def test_short_swipe_monotonic_settle_and_cancellation_contract():
         with pytest.raises(AssertionError):
             assert_short_home_swipe_contract(DECK.replace(before, after, 1) if where == "deck" else DECK,
                                              STATE.replace(before, after, 1) if where == "state" else STATE)
+
+
+def assert_home_focus_contract(chat, source, lease):
+    """Selected task draft is a scoped, local preview—not a send or an edit loss."""
+    gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
+    assert "val focusScope = HomeDeckScope(identityId, homeServer, sessionId, homeEpoch)" in gate
+    assert "remember(focusScope) { mutableStateOf<HomeRecommendationFocus?>(null) }" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || homeInputEmpty ||" in gate
+    assert "(selectedHomeRecommendation != null && pending.isEmpty() && replyDraft == null)" in gate
+    assert "val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&" in gate
+    assert "selectedHomeRecommendation == null &&" in gate
+    focusgate = gate.split("val homeFocusInteractive =", 1)[1].split("val currentHomeFocusAllowed", 1)[0]
+    for predicate in ("homeContentReady && !preparingSend && selectedHomeRecommendation != null", "pending.isEmpty()",
+                      "replyDraft == null", "!voice.listening", "!modelMenuOpen", "!attachOpen",
+                      "settingsPage == null", "drawerState.currentValue == DrawerValue.Closed",
+                      "drawerState.targetValue == DrawerValue.Closed"):
+        assert predicate in focusgate
+    invalidate = gate.split("LaunchedEffect(homeContentReady", 1)[1]
+    assert "if (!homeContentReady || pending.isNotEmpty() || replyDraft != null || voice.listening)" in invalidate
+    assert "homeRecommendationFocus = null" in invalidate
+    assert "input =" not in invalidate
+
+    choose = chat.split("fun chooseHomeRecommendation(recommendation: HomeRecommendation)", 1)[1].split("fun dismissHomeRecommendation", 1)[0]
+    assert "if (!homeStillCurrent() || preparingSend) return false" in choose
+    assert "if (voiceMode) setVoiceMode(false)" in choose
+    assert "if (!chooseHomeSuggestion(recommendation.prompt)) return false" in choose
+    assert choose.index("chooseHomeSuggestion(recommendation.prompt)") < choose.index("homeRecommendationFocus = HomeRecommendationFocus(focusScope, recommendation)") < choose.index("fieldPending = true")
+    assert "sendNow(" not in choose and "streamInto(" not in choose and "Api." not in choose
+    dismiss = chat.split("fun dismissHomeRecommendation(expected: HomeRecommendationFocus)", 1)[1].split("BackHandler", 1)[0]
+    assert "!currentHomeFocusAllowed || !hostCurrent()" in dismiss
+    assert "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)" in dismiss
+    assert "homeRecommendationFocus != expected) return" in dismiss
+    assert "if (expected.canClearDraft(focusScope, input.text) && pending.isEmpty() && currentReply() == null)" in dismiss
+    assert 'input = TextFieldValue("")' in dismiss
+    assert "homeRecommendationFocus = null" in dismiss
+    assert "stashIme()" in dismiss
+    assert "sendNow(" not in dismiss and "Api." not in dismiss
+    assert "BackHandler(enabled = homeFocusInteractive && !keyboardUp && !fieldPending)" in chat
+    assert "homeRecommendationFocus?.let { dismissHomeRecommendation(it) }" in chat
+    composer = chat.split("// ---------- .composer", 1)[1]
+    assert "homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)" in composer
+    assert "scope == current && !edited && text == recommendation.prompt" in lease
+    assert "if (edited || before == after) this else copy(edited = true)" in lease
+
+    host = source.split("internal fun HomeDeckHost(", 1)[1].split("internal fun EmptyHero(", 1)[0]
+    cb = host.split("onRecommendation = { recommendation ->", 1)[1].split("onSuggestion =", 1)[0]
+    assert "latestInteractive && latestValidate()" in cb
+    assert "latestRecommendation(recommendation)" in cb
+    assert "motion.setTarget" not in cb, "card preview must preserve expanded target and list scroll"
+    assert "selectedRecommendationId = selectedRecommendation?.id" in host
+    hero = source.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    assert "if (selectedRecommendationId == recommendation.id) Modifier.graphicsLayer { alpha = 0f }" in hero
+    assert "else Modifier), enabled = fullyReady && interactive" in hero
+    assert "onClick = { onRecommendation(recommendation) }" in hero
+    assert "if (!expanded && scroll.value != 0) scroll.scrollTo(0)" in hero
+
+    area = chat.split("HomeDeckHost(", 1)[1].split("// ---------- .composer", 1)[0]
+    assert "selectedRecommendation = selectedHomeRecommendation" in area
+    assert "card.sid == sessionId && chooseHomeRecommendation(recommendation)" in area
+    assert "if (focusAtRender != null && !voice.listening)" in area
+    assert "HomeSuggestionFocusOverlay(focusAtRender.recommendation," in area
+    assert "interactive = homeFocusInteractive" in area
+    overlay = source.split("internal fun HomeSuggestionFocusOverlay(", 1)[1].split("/** Empty-chat starters", 1)[0]
+    assert "Modifier.fillMaxSize().clipToBounds()" in overlay
+    assert ".align(Alignment.Center)" in overlay
+    assert "scheme.background.copy(alpha =" in overlay and "scheme.surface" in overlay
+    assert ".blur(" not in overlay, "avoid expensive full-screen render effects through IME"
+    assert 'onClickLabel = "返回推荐列表"' in overlay
+    assert "latestDismiss()" in overlay
+    assert "detectTapGestures(onTap = {})" in overlay
+    assert "recommendation.title" in overlay and "recommendation.description" in overlay
+    assert "sendNow(" not in overlay and "onSend" not in overlay and "Api." not in overlay
+
+
+def test_home_focus_preserves_scope_untouched_draft_and_scroll():
+    lease = (DIR / "HomeRecommendationFocus.kt").read_text()
+    assert_home_focus_contract(UI, DECK, lease)
+    for where, before, after in (
+        ("chat", "remember(focusScope)", "remember(Unit)"),
+        ("chat", "selectedHomeRecommendation == null &&", "true &&"),
+        ("chat", "if (!chooseHomeSuggestion(recommendation.prompt))", "if (!chooseHomeSuggestion(recommendation.title))"),
+        ("chat", "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)", "false"),
+        ("chat", "homeRecommendationFocus != expected", "false"),
+        ("chat", "expected.canClearDraft(focusScope, input.text)", "true"),
+        ("chat", "homeFocusInteractive && !keyboardUp && !fieldPending", "homeFocusInteractive"),
+        ("chat", "recordEdit(input.text, edited.text)", "copy(edited = false)"),
+        ("chat", "card.sid == sessionId && chooseHomeRecommendation(recommendation)", "chooseHomeRecommendation(recommendation)"),
+        ("deck", "if (latestInteractive && latestValidate()) latestRecommendation(recommendation)", "latestRecommendation(recommendation)"),
+        ("deck", "latestRecommendation(recommendation)", "motion.setTarget(false); latestRecommendation(recommendation)"),
+        ("deck", "selectedRecommendationId == recommendation.id", "false"),
+        ("lease", "scope == current && !edited && text == recommendation.prompt", "text == recommendation.prompt"),
+        ("lease", "copy(edited = true)", "copy(edited = false)"),
+    ):
+        original = {"chat": UI, "deck": DECK, "lease": lease}[where]
+        assert before in original
+        with pytest.raises(AssertionError):
+            assert_home_focus_contract(UI.replace(before, after, 1) if where == "chat" else UI,
+                                       DECK.replace(before, after, 1) if where == "deck" else DECK,
+                                       lease.replace(before, after, 1) if where == "lease" else lease)

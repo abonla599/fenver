@@ -6,21 +6,21 @@ def test_preview_debug_only_and_official_release_not_renamed():
     gradle = (APP / "build.gradle").read_text()
     assert 'applicationId "xyz.fenever.assistant.native"' in gradle
     debug = gradle.split("debug {", 1)[1].split("}", 1)[0]
-    assert 'applicationIdSuffix ".interaction.mvvm.preview"' in debug
-    assert 'versionNameSuffix "-mvvm-interaction-preview"' in debug
+    assert 'applicationIdSuffix ".recommendation.mvvm.preview"' in debug
+    assert 'versionNameSuffix "-mvvm-recommendation-preview"' in debug
     assert gradle.count("applicationIdSuffix") == 1
     manifest = ET.parse(APP / "src/debug/AndroidManifest.xml").getroot()
     p = manifest.find("uses-permission")
     assert p.attrib["{http://schemas.android.com/apk/res/android}name"] == "android.permission.REQUEST_INSTALL_PACKAGES"
     assert p.attrib["{http://schemas.android.com/tools}node"] == "remove"
-    assert ET.parse(APP / "src/debug/res/values/strings.xml").find("string").text == "Fenver MVVM 交互预览"
+    assert ET.parse(APP / "src/debug/res/values/strings.xml").find("string").text == "Fenver MVVM 推荐预览"
     assert ET.parse(APP / "src/main/res/values/strings.xml").find("string").text == "Fenver"
     assert '${applicationId}.apkprovider' in (APP / "src/main/AndroidManifest.xml").read_text()
 def test_preview_has_no_official_updater_entry():
     src = (APP / "src/main/java/xyz/fenever/assistant/nativeapp/update/Updater.kt").read_text()
     assert 'BuildConfig.APPLICATION_ID.endsWith(".mvvm.preview")' in src
     # Both independently installed previews must be blocked by the same update guard.
-    assert "xyz.fenever.assistant.native.interaction.mvvm.preview".endswith(".mvvm.preview")
+    assert "xyz.fenever.assistant.native.recommendation.mvvm.preview".endswith(".mvvm.preview")
     assert "xyz.fenever.assistant.native.mvvm.preview".endswith(".mvvm.preview")
     assert not "xyz.fenever.assistant.native".endswith(".mvvm.preview")
     for fn in ("offer", "openInstallPermissionSettings", "attemptDownload", "startDownload"):

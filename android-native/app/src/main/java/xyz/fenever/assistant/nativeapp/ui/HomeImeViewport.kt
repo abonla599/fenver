@@ -24,6 +24,7 @@ import androidx.compose.ui.unit.dp
 internal fun HomeImeViewport(
     typing: Boolean,
     interactive: Boolean,
+    focusMode: Boolean = false,
     imeBottomPx: () -> Int,
     content: @Composable () -> Unit,
 ) {
@@ -36,14 +37,14 @@ internal fun HomeImeViewport(
     ) { measurables, constraints ->
         val width = constraints.maxWidth
         val viewportHeight = constraints.maxHeight
-        val stableHeight = heightCache.resolve(width, viewportHeight, typing)
+        val stableHeight = heightCache.resolve(width, viewportHeight, typing || focusMode)
         val child = measurables.single().measure(Constraints.fixed(width, stableHeight))
         val fadeDistance = 160.dp.toPx()
         layout(width, viewportHeight) {
             child.placeRelativeWithLayer(0, 0) {
                 // No full-screen offscreen alpha buffer during IME motion.
                 compositingStrategy = CompositingStrategy.ModulateAlpha
-                alpha = homeImeOpacity(typing, imeBottomPx(),
+                alpha = if (focusMode) 1f else homeImeOpacity(typing, imeBottomPx(),
                     (stableHeight - viewportHeight).coerceAtLeast(0), fadeDistance)
             }
         }
