@@ -850,7 +850,7 @@ def git_branch(repo_root: str) -> str:
 def check_v042_candidate_materials(root: str, runtime: bool):
     """Read-only v0.42 revision guard; same versionName does not prove same APK.
 
-    No retired code77/code78/code79 pin or manifest fallback. The new artifact's independently verified
+    No retired code77/code78/code79/code80 pin or manifest fallback. The new artifact's independently verified
     run/head/pin and genuinely signed seed must be present before production
     build; after deployment the runtime announcement must name those bytes too.
     """
@@ -868,7 +868,7 @@ def check_v042_candidate_materials(root: str, runtime: bool):
                 return False, "runtime manifest unavailable: " + why
             require_seed_binding(pin, manifest)
             verify_signature(manifest)
-        return True, "verified code80 candidate binding"
+        return True, "verified code81 candidate binding"
     except (ImportError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         return False, str(exc)
 
@@ -1063,9 +1063,9 @@ def main(argv=None) -> int:
     else:
         print("PRETAG apk-materials=ok %s" % detail)
 
-    # The retired code77/code78/code79 builds are NOT the verified code80 candidate.
+    # The retired code77/code78/code79/code80 builds are NOT the verified code81 candidate.
     # This guard is mandatory even if the operator uses --backend-only or
-    # --allow-unreachable. All four APKs share versionName 0.42.0.
+    # --allow-unreachable. All five APKs share versionName 0.42.0.
     if tag == "v0.42.0":
         revision_ok, revision_detail = check_v042_candidate_materials(root, runtime=True)
         if not revision_ok:
