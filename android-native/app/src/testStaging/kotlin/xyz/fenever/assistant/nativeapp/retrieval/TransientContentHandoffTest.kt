@@ -228,9 +228,9 @@ class TransientContentHandoffTest {
         }
         assertEquals(TransientContentRefusal.URI_MISSING, refused(null))
         assertEquals(TransientContentRefusal.MISSING_READ_FLAG, refused(raw, read = false))
-        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, write = true))
-        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, persist = true))
-        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, prefix = true))
+        assertEquals(TransientContentRefusal.UNEXPECTED_WRITE, refused(raw, write = true))
+        assertEquals(TransientContentRefusal.UNEXPECTED_PERSIST, refused(raw, persist = true))
+        assertEquals(TransientContentRefusal.UNEXPECTED_PREFIX, refused(raw, prefix = true))
         assertEquals(TransientContentRefusal.CLIP_SHAPE, refused(raw, listOf(raw, raw)))
         assertEquals(TransientContentRefusal.CLIP_SHAPE, refused(raw, listOf("content://vendor.fixture/document/another")))
         assertEquals(TransientContentRefusal.URI_LENGTH, refused(""))
@@ -249,5 +249,44 @@ class TransientContentHandoffTest {
         assertFalse(accepted.toString().contains(raw))
         val rejected = TransientContentResult.parseDiagnostic(raw + "?private-opaque", null, true, false, false, false)
         assertFalse(rejected.toString().contains("private-opaque"))
+    }
+
+    @Test fun allReturnedUnexpectedGrantCombinationsStayRefusedWithFiniteDetails() {
+        val reasons = listOf(
+            TransientContentRefusal.UNEXPECTED_WRITE,
+            TransientContentRefusal.UNEXPECTED_PERSIST,
+            TransientContentRefusal.UNEXPECTED_WRITE_PERSIST,
+            TransientContentRefusal.UNEXPECTED_PREFIX,
+            TransientContentRefusal.UNEXPECTED_WRITE_PREFIX,
+            TransientContentRefusal.UNEXPECTED_PERSIST_PREFIX,
+            TransientContentRefusal.UNEXPECTED_WRITE_PERSIST_PREFIX,
+        )
+        for (bits in 1..7) {
+            val write = bits and 1 != 0
+            val persist = bits and 2 != 0
+            val prefix = bits and 4 != 0
+            for (read in listOf(false, true)) {
+                for (locator in listOf(raw, "content://vendor.fixture/document/foo?PRIVATE_VALUE", "content://vendor.fixture/other/foo")) {
+                    for (clip in listOf(null, listOf(locator), listOf("content://vendor.fixture/document/other"), emptyList())) {
+                        val rejected = TransientContentResult.parseDiagnostic(locator, clip, read, write, persist, prefix)
+                            as TransientContentParse.Refused
+                        assertNull(TransientContentResult.parse(locator, clip, read, write, persist, prefix))
+                        assertEquals(if (read) reasons[bits - 1] else TransientContentRefusal.MISSING_READ_FLAG, rejected.reason)
+                        if (read) {
+                            assertEquals(TransientContentUri.classify(locator), rejected.detail!!.uriRefusal)
+                            val expectedClip = if (clip == null) TransientClipShape.CLIP_ABSENT
+                                else if (clip == listOf(locator)) TransientClipShape.CLIP_AGREES else TransientClipShape.CLIP_CONTRADICTS
+                            assertEquals(expectedClip, rejected.detail.clip)
+                            assertEquals(rejected.reason.name + "__" +
+                                (TransientContentUri.classify(locator)?.name ?: "URI_SHAPE_ACCEPTED") +
+                                "__" + expectedClip.name, rejected.diagnosticCode())
+                        } else assertNull(rejected.detail)
+                        assertFalse(rejected.diagnosticCode().contains(locator))
+                        assertFalse(rejected.toString().contains("PRIVATE_VALUE"))
+                    }
+                }
+            }
+        }
+        assertNotNull(TransientContentResult.parse(raw, listOf(raw), true, false, false, false))
     }
 }

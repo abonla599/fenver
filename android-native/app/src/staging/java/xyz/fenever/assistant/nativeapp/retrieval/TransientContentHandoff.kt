@@ -54,7 +54,9 @@ internal object TransientContentUri {
 /** Staging diagnostics: no payload, authority, locator or display name. */
 internal enum class TransientContentRefusal {
     CANCELLED, MISSING_DATA, EXTRA_PAYLOAD, CLIP_SHAPE, MISSING_READ_FLAG,
-    UNEXPECTED_GRANT_FLAG, URI_MISSING, URI_LENGTH, URI_RAW_CHARACTERS,
+    UNEXPECTED_WRITE, UNEXPECTED_PERSIST, UNEXPECTED_PREFIX,
+    UNEXPECTED_WRITE_PERSIST, UNEXPECTED_WRITE_PREFIX, UNEXPECTED_PERSIST_PREFIX,
+    UNEXPECTED_WRITE_PERSIST_PREFIX, URI_MISSING, URI_LENGTH, URI_RAW_CHARACTERS,
     URI_MALFORMED, URI_SCHEME, URI_AUTHORITY, URI_QUERY_OR_FRAGMENT,
     URI_PATH_SHAPE, URI_DOCUMENT_ID, URI_DECODED_INVALID, URI_TRAVERSAL,
     MALFORMED_CALLBACK, NOT_STAGING
@@ -64,8 +66,25 @@ internal sealed interface TransientContentParse {
     class Accepted(val receipt: TransientContentResult) : TransientContentParse {
         override fun toString() = "Accepted(redacted)"
     }
-    data class Refused(val reason: TransientContentRefusal) : TransientContentParse
+    data class Refused(
+        val reason: TransientContentRefusal,
+        val detail: FlagRefusalDetail? = null,
+    ) : TransientContentParse {
+        /** Composed exclusively from finite enum names and fixed literal codes.
+         * URI_SHAPE_ACCEPTED describes syntax only; it is not a grant. */
+        fun diagnosticCode(): String = detail?.let {
+            reason.name + "__" + (it.uriRefusal?.name ?: "URI_SHAPE_ACCEPTED") + "__" + it.clip.name
+        } ?: reason.name
+    }
 }
+
+/** For an already-rejected returned grant envelope only. No raw URI or flag
+ * integer is stored, and the shape checks do not query a provider. */
+internal data class FlagRefusalDetail(
+    val uriRefusal: TransientContentRefusal?,
+    val clip: TransientClipShape,
+)
+internal enum class TransientClipShape { CLIP_ABSENT, CLIP_AGREES, CLIP_CONTRADICTS }
 
 /** Distinct from SAF batches or share receipts; only parser may create it.
  * Only the mounted GET_CONTENT callback may supply this envelope. */
@@ -80,7 +99,26 @@ internal class TransientContentResult private constructor(internal val uri: Stri
                             write: Boolean, persist: Boolean, prefix: Boolean): TransientContentParse {
             val raw = dataUri ?: return TransientContentParse.Refused(TransientContentRefusal.URI_MISSING)
             if (!read) return TransientContentParse.Refused(TransientContentRefusal.MISSING_READ_FLAG)
-            if (write || persist || prefix) return TransientContentParse.Refused(TransientContentRefusal.UNEXPECTED_GRANT_FLAG)
+            if (write || persist || prefix) {
+                val reason = when {
+                    write && persist && prefix -> TransientContentRefusal.UNEXPECTED_WRITE_PERSIST_PREFIX
+                    write && persist -> TransientContentRefusal.UNEXPECTED_WRITE_PERSIST
+                    write && prefix -> TransientContentRefusal.UNEXPECTED_WRITE_PREFIX
+                    persist && prefix -> TransientContentRefusal.UNEXPECTED_PERSIST_PREFIX
+                    write -> TransientContentRefusal.UNEXPECTED_WRITE
+                    persist -> TransientContentRefusal.UNEXPECTED_PERSIST
+                    else -> TransientContentRefusal.UNEXPECTED_PREFIX
+                }
+                val clip = when {
+                    clipUris == null -> TransientClipShape.CLIP_ABSENT
+                    clipUris == listOf(raw) -> TransientClipShape.CLIP_AGREES
+                    else -> TransientClipShape.CLIP_CONTRADICTS
+                }
+                // Diagnostic only. All seven combinations still reject, even
+                // when URI shape and clip agree; never issue a receipt here.
+                return TransientContentParse.Refused(reason, FlagRefusalDetail(
+                    TransientContentUri.classify(raw), clip))
+            }
             if (clipUris != null && clipUris != listOf(raw))
                 return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE)
             TransientContentUri.classify(raw)?.let { return TransientContentParse.Refused(it) }

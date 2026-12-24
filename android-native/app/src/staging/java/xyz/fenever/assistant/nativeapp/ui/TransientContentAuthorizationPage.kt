@@ -38,7 +38,6 @@ import xyz.fenever.assistant.nativeapp.StagingNetwork
 import xyz.fenever.assistant.nativeapp.retrieval.ExplicitPickerRoundtripGate
 import xyz.fenever.assistant.nativeapp.retrieval.PickerRoundtripTicket
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentParse
-import xyz.fenever.assistant.nativeapp.retrieval.TransientContentRefusal
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentPicker
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentTicket
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentHandoff
@@ -152,7 +151,7 @@ private class TransientContentTestMount(
     fun clear() = refuse(CompatMountRefusal.USER_CLEARED)
     fun registryUnavailable() = refuse(CompatMountRefusal.REGISTRY_UNAVAILABLE)
     private fun refuse(reason: CompatMountRefusal) = clearWithCode("HOST_" + reason.name)
-    private fun refuse(reason: TransientContentRefusal) = clearWithCode("RECEIPT_" + reason.name)
+    private fun refuse(reason: TransientContentParse.Refused) = clearWithCode("RECEIPT_" + reason.diagnosticCode())
     private fun clearWithCode(code: String) {
         routeLease.retire()
         workerUntil.set(0L)
@@ -222,7 +221,7 @@ private class TransientContentTestMount(
         val parsed = TransientContentPicker.resultDiagnostic(result.resultCode, result.data)
         val gateAccepted = gate.acceptReceipt(both.lifecycle, parsed is TransientContentParse.Accepted)
         when (parsed) {
-            is TransientContentParse.Refused -> { refuse(parsed.reason); return }
+            is TransientContentParse.Refused -> { refuse(parsed); return }
             is TransientContentParse.Accepted -> {
                 if (!gateAccepted) { refuse(CompatMountRefusal.GATE_RECEIPT); return }
                 if (!handoff.accept(both.handoff, parsed.receipt)) {

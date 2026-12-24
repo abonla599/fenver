@@ -86,13 +86,13 @@ def test_refusal_code_is_finite_sticky_and_does_not_expose_payload():
     source = PAGE.read_text(encoding="utf8")
     assert 'private enum class CompatMountRefusal' in source
     assert 'private fun refuse(reason: CompatMountRefusal) = clearWithCode("HOST_" + reason.name)' in source
-    assert 'private fun refuse(reason: TransientContentRefusal) = clearWithCode("RECEIPT_" + reason.name)' in source
+    assert 'private fun refuse(reason: TransientContentParse.Refused) = clearWithCode("RECEIPT_" + reason.diagnosticCode())' in source
     assert source.count("clearWithCode(") == 3
     assert source.count("refusalCode =") == 2  # equality comparison and single assignment
     assert "if (refusalCode == null) refusalCode = code" in source
     callback = source.split("fun onResult(", 1)[1].split("fun approveMetadata()", 1)[0]
     assert "gate.acceptReceipt(both.lifecycle, parsed is TransientContentParse.Accepted)" in callback
-    assert "is TransientContentParse.Refused -> { refuse(parsed.reason); return }" in callback
+    assert "is TransientContentParse.Refused -> { refuse(parsed); return }" in callback
     assert "CompatMountRefusal.GATE_RECEIPT" in callback
     assert "CompatMountRefusal.HANDOFF_REJECTED" in callback
     for marker in ("result.data.toString()", "exception.message", "stackTrace", "parsed.toString()", "receipt.toString()"):
