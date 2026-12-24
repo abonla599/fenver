@@ -61,6 +61,7 @@ PATH_RULES: list[tuple[re.Pattern, str]] = [
     (re.compile(r"(?i)(^|/)\.env\.(?!example$)[a-z0-9_-]+$"), "带环境后缀的 .env 同样是真凭据"),
     (re.compile(r"(?i)(^|/)\.env\.txt$"), "这是 .env 的抄本（历史遗留），内容就是凭据"),
     (re.compile(r"(?i)^data/"), "运行数据整棵目录都在 data/ 下：会话、身份库、密钥库、附件"),
+    (re.compile(r"(?i)(^|/)avatars/[0-9a-f]{32}\.json$"), "账号私有头像文件"),
     (re.compile(r"(?i)(^|/)chroma_db(/|$)"), "长期记忆向量库：里面是所有人的对话内容"),
     (re.compile(r"(?i)(^|/)provider_keys\.json$"), "密钥库单列文件，整仓最敏感的一份"),
     (re.compile(r"(?i)(^|/)(users|sessions|tasks|usage)\.json$"),

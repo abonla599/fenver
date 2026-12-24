@@ -128,6 +128,7 @@ DATA_PATHS = [
     "data/provider_keys.json",
     "data/uploads/abc.png",
     "chroma_db/ef/data.json",
+    "custom-users/avatars/" + "a" * 32 + ".json",
     ".env",
     ".env.production",
     ".env.txt",

@@ -13,6 +13,7 @@
 """
 import datetime
 import math
+import json
 import os
 import re
 import time
@@ -21,9 +22,10 @@ from typing import List, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
-from app.core import authz, usage, usage_readout
+from app.core import authz, usage, usage_readout, avatar
 from app.core import admin_reauth
 # v0.34.0 D1：限流账"住在哪儿"抽成一层后端（默认内存，Redis 那条路不落生产）。
 from app.core import ledger_backend
@@ -981,6 +983,118 @@ def me(principal: Principal = CurrentPrincipal):
     """前端用它确认"我到底是谁"——凭据被解析成谁，只有这里说得准。"""
     return {"user_id": principal.user_id, "username": principal.username,
             "role": principal.role}
+
+
+# Avatar is its own additive contract. Keep /me, /adopt and token-bearing DTOs
+# unchanged so existing installed clients and auth response allowlists keep working.
+_AVATAR_HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+
+
+def _avatar_failure(status: int, detail: str):
+    return HTTPException(status_code=status, detail=detail, headers=_AVATAR_HEADERS)
+
+
+def _avatar_result(profile):
+    return JSONResponse(profile.public(), headers=_AVATAR_HEADERS)
+
+
+def _avatar_call(operation, *args):
+    try:
+        return operation(*args)
+    except avatar.AvatarUnavailable as exc:
+        raise _avatar_failure(403, str(exc)) from None
+    except avatar.AvatarBusy as exc:
+        raise _avatar_failure(429, str(exc)) from None
+    except avatar.AvatarError as exc:
+        raise _avatar_failure(422, str(exc)) from None
+    except OSError:
+        raise _avatar_failure(503, "头像存储暂时不可用") from None
+
+
+def _avatar_media_type(request: Request) -> str:
+    values = request.headers.getlist("content-type")
+    if len(values) != 1:
+        raise _avatar_failure(415, "头像请求类型不支持")
+    if request.headers.get("content-encoding", "identity").strip().lower() != "identity":
+        raise _avatar_failure(415, "不支持压缩请求体")
+    return values[0].split(";", 1)[0].strip().lower()
+
+
+async def _avatar_read_body(request: Request, maximum: int) -> bytes:
+    # Content-Length is only an early screening gate. Chunked/unknown-length
+    # bodies run through the same actual byte count before copying any chunk.
+    declared = request.headers.getlist("content-length")
+    if declared:
+        if len(declared) != 1 or not declared[0].isdigit():
+            raise _avatar_failure(400, "请求体长度不正确")
+        if len(declared[0]) > 10 or int(declared[0]) > maximum:
+            raise _avatar_failure(413, "头像请求体过大")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > maximum:
+            raise _avatar_failure(413, "头像请求体过大")
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _avatar_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate field")
+        result[key] = value
+    return result
+
+
+@router.get("/v1/auth/avatar")
+def avatar_metadata(principal: Principal = CurrentPrincipal):
+    return _avatar_result(_avatar_call(_store().avatar_profile, principal.user_id))
+
+
+@router.put("/v1/auth/avatar")
+async def avatar_choose_preset(request: Request, principal: Principal = CurrentPrincipal):
+    if principal.user_id == "default_user":
+        raise _avatar_failure(403, "此账号不可修改头像")
+    if _avatar_media_type(request) != "application/json":
+        raise _avatar_failure(415, "头像请求类型不支持")
+    body = await _avatar_read_body(request, 1024)
+    try:
+        payload = json.loads(body, object_pairs_hook=_avatar_json_object)
+        if not isinstance(payload, dict) or set(payload) != {"preset_id"}:
+            raise ValueError()
+    except (ValueError, TypeError, UnicodeError, RecursionError):
+        raise _avatar_failure(422, "头像请求格式不正确") from None
+    profile = await run_in_threadpool(_avatar_call, _store().set_avatar_preset,
+                                    principal.user_id, payload["preset_id"])
+    return _avatar_result(profile)
+
+
+@router.put("/v1/auth/avatar/image")
+async def avatar_upload_image(request: Request, principal: Principal = CurrentPrincipal):
+    if principal.user_id == "default_user":
+        raise _avatar_failure(403, "此账号不可修改头像")
+    mime = _avatar_media_type(request)
+    if mime != "image/png":
+        raise _avatar_failure(415, "请将头像转换为普通 PNG")
+    body = await _avatar_read_body(request, avatar.MAX_INPUT)
+    profile = await run_in_threadpool(_avatar_call, _store().set_avatar_image,
+                                    principal.user_id, body, mime)
+    return _avatar_result(profile)
+
+
+@router.get("/v1/auth/avatar/image")
+def avatar_get_image(request: Request, principal: Principal = CurrentPrincipal):
+    supplied = request.query_params.getlist("revision")
+    if len(supplied) > 1:
+        raise _avatar_failure(400, "头像版本不正确")
+    profile = _avatar_call(_store().avatar_profile, principal.user_id)
+    if supplied and supplied[0] != profile.revision:
+        raise _avatar_failure(409, "头像版本已更新")
+    if profile.image is None:
+        raise _avatar_failure(404, "没有自定义头像")
+    return Response(profile.image, media_type="image/png", headers={
+        **_AVATAR_HEADERS, "X-Fenver-Avatar-Revision": profile.revision,
+    })
 
 
 @router.post("/v1/auth/adopt")

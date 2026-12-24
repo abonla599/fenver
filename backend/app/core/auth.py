@@ -31,6 +31,7 @@ from datetime import datetime, timedelta
 import bcrypt
 
 from app.core.atomic_write import write_json_atomic
+from app.core import avatar
 from app.core.paths import data_root
 
 RESERVED_NAMES = {"admin", "default_user"}
@@ -716,6 +717,8 @@ class AuthStore:
                 "must_change_password": False,
                 "created_at": _now(),
                 "last_used_at": _now(),
+                "avatar_preset_id": avatar.random_preset(),
+                "avatar_key": self._new_avatar_key_locked(),
             }
             if answer_hashes is not None:
                 # 问题本身不进库——它是全站那三句常量。
@@ -1161,6 +1164,8 @@ class AuthStore:
                 "must_change_password": True,
                 "created_at": _now(),
                 "last_used_at": _now(),
+                "avatar_preset_id": avatar.random_preset(),
+                "avatar_key": self._new_avatar_key_locked(),
             }
             if answer_hashes is not None:
                 record["answer_hashes"] = answer_hashes
@@ -1249,6 +1254,93 @@ class AuthStore:
             record = self._users.get(user_id)
             return bool(record and record.get("must_change_password"))
 
+    # ---------- owner-private avatar ----------
+
+    def _avatar_record_locked(self, user_id: str) -> dict:
+        record = self._users.get(user_id)
+        if not isinstance(record, dict) or _is_disabled(record):
+            raise avatar.AvatarUnavailable("此账号不可修改头像")
+        return record
+
+    def _new_avatar_key_locked(self) -> str:
+        # Refuse reuse even if a key collides with a still-live account or a
+        # sidecar left after an older-server deletion / failed cleanup.
+        directory = os.path.join(os.path.dirname(self.path), "avatars")
+        while True:
+            key = secrets.token_hex(16)
+            path = os.path.join(directory, key + ".json")
+            if (not any(u.get("avatar_key") == key for u in self._users.values())
+                    and not os.path.lexists(path)):
+                return key
+
+    def _avatar_path_locked(self, record: dict) -> str | None:
+        key = record.get("avatar_key")
+        if key is None:
+            return None
+        if (not avatar.valid_key(key) or
+                any(other is not record and other.get("avatar_key") == key
+                    for other in self._users.values())):
+            # Manual/legacy corrupt records must not share a private sidecar.
+            raise avatar.AvatarError("头像记录无效")
+        # Private sidecar is next to the actual AuthStore, including USERS_DB_PATH
+        # override; no caller-provided filename, URL, or raw user ID in filesystem path.
+        return os.path.join(os.path.dirname(self.path), "avatars", key + ".json")
+
+    def _avatar_profile_locked(self, record: dict) -> avatar.AvatarProfile:
+        path = self._avatar_path_locked(record)
+        if path:
+            stored = avatar.load_profile(path)
+            if stored is not None:
+                return stored
+        return avatar.default_profile(record["user_id"], record.get("avatar_preset_id"))
+
+    def avatar_profile(self, user_id: str) -> avatar.AvatarProfile:
+        # BOOTSTRAP_PRINCIPAL is not a registered account; no shared mutable blob
+        # is invented for default_user and no bootstrap credentials enter avatar storage.
+        if user_id == "default_user":
+            return avatar.default_profile(user_id, editable=False)
+        with self._lock:
+            return self._avatar_profile_locked(self._avatar_record_locked(user_id))
+
+    def _write_avatar_locked(self, record: dict, profile: avatar.AvatarProfile) -> avatar.AvatarProfile:
+        path = self._avatar_path_locked(record)
+        if path is None:
+            # Legacy records retain their deterministic old preset. Allocate an
+            # unguessable sidecar key only on edit; atomically persist key first.
+            record["avatar_key"] = self._new_avatar_key_locked()
+            try:
+                self._flush()
+            except BaseException:
+                record.pop("avatar_key", None)
+                raise
+            path = self._avatar_path_locked(record)
+        # One atomic sidecar contains the complete current avatar revision. The
+        # large raster never inflates users.json, which login/renew write frequently.
+        avatar.ensure_private_directory(os.path.dirname(path))
+        if os.path.islink(path):
+            raise avatar.AvatarError("头像记录无效")
+        write_json_atomic(path, profile.stored())
+        return profile
+
+    def set_avatar_preset(self, user_id: str, preset_id: str) -> avatar.AvatarProfile:
+        preset = avatar.require_preset(preset_id)
+        with self._lock:
+            record = self._avatar_record_locked(user_id)
+            return self._write_avatar_locked(record, avatar.changed_profile(preset))
+
+    def set_avatar_image(self, user_id: str, blob: bytes, mime: str) -> avatar.AvatarProfile:
+        with self._lock:
+            record = self._avatar_record_locked(user_id)
+        # Bound image decoding off the identity lock: unrelated auth requests
+        # shouldn't stall, and disabled/deleted accounts cannot commit after decode.
+        canonical = avatar.normalize_image(blob, mime)
+        with self._lock:
+            current = self._avatar_record_locked(user_id)
+            if current is not record:
+                raise avatar.AvatarUnavailable("此账号不可修改头像")
+            old = self._avatar_profile_locked(current)
+            return self._write_avatar_locked(current, avatar.changed_profile(old.preset_id, canonical))
+
     def rotate_token(self, user_id: str) -> str:
         """强制全端重登：清掉所有旧会话令牌，只留新发的这一枚。
 
@@ -1277,8 +1369,25 @@ class AuthStore:
         with self._lock:
             if user_id not in self._users:
                 return False
+            record = self._users[user_id]
+            try:
+                avatar_path = self._avatar_path_locked(record)
+            except avatar.AvatarError:
+                avatar_path = None              # never trust malformed paths
             del self._users[user_id]
             self._flush()
+            if avatar_path:
+                try:
+                    directory = os.path.dirname(avatar_path)
+                    if os.path.islink(directory) or getattr(os.path, "isjunction", lambda _: False)(directory):
+                        raise OSError("unsafe avatar directory")
+                    os.unlink(avatar_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # The account is already deleted; its random sidecar key is
+                    # never reused or returned to callers. Do not log its path.
+                    print("⚠️ 删除账号时头像文件未能清理，请检查数据目录权限")
             return True
 
 

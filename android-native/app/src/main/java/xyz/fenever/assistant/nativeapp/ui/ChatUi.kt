@@ -316,6 +316,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     DisposableEffect(navigationStore) { onDispose { navigationStore.clear() } }
     val navigation = navigationViewModel.navigation
     val catalogIdentity = remember(navigationStore) { Prefs.requestIdentity() }
+    val avatarController = remember(navigationStore) { AvatarController(catalogIdentity) }
+    DisposableEffect(avatarController) { onDispose { avatarController.dispose() } }
+    LaunchedEffect(avatarController) { avatarController.load() }
     // Thumbnails are authenticated private bytes, never a process-global id cache.
     val thumbnailCache = remember(navigationStore) {
         android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>(48)
@@ -2533,6 +2536,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     sessionTitle = topTitle,
                     modelName = if (providers.any { it.usable }) currentProvider()?.name ?: "选择模型" else null,
                     accountName = Prefs.username.ifBlank { "未登录" },
+                    avatar = if (drawerCurrent()) avatarController.display else AvatarDisplay(null),
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
                     onOpenAccount = {
@@ -3313,15 +3317,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val displayedIdentity = displayedProfile
             ProfileCenter(displayedIdentity,
                 onClose = {
-                    if (profileIdentity === displayedIdentity) {
+                    if (profileIdentity === displayedIdentity && avatarController.editor == null) {
                         profileIdentity = null; profileDirectPage = null
                     }
                 },
                 onOpenRoute = { route ->
-                    if (profileIdentity === displayedIdentity && drawerCurrent() && !voice.listening) {
+                    if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening) {
                         profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }
                         settingsPage = route.settingsPage
                     }
+                },
+                avatar = avatarController,
+                onRefreshAvatar = {
+                    if (profileIdentity === displayedIdentity && drawerCurrent())
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
+                },
+                onSaveAvatar = { ticket, choice ->
+                    if (profileIdentity === displayedIdentity && drawerCurrent())
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.save(ticket, choice) }
                 })
         }
     }
@@ -3465,6 +3478,7 @@ internal fun hoverBg(): Color = FenverTokens.BgHover
  */
 @Composable
 private fun ChatTopNavigation(sessionTitle: String, modelName: String?, accountName: String,
+                              avatar: AvatarDisplay,
                               onOpenDrawer: () -> Unit, onChooseModel: () -> Unit,
                               onOpenAccount: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -3495,7 +3509,8 @@ private fun ChatTopNavigation(sessionTitle: String, modelName: String?, accountN
             Box(Modifier.size(38.dp).background(scheme.primary, CircleShape)
                 .semantics { contentDescription = "打开账户：$accountName" },
                 contentAlignment = Alignment.Center) {
-                FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(24.dp))
+                if (avatar.hasGraphic) AvatarArt(avatar, Modifier.size(38.dp))
+                else FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(24.dp))
             }
         }
     }

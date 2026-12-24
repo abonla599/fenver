@@ -274,6 +274,7 @@ object Prefs {
 
     @Synchronized
     fun dropIdentity(userId: String) {
+        sp.edit().remove(avatarCacheKey(userId, baseUrl)).apply()
         saveIdentities(readIdentities().filter { it.userId != userId })
         // 本机忘掉这个人 = 服务端那把续命凭据在本机也不再留着（调用方会先/随后
         // 用 tokenFor 拿到的令牌去调 logout；这里只负责本机侧不再保留）。
@@ -449,6 +450,30 @@ object Prefs {
         val sessionsOrigin: String = "",
     )
 
+    // Only tiny, server-confirmed avatar metadata is persisted; never photo
+    // bytes/URI/credentials. The cache is scoped to exact owner and origin,
+    // and every read/write rechecks the process generation.
+    private const val AVATAR_CACHE_PREFIX = "avatar_cache:"
+    private fun avatarCacheKey(owner: String, server: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest((server + "\u0000" + owner).toByteArray(Charsets.UTF_8))
+        return AVATAR_CACHE_PREFIX + digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    }
+
+    @Synchronized
+    internal fun cachedAvatar(identity: RenewalIdentity): AvatarDescriptor? {
+        if (identity.owner.isBlank() || identity.server.isBlank() || identity != requestIdentity()) return null
+        val raw = sp.getString(avatarCacheKey(identity.owner, identity.server), null) ?: return null
+        return runCatching { json.decodeFromString<AvatarDescriptor>(raw) }.getOrNull()?.takeIf { it.valid() }
+    }
+
+    @Synchronized
+    internal fun rememberAvatar(identity: RenewalIdentity, value: AvatarDescriptor) {
+        if (identity.owner.isBlank() || identity.server.isBlank() || identity != requestIdentity() ||
+            !value.valid()) return
+        sp.edit().putString(avatarCacheKey(identity.owner, identity.server), json.encodeToString(value)).apply()
+    }
+
     private fun snapshotKey(owner: String): String = "startup_snapshot:" + owner
 
     /** 读某位用户的启动快照；没有、解析失败、或 owner 对不上，一律回空快照。 */
@@ -482,6 +507,9 @@ object Prefs {
 
     @Synchronized
     fun clearAuth() {
+        val avatarCache = sp.edit()
+        sp.all.keys.filter { it.startsWith(AVATAR_CACHE_PREFIX) }.forEach { avatarCache.remove(it) }
+        avatarCache.apply()
         saveIdentities(emptyList())
         currentId = ""
         // 清单整本清空 = 加密区也不能留任何一把（换服务器时旧地址那把在新地址上毫无意义）

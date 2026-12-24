@@ -52,6 +52,10 @@ POST /v1/me/providers/default
 POST /v1/me/providers/{provider_id}/test
 POST /v1/me/providers/test
 GET /v1/me/usage
+GET /v1/auth/avatar
+PUT /v1/auth/avatar
+GET /v1/auth/avatar/image
+PUT /v1/auth/avatar/image
 POST /v1/device/context
 DELETE /v1/device/context
 """,

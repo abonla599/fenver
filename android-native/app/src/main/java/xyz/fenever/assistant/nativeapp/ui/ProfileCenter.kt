@@ -1,6 +1,7 @@
 package xyz.fenever.assistant.nativeapp.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,25 +17,33 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import xyz.fenever.assistant.nativeapp.AvatarChoice
 
 /** Lightweight independent account hub; mounting it does not mount SettingsSheet
  * or start that screen's network reads. Real actions reuse its existing routes. */
 @Composable
 internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
-                           onOpenRoute: (ProfileCenterRoute) -> Unit) {
+                           onOpenRoute: (ProfileCenterRoute) -> Unit,
+                           avatar: AvatarController,
+                           onRefreshAvatar: () -> Unit,
+                           onSaveAvatar: (AvatarEditorTicket, AvatarChoice) -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    Dialog(onDismissRequest = onClose,
+    val profileScroll = rememberScrollState()
+    if (avatar.editor == null) Dialog(onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false,
             dismissOnClickOutside = false, dismissOnBackPress = true,
             decorFitsSystemWindows = false)) {
@@ -49,7 +58,7 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                 Text("Fenver", style = MaterialTheme.typography.titleLarge,
                     color = scheme.onSurface, modifier = Modifier.align(Alignment.Center))
             }
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+            Column(Modifier.fillMaxWidth().verticalScroll(profileScroll)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(18.dp)) {
@@ -59,15 +68,40 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                         verticalArrangement = Arrangement.spacedBy(16.dp)) {
                         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                            Box(Modifier.size(60.dp).background(scheme.primary, CircleShape),
-                                contentAlignment = Alignment.Center) {
-                                FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(34.dp))
+                            val canEditAvatar = avatar.editable && !avatar.loading && !avatar.saving
+                            Box(Modifier.size(60.dp)
+                                .then(if (canEditAvatar) Modifier.clickable(role = Role.Button,
+                                    onClick = { avatar.openEditor() }).semantics {
+                                    contentDescription = "编辑头像"
+                                } else Modifier), contentAlignment = Alignment.Center) {
+                                if (avatar.display.hasGraphic) {
+                                    AvatarArt(avatar.display, Modifier.size(60.dp),
+                                        if (canEditAvatar) null else "当前头像")
+                                } else Box(Modifier.size(60.dp).background(scheme.primary, CircleShape),
+                                    contentAlignment = Alignment.Center) {
+                                    FenverIcon(FenverIcon.Profile, scheme.onPrimary, Modifier.size(34.dp))
+                                }
+                                if (canEditAvatar) Box(Modifier.align(Alignment.BottomEnd).size(21.dp)
+                                    .background(scheme.primary, CircleShape), contentAlignment = Alignment.Center) {
+                                    FenverIcon(FenverIcon.Edit, scheme.onPrimary, Modifier.size(13.dp))
+                                }
                             }
                             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(identity.name, style = MaterialTheme.typography.titleLarge,
                                     color = scheme.onSurface, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 Text(identity.accountLabel, style = MaterialTheme.typography.bodyMedium,
                                     color = scheme.onSurfaceVariant)
+                            }
+                        }
+                        if (avatar.loading) Text("头像加载中…", color = scheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall)
+                        avatar.note?.let { message ->
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(message, color = scheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                                if (avatar.refreshNeeded) TextButton(onClick = onRefreshAvatar,
+                                    enabled = !avatar.loading && !avatar.saving,
+                                    modifier = Modifier.heightIn(min = 48.dp)) { Text("刷新") }
                             }
                         }
                         FenverSurface(modifier = Modifier.fillMaxWidth(),
@@ -100,5 +134,10 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                 }
             }
         }
+    }
+    // Separate, scope-owned editor dialog returns here (not to chat/settings);
+    // dismissal consumes the old picker registration.
+    avatar.editor?.let { ticket ->
+        key(ticket) { AvatarEditor(avatar, ticket, onSaveAvatar) }
     }
 }
