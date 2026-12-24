@@ -42,7 +42,7 @@ def test_explicit_separate_picker_and_confirmation():
     assert launch.index("handoff.begin(true)") < launch.index("gate.markLaunched(ticket)") < launch.index("actualLauncher.launch(intent)")
     callback = source.split("fun onResult(", 1)[1].split("fun approveMetadata()", 1)[0]
     assert "slot.take() ?: return" in callback and "current !== both" in callback
-    assert "TransientContentPicker.result(" in callback
+    assert "TransientContentPicker.resultDiagnostic(" in callback
     assert callback.index("gate.acceptReceipt(") < callback.index("handoff.accept(")
     assert "step = CompatDocumentTestStep.Confirm" in callback
     for forbidden in ("complete(", "searchFixture(", "queryMetadata(", "tryExecute", "launch("):
@@ -59,8 +59,11 @@ def test_worker_is_bounded_monotonic_and_stale_results_cannot_publish():
     assert "workerDeadlineLive() && gate.workerScope()" in source
     assert "compatMetadataWorker.isWorker() && workerDeadlineLive()" in source
     assert source.count("val withinDeadline = workerDeadlineLive()") == 2
-    assert "if (!withinDeadline || !ready || !mainScopeCurrent()" in source
-    assert "if (!withinDeadline || result == null || !mainScopeCurrent()" in source
+    assert "!withinDeadline -> refuse(CompatMountRefusal.WORKER_TIMEOUT)" in source
+    assert "!ready -> refuse(CompatMountRefusal.METADATA_REFUSED)" in source
+    assert "!mainScopeCurrent() -> refuse(CompatMountRefusal.METADATA_SCOPE)" in source
+    assert "result == null -> refuse(CompatMountRefusal.SEARCH_REFUSED)" in source
+    assert "!mainScopeCurrent() -> refuse(CompatMountRefusal.SEARCH_SCOPE)" in source
     assert "gate.canPublish(both.lifecycle)" in source
     assert "current === both" in source
     assert "routeLease.isLive() && identityCurrent()" in source
@@ -76,4 +79,21 @@ def test_worker_is_bounded_monotonic_and_stale_results_cannot_publish():
                    "openAssetFileDescriptor(", "takePersistableUriPermission(", "ContentResolver",
                    "HttpURLConnection", "OkHttp", "Api.", "Log.", "print(", "println("):
         # Resolver class name contains MetadataResolver but not a direct provider accessor.
+        assert marker not in source
+
+
+def test_refusal_code_is_finite_sticky_and_does_not_expose_payload():
+    source = PAGE.read_text(encoding="utf8")
+    assert 'private enum class CompatMountRefusal' in source
+    assert 'private fun refuse(reason: CompatMountRefusal) = clearWithCode("HOST_" + reason.name)' in source
+    assert 'private fun refuse(reason: TransientContentRefusal) = clearWithCode("RECEIPT_" + reason.name)' in source
+    assert source.count("clearWithCode(") == 3
+    assert source.count("refusalCode =") == 2  # equality comparison and single assignment
+    assert "if (refusalCode == null) refusalCode = code" in source
+    callback = source.split("fun onResult(", 1)[1].split("fun approveMetadata()", 1)[0]
+    assert "gate.acceptReceipt(both.lifecycle, parsed is TransientContentParse.Accepted)" in callback
+    assert "is TransientContentParse.Refused -> { refuse(parsed.reason); return }" in callback
+    assert "CompatMountRefusal.GATE_RECEIPT" in callback
+    assert "CompatMountRefusal.HANDOFF_REJECTED" in callback
+    for marker in ("result.data.toString()", "exception.message", "stackTrace", "parsed.toString()", "receipt.toString()"):
         assert marker not in source

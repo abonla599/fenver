@@ -11,23 +11,28 @@ import java.util.concurrent.CancellationException
 internal object TransientContentUri {
     private val authority = Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*")
     private val id = Regex("[A-Za-z0-9._~:%-]+")
-    fun valid(raw: String): Boolean {
-        if (raw.length !in 1..4096 || raw.any { it.code !in 0x21..0x7e }) return false
-        val parsed = try { URI(raw) } catch (_: Exception) { return false }
-        val host = parsed.rawAuthority ?: return false
-        if (parsed.scheme != "content" || parsed.isOpaque || parsed.rawQuery != null ||
-            parsed.rawFragment != null || host.length !in 1..255 || !authority.matches(host) ||
-            host.lowercase(Locale.ROOT).startsWith("xyz.fenever.assistant")) return false
-        val path = parsed.rawPath?.split('/') ?: return false
-        if (path.size != 3 || path[0] != "" || path[1] != "document" ||
-            !id.matches(path[2])) return false
+    fun valid(raw: String): Boolean = classify(raw) == null
+
+    /** Same refusal boundary as valid(); only finite reasons, never selected data. */
+    fun classify(raw: String): TransientContentRefusal? {
+        if (raw.length !in 1..4096) return TransientContentRefusal.URI_LENGTH
+        if (raw.any { it.code !in 0x21..0x7e }) return TransientContentRefusal.URI_RAW_CHARACTERS
+        val parsed = try { URI(raw) } catch (_: Exception) { return TransientContentRefusal.URI_MALFORMED }
+        val host = parsed.rawAuthority ?: return TransientContentRefusal.URI_AUTHORITY
+        if (parsed.scheme != "content" || parsed.isOpaque) return TransientContentRefusal.URI_SCHEME
+        if (parsed.rawQuery != null || parsed.rawFragment != null) return TransientContentRefusal.URI_QUERY_OR_FRAGMENT
+        if (host.length !in 1..255 || !authority.matches(host) ||
+            host.lowercase(Locale.ROOT).startsWith("xyz.fenever.assistant")) return TransientContentRefusal.URI_AUTHORITY
+        val path = parsed.rawPath?.split('/') ?: return TransientContentRefusal.URI_PATH_SHAPE
+        if (path.size != 3 || path[0] != "" || path[1] != "document") return TransientContentRefusal.URI_PATH_SHAPE
+        if (!id.matches(path[2])) return TransientContentRefusal.URI_DOCUMENT_ID
         // URI decodes percent escapes; replacement signals malformed UTF-8.
         // Reject further escapes, ambiguous delimiters and traversal even inside
         // opaque IDs, retaining the original locator without normalization.
-        val decoded = parsed.path ?: return false
+        val decoded = parsed.path ?: return TransientContentRefusal.URI_DECODED_INVALID
         val documentId = decoded.removePrefix("/document/")
         if (documentId == decoded || documentId.isBlank() ||
-            Normalizer.normalize(documentId, Normalizer.Form.NFKC) != documentId) return false
+            Normalizer.normalize(documentId, Normalizer.Form.NFKC) != documentId) return TransientContentRefusal.URI_DECODED_INVALID
         var i = 0
         while (i < documentId.length) {
             val cp = documentId.codePointAt(i)
@@ -35,14 +40,31 @@ internal object TransientContentUri {
                 cp in listOf('%'.code, '\\'.code, '?'.code, '#'.code) ||
                 Character.getType(cp) in listOf(Character.FORMAT.toInt(),
                     Character.SURROGATE.toInt(), Character.LINE_SEPARATOR.toInt(),
-                    Character.PARAGRAPH_SEPARATOR.toInt())) return false
+                    Character.PARAGRAPH_SEPARATOR.toInt())) return TransientContentRefusal.URI_DECODED_INVALID
             i += Character.charCount(cp)
         }
-        if (documentId.split('/').any { it.isBlank() }) return false
-        return documentId.split('/', ':').none {
-            it == "." || it == ".." || it.equals("tree", ignoreCase = true)
-        }
+        if (documentId.split('/').any { it.isBlank() } ||
+            documentId.split('/', ':').any {
+                it == "." || it == ".." || it.equals("tree", ignoreCase = true)
+            }) return TransientContentRefusal.URI_TRAVERSAL
+        return null
     }
+}
+
+/** Staging diagnostics: no payload, authority, locator or display name. */
+internal enum class TransientContentRefusal {
+    CANCELLED, MISSING_DATA, EXTRA_PAYLOAD, CLIP_SHAPE, MISSING_READ_FLAG,
+    UNEXPECTED_GRANT_FLAG, URI_MISSING, URI_LENGTH, URI_RAW_CHARACTERS,
+    URI_MALFORMED, URI_SCHEME, URI_AUTHORITY, URI_QUERY_OR_FRAGMENT,
+    URI_PATH_SHAPE, URI_DOCUMENT_ID, URI_DECODED_INVALID, URI_TRAVERSAL,
+    MALFORMED_CALLBACK, NOT_STAGING
+}
+
+internal sealed interface TransientContentParse {
+    class Accepted(val receipt: TransientContentResult) : TransientContentParse {
+        override fun toString() = "Accepted(redacted)"
+    }
+    data class Refused(val reason: TransientContentRefusal) : TransientContentParse
 }
 
 /** Distinct from SAF batches or share receipts; only parser may create it.
@@ -51,11 +73,18 @@ internal class TransientContentResult private constructor(internal val uri: Stri
     override fun toString() = "TransientContentResult(redacted)"
     companion object {
         fun parse(dataUri: String?, clipUris: List<String>?, read: Boolean,
-                  write: Boolean, persist: Boolean, prefix: Boolean): TransientContentResult? {
-            val raw = dataUri ?: return null
-            if (!read || write || persist || prefix || (clipUris != null && clipUris != listOf(raw)) ||
-                !TransientContentUri.valid(raw)) return null
-            return TransientContentResult(raw)
+                  write: Boolean, persist: Boolean, prefix: Boolean): TransientContentResult? =
+            (parseDiagnostic(dataUri, clipUris, read, write, persist, prefix) as? TransientContentParse.Accepted)?.receipt
+
+        fun parseDiagnostic(dataUri: String?, clipUris: List<String>?, read: Boolean,
+                            write: Boolean, persist: Boolean, prefix: Boolean): TransientContentParse {
+            val raw = dataUri ?: return TransientContentParse.Refused(TransientContentRefusal.URI_MISSING)
+            if (!read) return TransientContentParse.Refused(TransientContentRefusal.MISSING_READ_FLAG)
+            if (write || persist || prefix) return TransientContentParse.Refused(TransientContentRefusal.UNEXPECTED_GRANT_FLAG)
+            if (clipUris != null && clipUris != listOf(raw))
+                return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE)
+            TransientContentUri.classify(raw)?.let { return TransientContentParse.Refused(it) }
+            return TransientContentParse.Accepted(TransientContentResult(raw))
         }
     }
 }

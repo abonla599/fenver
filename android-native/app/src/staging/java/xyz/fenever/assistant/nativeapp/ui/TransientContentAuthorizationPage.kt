@@ -37,6 +37,8 @@ import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.StagingNetwork
 import xyz.fenever.assistant.nativeapp.retrieval.ExplicitPickerRoundtripGate
 import xyz.fenever.assistant.nativeapp.retrieval.PickerRoundtripTicket
+import xyz.fenever.assistant.nativeapp.retrieval.TransientContentParse
+import xyz.fenever.assistant.nativeapp.retrieval.TransientContentRefusal
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentPicker
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentTicket
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentHandoff
@@ -50,6 +52,16 @@ private const val WORKER_DEADLINE_MILLIS = 15_000L
 private const val PICKER_DEADLINE_MILLIS = 120_000L
 
 private enum class CompatDocumentTestStep { Start, Picker, Confirm, Reading, Scoped, Searching, Display, Cleared }
+// Fixed stage-only reason codes. No provider, URI, filename, exception text,
+// flags, identity, or response contents may enter these diagnostics.
+private enum class CompatMountRefusal {
+    USER_CLEARED, ROUTE_SCOPE, REGISTRY_UNAVAILABLE, PICKER_TIMEOUT, WORKER_TIMEOUT,
+    LIFECYCLE_RESUME, LIFECYCLE_PAUSE, LIFECYCLE_STOP, DISPOSED,
+    PICKER_UNAVAILABLE, GATE_BEGIN, HANDOFF_BEGIN, RECEIPT_SLOT, GATE_LAUNCH,
+    LAUNCH_FAILED, CALLBACK_SCOPE, GATE_RECEIPT, HANDOFF_REJECTED,
+    CONFIRM_SCOPE, METADATA_REFUSED, METADATA_SCOPE, GATE_METADATA,
+    SEARCH_SCOPE, SEARCH_REFUSED, GATE_SEARCH, WORKER_BUSY
+}
 private data class CompatPickerTickets(val lifecycle: PickerRoundtripTicket, val handoff: TransientContentTicket) {
     override fun toString() = "CompatPickerTickets(redacted)"
 }
@@ -95,6 +107,11 @@ private class TransientContentTestMount(
     var display by mutableStateOf<SelectedDocumentMetadata?>(null)
         private set
 
+    // Only assigned from fixed typed reasons; first refusal is sticky for this
+    // mount so a later resume/disposal cannot hide the diagnostic.
+    var refusalCode by mutableStateOf<String?>(null)
+        private set
+
     // The parent route callback owns Compose/main-only navigation state. Workers
     // read only the mount's irrevocable route lease and synchronized identity,
     // never call that callback or wait for the main dispatcher. All explicit
@@ -108,7 +125,7 @@ private class TransientContentTestMount(
     private fun currentScope(): Boolean = mounted.get() && routeLease.isLive() && identityCurrent()
     private fun mainScopeCurrent(): Boolean = currentScope() && routeLease.allowsPublication(actualRouteCurrent())
     fun verifyRoute() {
-        if (mounted.get() && !actualRouteCurrent()) clear()
+        if (mounted.get() && !actualRouteCurrent()) refuse(CompatMountRefusal.ROUTE_SCOPE)
     }
 
     fun register(value: ActivityResultLauncher<Intent>) {
@@ -122,24 +139,33 @@ private class TransientContentTestMount(
     private fun cancelTimeout() { timeout?.let(main::removeCallbacks); timeout = null }
     private fun deadline(millis: Long, vararg expected: CompatDocumentTestStep) {
         cancelTimeout()
-        val action = Runnable { if (mounted.get() && step in expected) clear() }
+        val action = Runnable {
+            if (mounted.get() && step in expected) refuse(
+                if (millis == PICKER_DEADLINE_MILLIS) CompatMountRefusal.PICKER_TIMEOUT
+                else CompatMountRefusal.WORKER_TIMEOUT)
+        }
         timeout = action
         main.postDelayed(action, millis)
     }
     // Cancellation invalidates only this application-side temporary lease. It
     // does not claim to revoke the OS's transient capability itself.
-    fun clear() {
+    fun clear() = refuse(CompatMountRefusal.USER_CLEARED)
+    fun registryUnavailable() = refuse(CompatMountRefusal.REGISTRY_UNAVAILABLE)
+    private fun refuse(reason: CompatMountRefusal) = clearWithCode("HOST_" + reason.name)
+    private fun refuse(reason: TransientContentRefusal) = clearWithCode("RECEIPT_" + reason.name)
+    private fun clearWithCode(code: String) {
         routeLease.retire()
         workerUntil.set(0L)
         cancelTimeout()
         slot.close(); current = null
         gate.close(); handoff.close()
         display = null
+        if (refusalCode == null) refusalCode = code
         step = CompatDocumentTestStep.Cleared
     }
     fun dispose() {
         mounted.set(false)
-        clear()
+        refuse(CompatMountRefusal.DISPOSED)
         launcher = null
         registered = false
     }
@@ -149,17 +175,17 @@ private class TransientContentTestMount(
             Lifecycle.Event.ON_RESUME -> {
                 resumed = true
                 gate.resumed()
-                if (!gate.scope()) clear()
+                if (!gate.scope()) refuse(CompatMountRefusal.LIFECYCLE_RESUME)
             }
             Lifecycle.Event.ON_PAUSE -> {
                 resumed = false
                 gate.paused()
-                if (!gate.scope()) clear()
+                if (!gate.scope()) refuse(CompatMountRefusal.LIFECYCLE_PAUSE)
             }
             Lifecycle.Event.ON_STOP -> {
                 resumed = false
                 gate.stopped()
-                if (!gate.scope()) clear()
+                if (!gate.scope()) refuse(CompatMountRefusal.LIFECYCLE_STOP)
             }
             Lifecycle.Event.ON_DESTROY -> { resumed = false; dispose() }
             else -> Unit
@@ -173,26 +199,37 @@ private class TransientContentTestMount(
     /** Only this explicit UI action constructs and launches one transient-content request. */
     fun launchPicker() {
         if (step != CompatDocumentTestStep.Start || !available() || !registered) return
-        val intent = TransientContentPicker.newIntent(true) ?: run { clear(); return }
-        val actualLauncher = launcher ?: run { clear(); return }
-        val ticket = gate.begin(true) ?: run { clear(); return }
-        val handoffTicket = handoff.begin(true) ?: run { clear(); return }
+        val intent = TransientContentPicker.newIntent(true) ?: run { refuse(CompatMountRefusal.PICKER_UNAVAILABLE); return }
+        val actualLauncher = launcher ?: run { refuse(CompatMountRefusal.REGISTRY_UNAVAILABLE); return }
+        val ticket = gate.begin(true) ?: run { refuse(CompatMountRefusal.GATE_BEGIN); return }
+        val handoffTicket = handoff.begin(true) ?: run { refuse(CompatMountRefusal.HANDOFF_BEGIN); return }
         val both = CompatPickerTickets(ticket, handoffTicket)
-        if (!slot.arm(both) || !gate.markLaunched(ticket)) { clear(); return }
+        if (!slot.arm(both)) { refuse(CompatMountRefusal.RECEIPT_SLOT); return }
+        if (!gate.markLaunched(ticket)) { refuse(CompatMountRefusal.GATE_LAUNCH); return }
         current = both
         step = CompatDocumentTestStep.Picker
         deadline(PICKER_DEADLINE_MILLIS, CompatDocumentTestStep.Picker, CompatDocumentTestStep.Confirm)
-        try { actualLauncher.launch(intent) } catch (_: RuntimeException) { clear() }
+        try { actualLauncher.launch(intent) } catch (_: RuntimeException) { refuse(CompatMountRefusal.LAUNCH_FAILED) }
     }
 
     /** Metadata-free callback. Transient single picker parser rejects contradictory
      * clips, prefix grants, cancellation or malformed data. No query in callback. */
     fun onResult(result: ActivityResult) {
         val both = slot.take() ?: return
-        if (step != CompatDocumentTestStep.Picker || current !== both || !mainScopeCurrent()) { clear(); return }
-        val receipt = TransientContentPicker.result(result.resultCode, result.data)
-        if (!gate.acceptReceipt(both.lifecycle, receipt != null) ||
-            receipt == null || !handoff.accept(both.handoff, receipt)) { clear(); return }
+        if (step != CompatDocumentTestStep.Picker || current !== both || !mainScopeCurrent()) {
+            refuse(CompatMountRefusal.CALLBACK_SCOPE); return
+        }
+        val parsed = TransientContentPicker.resultDiagnostic(result.resultCode, result.data)
+        val gateAccepted = gate.acceptReceipt(both.lifecycle, parsed is TransientContentParse.Accepted)
+        when (parsed) {
+            is TransientContentParse.Refused -> { refuse(parsed.reason); return }
+            is TransientContentParse.Accepted -> {
+                if (!gateAccepted) { refuse(CompatMountRefusal.GATE_RECEIPT); return }
+                if (!handoff.accept(both.handoff, parsed.receipt)) {
+                    refuse(CompatMountRefusal.HANDOFF_REJECTED); return
+                }
+            }
+        }
         // Keep the original picker deadline through the confirmation screen.
         step = CompatDocumentTestStep.Confirm
     }
@@ -200,7 +237,7 @@ private class TransientContentTestMount(
     /** Separate user attestation and explicit permission to read metadata only. */
     fun approveMetadata() {
         val both = current ?: return
-        if (!canApproveMetadata() || !gate.approveMetadata(both.lifecycle, true)) { clear(); return }
+        if (!canApproveMetadata() || !gate.approveMetadata(both.lifecycle, true)) { refuse(CompatMountRefusal.CONFIRM_SCOPE); return }
         step = CompatDocumentTestStep.Reading
         beginWorkerDeadline(CompatDocumentTestStep.Reading)
         val submitted = compatMetadataWorker.tryExecute {
@@ -212,19 +249,24 @@ private class TransientContentTestMount(
                     val withinDeadline = workerDeadlineLive()
                     workerUntil.set(0L)
                     cancelTimeout()
-                    if (!withinDeadline || !ready || !mainScopeCurrent() || !gate.metadataReady(both.lifecycle, ready)) clear()
-                    else step = CompatDocumentTestStep.Scoped
+                    when {
+                        !withinDeadline -> refuse(CompatMountRefusal.WORKER_TIMEOUT)
+                        !ready -> refuse(CompatMountRefusal.METADATA_REFUSED)
+                        !mainScopeCurrent() -> refuse(CompatMountRefusal.METADATA_SCOPE)
+                        !gate.metadataReady(both.lifecycle, ready) -> refuse(CompatMountRefusal.GATE_METADATA)
+                        else -> step = CompatDocumentTestStep.Scoped
+                    }
                 }
             }
         }
-        if (!submitted) clear()
+        if (!submitted) refuse(CompatMountRefusal.WORKER_BUSY)
     }
 
     /** One fixed local query, never arbitrary user input. A name match is a test
      * convention only. Unknown/wrong names and revoked grants fail without display. */
     fun searchFixture() {
         val both = current ?: return
-        if (step != CompatDocumentTestStep.Scoped || !available() || !gate.canPublish(both.lifecycle)) { clear(); return }
+        if (step != CompatDocumentTestStep.Scoped || !available() || !gate.canPublish(both.lifecycle)) { refuse(CompatMountRefusal.SEARCH_SCOPE); return }
         step = CompatDocumentTestStep.Searching
         beginWorkerDeadline(CompatDocumentTestStep.Searching)
         val submitted = compatMetadataWorker.tryExecute {
@@ -236,12 +278,17 @@ private class TransientContentTestMount(
                     val withinDeadline = workerDeadlineLive()
                     workerUntil.set(0L)
                     cancelTimeout()
-                    if (!withinDeadline || result == null || !mainScopeCurrent() || !gate.canPublish(both.lifecycle)) clear()
-                    else { display = result; step = CompatDocumentTestStep.Display }
+                    when {
+                        !withinDeadline -> refuse(CompatMountRefusal.WORKER_TIMEOUT)
+                        result == null -> refuse(CompatMountRefusal.SEARCH_REFUSED)
+                        !mainScopeCurrent() -> refuse(CompatMountRefusal.SEARCH_SCOPE)
+                        !gate.canPublish(both.lifecycle) -> refuse(CompatMountRefusal.GATE_SEARCH)
+                        else -> { display = result; step = CompatDocumentTestStep.Display }
+                    }
                 }
             }
         }
-        if (!submitted) clear()
+        if (!submitted) refuse(CompatMountRefusal.WORKER_BUSY)
     }
 }
 
@@ -261,7 +308,7 @@ internal fun TransientContentAuthorizationPage(routeToken: Any, identity: Renewa
             registry?.register(mount.registrationKey,
                 ActivityResultContracts.StartActivityForResult()) { result -> mount.onResult(result) }
         } catch (_: RuntimeException) { null }
-        if (launcher != null) mount.register(launcher) else mount.clear()
+        if (launcher != null) mount.register(launcher) else mount.registryUnavailable()
         owner.lifecycle.addObserver(observer)
         onDispose {
             owner.lifecycle.removeObserver(observer)
@@ -300,7 +347,10 @@ internal fun TransientContentAuthorizationPage(routeToken: Any, identity: Renewa
                 Text("大小：${value.sizeBytes?.let { "$it B" } ?: "未知"}")
                 Text("修改日期：未知")
             }
-            CompatDocumentTestStep.Cleared -> Text("未获得有效测试范围或测试已结束，临时资料已清除。返回后重新进入才可再次选择。")
+            CompatDocumentTestStep.Cleared -> {
+                Text("未获得有效测试范围或测试已结束，临时资料已清除。返回后重新进入才可再次选择。")
+                mount.refusalCode?.let { Text("测试状态码：$it", style = MaterialTheme.typography.bodySmall) }
+            }
         }
         if (mount.step != CompatDocumentTestStep.Start && mount.step != CompatDocumentTestStep.Cleared) {
             FenverButton("撤销本次应用内授权并清除", mount::clear, kind = FenverButtonKind.Secondary,

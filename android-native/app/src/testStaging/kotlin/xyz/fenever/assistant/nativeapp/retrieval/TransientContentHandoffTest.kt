@@ -217,4 +217,37 @@ class TransientContentHandoffTest {
         } catch (_: java.util.concurrent.CancellationException) { }
         assertNull(b.searchFixture(bt, true))
     }
+
+    @Test fun diagnosticReasonsAreFiniteAndRetainExactAcceptance() {
+        fun refused(raw: String?, clip: List<String>? = null, read: Boolean = true,
+                    write: Boolean = false, persist: Boolean = false, prefix: Boolean = false): TransientContentRefusal {
+            val result = TransientContentResult.parseDiagnostic(raw, clip, read, write, persist, prefix)
+            assertNull(TransientContentResult.parse(raw, clip, read, write, persist, prefix))
+            assertTrue(result is TransientContentParse.Refused)
+            return (result as TransientContentParse.Refused).reason
+        }
+        assertEquals(TransientContentRefusal.URI_MISSING, refused(null))
+        assertEquals(TransientContentRefusal.MISSING_READ_FLAG, refused(raw, read = false))
+        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, write = true))
+        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, persist = true))
+        assertEquals(TransientContentRefusal.UNEXPECTED_GRANT_FLAG, refused(raw, prefix = true))
+        assertEquals(TransientContentRefusal.CLIP_SHAPE, refused(raw, listOf(raw, raw)))
+        assertEquals(TransientContentRefusal.CLIP_SHAPE, refused(raw, listOf("content://vendor.fixture/document/another")))
+        assertEquals(TransientContentRefusal.URI_LENGTH, refused(""))
+        assertEquals(TransientContentRefusal.URI_RAW_CHARACTERS, refused("content://vendor.fixture/document/测试"))
+        assertEquals(TransientContentRefusal.URI_MALFORMED, refused("content://vendor.fixture/document/%xx"))
+        assertEquals(TransientContentRefusal.URI_SCHEME, refused("file://vendor.fixture/document/file"))
+        assertEquals(TransientContentRefusal.URI_AUTHORITY, refused("content://10@vendor.fixture/document/file"))
+        assertEquals(TransientContentRefusal.URI_QUERY_OR_FRAGMENT, refused("$raw?query"))
+        assertEquals(TransientContentRefusal.URI_PATH_SHAPE, refused("content://vendor.fixture/tree/file"))
+        assertEquals(TransientContentRefusal.URI_DOCUMENT_ID, refused("content://vendor.fixture/document/file!"))
+        assertEquals(TransientContentRefusal.URI_DECODED_INVALID, refused("content://vendor.fixture/document/%FF"))
+        assertEquals(TransientContentRefusal.URI_TRAVERSAL, refused("content://vendor.fixture/document/%2E%2E"))
+        val accepted = TransientContentResult.parseDiagnostic(raw, listOf(raw), true, false, false, false)
+        assertTrue(accepted is TransientContentParse.Accepted)
+        assertEquals(raw, (accepted as TransientContentParse.Accepted).receipt.uri)
+        assertFalse(accepted.toString().contains(raw))
+        val rejected = TransientContentResult.parseDiagnostic(raw + "?private-opaque", null, true, false, false, false)
+        assertFalse(rejected.toString().contains("private-opaque"))
+    }
 }

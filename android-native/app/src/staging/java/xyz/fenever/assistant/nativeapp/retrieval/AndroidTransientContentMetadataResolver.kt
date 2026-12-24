@@ -20,24 +20,30 @@ internal object TransientContentPicker {
                 .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
                 .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
 
-    fun result(resultCode: Int, data: Intent?): TransientContentResult? {
-        if (!BuildConfig.STAGING_ONLY || resultCode != Activity.RESULT_OK || data == null) return null
+    fun result(resultCode: Int, data: Intent?): TransientContentResult? =
+        (resultDiagnostic(resultCode, data) as? TransientContentParse.Accepted)?.receipt
+
+    fun resultDiagnostic(resultCode: Int, data: Intent?): TransientContentParse {
+        if (!BuildConfig.STAGING_ONLY) return TransientContentParse.Refused(TransientContentRefusal.NOT_STAGING)
+        if (resultCode != Activity.RESULT_OK) return TransientContentParse.Refused(TransientContentRefusal.CANCELLED)
+        if (data == null) return TransientContentParse.Refused(TransientContentRefusal.MISSING_DATA)
         return try {
             // A second alternative payload is not accepted. No text is stored.
             if (data.hasExtra(Intent.EXTRA_STREAM) || data.hasExtra(Intent.EXTRA_TEXT) ||
-                data.hasExtra(Intent.EXTRA_HTML_TEXT)) return null
+                data.hasExtra(Intent.EXTRA_HTML_TEXT)) return TransientContentParse.Refused(TransientContentRefusal.EXTRA_PAYLOAD)
             val clipUris = data.clipData?.let { clip ->
-                if (clip.itemCount != 1) return null
+                if (clip.itemCount != 1) return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE)
                 val item = clip.getItemAt(0)
-                if (item.intent != null || item.text != null || item.htmlText != null) return null
-                listOf(item.uri?.toString() ?: return null)
+                if (item.intent != null || item.text != null || item.htmlText != null)
+                    return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE)
+                listOf(item.uri?.toString() ?: return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE))
             }
-            TransientContentResult.parse(data.data?.toString(), clipUris,
+            TransientContentResult.parseDiagnostic(data.data?.toString(), clipUris,
                 data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0,
                 data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
                 data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0,
                 data.flags and Intent.FLAG_GRANT_PREFIX_URI_PERMISSION != 0)
-        } catch (_: RuntimeException) { null }
+        } catch (_: RuntimeException) { TransientContentParse.Refused(TransientContentRefusal.MALFORMED_CALLBACK) }
     }
 }
 
