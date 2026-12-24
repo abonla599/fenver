@@ -6,7 +6,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonObject
 import xyz.fenever.assistant.core.DeviceContextPayload
 
@@ -21,12 +20,7 @@ internal class DeviceContextApi(
     private val json: Json,
     private val request: suspend (String, String?, String, MessageScope, String?, () -> Boolean) -> PrivateDeviceResponse,
 ) {
-    private fun objectBody(raw: String): JsonObject {
-        require(raw.length <= 4096) { "设备上下文回执无效" }
-        return runCatching { json.parseToJsonElement(raw).jsonObject }.getOrElse {
-            throw IllegalArgumentException("设备上下文回执无效")
-        }
-    }
+    private fun objectBody(raw: String): JsonObject? = strictPrivateObject(json, raw, 4096)
     private fun JsonObject.bool(key: String): Boolean? = (get(key) as? JsonPrimitive)
         ?.takeUnless { it.isString }?.booleanOrNull
     private fun JsonObject.int(key: String): Int? = (get(key) as? JsonPrimitive)
@@ -49,7 +43,7 @@ internal class DeviceContextApi(
             if (!current()) return null
             val response = request("/v1/device/context/provider-binding", body, "POST", consent.scope, null, ::current)
             if (!current() || !response.hasNoStore()) return null
-            val result = objectBody(response.body)
+            val result = objectBody(response.body) ?: return null
             if (result.keys != setOf("binding_ref")) return null
             val ref = result.string("binding_ref")?.takeIf { DeviceContextConsent.validContextRef(it) } ?: return null
             return consent.publishBinding(lease, ref)
@@ -67,7 +61,7 @@ internal class DeviceContextApi(
                 stillHere() && consent.uploadCurrent(lease)
             }
             if (!response.hasNoStore()) return null
-            val result = objectBody(response.body)
+            val result = objectBody(response.body) ?: return null
             if (result.keys != setOf("ok", "ttl_seconds", "context_ref") || result.bool("ok") != true ||
                 result.int("ttl_seconds") != DeviceContextPayload.TTL_SECONDS) return null
             val ref = result.string("context_ref") ?: return null
@@ -83,7 +77,7 @@ internal class DeviceContextApi(
         if (!stillCurrent()) return null
         val response = request("/v1/device/context", null, "GET", scope, null, stillCurrent)
         if (!stillCurrent() || !response.hasNoStore()) return null
-        val result = objectBody(response.body)
+        val result = objectBody(response.body) ?: return null
         if (!stillCurrent() || result.keys != setOf("enabled", "active", "snapshot_count",
                 "last_received_age_seconds", "expires_in_seconds")) return null
         val enabled = result.bool("enabled") ?: return null
@@ -107,7 +101,7 @@ internal class DeviceContextApi(
             if (!current() || !DeviceContextPayload.validDeviceId(consent.deviceId)) return false
             val response = request("/v1/device/context", null, "DELETE", consent.scope, consent.deviceId, ::current)
             if (!current() || !response.hasNoStore()) return false
-            val result = objectBody(response.body)
+            val result = objectBody(response.body) ?: return false
             return current() && result.keys == setOf("ok", "revoked") && result.bool("ok") == true &&
                 result.int("revoked")?.let { it in 0..1 } == true
         } finally {

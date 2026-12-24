@@ -31,6 +31,8 @@ def assert_contract(flow=FLOW, private=PRIVATE, api=API):
     assert 'put("device_context_ref", JsonPrimitive(lease.receipt.contextRef))' in private
     assert 'equals("no-store", true)' in private and 'truth("ephemeral") && truth("device_context_used")' in private
     assert 'string("provider") == provider.providerId && string("model") == provider.model' in private
+    assert "strictPrivateObject(json, response.body, 256 * 1024)" in private
+    assert "if (!keys.add(key)) return null" in private and "if (++depth > 8) return null" in private
     for banned in ('put("attachments"', 'put("reply_to"', 'UiMsg(', 'StoredMessage(', 'Api.streamChat(', 'Api.chatPayload('):
         assert banned not in private
         assert banned not in flow
@@ -55,6 +57,7 @@ def test_private_synthetic_contract():
     ("flow", "!explicitOneTimeSend", "false"),
     ("flow", "!consent.canPrepareBound(exactBinding, origin.provider)", "false"),
     ("private", 'equals("no-store", true)', 'equals("public", true)'),
+    ("private", "if (!keys.add(key)) return null", "keys.add(key)"),
     ("private", 'truth("ephemeral") && truth("device_context_used")', 'true'),
     ("private", 'put("messages", JsonArray(listOf(buildJsonObject {', 'put("history", JsonArray(listOf(buildJsonObject {'),
 ])

@@ -6,13 +6,63 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonObject
 
 /** Raw response is private, never logged or rewrapped as a normal chat result. */
 internal class PrivateDeviceResponse(val body: String, val cacheControl: String?) {
     // The dedicated server contract is exactly no-store. Reject missing,
     // repeated or contradictory cache directives rather than interpreting them.
     fun hasNoStore(): Boolean = cacheControl?.trim()?.equals("no-store", true) == true
+}
+
+/** Parse only bounded private response objects. JsonObject is a map and
+ * would silently coalesce duplicate keys, so scan the top-level keys before
+ * parsing. The actual JSON parser still owns all syntax/value validation.
+ * Accepted response shapes contain only primitives or an empty trace array. */
+internal fun strictPrivateObject(json: Json, raw: String, maxBytes: Int): JsonObject? {
+    if (raw.length > maxBytes || raw.toByteArray(Charsets.UTF_8).size > maxBytes) return null
+    val keys = mutableSetOf<String>()
+    var depth = 0
+    var expectKey = false
+    var i = 0
+    while (i < raw.length) {
+        when (val ch = raw[i]) {
+            '"' -> {
+                val start = i++
+                var closed = false
+                while (i < raw.length) {
+                    val c = raw[i++]
+                    if (c == '\\') {
+                        if (i == raw.length) return null
+                        i++
+                    } else if (c == '"') {
+                        closed = true
+                        break
+                    }
+                }
+                if (!closed) return null
+                if (depth == 1 && expectKey) {
+                    val key = runCatching { json.parseToJsonElement(raw.substring(start, i)) as? JsonPrimitive }
+                        .getOrNull()?.takeIf { it.isString }?.content ?: return null
+                    if (!keys.add(key)) return null
+                    expectKey = false
+                }
+                continue
+            }
+            '{', '[' -> {
+                if (depth == 0) {
+                    if (ch != '{') return null
+                    expectKey = true
+                }
+                if (++depth > 8) return null
+            }
+            '}', ']' -> if (--depth < 0) return null
+            ',' -> if (depth == 1) expectKey = true
+        }
+        i++
+    }
+    if (depth != 0) return null
+    val result = runCatching { json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: return null
+    return result.takeIf { it.keys == keys }
 }
 
 /** Exact model named to the user before one-time sharing. No default provider
@@ -55,9 +105,8 @@ internal class PrivateDeviceQuestionApi(
                 put("device_context_ref", JsonPrimitive(lease.receipt.contextRef))
             }.toString()
             val response = request(body, consent.scope, ::current)
-            if (!current() || !response.hasNoStore() ||
-                response.body.toByteArray(Charsets.UTF_8).size > 256 * 1024) return null
-            val result = runCatching { json.parseToJsonElement(response.body).jsonObject }.getOrNull() ?: return null
+            if (!current() || !response.hasNoStore()) return null
+            val result = strictPrivateObject(json, response.body, 256 * 1024) ?: return null
             if (!validPrivateShape(result, provider) || !current()) return null
             return PrivateDeviceAnswer((result["reply"] as JsonPrimitive).content)
         } finally {

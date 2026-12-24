@@ -191,13 +191,14 @@ class DeviceContextPrivateFlowTest {
     }
 
     @Test fun normalChatShapeMissingNoStoreWrongProviderOrTraceNeverDisplayedAndConsumed() = runBlocking {
-        for (case in listOf("missing-cache", "public-cache", "conflicting-cache", "wrong-provider", "wrong-model", "trace", "normal", "extra", "lost")) {
+        for (case in listOf("missing-cache", "public-cache", "conflicting-cache", "duplicate-reply", "wrong-provider", "wrong-model", "trace", "normal", "extra", "lost")) {
             val f = Fixture()
             f.upload()
             when (case) {
                 "missing-cache" -> f.cacheControl = null
                 "public-cache" -> f.cacheControl = "public"
                 "conflicting-cache" -> f.cacheControl = "no-store, public"
+                "duplicate-reply" -> f.responseBody = f.responseBody.dropLast(1) + ",\"reply\":\"duplicate\"}"
                 "wrong-provider" -> f.responseBody = f.responseBody.replace("model-a", "other")
                 "wrong-model" -> f.responseBody = f.responseBody.replace("model-name", "other")
                 "trace" -> f.responseBody = f.responseBody.replace("[]", "[{}]")

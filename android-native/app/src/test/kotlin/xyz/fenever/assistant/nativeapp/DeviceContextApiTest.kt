@@ -160,6 +160,8 @@ class DeviceContextApiTest {
         var extra = response.dropLast(1) + ",\"context_ref\":\"$ref\"}"
         val invalid = DeviceContextApi(Json) { _, _, _, _, _, _ -> PrivateDeviceResponse(extra, "no-store") }
         assertNull(invalid.metadata(f.scope) { true })
+        extra = response.dropLast(1) + ",\"enabled\":true}"
+        assertNull(invalid.metadata(f.scope) { true })
         extra = response.replace("300", "301")
         assertNull(invalid.metadata(f.scope) { true })
         assertNull(api.metadata(f.scope) { false })
@@ -185,6 +187,16 @@ class DeviceContextApiTest {
             assertFalse(api.revoke(f.consent) { true })
             assertFalse(f.consent.canPrepare())
         }
+    }
+
+    @Test fun privateJsonRejectsRepeatedEscapedKeysAndDeepShapes() {
+        assertNull(strictPrivateObject(Json, """{"binding_ref":"a","binding_ref":"b"}""", 4096))
+        assertNull(strictPrivateObject(Json, """{"reply":"a","\u0072eply":"b"}""", 4096))
+        assertNull(strictPrivateObject(Json, """{"trace":${"[".repeat(10)}0${"]".repeat(10)}}""", 4096))
+        assertNull(strictPrivateObject(Json, """{"reply":"${"中".repeat(2000)}"}""", 4096))
+        val ordinary = strictPrivateObject(Json, """{"reply":"a, {x} [y] \"quote\"","trace":[]}""", 4096)
+        assertNotNull(ordinary)
+        assertEquals(setOf("reply", "trace"), ordinary!!.keys)
     }
 
 }
