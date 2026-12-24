@@ -36,20 +36,39 @@ def test_auth_controls_are_accessible_and_form_scroll_is_ime_bounded():
     eye = body("private fun EyeToggle(", "private fun AuthLink(")
     link = body("private fun AuthLink(", "private fun AuthGo(")
     assert "Modifier.size(48.dp)" in eye
-    assert "clickable(role = Role.Button, onClick = onToggle)" in eye
+    assert ".clip(CircleShape)" in eye
+    assert "interactionSource = remember { MutableInteractionSource() }, indication = null" in eye
+    assert "role = Role.Button, onClick = onToggle)" in eye
+    assert "Canvas(Modifier.size(22.dp))" in eye
+    assert "StrokeCap.Round" in eye
+    assert "if (!shown) drawLine(" in eye
     assert 'contentDescription = if (shown) "隐藏密码" else "显示密码"' in eye
     assert "heightIn(min = 48.dp)" in link
     assert "clickable(enabled = enabled, role = Role.Button, onClick = onClick)" in link
     assert ".padding(top = if (canGoBack) 48.dp else 0.dp)" in AUTH
     assert AUTH.index(".imePadding()") < AUTH.index(".verticalScroll(")
+    assert '.align(if (!recovering && mode == "login") BiasAlignment(0f, -0.22f)' in AUTH
+    assert "else Alignment.Center)," in AUTH
+    assert AUTH.index(".verticalScroll(") < AUTH.index("BiasAlignment(0f, -0.22f)")
     assert "widthIn(max = 392.dp).fillMaxWidth()" in AUTH
+    brand = AUTH.split("// Brand mark above the centered", 1)[1].split("Spacer(", 1)[0]
+    assert "Column(horizontalAlignment = Alignment.CenterHorizontally," in brand
+    assert brand.index("AiBrandMark(30)") < brand.index('BrandText("Fenver", 24)')
     assert "Modifier.fillMaxWidth().heightIn(min = 52.dp)" in AUTH
 
 
 def test_login_registration_and_recovery_share_visual_hierarchy():
     screen = body("if (!recovering) {", "private fun AuthHeading(")
     assert screen.index("AuthGo(enabled = !busy,") < screen.index('AuthLink("忘记密码"')
-    assert 'title = if (reg) "注册账号" else "登录账号"' in screen
+    assert 'title = if (reg) "注册账号" else "登录"' in screen
+    assert 'centered = !reg' in screen
+    assert '!reg -> ""' in screen
+    assert "使用你的账号登录。" not in screen
+    heading = body("private fun AuthHeading(", "private fun AuthField(")
+    assert "centered: Boolean = false" in heading
+    assert "horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start" in heading
+    assert "if (subtitle.isNotEmpty())" in heading
+    assert 'if (recovering || mode == "register") {\n                        Text("对话与记忆保存在' in screen
     assert 'title = "找回密码"' in screen
     assert "对话与记忆保存在你连接的服务器上；登录凭据只保存在本机安全存储中。" in screen
     assert screen.count("AuthField(") == 8

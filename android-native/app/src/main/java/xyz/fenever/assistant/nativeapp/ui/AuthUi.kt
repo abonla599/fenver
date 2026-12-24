@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,10 +35,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -292,14 +295,17 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
             .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
-            .align(Alignment.Center),
+            // Bias only the login group within available free space. A full-height
+            // scroll viewport (keyboard or small screen) has no offset to apply.
+            .align(if (!recovering && mode == "login") BiasAlignment(0f, -0.22f)
+                   else Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally) {
 
             Spacer(Modifier.height(16.dp))
 
-            // .auth-brand：icon 30px 圆角 + 「Fenver」品牌字（面板外）
-            Row(verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Brand mark above the centered Fenver name, outside the form.
+            Column(horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 AiBrandMark(30)
                 BrandText("Fenver", 24)
             }
@@ -349,9 +355,10 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                     if (!recovering) {
                         val reg = mode == "register"
                         AuthHeading(
-                            title = if (reg) "注册账号" else "登录账号",
+                            title = if (reg) "注册账号" else "登录",
+                            centered = !reg,
                             subtitle = when {
-                                !reg -> "使用你的账号登录。"
+                                !reg -> ""
                                 regStep == 1 -> "第 1/2 步 · 设置用户名和密码"
                                 else -> "第 2/2 步 · 设置找回密码的答案"
                             }
@@ -451,9 +458,11 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                         // 「回去登录」按用户要求撤掉：改完密码就地续用；
                         // 中途想走有返回键和右上角 ×（见 goBack）。
                     }
-                    Text("对话与记忆保存在你连接的服务器上；登录凭据只保存在本机安全存储中。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = text3Color())
+                    if (recovering || mode == "register") {
+                        Text("对话与记忆保存在你连接的服务器上；登录凭据只保存在本机安全存储中。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = text3Color())
+                    }
                 }
             }
             Spacer(Modifier.height(16.dp))
@@ -462,12 +471,15 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
 }
 
 @Composable
-private fun AuthHeading(title: String, subtitle: String) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+private fun AuthHeading(title: String, subtitle: String, centered: Boolean = false) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalAlignment = if (centered) Alignment.CenterHorizontally else Alignment.Start) {
         Text(title, style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onSurface)
-        Text(subtitle, style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (subtitle.isNotEmpty()) {
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }
 
@@ -512,22 +524,25 @@ private fun AuthField(placeholder: String, value: String, onValue: (String) -> U
 @Composable
 private fun EyeToggle(shown: Boolean, onToggle: () -> Unit) {
     Box(Modifier.size(48.dp)
-        .clickable(role = Role.Button, onClick = onToggle)
+        .clip(CircleShape)
+        .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null,
+            role = Role.Button, onClick = onToggle)
         .semantics { contentDescription = if (shown) "隐藏密码" else "显示密码" },
         contentAlignment = Alignment.Center) {
         val col = MaterialTheme.colorScheme.onSurfaceVariant
-        Canvas(Modifier.size(18.dp)) {
+        Canvas(Modifier.size(22.dp)) {
             val w = size.width; val h = size.height
+            val s = h * 0.085f
             val eye = Path().apply {
-                moveTo(w * 0.06f, h / 2f)
-                quadraticBezierTo(w / 2f, h * 0.02f, w * 0.94f, h / 2f)
-                quadraticBezierTo(w / 2f, h * 0.98f, w * 0.06f, h / 2f)
+                moveTo(w * 0.07f, h * 0.5f)
+                cubicTo(w * 0.30f, h * 0.15f, w * 0.70f, h * 0.15f, w * 0.93f, h * 0.5f)
+                cubicTo(w * 0.70f, h * 0.85f, w * 0.30f, h * 0.85f, w * 0.07f, h * 0.5f)
                 close()
             }
-            drawPath(eye, col, style = Stroke(width = h * 0.09f))
-            drawCircle(col, radius = h * 0.21f, center = Offset(w / 2f, h / 2f))
-            if (!shown) drawLine(col, Offset(w * 0.12f, h * 0.9f),
-                Offset(w * 0.88f, h * 0.1f), strokeWidth = h * 0.09f)
+            drawPath(eye, col, style = Stroke(width = s, cap = StrokeCap.Round))
+            drawCircle(col, radius = h * 0.16f, center = Offset(w / 2f, h / 2f))
+            if (!shown) drawLine(col, Offset(w * 0.16f, h * 0.14f),
+                Offset(w * 0.84f, h * 0.86f), strokeWidth = s, cap = StrokeCap.Round)
         }
     }
 }
