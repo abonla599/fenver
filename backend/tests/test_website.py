@@ -463,40 +463,36 @@ def test_landing_page_has_the_six_sections():
 
 # ---------- 4. 实拍图：存在、被引用、不许把页面压垮 ----------
 
-def test_approved_real_screenshots_are_present_and_small():
-    """Keep all four historical assets; display only the two safe historical
-    pages. Registration/settings show outdated operator wording and are not
-    suitable marketing evidence. The current-preview illustration is native HTML.
+def test_historical_assets_retained_but_not_displayed_on_new_public_demo():
+    """A live local interface illustration replaced outdated marketing images.
+    Original screenshots remain in the repository for history, not on homepage.
     """
     import os
     from app.web.web_router import SITE_DIR
-    historical = ("img/register.jpg", "img/chat.jpg", "img/memory.jpg", "img/settings.jpg")
-    for name in historical:
+    for name in ("img/register.jpg", "img/chat.jpg", "img/memory.jpg", "img/settings.jpg"):
         assert os.path.isfile(os.path.join(SITE_DIR, name.replace("/", os.sep)))
+        assert name not in _page(), f"旧版实拍又进入官网：{name}"
+    assert not re.findall(r"<img\b[^>]*>", _page())
+    assert 'id="demoInput"' in _page() and 'id="demoAvatar"' in _page()
+
+
+def test_gradients_are_restrained_to_public_landing_design():
+    """The owner explicitly requested flowing, translucent gradient effects.
+    Keep the canonical tokens and old shared/app styling untouched.
+    """
+    css = _css()
+    before, editorial = css.split("/* Public editorial pages.", 1)
+    assert "gradient" not in before.lower()
+    assert "linear-gradient" in editorial and "radial-gradient" in editorial
+    assert ".ambient-field" in editorial and "backdrop-filter" in editorial
+    assert "prefers-reduced-motion: reduce" in editorial
+
+
+def test_public_demo_does_not_request_screenshot_images():
     page = _page()
-    approved = ("img/chat.jpg", "img/memory.jpg")
-    total = sum(os.path.getsize(os.path.join(SITE_DIR, name.replace("/", os.sep))) for name in approved)
-    for name in approved:
-        assert page.count(f'src="/site/{name}') == 1, f"{name} 没被引用或重复渲染"
-    assert "img/register.jpg" not in page and "img/settings.jpg" not in page
-    budget = 600 * 1024
-    assert total < budget, f"实拍合计 {total} 字节，超了 {budget}"
-
-
-def test_the_site_uses_no_gradients():
-    """官网这次明确定的是实色 + 硬边；渐变会把“编辑式粗野主义”稀释回普通落地页。"""
-    assert "gradient" not in _css().lower(), "site.css 里又出现了渐变"
-
-
-def test_only_the_first_screenshot_loads_eagerly():
-    """Only the first of the two approved historical screenshots is eager."""
-    import re
-    imgs = re.findall(r"<img\b[^>]*>", _page())
-    assert len(imgs) == 2, f"仅允许两张已核验历史图：{len(imgs)}"
-    assert 'fetchpriority="high"' in imgs[0], \
-        f"首屏那张没有提到高优先：{imgs[0][:70]}"
-    for tag in imgs[1:]:
-        assert 'loading="lazy"' in tag, f"后面那张在抢首屏带宽：{tag[:70]}"
+    assert not re.findall(r"<img\b[^>]*>", page)
+    assert "0.42 预览 · 交互示意（尚未发布）" in page
+    assert "不会发送消息" in page
 
 
 def test_no_placeholder_left_in_shots():
@@ -564,22 +560,17 @@ def test_calculator_card_states_it_uses_a_tool():
 
 # ---------- 7. 轮播与主题切换：交互也得有红线 ----------
 
-def test_all_approved_shots_are_visible_at_once():
-    """Both approved historical shots remain on the page, not in a carousel.
-    They can open as same-origin full-resolution images; no automatic motion.
-    """
+def test_public_interface_demo_is_not_a_carousel_or_live_service():
     page = _page()
     cut = page.find('<section id="shots"')
     assert cut != -1
     block = page[cut:page.find("</section>", cut)]
-    for name in ("chat", "memory"):
-        assert f'src="/site/img/{name}.jpg' in block
-        assert f'href="/site/img/{name}.jpg' in block
-    assert "img/register.jpg" not in page and "img/settings.jpg" not in page
-    assert "历史版本实拍" in block
+    assert "demo-phone" in block and "demoProfile" in block and "demoDeckList" in block
+    assert "data-demo-prompt" in block and "data-demo-topic" in block
+    assert "0.42 预览 · 交互示意（尚未发布）" in block and "不会发送消息" in block
     assert "data-carousel" not in block and 'aria-label="暂停轮播"' not in block
     assert "setInterval" not in _js()
-    assert ".landing .shot-grid { grid-template-columns: repeat(2,minmax(0,1fr));" in _css()
+    assert "<form" not in block and "<img" not in block
 
 
 def test_the_site_ships_one_fixed_dark_palette_with_no_toggle():

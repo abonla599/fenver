@@ -79,6 +79,7 @@ docs-internal/
 # `/tools/*` 和下面的 `_diag_*.py` 两条排除，等于永远进不了仓库——每换一次会话就得
 # 重新找一遍 android.jar 与 junit jar 的路径。纯逻辑、只读源码，不含任何凭据。
 !/tools/shell_jvm_tests.py
+!/tools/qa_public_website.py
 # 任务存储规模基准：固定合成数据、临时目录、验证恢复，不读取生产数据。
 !/tools/benchmark_task_store.py
 # APK 签名密钥生成脚本：它自己不含任何密钥，只是让 CI 别再每次现造一把。

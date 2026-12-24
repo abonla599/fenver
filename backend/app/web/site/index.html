@@ -33,7 +33,8 @@
 </nav>
 
 <main>
-  <div class="product-intro">
+  <div class="product-intro" id="productIntro">
+    <div class="ambient-field" aria-hidden="true"></div>
     <header class="hero">
       <div class="hero-inner">
         <div class="hero-masthead"><span class="hero-kicker"><span class="status-dot"></span>开源 · 可自部署</span></div>
@@ -43,59 +44,81 @@
           <a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a>
           <a class="btn" href="/site/android.apk" download>安卓版 <span aria-hidden="true">↓</span></a>
         </p>
-        <p class="note hero-assurances">在线版不需要邀请码或个人 API 密钥。</p>
+        <div class="hero-meta"><p class="note hero-assurances">在线版不需要邀请码或个人 API 密钥。</p>
+        <button id="motionToggle" class="motion-toggle" type="button" aria-pressed="false" hidden>暂停背景动效</button></div>
       </div>
     </header>
-    <figure class="preview-stage" aria-labelledby="previewCaption">
-    <figcaption id="previewCaption" class="preview-caption"><span class="preview-dot" aria-hidden="true"></span>0.42 预览 · 界面示意（尚未发布）</figcaption>
-    <div class="preview-phone" aria-hidden="true">
-      <div class="preview-top">
-        <span class="preview-menu"><i></i><i></i><i></i></span>
-        <strong>Fenver</strong>
-        <span class="preview-model">模型 <span>⌄</span></span>
-      </div>
-      <div class="preview-content">
-        <p class="preview-greeting">今天，想推进哪件事？</p>
-        <div class="preview-stack">
-          <div class="preview-card">
-            <span class="preview-mark"></span>
-            <strong class="preview-card-title">准备一场面试</strong>
-            <p>根据岗位梳理经历、准备练习题，并安排一次模拟面试。</p>
+    <section id="shots" class="demo-panel" aria-labelledby="proofTitle">
+      <header class="demo-heading">
+        <div>
+          <h2 id="proofTitle">应用界面</h2>
+          <p id="previewCaption">0.42 预览 · 交互示意（尚未发布）</p>
+        </div>
+      </header>
+      <div class="demo-phone" aria-describedby="previewCaption demoNotice">
+        <div id="demoHome" class="demo-view demo-home">
+          <div class="demo-top">
+            <span class="demo-brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h12M4 17h8"/></svg><strong>Fenver</strong></span>
+            <span class="demo-model">模型 <span aria-hidden="true">⌄</span></span>
+            <button id="demoAvatar" class="demo-avatar demo-btn" type="button" aria-label="查看个人中心">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18v-7M12 13C6 13 4 9 5 5c5-1 8 3 7 8ZM12 12c-1-5 4-8 7-7 1 5-3 8-7 7Z"/></svg>
+            </button>
+          </div>
+          <div class="demo-main">
+            <p class="demo-greeting">今天，想推进哪件事？</p>
+            <button id="demoDeckToggle" class="demo-deck demo-btn" type="button" aria-expanded="false" aria-controls="demoDeckList">
+              <span class="demo-card-copy"><span class="demo-mark" aria-hidden="true"></span><strong>准备一场面试</strong><span>根据岗位梳理经历、准备练习题，并安排一次模拟面试。</span></span>
+              <span class="demo-deck-label">展开推荐 <span aria-hidden="true">⌄</span></span>
+            </button>
+            <div id="demoDeckList" class="demo-deck-list" hidden>
+              <article class="demo-deck-option">
+                <button class="demo-card-body demo-btn" type="button" data-demo-topic="准备一场面试"><strong>准备一场面试</strong><span>根据岗位梳理经历和练习题。</span></button>
+                <button class="demo-card-action demo-btn" type="button" data-demo-prompt="请帮我准备一场面试。">开始面试准备</button>
+              </article>
+              <article class="demo-deck-option">
+                <button class="demo-card-body demo-btn" type="button" data-demo-topic="为下一次考试做准备"><strong>为下一次考试做准备</strong><span>按考点和薄弱项安排复习。</span></button>
+                <button class="demo-card-action demo-btn" type="button" data-demo-prompt="请帮我安排下一次考试的复习计划。">安排复习计划</button>
+              </article>
+              <article class="demo-deck-option">
+                <button class="demo-card-body demo-btn" type="button" data-demo-topic="把会议记录变成行动清单"><strong>把会议记录变成行动清单</strong><span>区分已决定的事项与待确认的问题。</span></button>
+                <button class="demo-card-action demo-btn" type="button" data-demo-prompt="请帮我把会议记录变成行动清单。">整理会议记录</button>
+              </article>
+            </div>
+          </div>
+          <div class="demo-bottom">
+            <div id="demoSuggestions" class="demo-suggestions">
+              <button class="demo-suggestion demo-btn" type="button" data-demo-prompt="设计一份一人食菜单"><span aria-hidden="true">✧</span>设计一份一人食菜单</button>
+              <button class="demo-suggestion demo-btn" type="button" data-demo-prompt="想几个适合朋友的体验活动"><span aria-hidden="true">✧</span>想几个适合朋友的体验活动</button>
+              <button class="demo-suggestion demo-btn" type="button" data-demo-prompt="设计一个室内小游戏"><span aria-hidden="true">✧</span>设计一个室内小游戏</button>
+            </div>
+            <div class="demo-composer">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M6 11v1a6 6 0 0 0 12 0v-1M12 18v3"/></svg>
+              <input id="demoInput" type="text" maxlength="180" autocomplete="off" aria-label="本地演示输入框" placeholder="问问 Fenver">
+              <button id="demoClear" class="demo-clear demo-btn" type="button" title="清空演示输入" aria-label="清空演示输入"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7 7 17"/></svg></button>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="preview-bottom">
-        <ul class="preview-suggestions">
-          <li><span class="preview-bullet"></span>设计一份一人食菜单</li>
-          <li><span class="preview-bullet"></span>想几个适合朋友的体验活动</li>
-          <li><span class="preview-bullet"></span>设计一个室内小游戏</li>
-        </ul>
-        <div class="preview-composer">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Z"/><path d="M6 11v1a6 6 0 0 0 12 0v-1M12 18v3"/></svg>
-          <span>问问 Fenver</span>
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        <div id="demoProfile" class="demo-view demo-profile" hidden>
+          <div class="demo-profile-top"><strong>Fenver</strong><button id="demoProfileClose" class="demo-btn demo-close" type="button" aria-label="关闭个人中心"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+          <div class="demo-profile-card">
+            <div class="demo-profile-person">
+              <span class="demo-avatar demo-avatar-large" aria-hidden="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 18v-7M12 13C6 13 4 9 5 5c5-1 8 3 7 8ZM12 12c-1-5 4-8 7-7 1 5-3 8-7 7Z"/></svg></span>
+              <div><strong>演示账号</strong><small>个人中心示意</small></div>
+            </div>
+            <span class="demo-profile-row">管理或切换账号 <span aria-hidden="true">›</span></span>
+          </div>
+          <div class="demo-profile-links">
+            <span class="demo-profile-row">设置 <span aria-hidden="true">›</span></span>
+            <span class="demo-profile-row">意见反馈 <span aria-hidden="true">›</span></span>
+          </div>
+          <p class="demo-profile-note">实际账号操作请在 Fenver 中进行。</p>
         </div>
       </div>
-    </div>
-    </figure>
+      <p id="demoNotice" class="demo-notice">点推荐卡片、问题或头像体验；不会发送消息。</p>
+      <p id="demoStatus" class="demo-status" role="status" aria-live="polite"></p>
+      <noscript><p class="demo-notice">启用 JavaScript 可体验本地交互演示。</p></noscript>
+    </section>
   </div>
-  <section id="shots" class="product-proof" aria-labelledby="proofTitle">
-    <header class="section-head">
-      <h2 id="proofTitle">应用界面</h2>
-      <p>历史版本实拍 · 点击查看大图</p>
-    </header>
-
-    <div class="shot-grid">
-      <figure class="shot">
-        <a class="shot-frame" href="/site/img/chat.jpg" aria-label="查看历史版本对话界面大图"><img src="/site/img/chat.jpg" alt="对话页实拍：Fenver 回答账号隔离与记忆入口" width="780" height="1688" fetchpriority="high"></a>
-        <figcaption><strong>对话</strong><span>历史版本中的聊天与记忆入口。</span></figcaption>
-      </figure>
-      <figure class="shot">
-        <a class="shot-frame" href="/site/img/memory.jpg" aria-label="查看历史版本记忆界面大图"><img src="/site/img/memory.jpg" alt="长期记忆页实拍：三条演示记忆，可逐条删除" width="780" height="1688" loading="lazy"></a>
-        <figcaption><strong>记忆</strong><span>历史版本中的记忆查看与删除。</span></figcaption>
-      </figure>
-    </div>
-  </section>
   <section id="can-do">
     <header class="section-head">
       <h2>核心功能</h2>

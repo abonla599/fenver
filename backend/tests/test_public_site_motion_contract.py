@@ -18,7 +18,8 @@ def test_public_rounding_and_unnumbered_faq_layout():
     assert ".landing .faq-list summary {\n  grid-template-columns: minmax(0,1fr) 30px;" in CSS
     assert ".landing .faq-list details p { font-size: .91rem; padding: 0 20px 20px; }" in CSS
     assert "grid-template-columns: minmax(0,1fr) 28px;" in CSS
-    assert ".landing .shot-frame { border-radius: var(--public-media-radius);" in CSS
+    assert ".landing #shots.demo-panel {" in CSS and ".demo-phone {" in CSS
+    assert "backdrop-filter: blur(14px)" in CSS
     assert ".archive .release { border-radius: var(--public-panel-radius);" in CSS
     assert '<details><summary>谁能看到我的数据？</summary>' in (SITE / "index.html").read_text()
 
@@ -135,3 +136,30 @@ def test_actual_site_js_reveals_once_and_respects_preference_changes():
                             capture_output=True, text=True, check=False)
     assert result.returncode == 0, result.stderr
     assert "public site motion DOM checks passed" in result.stdout
+
+
+
+def test_ambient_motion_has_pause_and_reduced_motion_control():
+    assert "animation: ambient-drift 12s" in CSS
+    assert "animation-play-state: paused" in CSS
+    assert "prefers-reduced-motion: reduce" in CSS
+    assert ".landing .ambient-field" in CSS
+    assert 'motionToggle.setAttribute("aria-pressed"' in JS
+    assert 'if (ev.matches) motionToggle.hidden = true' in JS
+    assert '@keyframes ambient-drift' in CSS
+
+
+
+def test_demo_interaction_does_not_send_or_replace_draft_on_card_body():
+    demo = JS.split("/* ---------- 官网互动示意", 1)[1].split("/* ---------- 导航高亮", 1)[0]
+    body = demo.split('querySelectorAll("[data-demo-topic]")', 1)[1].split('querySelectorAll("[data-demo-prompt]")', 1)[0]
+    filling = demo.split('querySelectorAll("[data-demo-prompt]")', 1)[1].split('demoInput.addEventListener("keydown"', 1)[0]
+    assert 'demoInput.placeholder = "围绕此内容展开对话"' in body
+    assert "demoInput.value =" not in body
+    assert 'demoInput.value = button.getAttribute("data-demo-prompt")' in filling
+    assert 'if (ev.key === "Enter") { ev.preventDefault();' in demo
+    assert "demoHome.hidden = open" in demo and "demoProfile.hidden = !open" in demo
+    for forbidden in ("fetch(", "XMLHttpRequest", "localStorage", "sessionStorage", "WebSocket", "navigator.sendBeacon"):
+        assert forbidden not in demo
+    assert 'inset: auto 9px -6px; height: 6px;' in CSS
+    assert 'inset: auto 17px -12px;' in CSS
