@@ -143,6 +143,7 @@ import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -3708,6 +3709,12 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     val gateOn = voiceMode || voiceArmed || voiceLive
     // 用户要求收起、展开文字输入都用简短品牌占位，长按说明只留在可访问语义。
     val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"
+    // The editable line and hint share the same font metrics and content origin.
+    // Keep the field's outer padding only once; an independently padded hint
+    // used to appear 7dp below and 6dp to the right of its own caret.
+    val composerTextStyle = TextStyle(fontSize = 15.sp, lineHeight = 24.sp,
+        color = scheme.onSurface, textAlign = TextAlign.Start,
+        platformStyle = PlatformTextStyle(includeFontPadding = false))
     val pasteGuardMod = Modifier.pasteBackstop(
         toolbar = nativeToolbar,
         // 「键盘起 + 空框 + 语音闸门不在位」三条件原样保留（只在键盘竖着、文本框真的
@@ -3768,8 +3775,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                 LocalTextToolbar provides nativeToolbar) {
                             BasicTextField(
                                 value = input, onValueChange = onInput,
-                                textStyle = TextStyle(fontSize = 15.sp, lineHeight = 24.sp,
-                                    color = scheme.onSurface),
+                                textStyle = composerTextStyle,
                                 cursorBrush = SolidColor(scheme.primary),
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 200.dp)
                                     .padding(horizontal = 6.dp, vertical = 7.dp)
@@ -3784,12 +3790,11 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = { onSendKey() }),
                                 decorationBox = { inner ->
-                                    Box {
+                                    Box(contentAlignment = Alignment.TopStart,
+                                        propagateMinConstraints = true) {
                                         if (input.text.isEmpty())
                                             Text(inputPlaceholder,
-                                                fontSize = 15.sp, color = text3Color(),
-                                                modifier = Modifier.padding(
-                                                    horizontal = 6.dp, vertical = 7.dp))
+                                                style = composerTextStyle, color = text3Color())
                                         inner()
                                     }
                                 },
