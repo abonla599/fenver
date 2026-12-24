@@ -10,6 +10,8 @@ jobs:
     if: github.repository == 'abonla599/fenver' && github.ref == 'refs/heads/qa/v042-code82-windows-full-20261224'
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      PYTHONIOENCODING: 'utf-8'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,20 +44,25 @@ jobs:
       - name: Install and verify locked Python dependencies
         shell: pwsh
         run: |
-          python -m pip install --upgrade pip
+          $venv = Join-Path $env:RUNNER_TEMP 'fenver-locked-qa-venv'
+          python -m venv $venv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install --no-cache-dir --require-hashes -r backend/requirements.lock
+          $scripts = Join-Path $venv 'Scripts'
+          $python = Join-Path $scripts 'python.exe'
+          & $python -m pip install --upgrade pip
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/check_requirements_lock.py backend/requirements.txt backend/requirements.lock
+          & $python -m pip install --no-cache-dir --require-hashes -r backend/requirements.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip check
-          exit $LASTEXITCODE
+          & $python tools/check_requirements_lock.py backend/requirements.txt backend/requirements.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $python -m pip check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $scripts
       - name: Full native Windows regression (unfiltered)
         shell: pwsh
         run: |
           $qa = Join-Path $env:RUNNER_TEMP 'fenver-windows-full-qa'
           New-Item -ItemType Directory -Path $qa -Force | Out-Null
-          $env:PYTHONIOENCODING = 'utf-8'
           python --version
           Get-Command bash.exe, openssl.exe -ErrorAction SilentlyContinue | Select-Object Name, Source
           $PSNativeCommandUseErrorActionPreference = $false
