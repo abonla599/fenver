@@ -27,40 +27,6 @@ internal class HomeImeViewportHeight {
     }
 }
 
-/** Drive opacity from the actual animated bottom inset, not a second timer.
- * A resize-only ROM without inset reporting can still fade on viewport loss.
- * Ignore a small pre-IME composer expansion (one row) in that fallback. */
-internal fun homeImeOpacity(
-    typing: Boolean,
-    imeBottomPx: Int,
-    viewportLossPx: Int,
-    fadeDistancePx: Float,
-): Float {
-    if (!typing) return 1f
-    val distance = fadeDistancePx.coerceAtLeast(1f)
-    val obstruction = if (imeBottomPx > 0) imeBottomPx.toFloat()
-        // Allow roughly one expanded composer row before fading. On a resize-only
-        // ROM this still interpolates continuously rather than toggling at a cutoff.
-        else (viewportLossPx.toFloat() - distance * 0.5f).coerceAtLeast(0f)
-    return (1f - obstruction / distance).coerceIn(0f, 1f)
-}
-
-/** Only recommendations dim. A selected recommendation uses its independent focus
- * overlay against the unchanged deck; hardware input / a retained draft hide starters. */
-internal fun homeRecommendationOpacity(
-    typing: Boolean,
-    headingOnly: Boolean,
-    focusMode: Boolean,
-    reduceMotion: Boolean,
-    imeBottomPx: Int,
-    viewportLossPx: Int,
-    fadeDistancePx: Float,
-): Float = when {
-    focusMode -> 1f
-    headingOnly || (typing && reduceMotion) -> 0f
-    else -> homeImeOpacity(typing, imeBottomPx, viewportLossPx, fadeDistancePx)
-}
-
 /** Translation of the single existing heading, not a second copy in an overlay.
  * Its original position is in a scrollable, stably measured deck. As recommendations
  * fade, interpolate toward the center of the currently visible viewport and compensate
@@ -93,3 +59,56 @@ internal fun homeHeadingTranslation(
     val directedY = if (compact && !retainedDraft) minOf(normalY, y) else y
     return directedY.coerceIn(0f, available) - origin
 }
+
+/** Both directions use the same full keyboard distance. Once a window has supplied
+ * real insets, its lagging layout-frame fallback must not re-open the visual
+ * composer after the last closing pixel. The fallback remains in the logical gates. */
+internal class ImeVisualProgress {
+    private var hasReportedInset = false
+    private var fullDistance = 0
+    private var fullyVisible = false
+
+    fun resolve(bottom: Int, source: Int, target: Int, fallbackDistance: Int,
+                frameVisible: Boolean, reduceMotion: Boolean): Float {
+        val actual = bottom.coerceAtLeast(0)
+        val endpoint = maxOf(source, target, 0)
+        if (actual > 0) hasReportedInset = true
+        if (actual == 0 && endpoint == 0) {
+            fullDistance = 0
+            fullyVisible = false
+            return if (!hasReportedInset && frameVisible) 1f else 0f
+        }
+        // Retain the full distance across reversals, whose animation source can
+        // be a partially opened keyboard. Reset only at a settled endpoint.
+        val settled = actual > 0 && source == actual && target == actual
+        if (settled) fullDistance = actual
+        else fullDistance = maxOf(fullDistance, endpoint)
+        val visibleResize = fullyVisible && source > 0 && target > 0 && actual > 0
+        val distance = fullDistance.takeIf { it > 0 } ?: fallbackDistance.coerceAtLeast(1)
+        val progress = if (visibleResize) 1f else (actual.toFloat() / distance).coerceIn(0f, 1f)
+        fullyVisible = progress >= 1f
+        return if (reduceMotion && actual > 0) 1f else progress
+    }
+}
+
+internal fun composerVisualProgress(hasText: Boolean, busy: Boolean, imeProgress: Float): Float =
+    if (hasText || busy) 1f else imeProgress.coerceIn(0f, 1f)
+
+internal fun interpolateImePixel(from: Int, to: Int, fraction: Float): Int =
+    kotlin.math.round(from + (to - from) * fraction.coerceIn(0f, 1f)).toInt()
+
+/** Recommendations fade out before the viewport's greeting approaches them,
+ * and only return near the fully compact composer. No second tween. */
+internal fun homeImeRecommendationAlpha(progress: Float, headingOnly: Boolean,
+                                        focusMode: Boolean, reduceMotion: Boolean, typing: Boolean): Float =
+    when {
+        focusMode -> 1f
+        headingOnly || (typing && reduceMotion) -> 0f
+        !typing -> 1f
+        else -> (1f - 2.5f * progress.coerceIn(0f, 1f)).coerceIn(0f, 1f)
+    }
+
+/** Fade a bottom-anchored group before its upward translation could collide with
+ * the compact deck. Preserve full opacity at rest even on short screens. */
+internal fun homeQuickRowsSpaceAlpha(lostViewportPx: Float, idleGapPx: Float): Float =
+    (1f - lostViewportPx.coerceAtLeast(0f) / idleGapPx.coerceAtLeast(1f)).coerceIn(0f, 1f)

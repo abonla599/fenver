@@ -55,7 +55,7 @@ def _recording_takeover_is_anchored(src: str) -> bool:
     overlay = re.search(r"if\s*\(voice\.listening\)\s*\{\s*VoiceScreen\(voice\.heard,\s*"
                         r"\{ voice\.level \},\s*voiceCancel,\s*Modifier\.align\(Alignment\.BottomCenter\)",
                         screen[header.end() - 1 + len(composer):])
-    anchor = re.search(r"Box\(Modifier\.weight\(1f\)\.heightIn\(min = 42\.dp\)\.then\(voiceMod\)"
+    anchor = re.search(r"Box\(Modifier\.fillMaxWidth\(\)\.heightIn\(min = 42\.dp\)\.then\(voiceMod\)"
                        r"\s*\.then\(pasteGuardMod\)", card)
     return bool(overlay and anchor and card.count(".then(voiceMod)") == 1
                 and "InputCard(" in composer and "voiceMod = voiceHoldMod" in composer

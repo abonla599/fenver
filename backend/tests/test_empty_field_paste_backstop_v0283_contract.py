@@ -47,7 +47,7 @@ CLIP = re.search(r"private fun readClipText\([\s\S]*?\n\}", CHAT)
 
 def test_backstop_exists_and_mounted_on_anchor_box():
     assert BACKSTOP, "空框长按兜底观察器（Modifier.pasteBackstop）必须在位"
-    assert ".then(voiceMod)\n                    .then(pasteGuardMod)" in CHAT, \
+    assert re.search(r"\.then\(voiceMod\)\s+\.then\(pasteGuardMod\)", CHAT), \
         "兜底挂在输入位锚点 Box 上（与语音状态机同一个节点），三态切换不销毁它"
     assert "val pasteGuardMod = Modifier.pasteBackstop(" in CHAT, "调用点就在 InputCard 组合里"
     elig = re.search(r"eligible = \{([^}]*?)\},", CHAT)

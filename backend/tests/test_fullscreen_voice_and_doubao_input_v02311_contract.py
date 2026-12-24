@@ -56,7 +56,7 @@ def test_voice_takeover_is_bottom_card():
     assert "WaveBars(level" in body, "实时波纹搬进全屏场景"
     assert "pointerInput" not in body, \
         "覆盖层绝不挂 pointerInput：吃了事件录音状态机就断（锚点在输入位）"
-    assert ".then(voiceMod)" in CHAT and "Box(Modifier.weight(1f).heightIn(min = 42.dp)" in CHAT, \
+    assert ".then(voiceMod)" in CHAT and "Box(Modifier.fillMaxWidth().heightIn(min = 42.dp)" in CHAT, \
         "手势锚点仍钉在输入位 Box 上，三态共用同一节点"
 
 
@@ -69,8 +69,8 @@ def test_doubao_three_state_input_card():
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
     # 最新真机反馈：将原声纹入口替换为更直观的麦克风；模式切换路径不变。
-    assert CHAT.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 2
-    assert CHAT.count('label = if (voiceMode) "切换到键盘输入" else "切换到语音输入"') == 2
+    assert CHAT.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 1
+    assert CHAT.count('label = if (voiceMode) "切换到键盘输入" else "切换到语音输入"') == 1
     assert "GhostCircleButton(onClick = onCamera)" not in CHAT, \
         "相机钮从输入条退役（图 1 里没有它）；＋面板的相机 tile 照旧"
     assert assert_brand_input_placeholder(CHAT) and '"按住说话"' in CHAT

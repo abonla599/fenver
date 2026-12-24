@@ -17,7 +17,10 @@ def test_keyboard_pixels_are_not_observed_by_parent_composition():
     assert "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }" in CHAT
     assert "val keyboardUp = imeKeyboardUp || frameKeyboardUp" in CHAT
     assert CHAT.count("imeInsets.getBottom(density)") == 2
-    assert "imeBottomPx = { imeInsets.getBottom(density) }" in CHAT
+    assert CHAT.count("imeProgress = imeProgress") == 2
+    assert "imeProgressState.resolve(imeInsets.getBottom(density), imeSource.getBottom(density)," in CHAT
+    assert "imeTarget.getBottom(density)" in CHAT
+    assert "composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())" in CHAT
     assert "WindowInsets.ime.getBottom" not in CHAT
     assert CHAT.count(".safeDrawingPadding()") == 1
     assert ".imePadding()" not in CHAT
@@ -59,13 +62,13 @@ def assert_home_ime_geometry(chat, viewport, deck):
     assert ".clipToBounds()" in viewport
     measure, placement = viewport.split("layout(width, viewportHeight)", 1)
     measure = measure.split("Layout(", 1)[1]
-    assert "imeBottomPx()" not in measure and "geometry.value" not in measure
+    assert "imeProgress()" not in measure and "geometry.value" not in measure
     assert "geometry.value = HomeImeGeometry(viewportHeight, stableHeight)" in placement
     assert "child.placeRelative(0, 0)" in placement
     assert "alpha =" not in viewport, "never fade the whole home, including its heading"
     assert "focusMode = selectedHomeRecommendation != null && !voice.listening" in chat
     assert "imeLayers = imeLayers" in chat
-    assert "homeRecommendationOpacity(typing, headingOnly, focusMode, reduceMotion, imeBottomPx()" in viewport
+    assert "homeImeRecommendationAlpha(imeProgress(), headingOnly, focusMode, reduceMotion, typing)" in viewport
     assert "homeHeadingTranslation(normalPx, topPx, scrollPx, heightPx, current.viewportHeight.toFloat()" in viewport
     assert "active = !focusMode && (typing || headingOnly), compact = compact, retainedDraft = headingOnly" in viewport
     hero = deck.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
@@ -77,7 +80,8 @@ def assert_home_ime_geometry(chat, viewport, deck):
     assert "alpha =" not in heading.split("Box(Modifier.widthIn", 1)[0]
     assert "if (imeLayers.focusMode) Modifier.clearAndSetSemantics {}" in heading
     assert "alpha = imeLayers.recommendationOpacity()" in hero
-    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()" in hero
+    assert "translationY = imeLayers.quickRowsTranslation()" in hero
+    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.quickRowsOpacity(liftPx)" in hero
     assert "enabled = compactReady && interactive" in hero
     assert "CompositingStrategy.ModulateAlpha" in hero
 
@@ -88,7 +92,7 @@ def test_home_is_measured_at_stable_height_and_only_cards_fade_with_ime():
         ("viewport", "typing || headingOnly || focusMode", "typing"),
         ("viewport", "child.placeRelative(0, 0)", "child.placeRelativeWithLayer(0,0) { alpha = 0f }"),
         ("viewport", "val viewportHeight = constraints.maxHeight",
-         "val viewportHeight = constraints.maxHeight - imeBottomPx()"),
+         "val viewportHeight = constraints.maxHeight - imeProgress().toInt()"),
         ("chat", "focusMode = selectedHomeRecommendation != null && !voice.listening",
          "focusMode = true"),
         ("chat", "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))",
@@ -115,3 +119,19 @@ def test_keyboard_geometry_does_not_recompose_chat_for_popup_or_arrow():
     assert "val frame = Rect()" in VOICE
     assert "if (now - lastMeasureAt >= 64L)" in VOICE
     assert "delay(250)" in VOICE and "polled[0]?.invoke()" in VOICE
+
+
+def test_composer_measures_one_anchor_and_moves_existing_controls():
+    card = CHAT.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
+    assert card.count(".then(voiceMod)") == 1
+    assert card.count("BasicTextField(") == 1
+    assert card.count("GhostCircleButton(onClick = onToggleVoice") == 1
+    assert card.count("GhostCircleButton(onClick = onToggleAttach") == 1
+    assert "if (!expanded)" not in card
+    assert "val fraction = composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())" in card
+    assert "val height = interpolateImePixel(compactHeight, expandedHeight, fraction)" in card
+    assert "field.placeRelative(left," in card
+    assert "voiceButton.placeRelative(0, controlY(voiceButton.height))" in card
+    assert "actions.placeRelative(width - actions.width, controlY(actions.height))" in card
+    assert "if (canSend && expanded)" in card
+    assert "animateContentSize()" not in card

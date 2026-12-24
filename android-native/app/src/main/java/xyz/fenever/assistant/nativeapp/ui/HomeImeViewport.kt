@@ -9,9 +9,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.dp
 
 internal data class HomeImeGeometry(val viewportHeight: Int = 0, val stableHeight: Int = 0)
 
@@ -24,22 +22,30 @@ internal class HomeImeLayers(
     private val headingOnly: Boolean,
     val focusMode: Boolean,
     private val reduceMotion: Boolean,
-    private val fadeDistancePx: Float,
-    private val imeBottomPx: () -> Int,
+    private val imeProgress: () -> Float,
 ) {
     val keepsStartersMounted: Boolean get() = typing || headingOnly
 
     fun recommendationOpacity(): Float {
-        val current = geometry.value
-        return homeRecommendationOpacity(typing, headingOnly, focusMode, reduceMotion, imeBottomPx(),
-            (current.stableHeight - current.viewportHeight).coerceAtLeast(0), fadeDistancePx)
+        return homeImeRecommendationAlpha(imeProgress(), headingOnly, focusMode, reduceMotion, typing)
     }
+
+    // Keep all quick rows together above the composer; clipping must not reveal
+    // suggestions one at a time while the keyboard still occupies space.
+    fun quickRowsTranslation(): Float {
+        val current = geometry.value
+        return -(current.stableHeight - current.viewportHeight).coerceAtLeast(0).toFloat()
+    }
+
+    fun quickRowsOpacity(idleGapPx: Float): Float =
+        minOf(recommendationOpacity(),
+            homeQuickRowsSpaceAlpha(-quickRowsTranslation(), idleGapPx))
 
     fun headingTranslation(normalPx: Float, topPx: Float, scrollPx: Float,
                            heightPx: Float, compact: Boolean): Float {
         val current = geometry.value
         return homeHeadingTranslation(normalPx, topPx, scrollPx, heightPx, current.viewportHeight.toFloat(),
-            current.stableHeight.toFloat(), recommendationOpacity(),
+            current.stableHeight.toFloat(), if (headingOnly) 0f else 1f - imeProgress(),
             active = !focusMode && (typing || headingOnly), compact = compact, retainedDraft = headingOnly)
     }
 
@@ -54,16 +60,15 @@ internal fun HomeImeViewport(
     headingOnly: Boolean,
     focusMode: Boolean = false,
     reduceMotion: Boolean = false,
-    imeBottomPx: () -> Int,
+    imeProgress: () -> Float,
     content: @Composable (HomeImeLayers) -> Unit,
 ) {
     val heightCache = remember { HomeImeViewportHeight() }
     val geometry = remember { mutableStateOf(HomeImeGeometry()) }
-    val latestInset = rememberUpdatedState(imeBottomPx)
-    val fadeDistancePx = with(LocalDensity.current) { 160.dp.toPx() }
-    val layers = remember(typing, headingOnly, focusMode, reduceMotion, fadeDistancePx) {
-        HomeImeLayers(geometry, typing, headingOnly, focusMode, reduceMotion, fadeDistancePx) {
-            latestInset.value()
+    val latestProgress = rememberUpdatedState(imeProgress)
+    val layers = remember(typing, headingOnly, focusMode, reduceMotion) {
+        HomeImeLayers(geometry, typing, headingOnly, focusMode, reduceMotion) {
+            latestProgress.value()
         }
     }
     Layout(

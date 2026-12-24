@@ -21,10 +21,10 @@ def assert_composer_controls(source):
     assert "BoxWithConstraints(" not in card
     assert "GhostCircleButton(onClick = onSend, size = controlSize," in card
     assert 'fill = scheme.primary, label = "发送消息"' in card
-    assert card.count("GhostCircleButton(onClick = onToggleVoice, size = controlSize,") == 2
-    assert card.count("GhostCircleButton(onClick = onToggleAttach, size = controlSize,") == 2
-    assert card.count("FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))") == 2
-    assert card.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 2
+    assert card.count("GhostCircleButton(onClick = onToggleVoice, size = controlSize,") == 1
+    assert card.count("GhostCircleButton(onClick = onToggleAttach, size = controlSize,") == 1
+    assert card.count("FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))") == 1
+    assert card.count("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))") == 1
     assert "FenverIcon.VoiceWave" not in card
     assert "Modifier.size(19.dp)" not in card
     assert "FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))" in card
@@ -64,7 +64,7 @@ def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract()
     card = UI.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
     assert "color = scheme.surfaceVariant," in card
     assert "border = BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f))" in card
-    assert "Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)" in card
+    assert "Box(Modifier.fillMaxWidth().heightIn(min = 42.dp).then(voiceMod)" in card
     assert ".then(pasteGuardMod)" in card
     assert "val gateOn = voiceMode || voiceArmed || voiceLive" in card
     assert ".focusRequester(focusRequester)" in card

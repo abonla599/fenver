@@ -44,36 +44,59 @@ class ImePresentationPolicyTest {
         assertEquals(480, cache.resolve(760, 340, true))
     }
 
-    @Test fun opacityFollowsActualInsetInBothDirectionsWithoutASecondTimer() {
-        val openInsets = listOf(0, 40, 80, 120, 160, 260)
-        val expected = listOf(1f, 0.75f, 0.5f, 0.25f, 0f, 0f)
-        openInsets.zip(expected).forEach { (inset, alpha) ->
-            assertEquals(alpha, homeImeOpacity(true, inset, inset + 50, 160f), 0.0001f)
-        }
-        openInsets.zip(expected).asReversed().forEach { (inset, alpha) ->
-            assertEquals(alpha, homeImeOpacity(true, inset, inset + 50, 160f), 0.0001f)
-        }
-        assertEquals(1f, homeImeOpacity(false, 300, 300, 160f), 0f)
+    @Test fun oneProgressDrivesBothDirectionsAndIgnoresStaleFrameVisibility() {
+        val progress = ImeVisualProgress()
+        val insets = listOf(0, 40, 80, 160, 260, 320)
+        val open = insets.map { progress.resolve(it, 0, 320, 160, true, false) }
+        assertEquals(listOf(0f, .125f, .25f, .5f, .8125f, 1f), open)
+        val close = insets.reversed().map { progress.resolve(it, 320, 0, 160, true, false) }
+        assertEquals(open.reversed(), close)
+        assertEquals(0f, progress.resolve(0, 0, 0, 160, true, false), 0f)
+        assertEquals(1f, progress.resolve(320, 0, 320, 160, true, false), 0f)
+        assertEquals(1f, progress.resolve(240, 320, 200, 160, true, false), 0f)
     }
 
-    @Test fun resizeOnlyFallbackDoesNotTreatComposerExpansionAsIme() {
-        assertEquals(1f, homeImeOpacity(true, 0, 60, 160f), 0f)
-        assertEquals(1f, homeImeOpacity(true, 0, 80, 160f), 0f)
-        assertEquals(0.75f, homeImeOpacity(true, 0, 120, 160f), 0f)
-        assertEquals(0.5f, homeImeOpacity(true, 0, 160, 160f), 0f)
-        assertEquals(0f, homeImeOpacity(true, 0, 300, 160f), 0f)
-        assertEquals(0.5f, homeImeOpacity(true, 0, 160, 160f), 0f)
-        assertEquals(1f, homeImeOpacity(true, 0, 80, 160f), 0f)
+    @Test fun interruptedReversalsRetainFullDistanceWithoutSnapping() {
+        val progress = ImeVisualProgress()
+        assertEquals(.375f, progress.resolve(120, 0, 320, 160, true, false), 0f)
+        assertEquals(.375f, progress.resolve(120, 120, 0, 160, true, false), 0f)
+        assertEquals(.3125f, progress.resolve(100, 120, 0, 160, true, false), 0f)
+        assertEquals(.3125f, progress.resolve(100, 100, 320, 160, true, false), 0f)
+        assertEquals(.5f, progress.resolve(160, 100, 320, 160, true, false), 0f)
+        assertEquals(1f, progress.resolve(320, 100, 320, 160, true, false), 0f)
     }
+
+    @Test fun resizeOnlyFallbackAndReducedMotion() {
+        val progress = ImeVisualProgress()
+        assertEquals(0f, progress.resolve(0, 0, 0, 160, false, false), 0f)
+        assertEquals(1f, progress.resolve(0, 0, 0, 160, true, false), 0f)
+        assertEquals(0f, progress.resolve(0, 0, 0, 160, false, false), 0f)
+        assertEquals(1f, progress.resolve(40, 0, 320, 160, true, true), 0f)
+        assertEquals(0f, progress.resolve(0, 320, 0, 160, true, true), 0f)
+    }
+
+    @Test fun pendingFocusDoesNotGrowComposerButDraftAndBusyStayExpanded() {
+        assertEquals(0f, composerVisualProgress(false, false, 0f), 0f)
+        assertEquals(0.5f, composerVisualProgress(false, false, 0.5f), 0f)
+        assertEquals(1f, composerVisualProgress(true, false, 0f), 0f)
+        assertEquals(1f, composerVisualProgress(false, true, 0f), 0f)
+        val heights = (0..10).map { interpolateImePixel(48, 92, it / 10f) }
+        assertEquals(48, heights.first())
+        assertEquals(92, heights.last())
+        assertTrue(heights.zipWithNext().all { (a, b) -> b > a })
+    }
+
     @Test fun onlyRecommendationsFadeAndFocusOrRetainedDraftWins() {
-        assertEquals(0.5f, homeRecommendationOpacity(true, false, false, false, 80, 130, 160f), 0f)
-        assertEquals(0f, homeRecommendationOpacity(true, false, false, false, 200, 250, 160f), 0f)
-        assertEquals(1f, homeRecommendationOpacity(false, false, false, false, 0, 0, 160f), 0f)
-        assertEquals(0f, homeRecommendationOpacity(false, true, false, false, 0, 0, 160f), 0f)
-        assertEquals(0f, homeRecommendationOpacity(true, false, false, true, 0, 0, 160f), 0f)
-        assertEquals(1f, homeRecommendationOpacity(true, true, true, true, 300, 350, 160f), 0f)
-        // Resize-only fallback remains continuous.
-        assertEquals(0.5f, homeRecommendationOpacity(true, false, false, false, 0, 160, 160f), 0f)
+        assertEquals(0.5f, homeImeRecommendationAlpha(.2f, false, false, false, true), 0f)
+        assertEquals(0f, homeImeRecommendationAlpha(.5f, false, false, false, true), 0f)
+        assertEquals(1f, homeImeRecommendationAlpha(0f, false, false, false, false), 0f)
+        assertEquals(1f, homeImeRecommendationAlpha(1f, false, false, false, false), 0f)
+        assertEquals(0f, homeImeRecommendationAlpha(0f, true, false, false, false), 0f)
+        assertEquals(0f, homeImeRecommendationAlpha(0f, false, false, true, true), 0f)
+        assertEquals(1f, homeImeRecommendationAlpha(1f, true, true, true, true), 0f)
+        assertEquals(1f, homeQuickRowsSpaceAlpha(0f, 0f), 0f)
+        assertEquals(.5f, homeQuickRowsSpaceAlpha(50f, 100f), 0f)
+        assertEquals(0f, homeQuickRowsSpaceAlpha(100f, 100f), 0f)
     }
 
     @Test fun oneHeadingTracksVisibleViewportInBothDirections() {
@@ -91,6 +114,28 @@ class ImePresentationPolicyTest {
         }.forEachIndexed { index, y -> assertEquals(ys.asReversed()[index], y, 0f) }
         // Draft kept after keyboard closes centers instead of restoring the hidden cards.
         assertEquals(320f, 14f + homeHeadingTranslation(200f, 14f, 0f, 60f, 700f, 700f, 0f, true, true, true), 0f)
+    }
+
+    @Test fun animatedImeComposerAndHeadingAreReversibleTogether() {
+        val progress = ImeVisualProgress()
+        val samples = listOf(0, 20, 55, 100, 180, 260, 320)
+        fun positions(insets: List<Int>, source: Int, target: Int): List<Pair<Int, Float>> =
+            insets.map { inset ->
+                val p = progress.resolve(inset, source, target, 160, true, false)
+                val composerHeight = interpolateImePixel(48, 92, composerVisualProgress(false, false, p))
+                val currentHeight = (700 - inset - (composerHeight - 48)).toFloat()
+                val headingY = 14f + homeHeadingTranslation(200f, 14f, 0f, 60f,
+                    currentHeight, 700f, 1f - p, true, true, false)
+                val quickLoss = 700f - currentHeight
+                if (quickLoss >= 80f) assertEquals(0f, homeQuickRowsSpaceAlpha(quickLoss, 80f), 0f)
+                composerHeight to headingY
+            }
+        val opening = positions(samples, 0, 320)
+        val closing = positions(samples.reversed(), 320, 0)
+        assertEquals(opening.reversed(), closing)
+        assertTrue(opening.zipWithNext().all { (before, after) ->
+            after.first >= before.first && after.second <= before.second
+        })
     }
 
     @Test fun headingCompensatesScrolledDeckAndFitsShortViewportAtLargeFont() {

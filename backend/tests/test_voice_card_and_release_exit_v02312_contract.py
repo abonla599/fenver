@@ -96,7 +96,7 @@ def test_voice_screen_is_compact_bottom_card():
     assert "WaveBars(level, waveInk, bars = 24)" in body, "波纹搬进窄卡：24 根够用"
     assert "pointerInput" not in body, \
         "覆盖层绝不挂 pointerInput：吃了事件录音状态机就断（锚点在输入位）"
-    assert ".then(voiceMod)" in CHAT and "Box(Modifier.weight(1f).heightIn(min = 42.dp)" in CHAT, \
+    assert ".then(voiceMod)" in CHAT and "Box(Modifier.fillMaxWidth().heightIn(min = 42.dp)" in CHAT, \
         "手势锚点仍钉在输入位 Box 上，卡片出现不挪锚点"
 
 

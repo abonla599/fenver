@@ -40,7 +40,7 @@ def test_home_deck_and_quick_rows_live_in_fixed_sibling_viewport():
     assert '.verticalScroll(scroll, enabled = expanded && interactive)' in hero
     assert 'HomeStarterRows(quickPrompts, maxHeight = quickHeight.dp, enabled = compactReady && interactive,' in hero
     assert 'Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")' in hero
-    assert 'alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()' in hero
+    assert 'alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.quickRowsOpacity(liftPx)' in hero
     quick = DECK.split("private fun HomeStarterRows(", 1)[1]
     assert "if (enabled) Modifier.verticalScroll(scroll) else Modifier.clearAndSetSemantics {}" in quick
     assert "prompts.take(3).forEach" in quick
@@ -77,7 +77,7 @@ def assert_layer_only_contract(source):
     quick = source.split("private fun HomeStarterRows(", 1)[1]
     assert "heightIn(max = maxHeight)" in quick and "maxHeight *" not in quick
     assert "progress.floatValue" not in quick
-    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()" in hero
+    assert "alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.quickRowsOpacity(liftPx)" in hero
 
 
 def test_deck_measurement_and_quick_rows_do_not_follow_progress():
@@ -524,3 +524,24 @@ def test_body_tap_is_distinct_and_only_explicit_text_send_adds_visible_context()
             assert_body_action_contract(UI.replace(before, after, 1) if where == "chat" else UI,
                                         DECK.replace(before, after, 1) if where == "deck" else DECK,
                                         lease.replace(before, after, 1) if where == "lease" else lease)
+
+
+def assert_starter_hit_area(source):
+    quick = source.split("private fun HomeStarterRows(", 1)[1]
+    assert "Column(modifier.widthIn(max = 440.dp).fillMaxWidth().heightIn(max = maxHeight)" in quick
+    # The row itself must wrap its contents; only its non-clickable parent spans
+    # the viewport. Preserve min touch height, padding and the actual callback.
+    row = quick.split("Row(Modifier", 1)[1].split("verticalAlignment = Alignment.CenterVertically", 1)[0]
+    assert ".heightIn(min = 48.dp)" in row
+    assert "fillMaxWidth()" not in row and "weight(" not in row and "matchParentSize()" not in row
+    assert 'if (enabled) Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }' in row
+    assert ".padding(horizontal = 8.dp, vertical = 5.dp)" in row
+    assert quick.count(".clickable(") == 1
+
+
+def test_starter_only_icon_and_label_respond_to_tap():
+    assert_starter_hit_area(DECK)
+    with pytest.raises(AssertionError):
+        prefix, quick = DECK.split("private fun HomeStarterRows(", 1)
+        assert_starter_hit_area(prefix + "private fun HomeStarterRows(" + quick.replace(
+            "Row(Modifier.heightIn(min = 48.dp)", "Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)", 1))

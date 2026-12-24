@@ -57,6 +57,8 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationSource
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -124,6 +126,8 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -483,7 +487,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         modelCardError = ""
     }
     var drawerTick by remember { mutableStateOf(0) }
-    var settingsPage by remember { mutableStateOf<String?>(null) }  // null=关；""=一级列表
+    var settingsPage by remember(navigationStore) { mutableStateOf<String?>(null) }  // null=关；""=一级列表
+    // A top-bar avatar opens its own display-only profile, not the settings list.
+    // Keep the origin only while navigating a real settings/account subpage.
+    var profileIdentity by remember(navigationStore) { mutableStateOf<ProfileCenterIdentity?>(null) }
+    var profileDirectPage by remember(navigationStore) { mutableStateOf<String?>(null) }
+    val profileOpen = profileIdentity != null && settingsPage == null
+
     // 这一轮的 run_id：从 start 帧/onRun 抓来存着——"停止"要打服务端 cancel 就认它，
     // 断线续播也认它。没有它就退化成只能本地断连（等于没停生产）。
     var editingIndex by remember { mutableStateOf<Int?>(null) }
@@ -2140,15 +2150,29 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Older ROMs still get the measured window fallback from VoiceUi.
     val density = LocalDensity.current
     val imeInsets = WindowInsets.ime
+    val imeSource = WindowInsets.imeAnimationSource
+    val imeTarget = WindowInsets.imeAnimationTarget
     val imeKeyboardUp by remember(imeInsets, density) {
         derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }
     }
     val frameKeyboardUp = rememberKeyboardVisible()
     val keyboardUp = imeKeyboardUp || frameKeyboardUp
+    // This lambda is consumed only by composer measurement and home graphics layers.
+    // Normalize against BOTH animation endpoints so opening and closing are reversible.
+    // Older resize-only ROMs still use their measured visibility fallback.
+    val configuration = LocalConfiguration.current
+    val insetView = LocalView.current
+    val imeProgressState = remember(insetView, configuration.orientation, configuration.screenWidthDp, density) {
+        ImeVisualProgress()
+    }
+    val imeProgress = {
+        imeProgressState.resolve(imeInsets.getBottom(density), imeSource.getBottom(density),
+            imeTarget.getBottom(density), with(density) { 160.dp.roundToPx() },
+            frameKeyboardUp, animScaleOff)
+    }
     // Keep the field mounted and expand BEFORE the IME begins. Once visible,
     // ownership hands off to the real keyboard signal without a second layout switch.
     val typingSurface = keyboardUp || fieldPending
-    val configuration = LocalConfiguration.current
     val hardwareKeyboardConnected =
         (configuration.keyboard == Configuration.KEYBOARD_QWERTY ||
             configuration.keyboard == Configuration.KEYBOARD_12KEY) &&
@@ -2166,7 +2190,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         else {
             // Wait for the pending composition to mount/expand the TextField.
             withFrameNanos { }
-            if (!fieldPending || !hostCurrent() || voiceMode || voice.listening) {
+            if (!fieldPending || !hostCurrent() || voiceMode || voice.listening || profileIdentity != null) {
                 fieldPending = false
                 return@LaunchedEffect
             }
@@ -2199,13 +2223,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceHoldMod = Modifier.voiceHold(
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
-        enabled = { voiceCurrent(voiceOrigin) && !busy && !voice.listening && !preparingSend &&
+        enabled = { voiceCurrent(voiceOrigin) && profileIdentity == null && !busy && !voice.listening && !preparingSend &&
             (voiceMode || (input.text.isEmpty() && !keyboardUp)) &&
             (voiceMode || (!fieldPending && !hardwareTyping)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
-        onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode) fieldPending = true },
+        onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode && profileIdentity == null) fieldPending = true },
         onStart = start@{
-            if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening) return@start
+            if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening || profileIdentity != null) return@start
             if (!voice.available) {
                 setStatus("这台设备没有语音识别服务，用不了按住说话", true)
             } else if (ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -2292,13 +2316,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))
     val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())
     val showHome = homeContentReady && homeInputReady && !voice.listening
-    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
+    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null && !profileOpen &&
         selectedHomeRecommendation == null && !attachOpen &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
     val currentHomeAllowed by rememberUpdatedState(homeDeckInteractive)
     val homeFocusInteractive = homeContentReady && !preparingSend && selectedHomeRecommendation != null &&
         pending.isEmpty() && replyDraft == null && !voice.listening &&
-        !modelMenuOpen && !attachOpen && settingsPage == null &&
+        !modelMenuOpen && !attachOpen && settingsPage == null && !profileOpen &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
     val currentHomeFocusAllowed by rememberUpdatedState(homeFocusInteractive)
     LaunchedEffect(homeContentReady, pending.isEmpty(), replyDraft, voice.listening) {
@@ -2322,7 +2346,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Paid prediction is opt-in, one-shot and non-blocking. Local phrases are immediate.
     val modelSuggestionsOn = Prefs.followUpModelEnabled(identityId, homeServer)
     val turnPredictionKey = followUps.modelKey(sessionId, sessionEpoch, finalAssistant)
-    val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null &&
+    val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null && !profileOpen &&
         !modelMenuOpen && drawerState.currentValue == DrawerValue.Closed) {
         if (showTurnFollowUps) turnPredictionKey else null
     } else null
@@ -2457,7 +2481,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // 「非常影响观感」）：录音进行中锁死抽屉滑动手势——手指正占在语音状态机上，
         // 任何横向拖拽都不该再被第二套手势抢走。松手退场即恢复。
         // （此参数名按 material3 BOM 2024.06.00 定；新版改名了，别照旧名写——CI 红过一次）
-        gesturesEnabled = !voice.listening,
+        gesturesEnabled = !voice.listening && !profileOpen,
         drawerContent = {
             SessionDrawer(
                 tick = drawerTick,
@@ -2482,10 +2506,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         openSession(id); closeDrawer()
                     }
                 },
-                onMemory = { settingsPage = "memory"; closeDrawer() },
-                onTasks = { settingsPage = "tasks"; closeDrawer() },
-                onSettings = { settingsPage = ""; closeDrawer() },
-                onModelService = { settingsPage = "providers"; closeDrawer() },
+                onMemory = { profileIdentity = null; profileDirectPage = null; settingsPage = "memory"; closeDrawer() },
+                onTasks = { profileIdentity = null; profileDirectPage = null; settingsPage = "tasks"; closeDrawer() },
+                onSettings = { profileIdentity = null; profileDirectPage = null; settingsPage = ""; closeDrawer() },
+                onModelService = { profileIdentity = null; profileDirectPage = null; settingsPage = "providers"; closeDrawer() },
                 hostCurrent = ::drawerCurrent,
                 onPrepareDelete = ::prepareSessionDelete,
                 deleteIntentCurrent = ::pendingSessionDelete,
@@ -2511,10 +2535,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
                     onOpenAccount = {
-                        if (hostCurrent() && !voice.listening) {
-                            stashIme()
-                            attachOpen = false; modelMenuOpen = false
-                            settingsPage = "accounts"
+                        if (drawerCurrent() && !voice.listening && settingsPage == null) {
+                            val me = synchronized(Prefs) {
+                                if (drawerCurrent()) Prefs.readIdentities()
+                                    .find { it.userId == catalogIdentity.owner } else null
+                            }
+                            if (me != null && drawerCurrent()) {
+                                stashIme()
+                                attachOpen = false; closeModelMenu()
+                                closeDrawer()
+                                profileDirectPage = null
+                                profileIdentity = ProfileCenterIdentity(
+                                    me.username.ifBlank { "当前账号" },
+                                    if (me.role == "admin") "当前账号 · 管理员" else "当前账号 · 普通用户")
+                            }
                         }
                     },
                 )
@@ -2827,7 +2861,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 headingOnly = homeHeadingOnly,
                                 focusMode = selectedHomeRecommendation != null && !voice.listening,
                                 reduceMotion = animScaleOff,
-                                imeBottomPx = { imeInsets.getBottom(density) },
+                                imeProgress = imeProgress,
                             ) { imeLayers ->
                                 HomeDeckHost(
                                     deckScope = HomeDeckScope(identityId, homeServer, card.sid, homeEpoch),
@@ -2953,6 +2987,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         },
                         keyboardUp = keyboardUp,
                         openingIme = fieldPending,
+                        imeProgress = imeProgress,
                         onComposerFocus = { focused ->
                             val lostFocus = composerHadFocus[0] && !focused
                             composerHadFocus[0] = focused
@@ -3265,6 +3300,31 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
+    val displayedProfile = profileIdentity
+    if (displayedProfile != null) {
+        val profileCurrent = drawerCurrent()
+        LaunchedEffect(displayedProfile, profileCurrent) {
+            if (!profileCurrent && profileIdentity === displayedProfile) {
+                profileIdentity = null; profileDirectPage = null; settingsPage = null
+            }
+        }
+        if (profileOpen && profileCurrent) {
+            val displayedIdentity = displayedProfile
+            ProfileCenter(displayedIdentity,
+                onClose = {
+                    if (profileIdentity === displayedIdentity) {
+                        profileIdentity = null; profileDirectPage = null
+                    }
+                },
+                onOpenRoute = { route ->
+                    if (profileIdentity === displayedIdentity && drawerCurrent() && !voice.listening) {
+                        profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }
+                        settingsPage = route.settingsPage
+                    }
+                })
+        }
+    }
+
     // 设置弹层（.modal 手机档：底部出、一张弹层内换 view，不开第二层）。
     // 用户钦定出口只有两个：返回键 和 一级页右上角 ×。M3 1.6 的 ModalBottomSheet
     // 遮罩点击/下拉手势和返回键共用 onDismissRequest 分不开，也没有关手势的参数，
@@ -3278,7 +3338,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                           dismissOnBackPress = false)) {
             BackHandler {
                 val p = settingsPage ?: ""
-                settingsPage = if (p.isNotEmpty()) "" else null
+                settingsPage = profileSettingsDestination(p, profileDirectPage,
+                    if (p.isNotEmpty()) "" else null)
+                if (settingsPage == null) profileDirectPage = null
             }
             Box(Modifier.fillMaxSize()
                 .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.4f))) {
@@ -3290,15 +3352,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         cachedProviders = providers,
                         cachedProviderScope = providerProvenance,
                         accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
-                        onOpenPage = { settingsPage = it },
-                        onRequireAuth = { mode -> settingsPage = null; onRequireAuth(mode) },
+                        onOpenPage = { destination ->
+                            settingsPage = profileSettingsDestination(settingsPage, profileDirectPage, destination)
+                            if (settingsPage == null) profileDirectPage = null
+                        },
+                        onRequireAuth = { mode ->
+                            settingsPage = null; profileIdentity = null; profileDirectPage = null
+                            onRequireAuth(mode)
+                        },
                         onOpenUrl = onOpenUrl,
                         onModelsChanged = {
                             invalidateProviderRecords()
                             modelListReads.invalidate()
                             scope.launch { loadModelsNow() }
                         },
-                        onLoggedOut = { settingsPage = null; onLoggedOut() },
+                        onLoggedOut = {
+                            settingsPage = null; profileIdentity = null; profileDirectPage = null
+                            onLoggedOut()
+                        },
                         // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
                         canExport = messages.any { !it.transient },
                     )
@@ -3600,6 +3671,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                       canSend: Boolean, voiceMod: Modifier,
                       voiceMode: Boolean, onToggleVoice: () -> Unit,
                       keyboardUp: Boolean, openingIme: Boolean,
+                      imeProgress: () -> Float,
                       onComposerFocus: (Boolean) -> Unit,
                       voiceArmed: Boolean, voiceLive: Boolean,
                       voiceHintOn: Boolean, voiceHintLabel: String?,
@@ -3662,132 +3734,134 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
             vertical = controlMetrics.verticalPaddingDp.dp)) {
             // 输入位行：锚点 Box 三态同一个节点——收起/展开切换不销毁它，
             // 已按下的手指不会半路丢录音状态机（第 11 轮锚点槽位教训）。
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(controlGap)) {
-                if (!expanded) {
-                    // 收起左钮：麦克风=语音模式开关；语音模式换键盘图标
+            // The field mounts on the existing explicit focus intent, but the single
+            // voice/attachment control pair follows the IME's measured animation.
+            // No duplicate rows, competing timer, or extra inset padding.
+            Layout(
+                modifier = Modifier.fillMaxWidth(),
+                content = {
                     GhostCircleButton(onClick = onToggleVoice, size = controlSize,
                         fill = if (voiceMode) scheme.primaryContainer else null,
                         label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
                         if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))
                         else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
                     }
-                }
-                Box(Modifier.weight(1f).heightIn(min = 42.dp).then(voiceMod)
-                    .then(pasteGuardMod)
-                    .then(if (gateOn && !voiceLive) Modifier.semantics {
-                        contentDescription = if (voiceMode) "按住说话" else "$inputPlaceholder，点击输入文字，长按语音"
-                    } else Modifier),
-                    contentAlignment = if (gateOn) Alignment.Center else Alignment.TopStart) {
-                    if (gateOn) {
-                        if (voiceMode) Row(horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
-                            Spacer(Modifier.width(8.dp))
-                            Text("按住说话", fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Box(Modifier.fillMaxWidth().heightIn(min = 42.dp).then(voiceMod)
+                        .then(pasteGuardMod)
+                        .then(if (gateOn && !voiceLive) Modifier.semantics {
+                            contentDescription = if (voiceMode) "按住说话" else "$inputPlaceholder，点击输入文字，长按语音"
+                        } else Modifier),
+                        contentAlignment = if (gateOn) Alignment.Center else Alignment.TopStart) {
+                        if (gateOn) {
+                            if (voiceMode) Row(horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically) {
+                                FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
+                                Spacer(Modifier.width(8.dp))
+                                Text("按住说话", fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                            else Text(if (voiceLive) "正在听你说…" else inputPlaceholder,
+                                fontSize = 15.sp, color = text3Color(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        } else {
+                            CompositionLocalProvider(
+                                LocalTextToolbar provides nativeToolbar) {
+                            BasicTextField(
+                                value = input, onValueChange = onInput,
+                                textStyle = TextStyle(fontSize = 15.sp, lineHeight = 24.sp,
+                                    color = scheme.onSurface),
+                                cursorBrush = SolidColor(scheme.primary),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 200.dp)
+                                    .padding(horizontal = 6.dp, vertical = 7.dp)
+                                    .focusRequester(focusRequester)
+                                    // A newly focused text field (also when a draft already exists)
+                                    // cancels older delayed hides. Focus is NOT keyboard visibility.
+                                    .onFocusChanged { onComposerFocus(it.isFocused) }
+                                    // v0.28.3：兜底粘贴弹胶囊要贴着框——把根坐标量下来备着
+                                    .onGloballyPositioned { fieldRect[0] = it.boundsInRoot() },
+                                // 网页：Enter 发送、Shift+Enter 换行。手机键盘对位：Send 键=发送，
+                                // 键盘上的回车/换行键照常插入换行（Gboard 上 Shift 语义由键面自己给）。
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                                keyboardActions = KeyboardActions(onSend = { onSendKey() }),
+                                decorationBox = { inner ->
+                                    Box {
+                                        if (input.text.isEmpty())
+                                            Text(inputPlaceholder,
+                                                fontSize = 15.sp, color = text3Color(),
+                                                modifier = Modifier.padding(
+                                                    horizontal = 6.dp, vertical = 7.dp))
+                                        inner()
+                                    }
+                                },
+                            )
+                            }
                         }
-                        else Text(if (voiceLive) "正在听你说…" else inputPlaceholder,
-                            fontSize = 15.sp, color = text3Color(), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    } else {
-                        CompositionLocalProvider(
-                            LocalTextToolbar provides nativeToolbar) {
-                        BasicTextField(
-                            value = input, onValueChange = onInput,
-                            textStyle = TextStyle(fontSize = 15.sp, lineHeight = 24.sp,
-                                color = scheme.onSurface),
-                            cursorBrush = SolidColor(scheme.primary),
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 24.dp, max = 200.dp)
-                                .padding(horizontal = 6.dp, vertical = 7.dp)
-                                .focusRequester(focusRequester)
-                                // A newly focused text field (also when a draft already exists)
-                                // cancels older delayed hides. Focus is NOT keyboard visibility.
-                                .onFocusChanged { onComposerFocus(it.isFocused) }
-                                // v0.28.3：兜底粘贴弹胶囊要贴着框——把根坐标量下来备着
-                                .onGloballyPositioned { fieldRect[0] = it.boundsInRoot() },
-                            // 网页：Enter 发送、Shift+Enter 换行。手机键盘对位：Send 键=发送，
-                            // 键盘上的回车/换行键照常插入换行（Gboard 上 Shift 语义由键面自己给）。
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                            keyboardActions = KeyboardActions(onSend = { onSendKey() }),
-                            decorationBox = { inner ->
-                                Box {
-                                    if (input.text.isEmpty())
-                                        Text(inputPlaceholder,
-                                            fontSize = 15.sp, color = text3Color(),
-                                            modifier = Modifier.padding(
-                                                horizontal = 6.dp, vertical = 7.dp))
-                                    inner()
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(controlGap)) {
+                        if (busy) {
+                            // 生成中：右侧只留「停止」一枚，＋/发送都让位，避免误点
+                            Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
+                                .clickable(role = Role.Button, onClickLabel = "停止生成", onClick = onStop),
+                                contentAlignment = Alignment.Center) {
+                                Row(Modifier.heightIn(min = controlSize)
+                                    .background(scheme.surface, CircleShape)
+                                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(controlGap)) {
+                                    FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(controlIconSize))
+                                    Text("停止", fontSize = 14.sp, color = scheme.onSurface)
                                 }
-                            },
-                        )
-                        }
-                    }
-                }
-                // 第 13 轮（用户点名「模型切换放到加号旁边，不然我进去了怎么
-                // 找到」）：收起态也在 ＋ 左边挂模型钮，不展开输入框也能换模型。
-                // v0.39.x 驾驶舱：环钉在模型钮左边（与网页同序）——点环开账本、点钮仍开
-                // 模型清单，两个手势互不抢。（这两行各自保持 `if (chipVisible) X(...)` 单句
-                // 形状——v02312/v02313/v02314 的静态锁按原文吃这段的间距与整句，别折叠。）
-                if (!expanded) {
-                    // v0.41：模型钮与上下文环从输入卡退场（模型切换只在顶栏右上角那一处）
-                    // 收起右钮：＋附件面板开关；open 态整枚旋转 45° 变「×」语义
-                    GhostCircleButton(onClick = onToggleAttach, size = controlSize,
-                        rotation = if (attachOpen) 45f else 0f,
-                        fill = if (attachOpen) scheme.primaryContainer else null,
-                        label = if (attachOpen) "收起附件" else "添加附件") {
-                        FenverIcon(FenverIcon.Plus,
-                            if (attachOpen) scheme.primary else scheme.onSurface,
-                            Modifier.size(controlIconSize))
-                    }
-                }
-            }
-            if (expanded) {
-                // 下行（对标图 2）：[声纹] [模型钮] … [＋] [发送/停止]。相机钮从输入条
-                // 退役（＋面板里「相机」tile 照旧），腾出的位置给豆包同款声纹/模型钮。
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(controlGap)) {
-                    GhostCircleButton(onClick = onToggleVoice, size = controlSize,
-                        fill = if (voiceMode) scheme.primaryContainer else null,
-                        label = if (voiceMode) "切换到键盘输入" else "切换到语音输入") {
-                        if (voiceMode) FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))
-                        else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))
-                    }
-                    // v0.41：输入卡里不再有模型钮/上下文环——用户点名「对话框的模型切换删了吧，
-                    // 右上角不是有了吗」。模型切换只保留顶栏那一处，上下文长度也已撤掉，
-                    // 这一行只放每轮都要按的东西：[声纹] … [＋] [发送]。
-                    Spacer(Modifier.weight(1f))
-                    if (busy) {
-                        // 生成中：右侧只留「停止」一枚，＋/发送都让位，避免误点
-                        Box(Modifier.heightIn(min = 48.dp).clip(CircleShape)
-                            .clickable(role = Role.Button, onClickLabel = "停止生成", onClick = onStop),
-                            contentAlignment = Alignment.Center) {
-                            Row(Modifier.heightIn(min = controlSize)
-                                .background(scheme.surface, CircleShape)
-                                .padding(horizontal = 12.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(controlGap)) {
-                                FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(controlIconSize))
-                                Text("停止", fontSize = 14.sp, color = scheme.onSurface)
                             }
-                        }
-                    } else {
-                        GhostCircleButton(onClick = onToggleAttach, size = controlSize,
-                            rotation = if (attachOpen) 45f else 0f,
-                            fill = if (attachOpen) scheme.primaryContainer else null,
-                            label = if (attachOpen) "收起附件" else "添加附件") {
-                            FenverIcon(FenverIcon.Plus, if (attachOpen) scheme.primary else scheme.onSurface,
-                                Modifier.size(controlIconSize))
-                        }
-                        if (canSend) {
-                            // 发送：与工具同尺寸的实心 primary 圆钮，无光晕。
-                            GhostCircleButton(onClick = onSend, size = controlSize,
-                                fill = scheme.primary, label = "发送消息") {
-                                FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))
+                        } else {
+                            GhostCircleButton(onClick = onToggleAttach, size = controlSize,
+                                rotation = if (attachOpen) 45f else 0f,
+                                fill = if (attachOpen) scheme.primaryContainer else null,
+                                label = if (attachOpen) "收起附件" else "添加附件") {
+                                FenverIcon(FenverIcon.Plus, if (attachOpen) scheme.primary else scheme.onSurface,
+                                    Modifier.size(controlIconSize))
+                            }
+                            if (canSend && expanded) {
+                                // 发送：与工具同尺寸的实心 primary 圆钮，无光晕。
+                                GhostCircleButton(onClick = onSend, size = controlSize,
+                                    fill = scheme.primary, label = "发送消息") {
+                                    FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))
+                                }
                             }
                         }
                     }
+                },
+            ) { measurables, constraints ->
+                val width = constraints.maxWidth
+                val gap = controlGap.roundToPx()
+                val rowGap = 2.dp.roundToPx()
+                val fraction = composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())
+                val loose = Constraints(maxWidth = width, maxHeight = constraints.maxHeight)
+                val voiceButton = measurables[0].measure(loose)
+                val actions = measurables[2].measure(loose)
+                val compactLeft = (voiceButton.width + gap).coerceAtMost(width)
+                val compactRight = (actions.width + gap).coerceAtMost(width - compactLeft)
+                // Let controls clear the text vertically before its width grows.
+                val widthFraction = ((fraction - 0.95f) / 0.05f).coerceIn(0f, 1f)
+                val left = interpolateImePixel(compactLeft, 0, widthFraction)
+                val right = interpolateImePixel(compactRight, 0, widthFraction)
+                val field = measurables[1].measure(Constraints(
+                    minWidth = (width - left - right).coerceAtLeast(0),
+                    maxWidth = (width - left - right).coerceAtLeast(0),
+                    maxHeight = constraints.maxHeight,
+                ))
+                val controlHeight = maxOf(voiceButton.height, actions.height)
+                val compactHeight = maxOf(field.height, controlHeight)
+                val expandedHeight = field.height + rowGap + controlHeight
+                val height = interpolateImePixel(compactHeight, expandedHeight, fraction)
+                    .coerceIn(constraints.minHeight, constraints.maxHeight)
+                fun controlY(childHeight: Int): Int =
+                    interpolateImePixel((compactHeight - childHeight) / 2,
+                        field.height + rowGap + (controlHeight - childHeight) / 2, fraction)
+                layout(width, height) {
+                    field.placeRelative(left, interpolateImePixel((compactHeight - field.height) / 2, 0, fraction))
+                    voiceButton.placeRelative(0, controlY(voiceButton.height))
+                    actions.placeRelative(width - actions.width, controlY(actions.height))
                 }
             }
             // 语音修复行（第 5 轮点名开麦 → 第 6 轮加换引擎）：真机证明这台手机的

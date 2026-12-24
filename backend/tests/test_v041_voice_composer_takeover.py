@@ -21,8 +21,12 @@ def test_recording_hides_entire_composer_without_removing_its_pointer_owner():
     assert "voiceMod = voiceHoldMod" in composer
     assert "if (!voice.listening)" not in composer
     assert "AnimatedVisibility(visible = !voice.listening" not in composer
-    # The same pointer owner remains inside the same input-card layout.
-    assert re.search(r"Box\(Modifier\.weight\(1f\)\.heightIn\(min = 42.dp\)\.then\(voiceMod\)", CHAT)
+    # The same pointer owner remains inside the same measured input-card layout.
+    card = CHAT.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
+    assert card.count(".then(voiceMod)") == 1
+    assert "Layout(" in card and "measurables[1].measure(Constraints(" in card
+    assert "field.placeRelative(left," in card
+    assert re.search(r"Box\(Modifier\.fillMaxWidth\(\)\.heightIn\(min = 42.dp\)\.then\(voiceMod\)", CHAT)
     assert re.search(r"if \(voice\.listening\) \{\s*VoiceScreen\(voice\.heard, \{ voice\.level \}, voiceCancel,\s*"
                      r"Modifier\.align\(Alignment\.BottomCenter\)\)", CHAT)
     screen = VOICE.split("fun VoiceScreen(", 1)[1].split("private fun WaveBars(", 1)[0]

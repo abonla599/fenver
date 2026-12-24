@@ -70,7 +70,7 @@ def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
     assert ".semantics { selected = active }" in DRAWER
     assert "onRefreshSessions()" in DRAWER and "Api.listSessions(" not in DRAWER
     assert "gesturesEnabled = !voice.listening" in CHAT
-    assert 'onSettings = { settingsPage = ""; closeDrawer() }' in CHAT
+    assert 'onSettings = { profileIdentity = null; profileDirectPage = null; settingsPage = ""; closeDrawer() }' in CHAT
 
 
 
@@ -130,7 +130,10 @@ def test_compact_chat_navigation_keeps_account_and_model_accessible():
     assert "sessionTitle = topTitle" in wire
     assert 'accountName = Prefs.username.ifBlank { "未登录" }' in wire
     assert 'onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }' in wire
-    assert 'settingsPage = "accounts"' in wire and "hostCurrent() && !voice.listening" in wire
+    assert 'settingsPage = "accounts"' not in wire
+    assert "drawerCurrent() && !voice.listening && settingsPage == null" in wire
+    assert "profileIdentity = ProfileCenterIdentity(" in wire
+    assert "Prefs.readIdentities()" in wire and ".find { it.userId == catalogIdentity.owner }" in wire
     assert "onOpenDrawer = { scope.launch { drawerState.open() } }" in wire
     assert "Modifier.fillMaxWidth().heightIn(min = 56.dp).background(scheme.surface)" in top
     assert "Column(" not in top

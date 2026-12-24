@@ -44,8 +44,8 @@ android {
     buildTypes {
         debug {
             // 独立交互候选与第一版 MVVM 预览并存；不同 CI 的调试签名也不要求覆盖。
-            applicationIdSuffix ".recommendation.mvvm.preview"
-            versionNameSuffix "-mvvm-recommendation-preview"
+            applicationIdSuffix ".v042ime.mvvm.preview"
+            versionNameSuffix "-v042-ime-preview"
         }
         release {
             minifyEnabled false

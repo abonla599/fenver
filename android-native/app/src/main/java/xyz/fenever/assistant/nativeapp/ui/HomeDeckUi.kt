@@ -379,7 +379,8 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                 modifier = Modifier.align(Alignment.BottomCenter).testTag("home-quick-rows")
                     .graphicsLayer {
                         compositingStrategy = CompositingStrategy.ModulateAlpha
-                        alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.recommendationOpacity()
+                        translationY = imeLayers.quickRowsTranslation()
+                        alpha = (1f - progress.floatValue).coerceIn(0f, 1f) * imeLayers.quickRowsOpacity(liftPx)
                     },
                 onSuggestion = onSuggestion)
         }
@@ -540,7 +541,10 @@ private fun HomeStarterRows(prompts: List<String>, maxHeight: Dp, enabled: Boole
                 HomeStarterKind.EXPLORE -> FenverIcon.TraceEye
                 HomeStarterKind.LEARN -> FenverIcon.File
             }
-            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+            // Only the actual suggestion (icon, label and modest padding) is
+            // tappable. The full-width column still owns layout/vertical scroll;
+            // the blank area beside a short prompt must not fill the composer.
+            Row(Modifier.heightIn(min = 48.dp)
                 .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }
                     else Modifier.clearAndSetSemantics {})
                 .padding(horizontal = 8.dp, vertical = 5.dp),

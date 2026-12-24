@@ -46,7 +46,7 @@ def test_field_not_mounted_while_voice_gate_armed():
         re.search(r"if \(gateOn\) \{", CHAT), \
         "接管分支三段式（第 12 轮起收进 gateOn）：语音模式/闸门/录音中都走同一个 " \
         "Box——分支翻面会掐死 pointerInput 协程，onFinish 就永远不回了"
-    takeover = re.search(r"if \(gateOn\) \{([\s\S]*?)\n                    \} else \{", CHAT)
+    takeover = re.search(r"if \(gateOn\) \{([\s\S]*?)\n\s+\} else \{", CHAT)
     assert takeover and "BasicTextField" not in takeover.group(1), \
         "接管分支里不许出现文本框：没框没焦点，键盘压根没有可闪的载体"
     assert re.search(r"else \{[\s\S]{0,900}BasicTextField\(", CHAT), \
@@ -63,7 +63,7 @@ def test_short_tap_forwards_to_remount_field():
         "else if (!movedOut && released) { settled = true; tap() }" in VOICE
     assert "down.consume()" in VOICE, \
         "闸门生效就把按下在 Initial 段吃掉：把『绝不冒键盘』钉死在事件源头"
-    assert re.search(r"onTap = \{ if \(voiceCurrent\(voiceOrigin\) && !voiceMode\) fieldPending = true \}", CHAT), \
+    assert re.search(r"onTap = \{ if \(voiceCurrent\(voiceOrigin\) && !voiceMode && profileIdentity == null\) fieldPending = true \}", CHAT), \
         "短按记一笔 fieldPending：语音模式里的短按不该抢着挂字"
     assert "LaunchedEffect(fieldPending, keyboardUp)" in CHAT, \
         "挂回走效果：等重组把文本框挂上再聚焦请键盘"
