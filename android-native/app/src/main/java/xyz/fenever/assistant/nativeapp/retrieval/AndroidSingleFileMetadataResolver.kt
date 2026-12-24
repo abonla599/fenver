@@ -74,7 +74,8 @@ internal class AndroidSingleFileMetadataResolver(private val context: Context,
                 return@use null
             if (!hasExactReadGrant(uri)) return@use null
             val name = row.getString(nameColumn)
-            if (!hasExactReadGrant(uri) || !SingleFileMetadataValidator.validName(name)) return@use null
+            if (!hasExactReadGrant(uri) || !SingleFileMetadataValidator.validName(name) ||
+                !SingleFileUri.matchesDeclaredName(uri, name)) return@use null
             val sizeColumn = row.getColumnIndex(OpenableColumns.SIZE)
             val size = if (sizeColumn < 0 || row.isNull(sizeColumn)) null else {
                 if (row.getType(sizeColumn) != Cursor.FIELD_TYPE_INTEGER || !hasExactReadGrant(uri)) return@use null

@@ -6,20 +6,80 @@ import java.util.Locale
 import java.util.concurrent.CancellationException
 
 /** Exact selected content locator, not proof of local origin or provider type.
- * Initial policy accepts a document-shaped locator only; no path expansion,
- * normalization, fallback, generic provider navigation or tree scope. */
+ * Standard document ID behavior is unchanged. For a non-document locator only
+ * a bounded, literal ASCII filename terminal is admitted; that name must then
+ * exactly match provider-declared metadata and have a non-directory MIME. No
+ * canonicalization, fallback, enumeration, path opening or tree scope. */
 internal object SingleFileUri {
     private val authority = Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*")
     private val id = Regex("[A-Za-z0-9._~:%-]+")
-    fun valid(raw: String): Boolean {
-        if (raw.length !in 1..4096 || raw.any { it.code !in 0x21..0x7e }) return false
-        val parsed = try { URI(raw) } catch (_: Exception) { return false }
-        val host = parsed.rawAuthority ?: return false
+    private val literalSegment = Regex("[A-Za-z0-9_-][A-Za-z0-9._~-]{0,127}")
+    private val filename = Regex("[A-Za-z0-9_-][A-Za-z0-9._~-]{0,115}\\.[A-Za-z0-9]{1,10}")
+    private val reserved = setOf("document", "tree", "children", "root", "roots",
+        "search", "recent", "collection", "collections", "list", "items", "directory", "directories")
+
+    /** Pure validated shape; never expose the terminal or locator through toString. */
+    private sealed interface Shape {
+        data object DocumentId : Shape
+        class LiteralFile(val terminal: String) : Shape {
+            override fun toString() = "LiteralFile(redacted)"
+        }
+    }
+
+    fun valid(raw: String): Boolean = shape(raw) != null
+
+    /** Exact metadata binding. The literal branch cannot treat a provider ID
+     * or a parent path as a filename, and never reconstructs a locator. */
+    fun matchesDeclaredName(raw: String, name: String): Boolean = when (val shape = shape(raw)) {
+        null -> false
+        Shape.DocumentId -> true
+        is Shape.LiteralFile -> shape.terminal == name
+    }
+
+    /** A null MIME remains unknown for standard document IDs only. For the
+     * literal alternative an explicit valid, non-directory MIME is required;
+     * it is still provider-declared and never proof of file contents. */
+    fun matchesDeclaredMime(raw: String, mime: String?): Boolean = when (shape(raw)) {
+        null -> false
+        Shape.DocumentId -> true
+        is Shape.LiteralFile -> {
+            val type = mime?.lowercase(Locale.ROOT)
+            type != null && SingleFileMetadataValidator.validDeclaredMime(mime) &&
+                !type.startsWith("vnd.android.cursor.dir/") &&
+                type.substringAfter('/') !in setOf("directory", "folder", "collection",
+                    "x-directory", "x-folder", "x-collection")
+        }
+    }
+
+    private fun shape(raw: String): Shape? {
+        if (raw.length !in 1..4096 || raw.any { it.code !in 0x21..0x7e }) return null
+        val parsed = try { URI(raw) } catch (_: Exception) { return null }
+        val host = parsed.rawAuthority ?: return null
         if (parsed.scheme != "content" || parsed.isOpaque || parsed.rawQuery != null ||
             parsed.rawFragment != null || host.length !in 1..255 || !authority.matches(host) ||
-            host.lowercase(Locale.ROOT).startsWith("xyz.fenever.assistant")) return false
-        val path = parsed.rawPath?.split('/') ?: return false
-        if (path.size != 3 || path[0] != "" || path[1] != "document" || !id.matches(path[2])) return false
+            host.lowercase(Locale.ROOT).startsWith("xyz.fenever.assistant")) return null
+        val path = parsed.rawPath?.split('/') ?: return null
+        if (path.size == 3 && path[0] == "" && path[1] == "document") {
+            if (!id.matches(path[2])) return null
+            if (!validDocumentId(parsed)) return null
+            return Shape.DocumentId
+        }
+        // Literal branch only: no percent escapes (including encoded spaces,
+        // Unicode or separators), no generic numeric IDs, no hidden/ambiguous
+        // segments. Check decoded equality without using it to rewrite the URI.
+        if (path.size !in 2..9 || path[0] != "" || parsed.rawPath != parsed.path) return null
+        val parts = path.drop(1)
+        if (parts.any { !literalSegment.matches(it) || it.endsWith('.') ||
+                it.contains("..") || it.lowercase(Locale.ROOT) in reserved }) return null
+        val terminal = parts.last()
+        if (!filename.matches(terminal)) return null
+        val stem = terminal.substringBeforeLast('.')
+        if (stem.lowercase(Locale.ROOT) in reserved) return null
+        return Shape.LiteralFile(terminal)
+    }
+
+    /** Preserve the previous document-ID lexical policy without modification. */
+    private fun validDocumentId(parsed: URI): Boolean {
         val decoded = parsed.path ?: return false
         val documentId = decoded.removePrefix("/document/")
         if (documentId == decoded || documentId.isBlank() ||
@@ -115,10 +175,11 @@ internal object SingleFileMetadataValidator {
         return true
     }
     fun validName(value: String): Boolean = safeLabel(value, 256)
+    fun validDeclaredMime(value: String?): Boolean = value == null ||
+        (mime.matches(value) && !value.equals("vnd.android.document/directory", ignoreCase = true))
+
     fun validMetadata(value: SingleFileMetadata): Boolean =
-        validName(value.name) &&
-            (value.declaredMime == null || (mime.matches(value.declaredMime) &&
-                !value.declaredMime.equals("vnd.android.document/directory", ignoreCase = true))) &&
+        validName(value.name) && validDeclaredMime(value.declaredMime) &&
             (value.sizeBytes == null || value.sizeBytes >= 0)
 
     private fun matchKey(value: String): String =
@@ -206,12 +267,14 @@ internal class SingleFileMetadataHandoff(
             val fields = resolver.queryOpenableMetadata(item.uri)
             if (!grant(item, Phase.READING) || fields == null ||
                 !SingleFileMetadataValidator.validName(fields.name) ||
+                !SingleFileUri.matchesDeclaredName(item.uri, fields.name) ||
                 (fields.sizeBytes != null && fields.sizeBytes < 0)) return fail()
             if (!grant(item, Phase.READING)) return fail()
             val mime = resolver.declaredMimeType(item.uri)
             if (!grant(item, Phase.READING)) return fail()
             val metadata = SingleFileMetadata(fields.name, mime, fields.sizeBytes)
-            if (!SingleFileMetadataValidator.validMetadata(metadata)) return fail()
+            if (!SingleFileMetadataValidator.validMetadata(metadata) ||
+                !SingleFileUri.matchesDeclaredMime(item.uri, mime)) return fail()
             return synchronized(this) {
                 if (!live(item, Phase.READING)) fail()
                 else { item.metadata = metadata; phase = Phase.READY; true }
