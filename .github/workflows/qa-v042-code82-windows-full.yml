@@ -16,13 +16,17 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: c1caecba70b87c61f22b9170b53d45f312a01ad4
+          ref: 9fc76c06e9fe36854bc464eff3cbfae0bee5c202
           fetch-depth: 0
           persist-credentials: false
       - name: Confirm exact frozen test source
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -ne 'c1caecba70b87c61f22b9170b53d45f312a01ad4') { throw 'Checkout is not the candidate SHA' }
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_EVENT_NAME -ne 'push' -or
+              $env:GITHUB_REF -ne 'refs/heads/qa/v042-code82-windows-full-20261224' -or
+              $env:GITHUB_REPOSITORY -ne 'abonla599/fenver') { throw 'wrong QA scope' }
+          if ((git rev-parse HEAD) -ne '9fc76c06e9fe36854bc464eff3cbfae0bee5c202') { throw 'Checkout is not the candidate SHA' }
           if (git status --porcelain) { throw 'Checkout is dirty' }
           git rev-parse HEAD
           git rev-parse 'HEAD^{tree}'
@@ -30,18 +34,6 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.12'
-      - name: Locate native Windows tools
-        shell: pwsh
-        run: |
-          $gitExe = (Get-Command git.exe -ErrorAction Stop).Source
-          $gitRoot = Split-Path -Parent (Split-Path -Parent $gitExe)
-          foreach ($relative in @('bin', 'ucrt64\bin', 'mingw64\bin', 'usr\bin')) {
-            $directory = Join-Path $gitRoot $relative
-            if (Test-Path -LiteralPath $directory -PathType Container) {
-              Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory
-            }
-          }
-          Get-Command git.exe, powershell.exe | Select-Object Name, Source
       - name: Install and verify locked Python dependencies
         shell: pwsh
         run: |
@@ -59,16 +51,74 @@ jobs:
           & $python -m pip check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $scripts
-      - name: Full native Windows regression (unfiltered)
+      - name: Full native Windows regression with isolated machine fixture (unfiltered)
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:GITHUB_EVENT_NAME -ne 'push' -or
+              $env:GITHUB_REF -ne 'refs/heads/qa/v042-code82-windows-full-20261224' -or
+              $env:GITHUB_REPOSITORY -ne 'abonla599/fenver') { throw 'wrong QA scope' }
           $qa = Join-Path $env:RUNNER_TEMP 'fenver-windows-full-qa'
           New-Item -ItemType Directory -Path $qa -Force | Out-Null
-          python --version
-          Get-Command bash.exe, openssl.exe -ErrorAction SilentlyContinue | Select-Object Name, Source
-          $PSNativeCommandUseErrorActionPreference = $false
-          python -m pytest backend/tests/ -q --tb=short --junitxml (Join-Path $qa 'pytest.xml') 2>&1 | Tee-Object -FilePath (Join-Path $qa 'pytest.log')
-          $rc = $LASTEXITCODE
+          $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE)
+          $scratch = Join-Path (Split-Path $workspace -Parent) "fenver-qa-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $scratch) { throw 'QA scratch already exists' }
+          if ([IO.Path]::GetPathRoot($scratch) -ne [IO.Path]::GetPathRoot($workspace)) { throw 'QA scratch must be on checkout drive' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $env:TEMP = $scratch
+          $env:TMP = $scratch
+          $env:PYTHONIOENCODING = 'utf-8'
+          $gitRoot = Split-Path -Parent (Split-Path -Parent (Get-Command git.exe -ErrorAction Stop).Source)
+          $bin = Join-Path $gitRoot 'bin'
+          $usrBin = Join-Path $gitRoot 'usr\bin'
+          $bash = Join-Path $bin 'bash.exe'
+          if (-not (Test-Path -LiteralPath $bash -PathType Leaf)) { throw 'Native Git Bash missing' }
+          $env:PATH = "$bin;$usrBin;$env:PATH"
+          $shellKind = & $bash --noprofile --norc -c 'uname -s'
+          if ($LASTEXITCODE -ne 0 -or $shellKind -notmatch '^(MINGW|MSYS)') { throw 'Native Git Bash unusable' }
+          $env:FENVER_QA_BASH = $bash
+          $expectedVenvPython = Join-Path $env:RUNNER_TEMP 'fenver-locked-qa-venv\Scripts\python.exe'
+          if ((Get-Command python.exe -ErrorAction Stop).Source -ne $expectedVenvPython) { throw 'QA Python not isolated' }
+          python -c "import os, pathlib, shutil; b=shutil.which('bash'); assert b and pathlib.Path(b).resolve() == pathlib.Path(os.environ['FENVER_QA_BASH']).resolve(), b; print('Git Bash selected:',b)"
+          if ($LASTEXITCODE -ne 0) { throw 'Python would select wrong Bash' }
+
+          # This read-only machine-contract fixture is a real registered task.
+          # No triggers or executable invocation; only this ephemeral worker.
+          function Get-QAMachineMatches {
+            @(Get-ScheduledTask | Where-Object {
+              $_.Actions.Execute -eq 'wscript.exe' -and $_.Actions.Arguments -like '*watchdog-hidden.vbs*'
+            })
+          }
+          if (@(Get-QAMachineMatches).Count -ne 0) { throw 'Unexpected pre-existing matching task on disposable worker' }
+          $taskName = "Fenver-QA-Only-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $vbs = Join-Path $scratch 'watchdog-hidden.vbs'
+          Set-Content -LiteralPath $vbs -Value 'WScript.Quit 0' -Encoding ascii
+          $argument = '"' + $vbs + '"'
+          $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument $argument -WorkingDirectory $scratch
+          $principal = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+          $settings = New-ScheduledTaskSettingsSet
+          $registered = $false
+          try {
+            Register-ScheduledTask -TaskName $taskName -TaskPath '\' -Action $action -Principal $principal -Settings $settings -ErrorAction Stop | Out-Null
+            $registered = $true
+            $matches = @(Get-QAMachineMatches)
+            if ($matches.Count -ne 1 -or $matches[0].TaskName -ne $taskName -or $matches[0].TaskPath -ne '\' -or
+                $matches[0].Actions.Arguments -ne $argument -or @($matches[0].Triggers | Where-Object {$_}).Count -ne 0 -or
+                -not $matches[0].Settings.Enabled) { throw 'Fixture identity or inertness verification failed' }
+            Write-Host 'Actual scheduler fixture verified: one enabled test task, no triggers'
+            python --version
+            $PSNativeCommandUseErrorActionPreference = $false
+            python -m pytest backend/tests/ -q --tb=short --basetemp (Join-Path $scratch 'pytest') --junitxml (Join-Path $qa 'pytest.xml') 2>&1 | Tee-Object -FilePath (Join-Path $qa 'pytest.log')
+            $rc = $LASTEXITCODE
+          } finally {
+            if ($registered) {
+              $owned = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction Stop
+              if ($owned.Actions.Execute -ne 'wscript.exe' -or $owned.Actions.Arguments -ne $argument) { throw 'Refusing cleanup of changed task identity' }
+              Unregister-ScheduledTask -TaskName $taskName -TaskPath '\' -Confirm:$false -ErrorAction Stop
+              if (@(Get-QAMachineMatches).Count -ne 0) { throw 'Fixture cleanup verification failed' }
+            }
+          }
           exit $rc
       - name: Upload full Windows diagnostic evidence
         if: always()
