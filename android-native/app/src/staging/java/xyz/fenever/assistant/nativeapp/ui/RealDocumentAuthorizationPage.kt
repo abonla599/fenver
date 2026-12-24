@@ -55,6 +55,7 @@ import xyz.fenever.assistant.nativeapp.retrieval.SelectionResult
 // Deliberately process-wide: a blocked provider cannot accumulate worker queues
 // or threads by navigating away and repeatedly re-entering the staging test.
 private val realMetadataWorker = B3BoundedMetadataWorker()
+internal fun b3SharedMetadataWorker(): B3BoundedMetadataWorker = realMetadataWorker
 private const val WORKER_DEADLINE_MILLIS = 15_000L
 private const val PICKER_DEADLINE_MILLIS = 120_000L
 

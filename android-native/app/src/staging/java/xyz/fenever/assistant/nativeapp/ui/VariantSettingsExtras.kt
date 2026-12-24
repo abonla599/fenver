@@ -43,12 +43,17 @@ internal object VariantSettingsExtras {
         // panels unmounts the previous panel, exhausting its temporary scope.
         var retrieval by remember(routeToken, identity) { mutableStateOf(false) }
         var realDocument by remember(routeToken, identity) { mutableStateOf(false) }
+        var compatDocument by remember(routeToken, identity) { mutableStateOf(false) }
         if (!allowed() || !routeCurrent() || Prefs.requestIdentity() != identity) {
             Text("合成验证不可用。")
             FenverButton("返回设置", onClick = onClose)
             return
         }
-        if (realDocument) {
+        if (compatDocument) {
+            TransientContentAuthorizationPage(routeToken, identity,
+                routeCurrent = { compatDocument && allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
+                onBack = { compatDocument = false }, onClose = onClose)
+        } else if (realDocument) {
             RealDocumentAuthorizationPage(routeToken, identity,
                 routeCurrent = { allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
                 onBack = { realDocument = false }, onClose = onClose)
@@ -62,6 +67,9 @@ internal object VariantSettingsExtras {
                 kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
             FenverButton("进入真实系统授权验证（仅测试文档）",
                 onClick = { if (allowed() && routeCurrent() && Prefs.requestIdentity() == identity) realDocument = true },
+                kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
+            FenverButton("进入临时内容选择兼容验证（独立测试）",
+                onClick = { if (allowed() && routeCurrent() && Prefs.requestIdentity() == identity) compatDocument = true },
                 kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
             ContextPage(routeToken, identity, routeCurrent, onClose)
         }
