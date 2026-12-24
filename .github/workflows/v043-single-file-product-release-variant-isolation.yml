@@ -1,0 +1,109 @@
+name: v0.43 single-file product unsigned release variant isolation QA
+
+on:
+  push:
+    branches:
+      - qa/v043-single-file-product-release-variant
+
+permissions:
+  contents: read
+
+jobs:
+  unsigned-release-isolation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/qa/v043-single-file-product-release-variant' && github.repository == 'abonla599/fenver' && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out exact frozen candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: a5b61e53ccd8e8c5752bdc778628b026275e5dc9
+          persist-credentials: false
+      - name: Verify candidate commit and tree
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = a5b61e53ccd8e8c5752bdc778628b026275e5dc9
+          test "$(git rev-parse HEAD^{tree})" = d0c3f43408f112dff7954243ea455d6b72074390
+          echo "FROZEN-CANDIDATE=ok"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: '8.7'
+          cache-disabled: true
+      - name: Build unsigned release only
+        run: |
+          set -eu
+          test -z "${APK_KEYSTORE:-}${APK_KEYSTORE_PASSWORD:-}${APK_KEY_ALIAS:-}${APK_KEY_PASSWORD:-}"
+          env -u APK_KEYSTORE -u APK_KEYSTORE_PASSWORD -u APK_KEY_ALIAS -u APK_KEY_PASSWORD gradle -p android-native --no-daemon --stacktrace :app:assembleRelease
+      - name: Check release application identity, signing absence, and every DEX
+        run: |
+          set -euo pipefail
+          trap 'rm -f android-native/app/build/outputs/apk/release/*.apk' EXIT
+          python3 - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import zipfile
+
+          outputs = list(Path("android-native/app/build/outputs/apk/release").glob("*.apk"))
+          assert len(outputs) == 1, "expected exactly one release APK"
+          apk = outputs[0]
+          tools = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+          bt = max((p for p in tools.iterdir() if re.fullmatch(r"\d+(?:\.\d+)+", p.name) and (p/"aapt").is_file() and (p/"apksigner").is_file()), key=lambda p: tuple(map(int, p.name.split("."))))
+          badging = subprocess.check_output([str(bt/"aapt"), "dump", "badging", str(apk)], text=True)
+          package = re.search(r"^package: name='([^']+)'", badging, re.M)
+          assert package and package.group(1) == "xyz.fenever.assistant.native", "unexpected release application ID"
+          result = subprocess.run([str(bt/"apksigner"), "verify", str(apk)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          assert result.returncode != 0, "release APK must not be signed by this QA job"
+          markers = {
+              "A_FIXTURE": ("SyntheticContextController", "synthetic-context-lab", "SYNTHETIC_SECRET_CANARY_ONLY"),
+              "B2_STAGE_CLASSES": ("SyntheticRetrievalController", "SyntheticRetrievalPage", "DormantSafPicker", "DormantDocumentRetrievalPort", "ExactDocumentBatchSelection", "ExactDocumentSelection", "DormantSafMetadataResolver", "ExactDocumentBatchParser", "SyntheticQuery", "SyntheticPickerView", "SyntheticRetrievalView", "SyntheticFileFixture", "DormantRetrievalHandoff", "RetrievalHandoffTicket"),
+              "B2_STAGE_LABELS": ("合成资料检索验证", "模拟选择固定资料", "模拟分享固定资料", "已授权仅本次前台模拟检索。", "文件名含「红色火星证明」", "文件名含「蓝色火星证明」", "文件名含「电路终稿」", "合成实验资料", "2026-12-差旅报销清单.xlsx", "实验报告-电路-终稿.pdf", "synthetic-retrieval"),
+              "B3_STAGE_CLASSES": ("ExplicitPickerRoundtripGate", "PickerRoundtripTicket", "B3FixtureMetadataResolver", "RealDocumentAuthorizationPageKt", "RealDocumentAuthorizationPage", "RealDocumentTestMount", "DocumentTestStep", "B3TestDocumentBoundaryKt", "B3SingleReceiptSlot", "B3BoundedMetadataWorker", "B3MountLease", "B3FixtureDisplay"),
+              "B3_STAGE_LABELS": ("Fenver-B3-Test", "fenver-stage-b3-", "真实系统授权验证（仅测试文档）", "进入真实系统授权验证（仅测试文档）"),
+              "COMPAT_STAGE_CLASSES": ("TransientContentPicker", "AndroidTransientContentMetadataResolver", "TransientContentUri", "TransientContentResult", "TransientContentTicket", "TransientOpenableMetadata", "TransientContentMetadataResolver", "TransientContentHandoff", "CompatDocumentTestStep", "CompatPickerTickets", "TransientContentTestMount", "TransientContentAuthorizationPage", "b3SharedMetadataWorker"),
+              "COMPAT_STAGE_LABELS": ("fenver-stage-b3-get-content-", "临时内容选择兼容验证（独立测试）", "进入临时内容选择兼容验证（独立测试）", "这是独立的 GET_CONTENT 选择方式", "临时选择我自行制作的测试文档", "仅本次临时选择的固定测试文档（不证明文件来源）", "核验本次选择 URI 的临时读取权限"),
+              "DIAGNOSTIC_STAGE": ("TransientContentRefusal", "TransientContentParse", "CompatMountRefusal", "测试状态码：", "FlagRefusalDetail", "TransientClipShape", "URI_SHAPE_ACCEPTED"),
+              "CHOOSER_STAGE": ("TransientContentMode", "CHOOSER_COMPAT", "fenver-stage-b3-chooser-content-", "进入系统应用选择兼容验证（独立测试）", "系统应用选择兼容验证（独立测试）", "通过系统选择器挑选测试文本文件", "URI_COMPAT_FIXTURE_TERMINAL", "URI_COMPAT_RESERVED_SEGMENT", "URI_COMPAT_PATH_LENGTH", "URI_COMPAT_LITERAL_SEGMENT", "transientFixtureNameMatches", "Fenver-B3-Test.txt"),
+          }
+          # The generic Android GET_CONTENT action may exist in third-party
+          # libraries; scan only standalone compatibility implementation markers.
+          with zipfile.ZipFile(apk) as z:
+              dex = [n for n in z.namelist() if n.lower().endswith(".dex")]
+              assert dex, "no DEX files found"
+              assert len(dex) == len(set(dex)), "duplicate DEX entries"
+              sigs = [n for n in z.namelist() if re.fullmatch(r"META-INF/[^/]+\.(SF|RSA|DSA|EC)", n, re.I)]
+              assert not sigs, "unexpected signing entries"
+              with apk.open("rb") as stream:
+                  stream.seek(max(0, z.start_dir - 16))
+                  assert stream.read(16) != b"APK Sig Block 42", "unexpected APK signing block"
+              counts = {key: 0 for key in markers}
+              required = ("SingleFileMetadataHandoff", "AndroidSingleFileMetadataResolver", "SingleFileMetadataDialog", "查找已选文件", "SingleFileMetadataRoute", "SingleFileMetadataPicker")
+              presence = {marker: 0 for marker in required}
+              for name in dex:
+                  data = z.read(name)
+                  assert data.startswith(b"dex\n"), "unexpected DEX header"
+                  for key, group in markers.items():
+                      counts[key] += sum(data.count(marker.encode("utf-8")) for marker in group)
+                  for marker in required:
+                      presence[marker] += data.count(marker.encode("utf-8"))
+              print("DEX_COUNT=" + str(len(dex)))
+              for key, count in counts.items():
+                  print(key + "_MARKERS_CHECKED=" + str(len(markers[key])))
+                  print(key + "_OCCURRENCES=" + str(count))
+              assert not any(counts.values()), "staging-only marker present in release DEX"
+              for marker in required:
+                  print("PRODUCT_MARKER=" + marker + " OCCURRENCES=" + str(presence[marker]))
+              assert all(presence.values()), "production single-file marker missing in release DEX"
+              print("PRODUCT_SINGLE_FILE_PRESENT=true")
+          print("RELEASE_APPLICATION_ID_MATCH=true")
+          print("UNSIGNED=true")
+          print("APK_BYTES=" + str(apk.stat().st_size))
+          print("APK_SHA256=" + hashlib.sha256(apk.read_bytes()).hexdigest())
+          print("RELEASE_VARIANT_ISOLATION=pass")
+          PY
