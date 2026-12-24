@@ -317,6 +317,15 @@ internal class SyntheticMetadataIndex(private val scope: RetrievalScope) {
         return candidate(entry, MatchBasis.FILTER_ONLY)
     }
 
+    /** Internal B2 simulation seam: resolve the exact grant, never a file or URI.
+     * Callers still must check the latest query ticket, explicit click and port authority. */
+    @Synchronized
+    fun syntheticGrantForCandidate(currentScope: RetrievalScope, ticket: CandidateTicket): SyntheticGrant? {
+        if (!current(currentScope) || !selectionGranted) return null
+        val key = ticket.keyFor(instance, revision) ?: return null
+        return entries[key]?.document?.grant
+    }
+
     /** Caller reports exact revocation/deletion; no fallback or implicit refresh. */
     @Synchronized
     fun revoke(currentScope: RetrievalScope, grant: SyntheticGrant): Boolean {

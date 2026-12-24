@@ -39,6 +39,28 @@ internal object VariantSettingsExtras {
 
     @Composable fun Page(routeToken: Any, identity: RenewalIdentity,
                          routeCurrent: () -> Boolean, onClose: () -> Unit) {
+        // Keep A’s existing staging route and controller independent. Switching
+        // panels unmounts the previous panel, exhausting its temporary scope.
+        var retrieval by remember(routeToken, identity) { mutableStateOf(false) }
+        if (!allowed() || !routeCurrent() || Prefs.requestIdentity() != identity) {
+            Text("合成验证不可用。")
+            FenverButton("返回设置", onClick = onClose)
+            return
+        }
+        if (retrieval) {
+            SyntheticRetrievalPage(routeToken, identity,
+                routeCurrent = { allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
+                onBack = { retrieval = false }, onClose = onClose)
+        } else {
+            FenverButton("进入合成资料检索验证（测试版）",
+                onClick = { if (allowed() && routeCurrent() && Prefs.requestIdentity() == identity) retrieval = true },
+                kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
+            ContextPage(routeToken, identity, routeCurrent, onClose)
+        }
+    }
+
+    @Composable private fun ContextPage(routeToken: Any, identity: RenewalIdentity,
+                         routeCurrent: () -> Boolean, onClose: () -> Unit) {
         val owner = LocalLifecycleOwner.current
         if (!allowed()) {
             Text("合成验证不可用。")
