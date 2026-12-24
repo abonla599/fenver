@@ -939,3 +939,23 @@ def test_the_generated_artifact_is_a_project_file_not_a_runtime_asset():
                           "backend/app/web/site/changelog.json"],
                          capture_output=True, timeout=60)
     assert res.returncode != 0, "changelog.json 被 .gitignore 挡住了：CI 那次 checkout 里不会有它"
+
+
+
+def test_candidate_log_is_not_a_claim_about_current_download():
+    # Exercise the real page JS rather than assuming a non-server-only note is public.
+    releases = [
+        {"version": "1.0.0", "title": "未来版", "server_only": False,
+         "intro": "候选说明（尚未发布）：待真机验证。", "sections": []},
+        {"version": "0.9.0", "title": "历史版", "server_only": False,
+         "intro": "历史更新；扫描功能尚未发布。", "sections": []},
+    ]
+    output = _render_page(PAGE.read_text(encoding="utf-8"), releases)
+    assert "v1.0.0" in output["headline"]
+    assert "候选说明，尚未发布" in output["headline"]
+    assert "实际下载以当前发布通道为准" in output["headline"]
+    assert "给的就是这一版" not in output["headline"]
+    candidate = next(row for row in output["listKids"] if row.startswith("article|v1.0.0|"))
+    historical = next(row for row in output["listKids"] if row.startswith("article|v0.9.0|"))
+    assert "候选说明 · 尚未发布" in candidate
+    assert "候选说明 · 尚未发布" not in historical

@@ -92,3 +92,22 @@ def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
     # Secondary CTA boundaries and keyboard focus indicators.
     for surface in ('--field-surface', '--field-hover'):
         assert ratio(surface, '--field-accent') >= 3
+
+
+def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
+    assert '<h1 class="hero-title"><span>不止一轮</span>' in PAGE
+    assert '<div class="journal-trace" aria-hidden="true">' in PAGE
+    assert 'class="trace-illustration" viewBox="0 0 360 132"' in PAGE
+    assert 'grid-template-columns: repeat(12, minmax(0, 1fr))' in CSS
+    assert '.landing .feature-grid { grid-template-columns: 1fr; }' in CSS
+    assert '.landing .shot-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }' in CSS
+    assert '.landing .shot-grid { grid-template-columns: 1fr; }' in CSS
+    archive = (SITE / "changelog.html").read_text(encoding="utf-8")
+    assert '<body class="archive">' in archive
+    assert 'class="brand-symbol"' in archive
+    assert 'href="/site/android.apk" download' in archive
+    assert 'id="logSearch"' in archive and 'id="logKind"' in archive
+    assert 'prefers-reduced-motion: reduce' in CSS
+    js = (SITE / "site.js").read_text(encoding="utf-8")
+    assert 'if (ev.key === "Escape" && nav.classList.contains("is-open"))' in js
+    assert 'menuBtn.focus();' in js

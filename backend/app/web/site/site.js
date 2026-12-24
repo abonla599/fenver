@@ -29,10 +29,13 @@
       if (ev.target && ev.target.closest("a")) setMenu(false);
     });
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape") setMenu(false);
+      if (ev.key === "Escape" && nav.classList.contains("is-open")) {
+        setMenu(false);
+        menuBtn.focus();
+      }
     });
     window.addEventListener("resize", function () {
-      if (window.innerWidth > 860) setMenu(false);
+      if (window.innerWidth > 900) setMenu(false);
     }, { passive: true });
   }
 

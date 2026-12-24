@@ -9,12 +9,15 @@
 <meta name="theme-color" content="#2b3d34">
 <link rel="stylesheet" href="/site/site.css">
 </head>
-<body>
+<body class="archive">
 
 <a class="skip" href="#log">跳到正文</a>
 
 <nav class="topbar" aria-label="页面导航">
-  <a class="brand-link" href="/"><span class="brand">Fenver</span></a>
+  <a class="brand-link" href="/" aria-label="Fenver 首页">
+    <svg class="brand-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.6 4.98H16.4a3.6 3.6 0 0 1 3.6 3.6V12.56a3.6 3.6 0 0 1-3.6 3.6h-1.56L4.76 19.3l3.99-3.14H7.6a3.6 3.6 0 0 1-3.6-3.6V8.58a3.6 3.6 0 0 1 3.6-3.6Z"/><circle class="brand-mint" cx="7.3" cy="10.57" r=".87"/><circle class="brand-mint" cx="10.79" cy="10.57" r="1.21"/><path class="brand-trace" d="M12.23 10.57h2.21"/><path class="brand-mint" d="M16.35 8.14l.53 1.9 1.9.53-1.9.53-.53 1.9-.53-1.9-1.9-.53 1.9-.53Z"/></svg>
+    <span class="brand">Fenver</span>
+  </a>
   <p class="issue">版本记录</p>
   <button class="menubtn" id="menuBtn" type="button" aria-expanded="false" aria-controls="navlinks">目录</button>
   <ul class="navlinks" id="navlinks">
@@ -26,7 +29,7 @@
 <header class="archive-hero">
   <p class="hero-kicker"><span>服务端与安卓版</span></p>
   <h1>更新日志</h1>
-  <p class="lede">每次发版写的那份说明，原样搬到这里。服务端和安卓分开列。</p>
+  <p class="lede">按版本记录功能与修正，区分 Android 版本记录与仅服务端更新。实际可用版本以当前发布通道为准。</p>
   <p class="cta">
     <a class="btn primary" href="/site/android.apk" download>下载安卓版 <span aria-hidden="true">↓</span></a>
   </p>
@@ -41,7 +44,7 @@
       <label for="logSearch">按版本号或内容搜索</label>
       <input id="logSearch" type="search" placeholder="例如：记忆、0.36" autocomplete="off">
       <label for="logKind">版本类型</label>
-      <select id="logKind"><option value="all">全部</option><option value="android">可安装版本</option><option value="server">仅服务端</option></select>
+      <select id="logKind"><option value="all">全部</option><option value="android">Android 版本记录</option><option value="server">仅服务端</option></select>
       <button class="btn" id="logClear" type="button">清除筛选</button>
       <p class="note" id="logMatches" role="status"></p>
     </div>
@@ -95,13 +98,24 @@
     return box;
   }
 
+  function isCandidate(rel) {
+    return /^\s*候选说明[（(:：]?.*尚未发布/.test(String(rel.intro || ""));
+  }
+
   function articleFor(rel) {
     /* 一条发版说明 -> 一个 <article>。抽出来是因为下面要分两组渲染，
-       两组的正文形状没有任何区别，区别只在"它有没有可安装的包"。 */
+       两组正文共用同一结构，候选说明额外展示待发布状态。 */
     var article = document.createElement("article");
     article.className = "release";
     article.id = "v" + rel.version;
     article.dataset.kind = rel.server_only ? "server" : "android";
+    if (isCandidate(rel)) {
+      article.className += " release-candidate";
+      var badge = document.createElement("p");
+      badge.className = "release-status";
+      badge.textContent = "候选说明 · 尚未发布";
+      article.appendChild(badge);
+    }
 
     var h2 = document.createElement("h2");
     h2.textContent = rel.title || ("v" + rel.version);
@@ -134,7 +148,7 @@
       hint.textContent = "这份包里的更新日志是空的。";
       return;
     }
-    /* 排序仍由产物负责（生成时就是新到旧）。这里只做一件事：**按能不能装分开**。
+    /* 排序仍由产物负责（生成时就是新到旧）。这里按 Android 记录和仅服务端记录分组。
        releases[0] 不一定是装得到的那一版——服务端可以单独发版，此时页面上"最新版"
        三个字如果跟着 releases[0] 走，就是在把一个没有安装包的版本号当"去下载"的那一版
        播出去（现网就是这个形状：日志头条比清单里能装的那一版大一位补丁号）。 */
@@ -145,11 +159,13 @@
 
     var line = document.getElementById("installableLine");
     if (line) {
-      /* 本页唯一报版本号的那一行：报的一定是**装得上**的那一版，
-         而且这个号是从产物来的，不是抄在页面里的（抄一份下次升版就是旧的）。 */
+      /* 日志记录不具备发布权限；非 server_only 也可能是待验收候选。
+         不从日志推断当前可下载的版本，下载端点仍由真实发布清单决定。 */
       line.textContent = installable.length
-        ? "可安装的最新版本：v" + installable[0].version + "（「下载安卓版」给的就是这一版）"
-        : "下面这些条目都只改了服务端，暂时没有带安装包的版本可下载。";
+        ? "最新 Android 版本记录：v" + installable[0].version
+          + (isCandidate(installable[0]) ? "（候选说明，尚未发布）" : "")
+          + "。实际下载以当前发布通道为准。"
+        : "此处仅有服务端变更记录。实际下载以当前发布通道为准。";
     }
 
     installable.forEach(function (rel) { list.appendChild(articleFor(rel)); });

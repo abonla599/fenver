@@ -28,14 +28,15 @@
     <li><a href="#shots">真实界面</a></li>
     <li><a href="#open-source">开源</a></li>
     <li><a href="#faq">常见问题</a></li>
+    <li><a href="/changelog">更新日志</a></li>
   </ul>
 </nav>
 
 <header class="hero">
   <div class="hero-inner">
     <div class="hero-masthead"><span class="hero-kicker"><span class="status-dot"></span>开源 · 可自部署</span><span class="hero-edition">WEB / ANDROID</span></div>
-    <h1 class="hero-title">Fenver<br>开源个人 AI 助手</h1>
-    <p class="hero-sub">面向学习与工作，支持网页和安卓端。</p>
+    <h1 class="hero-title"><span>不止一轮</span><span class="hero-emphasis">对话。</span></h1>
+    <p class="hero-sub">Fenver，开源个人 AI 助手。</p>
     <p class="lede">支持对话、资料查询、模型切换、长期记忆与日程管理。后台任务接续和跨端恢复仍在开发。</p>
     <p class="cta">
       <a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a>
@@ -48,8 +49,16 @@
     </ul>
   </div>
   <aside class="work-journal" aria-label="日常工作场景示意">
-    <p class="journal-top"><span>使用示例</span><span>01 / 日常用法</span></p>
-    <h2>日常使用示例</h2>
+    <div class="journal-top"><span>使用示例</span><span>FIELD NOTES / 01—03</span></div>
+    <div class="journal-trace" aria-hidden="true">
+      <svg class="trace-illustration" viewBox="0 0 360 132" focusable="false">
+        <path class="trace-grid" d="M22 34H338M22 66H338M22 98H338M66 10V122M142 10V122M218 10V122M294 10V122"/>
+        <path class="trace-orbit" d="M30 96C64 96 84 42 128 42S184 92 218 78 274 35 330 35"/>
+        <circle cx="30" cy="96" r="7"/><circle cx="128" cy="42" r="9"/><circle cx="218" cy="78" r="6"/>
+        <path class="trace-star" d="M330 17 334 31 348 35 334 39 330 53 326 39 312 35 326 31Z"/>
+      </svg>
+    </div>
+    <h2>从问题到日常</h2>
     <dl class="journal-entries">
       <div><dt><span>01</span> 记录偏好</dt><dd>“以后回答我时，先说结论，再说原因。”</dd><dd class="journal-note">可以在设置里查看或删除。</dd></div>
       <div><dt><span>02</span> 查询资料</dt><dd>“帮我读一下这个文档，再找些相关资料。”</dd><dd class="journal-note">网页搜索会附上来源。</dd></div>
@@ -64,7 +73,7 @@
   <section id="can-do">
     <header class="section-head">
       <p class="section-no">01 / 已有功能</p>
-      <h2>主要功能</h2>
+      <h2>需要什么，<br>就用什么。</h2>
       <p>以下功能已提供，具体模型和额度由管理员配置。</p>
     </header>
     <ul class="feature-grid">
@@ -73,7 +82,7 @@
         <span class="feature-no">01</span>
         <h3>多模型切换</h3>
         <p>可以在设置里换模型，也能看各模型剩余的额度。默认模型由管理员配置。</p>
-        <div class="model-pills" aria-hidden="true"><span>快速</span><span>深度</span><span>视觉</span></div>
+        <p class="feature-meta">模型与额度 · 由管理员配置</p>
       </li>
       <li class="feature">
         <span class="feature-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="3"/><path d="M8 7h8M8 11h1M12 11h1M16 11h.01M8 15h1M12 15h1M16 15h.01M8 18h1M12 18h1M16 18h.01"/></svg></span>
@@ -111,7 +120,7 @@
   <section id="different" class="reveal">
     <header class="section-head">
       <p class="section-no">02 / 日常工作</p>
-      <h2>连续使用与任务管理</h2>
+      <h2>让下一次对话，<br>接得上。</h2>
       <p>对于持续时间较长的学习、研究或项目，Fenver 支持在同一账号中保存会话、记忆和日程。</p>
     </header>
     <ul class="diff-list">
@@ -139,7 +148,7 @@
   <section id="shell-only" class="reveal">
     <header class="section-head">
       <p class="section-no">03 / 手机端</p>
-      <h2>安卓版</h2>
+      <h2>带在身边。</h2>
       <p>安卓版提供网页之外的本地提醒、系统分享和桌面小组件。未授予精准闹钟权限时仍可使用，但提醒可能延迟。</p>
       <a class="btn primary" href="/site/android.apk" download>下载安卓版 <span aria-hidden="true">↓</span></a>
     </header>
@@ -153,7 +162,7 @@
   <section id="shots" class="reveal">
     <header class="section-head">
       <p class="section-no">04 / 界面</p>
-      <h2>界面预览</h2>
+      <h2>看见真实界面。</h2>
       <p>过往公开版本界面实拍，实际样式以当前在线版或安装包为准。</p>
     </header>
 
@@ -184,7 +193,7 @@
   <section id="start" class="reveal">
     <header class="section-head">
       <p class="section-no">05 / 开始使用</p>
-      <h2>开始使用</h2>
+      <h2>三步开始。</h2>
       <p>在线版可以直接注册，不需要自己配模型的 API 密钥。</p>
     </header>
     <ol class="steps" role="list">
@@ -211,7 +220,7 @@
   <section id="open-source">
     <header class="section-head">
       <p class="section-no">07 / 开源</p>
-      <h2>源码</h2>
+      <h2>开放，也可自建。</h2>
       <p>后端、网页版与 Android 客户端均采用 Apache-2.0 开源协议。支持在线使用，也可自行部署与更新。</p>
     </header>
     <div class="source-grid">
@@ -257,7 +266,7 @@ cd fenver
 <footer>
   <div class="footer-cta">
     <p class="label">在线版</p>
-    <h2>使用 Fenver</h2>
+    <h2>从一个问题开始。</h2>
     <p>在线版支持账号注册，无需安装客户端或配置 API 密钥。</p>
     <p class="cta"><a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a><a class="btn" href="/site/android.apk" download>安卓版 <span aria-hidden="true">↓</span></a></p>
   </div>
