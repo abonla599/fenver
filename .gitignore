@@ -263,3 +263,7 @@ g291-*/
 changelog-render-*/
 backend/*-js-*/
 backend/model-cockpit-*/
+# 0.43 release promotion evidence is intentionally absent before independent acceptance.
+# After the real-device and release gates, explicitly force-add only the verified pin;
+# promotion still requires a tracked regular blob bound to the signed seed and exact tree.
+/docs/v043-code83-candidate-artifact.json
