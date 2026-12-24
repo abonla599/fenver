@@ -21,7 +21,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
@@ -29,7 +28,6 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import xyz.fenever.assistant.nativeapp.AvatarChoice
 
 /** Content inside the shared account-page window; mounting it does not mount SettingsSheet
  * or start that screen's network reads. Real actions reuse its existing routes. */
@@ -38,7 +36,7 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                            onOpenRoute: (ProfileCenterRoute) -> Unit,
                            avatar: AvatarController,
                            onRefreshAvatar: () -> Unit,
-                           onSaveAvatar: (AvatarEditorTicket, AvatarChoice) -> Unit) {
+                           onEditAvatar: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val profileScroll = rememberScrollState()
     Column(Modifier.fillMaxSize().background(scheme.background).safeDrawingPadding()) {
@@ -65,7 +63,7 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                         val canEditAvatar = avatar.editable && !avatar.loading && !avatar.saving
                         Box(Modifier.size(60.dp)
                             .then(if (canEditAvatar) Modifier.clickable(role = Role.Button,
-                                onClick = { avatar.openEditor() }).semantics {
+                                onClick = onEditAvatar).semantics {
                                 contentDescription = "编辑头像"
                             } else Modifier), contentAlignment = Alignment.Center) {
                             if (avatar.display.hasGraphic) {
@@ -127,10 +125,5 @@ internal fun ProfileCenter(identity: ProfileCenterIdentity, onClose: () -> Unit,
                 }
             }
         }
-    }
-    // Keep the profile underneath the scope-owned editor dialog; it returns here (not to chat/settings).
-    // dismissal consumes the old picker registration.
-    avatar.editor?.let { ticket ->
-        key(ticket) { AvatarEditor(avatar, ticket, onSaveAvatar) }
     }
 }

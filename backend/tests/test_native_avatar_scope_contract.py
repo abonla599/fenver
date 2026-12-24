@@ -21,7 +21,12 @@ def test_topbar_profile_same_mounted_scope_and_editor_back_keeps_profile():
     assert "LaunchedEffect(avatarController) { avatarController.load() }" in CHAT
     assert "avatar = if (drawerCurrent()) avatarController.display else AvatarDisplay(null)" in CHAT
     assert "avatar = avatarController" in CHAT
-    assert "profileIdentity === displayedIdentity && drawerCurrent()" in CHAT.split("onSaveAvatar = {", 1)[1]
+    assert "fun avatarRouteCurrent() = profileIdentity === displayedProfile" in CHAT
+    assert "settingsPage == displayedSettingsPage" in CHAT
+    assert "drawerCurrent()" in CHAT.split("fun avatarRouteCurrent()", 1)[1].split("fun openAccountAvatar()", 1)[0]
+    assert "avatarRouteCurrent() && !voice.listening && avatarController.editor == null" in CHAT
+    assert "avatarController.selectionCurrent(acceptedTicket)" in CHAT
+    assert "avatarController.save(acceptedTicket, choice)" in CHAT
     # Old profile callbacks can already be dispatched when the editor opens; only the
     # editor receives dismissal/navigation until that editor is closed.
     profile_callbacks = CHAT.split("ProfileCenter(displayedIdentity,", 1)[1].split("avatar = avatarController,", 1)[0]
@@ -31,7 +36,14 @@ def test_topbar_profile_same_mounted_scope_and_editor_back_keeps_profile():
     assert "Dialog(" not in PROFILE and "if (avatar.editor == null)" not in PROFILE
     assert "val profileScroll = rememberScrollState()" in PROFILE
     assert "verticalScroll(profileScroll)" in PROFILE
-    assert "key(ticket) { AvatarEditor(avatar, ticket, onSaveAvatar) }" in PROFILE
+    assert "AvatarEditor(" not in PROFILE
+    assert "AvatarEditor(avatarController, ticket)" in CHAT
+    assert "if (avatarRouteCurrent()) avatarController.editor?.let { ticket ->" in CHAT
+    assert "onEditAvatar = ::openAccountAvatar" in CHAT
+    assert "accountAvatar = avatarController" in CHAT
+    assert "onEditAccountAvatar = ::openAccountAvatar" in CHAT
+    assert "onRefreshAccountAvatar = ::refreshAccountAvatar" in CHAT
+    assert "onClick = onEditAvatar" in PROFILE
     assert 'contentDescription = "编辑头像"' in PROFILE and "Modifier.size(60.dp)" in PROFILE
     assert "avatar.editable && !avatar.loading && !avatar.saving" in PROFILE
     assert "if (avatar.refreshNeeded) TextButton" in PROFILE

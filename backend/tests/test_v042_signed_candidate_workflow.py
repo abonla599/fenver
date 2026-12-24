@@ -19,6 +19,9 @@ UPLOAD79 = "Upload v0.42.0 code79 signed candidate (not a Release)"
 GUARD80 = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-final-code80-candidate'"
 VERIFY80 = "Verify and stage v0.42.0 code80 signed candidate"
 UPLOAD80 = "Upload v0.42.0 code80 signed candidate (not a Release)"
+GUARD81 = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-final-code81-candidate'"
+VERIFY81 = "Verify and stage v0.42.0 code81 signed candidate"
+UPLOAD81 = "Upload v0.42.0 code81 signed candidate (not a Release)"
 SIGNATURE = "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002"
 BADGING = "package: name='xyz.fenever.assistant.native' versionCode='78' versionName='0.42.0' platformBuildVersionName='14'"
 CERT = ("Verified using v2 scheme (APK Signature Scheme v2): true\n"
@@ -38,6 +41,7 @@ def _steps():
     (VERIFY, UPLOAD, GUARD, 78),
     (VERIFY79, UPLOAD79, GUARD79, 79),
     (VERIFY80, UPLOAD80, GUARD80, 80),
+    (VERIFY81, UPLOAD81, GUARD81, 81),
 ])
 def test_candidate_artifact_is_branch_only_and_publication_remains_tag_only(verify, upload, guard, code):
     steps = _steps()
@@ -59,7 +63,7 @@ def test_candidate_artifact_is_branch_only_and_publication_remains_tag_only(veri
 
 @pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"),
                     reason="synthetic SDK shell probe runs on the Ubuntu build host")
-@pytest.mark.parametrize("verify,code", [(VERIFY, 78), (VERIFY79, 79), (VERIFY80, 80)])
+@pytest.mark.parametrize("verify,code", [(VERIFY, 78), (VERIFY79, 79), (VERIFY80, 80), (VERIFY81, 81)])
 @pytest.mark.parametrize("badging,cert,tool_rc,ok", [
     # Labels captured from SDK 34 and the newer hosted runner, respectively.
     (BADGING, CERT, "0", True),
@@ -112,6 +116,22 @@ def test_code79_gate_rejects_old_version_or_ambiguous_metadata(tmp_path, badging
 ])
 def test_code80_gate_rejects_old_version_or_ambiguous_metadata(tmp_path, badging, cert):
     _exercise_gate(tmp_path, badging, cert, "0", False, VERIFY80)
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"),
+                    reason="synthetic SDK shell probe runs on the Ubuntu build host")
+@pytest.mark.parametrize("badging,cert", [
+    (BADGING, CERT),  # Old code78 is not the new candidate.
+    (BADGING.replace("versionCode='78'", "versionCode='79'"), CERT),
+    (BADGING.replace("versionCode='78'", "versionCode='80'"), CERT),
+    (BADGING.replace("versionCode='78'", "versionCode='81'") + "\n" + BADGING, CERT),
+    (BADGING.replace("versionCode='78'", "versionCode='81'"), CERT + "\nNumber of signers: 2"),
+    (BADGING.replace("versionCode='78'", "versionCode='81'"), CERT + "\nVerified using v2 scheme (APK Signature Scheme v2): false"),
+    (BADGING.replace("versionCode='78'", "versionCode='81'"), CERT + "\nNumber of signers: 1"),
+    (BADGING.replace("versionCode='78'", "versionCode='81'"), CERT + "\nVerified using v2 scheme (APK Signature Scheme v2): true"),
+])
+def test_code81_gate_rejects_old_version_or_ambiguous_metadata(tmp_path, badging, cert):
+    _exercise_gate(tmp_path, badging, cert, "0", False, VERIFY81)
 
 
 def _exercise_gate(tmp_path, badging, cert, tool_rc, ok, verify):

@@ -8,14 +8,19 @@ API = (ROOT / "Api.kt").read_text()
 
 def test_logout_mount_and_exact_commit():
     assert "accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent" in CHAT
-    body = SETTINGS.split('SetRow(FenverIcon.Logout, "退出登录"', 1)[1].split("// —— 清理缓存", 1)[0]
-    assert "val (target, tok) = synchronized(Prefs)" in body
+    body = SETTINGS.split("private fun AccountLogoutRow(", 1)[1].split("private fun AccountsPage(", 1)[0]
+    assert "val tok = synchronized(Prefs)" in body
     assert "accountActions.claimLogout(Prefs.requestIdentity(), ref)" in body
     assert "activeTarget = true" in body
-    assert "revokeThenForgetAccount(::stillCurrent" in body
+    assert "revokeThenForgetAccount({ stillCurrent(ref) }" in body
     assert "Api.logout(tok, accountIdentity)" in body and "Api.logout(tok)" not in body
-    assert body.index("if (!stillCurrent()) false") < body.index("Prefs.dropIdentity(target.userId)") < body.index("onLoggedOut()")
-    assert "DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }" in SETTINGS
+    assert body.index("if (!stillCurrent(ref)) false") < body.index("Prefs.dropIdentity(ref.userId)") < body.index("onLoggedOut()")
+    assert "DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }" in body
+    assert "mutableStateOf<LocalAccountRef?>(null)" in body
+    assert 'title = { Text("退出登录？") }' in body
+    assert body.index("confirming?.let { ref ->") < body.index("accountActions.claimLogout")
+    assert "!stillCurrent(ref) || !accountActions.claimLogout" in body
+    assert SETTINGS.count("AccountLogoutRow(") == 3  # two entry points plus declaration
 
 
 def test_noncurrent_target_and_revoke_scope():

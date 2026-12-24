@@ -178,7 +178,7 @@ private val memoryReads = MemoryReadRepository<JsonElement>(
 )
 
 private val SET_PAGES = mapOf(
-    "providers" to "模型服务", "accounts" to "账户", "persona" to "角色设定",
+    "providers" to "模型服务", "accounts" to "账户", "account-details" to "账号资料", "persona" to "角色设定",
     "memory" to "长期记忆", "reminders" to "提醒", "schedule" to "日程",
     "feedback" to "反馈", "tasks" to "任务中心",
 )
@@ -197,6 +197,8 @@ private const val ABOUT_LICENSE = "Apache-2.0"
 internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                   cachedProviderScope: ProviderScopeKey?,
                   accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
+                  accountAvatar: AvatarController, onEditAccountAvatar: () -> Unit,
+                  onRefreshAccountAvatar: () -> Unit,
                   onOpenPage: (String?) -> Unit,
                   onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                   onModelsChanged: () -> Unit, onLoggedOut: () -> Unit,
@@ -332,6 +334,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                         ProvidersPage(providerScope, onChanged = { reloadProviders() },
                             onAdopted = { reenterRequested = true; onLoggedOut() })
                     }
+                    "account-details" -> AccountDetailsPage(accountIdentity, accountHostCurrent,
+                        accountAvatar, onEditAccountAvatar, onRefreshAccountAvatar,
+                        onOpenPage, onRequireAuth, onLoggedOut)
                     "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
                         onTick = { identityTick++ },
                         onRequireAuth = onRequireAuth,
@@ -356,7 +361,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     }
                     else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
                         accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
-                        providerScope = providerScope, providers = providers, memoryCount = memoryCount,
+                        accountAvatar = accountAvatar, providerScope = providerScope, providers = providers, memoryCount = memoryCount,
                         scheduleVal = scheduleVal,
                         identityTick = identityTick,
                         modelsLoading = !modelsLoaded,
@@ -554,7 +559,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
                          onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
                          onLoggedOut: () -> Unit,
                          accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
-                         providerScope: ProviderScopeKey?, providers: List<ModelInfo>, memoryCount: String,
+                         accountAvatar: AvatarController, providerScope: ProviderScopeKey?, providers: List<ModelInfo>, memoryCount: String,
                          scheduleVal: String,
                          identityTick: Int,
                          modelsLoading: Boolean,
@@ -626,8 +631,10 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     // 检查与下载的状态住在 Updater（对象级快照，弹层被划掉也不丢）；进度与授权弹层
     // 直接从它读。「有没有新版本」的真相也只有 Updater.available 一份：非空时「版本」
     // 那一行才多挂一颗按钮，别处不再有第二个可以报可安装版本的入口。
-    val admin = Prefs.role == "admin"
-    val me = Prefs.currentEntry()
+    val me = synchronized(Prefs) {
+        if (accountCurrent()) Prefs.readIdentities().firstOrNull { it.userId == accountIdentity.owner } else null
+    }
+    val admin = me?.role == "admin"
     val name = me?.username ?: ""
     val usable = providers.filter { it.usable }
     // v0.28.2：清单还没回来就说"在读了"——「服务端还没有可用的模型」会把一次慢加载
@@ -680,26 +687,34 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         cacheBytes = b; SettingsCache.cacheBytes = b
     }
 
-    // The profile center already owns the real avatar; settings shows the account
-    // identity without presenting a second, inconsistent avatar or edit affordance.
+    // Same owner-scoped avatar as the chat top bar and account editor.
+    val hasAccount = me != null
+    val openAccountDetails: (() -> Unit)? = if (hasAccount) {
+        { if (accountCurrent()) onOpenPage("account-details") }
+    } else null
     Spacer(Modifier.height(4.dp))
     FenverSurface(modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(24.dp)) {
+        color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(24.dp),
+        onClick = openAccountDetails) {
         Row(Modifier.fillMaxWidth().padding(18.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-            Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-                contentAlignment = Alignment.Center) {
-                FenverIcon(FenverIcon.Profile, MaterialTheme.colorScheme.primary, Modifier.size(26.dp))
+            if (hasAccount && accountAvatar.display.hasGraphic) {
+                AvatarArt(accountAvatar.display, Modifier.size(48.dp), "当前头像")
+            } else {
+                Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    FenverIcon(FenverIcon.Profile, MaterialTheme.colorScheme.primary, Modifier.size(26.dp))
+                }
             }
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(name.ifBlank { "未登录" }, style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface, maxLines = 2,
                     overflow = TextOverflow.Ellipsis)
-                if (name.isNotEmpty()) Text(if (admin) "管理员" else "普通用户",
-                    style = MaterialTheme.typography.bodyMedium,
+                if (hasAccount) Text("账号资料", style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            if (hasAccount) FenverIcon(FenverIcon.ChevronRight, MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 
@@ -873,40 +888,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     }
 
     Spacer(Modifier.height(24.dp))
-    SetCard {
-        SetRow(FenverIcon.Logout, "退出登录", danger = true, trailing = null, divider = false) {
-            val (target, tok) = synchronized(Prefs) {
-                if (!accountCurrent()) return@SetRow
-                val hit = Prefs.readIdentities().find { it.userId == accountIdentity.owner } ?: return@SetRow
-                val ref = LocalAccountRef(hit.userId, hit.addedAt)
-                if (!accountActions.claimLogout(Prefs.requestIdentity(), ref)) return@SetRow
-                ref to Prefs.tokenFor(ref.userId)
-            }
-            fun stillCurrent() = synchronized(Prefs) {
-                accountCurrent() && accountActions.matches(Prefs.requestIdentity(), target,
-                    Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = true)
-            }
-            scope.launch {
-                try {
-                    revokeThenForgetAccount(::stillCurrent,
-                        revoke = { if (tok.isNotEmpty()) Api.logout(tok, accountIdentity) },
-                        forget = {
-                            synchronized(Prefs) {
-                                if (!stillCurrent()) false
-                                else {
-                                    Prefs.dropIdentity(target.userId)
-                                    reenterRequested = false
-                                    onLoggedOut()
-                                    true
-                                }
-                            }
-                        })
-                } finally {
-                    accountActions.finishLogout()
-                }
-            }
-        }
-    }
+    AccountLogoutRow(accountIdentity, accountHostCurrent, onLoggedOut)
 
     // —— 清理缓存（Qoder「清理缓存」的对位）：只动 cacheDir/externalCacheDir 的内容，
     //    目录本身留给系统；会话、设置、登录态都不住在这里。IO 线程算字节 + 删。
@@ -1035,6 +1017,126 @@ private fun openSystemNotificationSettings(ctx: android.content.Context): Boolea
  * 跨语言第二实现一定漂，漂的样子不是报错，是有的设备劝人下载有的不劝。 */
 
 /* ---------------- 账户页（renderAccounts 逐行） ---------------- */
+/** Account details show only the authenticated, current local identity. No fabricated profile fields. */
+@Composable
+private fun AccountDetailsPage(identity: RenewalIdentity, hostCurrent: () -> Boolean,
+                               avatar: AvatarController, onEditAvatar: () -> Unit,
+                               onRefreshAvatar: () -> Unit, onOpenPage: (String?) -> Unit,
+                               onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit) {
+    val accountActions = remember(identity) { AccountPageAuthority(identity) }
+    DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
+    fun current() = hostCurrent() && accountActions.current(Prefs.requestIdentity())
+    val me = synchronized(Prefs) {
+        if (current()) Prefs.readIdentities().firstOrNull { it.userId == identity.owner } else null
+    } ?: return
+    val scheme = MaterialTheme.colorScheme
+    val name = me.username.ifBlank { me.userId }
+    val canEdit = avatar.editable && !avatar.loading && !avatar.saving
+
+    Column(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Box(Modifier.size(112.dp), contentAlignment = Alignment.Center) {
+            if (avatar.display.hasGraphic) AvatarArt(avatar.display, Modifier.size(100.dp), "当前头像")
+            else Box(Modifier.size(100.dp).background(scheme.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Profile, scheme.primary, Modifier.size(52.dp))
+            }
+        }
+        if (canEdit) TextButton(onClick = { if (current()) onEditAvatar() },
+            modifier = Modifier.heightIn(min = 48.dp)) {
+            FenverIcon(FenverIcon.Edit, scheme.primary, Modifier.size(18.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("编辑头像", color = scheme.primary)
+        }
+        Text(name, style = MaterialTheme.typography.headlineSmall, color = scheme.onSurface,
+            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (avatar.loading) Text("头像加载中…", style = MaterialTheme.typography.bodySmall,
+            color = scheme.onSurfaceVariant)
+        avatar.note?.let { message ->
+            Text(message, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant,
+                textAlign = TextAlign.Center)
+            if (avatar.refreshNeeded) TextButton(onClick = { if (current()) onRefreshAvatar() },
+                enabled = !avatar.loading && !avatar.saving,
+                modifier = Modifier.heightIn(min = 48.dp)) { Text("刷新头像") }
+        }
+    }
+
+    SetGroup("账号信息")
+    SetCard {
+        SetRow(FenverIcon.Profile, "用户名", plain = true, trailing = null,
+            valSlot = { SetValText(name) })
+        SetRow(FenverIcon.Info, "账号类型", plain = true, trailing = null,
+            valSlot = { SetValText(if (me.role == "admin") "管理员" else "普通用户") })
+        SetRow(FenverIcon.ServiceAddress, "登录服务", plain = true, trailing = null,
+            divider = false, valSlot = { SetValText(hostOf(identity.server)) })
+    }
+    SetGroup("账号管理")
+    SetCard {
+        SetRow(FenverIcon.PasswordKey, "修改密码") { if (current()) onRequireAuth("recover") }
+        SetRow(FenverIcon.SwapAccounts, "切换账户") { if (current()) onOpenPage("accounts") }
+        SetRow(FenverIcon.Plus, "添加账户", divider = false) { if (current()) onRequireAuth("register") }
+    }
+    Spacer(Modifier.height(24.dp))
+    AccountLogoutRow(identity, hostCurrent, onLoggedOut)
+}
+
+/** Both settings entry points share one guarded destructive operation and confirmation. */
+@Composable
+private fun AccountLogoutRow(accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
+                             onLoggedOut: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val accountActions = remember(accountIdentity) { AccountPageAuthority(accountIdentity) }
+    DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
+    fun accountCurrent() = accountHostCurrent() && accountActions.current(Prefs.requestIdentity())
+    var confirming by remember(accountIdentity) { mutableStateOf<LocalAccountRef?>(null) }
+    fun stillCurrent(target: LocalAccountRef) = synchronized(Prefs) {
+        accountCurrent() && accountActions.matches(Prefs.requestIdentity(), target,
+            Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = true)
+    }
+    SetCard {
+        SetRow(FenverIcon.Logout, "退出登录", danger = true, trailing = null, divider = false) {
+            confirming = synchronized(Prefs) {
+                if (!accountCurrent()) null else Prefs.readIdentities()
+                    .find { it.userId == accountIdentity.owner }?.let { LocalAccountRef(it.userId, it.addedAt) }
+            }
+        }
+    }
+    confirming?.let { ref ->
+        AlertDialog(onDismissRequest = { confirming = null },
+            title = { Text("退出登录？") },
+            text = { Text("退出当前账号，之后仍可重新登录。") },
+            dismissButton = { TextButton(onClick = { confirming = null }) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = null
+                    val tok = synchronized(Prefs) {
+                        if (!stillCurrent(ref) || !accountActions.claimLogout(Prefs.requestIdentity(), ref))
+                            return@TextButton
+                        Prefs.tokenFor(ref.userId)
+                    }
+                    scope.launch {
+                        try {
+                            revokeThenForgetAccount({ stillCurrent(ref) },
+                                revoke = { if (tok.isNotEmpty()) Api.logout(tok, accountIdentity) },
+                                forget = {
+                                    synchronized(Prefs) {
+                                        if (!stillCurrent(ref)) false
+                                        else {
+                                            Prefs.dropIdentity(ref.userId)
+                                            reenterRequested = false
+                                            onLoggedOut()
+                                            true
+                                        }
+                                    }
+                                })
+                        } finally { accountActions.finishLogout() }
+                    }
+                }) { Text("退出登录", color = MaterialTheme.colorScheme.error) }
+            })
+    }
+}
+
 @Composable
 private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -> Boolean,
                          onTick: () -> Unit,

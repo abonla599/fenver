@@ -518,6 +518,54 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+      - name: Verify and stage v0.42.0 code81 signed candidate
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-final-code81-candidate'
+        run: |
+          set -euo pipefail
+          apk=android-native/app/build/outputs/apk/release/app-release.apk
+          test -s "$apk"
+          bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          test -x "${bt}aapt" && test -x "${bt}apksigner"
+          badging=$("${bt}aapt" dump badging "$apk")
+          package=$(printf '%s\n' "$badging" | grep -E "^package:")
+          printf '%s\n' "$package" | grep -c "^package:" | grep -Fx 1
+          printf '%s\n' "$package" | grep -E "^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='81' versionName='0[.]42[.]0'( |$)"
+          if printf '%s\n' "$badging" | grep -q '^application-debuggable'; then
+            echo "::error::候选不得是 debug 包"
+            exit 1
+          fi
+          certs=$("${bt}apksigner" verify --verbose --print-certs "$apk")
+          printf '%s\n' "$certs" | grep -cFx 'Verified using v2 scheme (APK Signature Scheme v2): true' | grep -Fx 1
+          printf '%s\n' "$certs" | grep -cFx 'Number of signers: 1' | grep -Fx 1
+          printf '%s\n' "$certs" | grep -c '^Verified using v2 scheme (APK Signature Scheme v2):' | grep -Fx 1
+          printf '%s\n' "$certs" | grep -c '^Number of signers:' | grep -Fx 1
+          # SDK versions differ only in the label for the verified certificate.
+          # Require exactly one digest line in either observed format; reject
+          # conflicting, duplicate, unknown or non-v2 scheme-labelled digests.
+          cert_digest=$(printf '%s\n' "$certs" | grep -F 'certificate SHA-256 digest:')
+          case "$cert_digest" in
+            'Signer #1 certificate SHA-256 digest: 3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002'|\
+            'V2 Signer: certificate SHA-256 digest: 3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002')
+              printf '%s\n' "$cert_digest" ;;
+            *)
+              echo "::error::候选签名指纹不符或签名者身份不明确"
+              exit 1 ;;
+          esac
+          mkdir -p candidate-output
+          install -m 0644 "$apk" candidate-output/fenver-0.42.0.apk
+          (cd candidate-output && sha256sum fenver-0.42.0.apk > fenver-0.42.0.apk.sha256 && sha256sum -c fenver-0.42.0.apk.sha256)
+
+      - name: Upload v0.42.0 code81 signed candidate (not a Release)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-final-code81-candidate'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-0.42.0-code81-signed-candidate
+          path: |
+            candidate-output/fenver-0.42.0.apk
+            candidate-output/fenver-0.42.0.apk.sha256
+          retention-days: 3
+          if-no-files-found: error
+
       # 普通 tag lane 会重新构建；0.42 必须提升已验的候选原字节。同证书/版本并不证明字节相同。实际即将上传的
       # APK 必须与本版签名种子逐字节一致，否则禁止发布（不替代本地部署验收）。
       - name: Verify publish APK against signed seed manifest

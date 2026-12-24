@@ -76,9 +76,29 @@ def test_profile_and_settings_share_opaque_window_for_rapid_route_switches():
     assert "isAppearanceLightNavigationBars = false" in host
     assert "isNavigationBarContrastEnforced = false" not in host
     assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))" in host
-    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding())" in host
+    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding())" in host
     assert "scrim" not in host and "AnimatedContent" not in host
-    assert "if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile)" in host
-    assert "BackHandler(enabled = displayedSettingsPage != null || avatarController.editor == null)" in host
+    assert "if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile && avatarController.editor == null)" in host
+    assert "BackHandler(enabled = avatarController.editor == null)" in host
+    assert "if (avatarController.editor != null) return@BackHandler" in host
     assert "if (p != null)" in host
     assert "else if (profileIdentity === displayedProfile && avatarController.editor == null)" in host
+
+def test_account_details_avatar_editor_reuses_profile_host_and_live_owner():
+    host = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
+    assert host.count("AvatarEditor(") == 1
+    assert host.index("SettingsSheet(") < host.index("AvatarEditor(")
+    assert "accountAvatarRouteAllowsEditing(displayedProfile != null, displayedSettingsPage)" in host
+    assert 'settingsPage == "account-details" || (profilePresent && settingsPage == null)' in NAV
+    assert "drawerCurrent() && !voice.listening" in host
+    assert "avatarController.editable && !avatarController.loading && !avatarController.saving" in host
+    assert "if (avatarRouteCurrent() && !voice.listening && avatarController.selectionCurrent(acceptedTicket))" in host
+    assert "avatarController.saving" in host
+    assert 'avatarController.editor == null && (mode == "login" || drawerCurrent())' in host
+
+def test_nested_account_switch_preserves_details_origin():
+    assert 'ACCOUNTS_FROM_DETAILS = "account-details/accounts"' in NAV
+    assert 'currentPage == "account-details" && requested == "accounts" -> ACCOUNTS_FROM_DETAILS' in NAV
+    assert 'currentPage == ACCOUNTS_FROM_DETAILS && requested == "" -> "account-details"' in NAV
+    assert 'if (route == ACCOUNTS_FROM_DETAILS) "accounts" else route' in NAV
+    assert "page = settingsContentPage(displayedSettingsPage)" in CHAT

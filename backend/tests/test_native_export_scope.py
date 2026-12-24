@@ -10,7 +10,7 @@ TRANSPORT = (NATIVE / "export/TicketRedeemTransport.kt").read_text()
 
 
 def test_export_click_keeps_one_captured_scope_across_title_ticket_and_download():
-    body = UI.split("fun startExport(sid: String)", 1)[1].split("val admin = Prefs.role", 1)[0]
+    body = UI.split("fun startExport(sid: String)", 1)[1].split("val me = synchronized(Prefs)", 1)[0]
     assert "val exportIdentity = Prefs.requestIdentity()" in UI
     assert body.index("ExportIntent(exportIdentity, sid)") < body.index("scope.launch")
     assert "Api.getSessionForExport(sid, intent.identity)" in body

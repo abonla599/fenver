@@ -3342,7 +3342,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
                 onDispose { }
             }
-            BackHandler(enabled = displayedSettingsPage != null || avatarController.editor == null) {
+            BackHandler(enabled = avatarController.editor == null) {
+                // A back press can already be dispatched when an editor opens.
+                if (avatarController.editor != null) return@BackHandler
                 val p = settingsPage
                 if (p != null) {
                     settingsPage = profileSettingsDestination(p, profileDirectPage,
@@ -3351,6 +3353,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 } else if (profileIdentity === displayedProfile && avatarController.editor == null) {
                     profileIdentity = null; profileDirectPage = null
                 }
+            }
+            // Captured route and identity must still be current even for a late
+            // click/picker result. The controller independently scopes the ticket
+            // to the authenticated owner and server.
+            fun avatarRouteCurrent() = profileIdentity === displayedProfile &&
+                settingsPage == displayedSettingsPage &&
+                accountAvatarRouteAllowsEditing(displayedProfile != null, displayedSettingsPage) &&
+                drawerCurrent()
+            fun openAccountAvatar() {
+                if (avatarRouteCurrent() && !voice.listening && avatarController.editor == null &&
+                    avatarController.editable && !avatarController.loading && !avatarController.saving)
+                    avatarController.openEditor()
+            }
+            fun refreshAccountAvatar() {
+                if (avatarRouteCurrent() && !voice.listening && avatarController.editor == null)
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
             }
             Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
                 if (displayedSettingsPage == null && displayedProfile != null && profileCurrent) {
@@ -3368,30 +3386,32 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         },
                         avatar = avatarController,
-                        onRefreshAvatar = {
-                            if (profileIdentity === displayedIdentity && drawerCurrent())
-                                scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
-                        },
-                        onSaveAvatar = { ticket, choice ->
-                            if (profileIdentity === displayedIdentity && drawerCurrent())
-                                scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.save(ticket, choice) }
-                        })
+                        onRefreshAvatar = ::refreshAccountAvatar,
+                        onEditAvatar = ::openAccountAvatar)
                 } else if (displayedSettingsPage != null) {
-                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
                         SettingsSheet(
-                            page = displayedSettingsPage,
+                            page = settingsContentPage(displayedSettingsPage),
                             cachedProviders = providers,
                             cachedProviderScope = providerProvenance,
                             accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
+                            accountAvatar = avatarController,
+                            onEditAccountAvatar = ::openAccountAvatar,
+                            onRefreshAccountAvatar = ::refreshAccountAvatar,
                             onOpenPage = { destination ->
-                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile) {
+                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile && avatarController.editor == null) {
                                     settingsPage = profileSettingsDestination(settingsPage, profileDirectPage, destination)
                                     if (settingsPage == null) profileDirectPage = null
                                 }
                             },
                             onRequireAuth = { mode ->
-                                settingsPage = null; profileIdentity = null; profileDirectPage = null
-                                onRequireAuth(mode)
+                                // TaskCenter clears a rejected login before this callback;
+                                // still allow its current-route re-auth flow after that clear.
+                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile &&
+                                    avatarController.editor == null && (mode == "login" || drawerCurrent())) {
+                                    settingsPage = null; profileIdentity = null; profileDirectPage = null
+                                    onRequireAuth(mode)
+                                }
                             },
                             onOpenUrl = onOpenUrl,
                             onModelsChanged = {
@@ -3406,6 +3426,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
                             canExport = messages.any { !it.transient },
                         )
+                    }
+                }
+                // Keep the invoking page underneath the editor. It closes back
+                // to the same profile or account-details page, never via chat.
+                if (avatarRouteCurrent()) avatarController.editor?.let { ticket ->
+                    key(ticket) {
+                        AvatarEditor(avatarController, ticket) { acceptedTicket, choice ->
+                            if (avatarRouteCurrent() && !voice.listening && avatarController.selectionCurrent(acceptedTicket))
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                    avatarController.save(acceptedTicket, choice)
+                                }
+                        }
                     }
                 }
             }
