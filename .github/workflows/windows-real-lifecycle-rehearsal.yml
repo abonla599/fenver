@@ -1,0 +1,244 @@
+name: Windows Real Lifecycle Rehearsal (isolated)
+
+# A new manual workflow would require landing on the default branch. Instead
+# use one explicit, disposable rehearsal branch; never main, develop or tags.
+on:
+  push:
+    branches:
+      - test/v042-code82-final-windows-lifecycle
+
+permissions:
+  contents: read
+
+jobs:
+  windows-real-lifecycle:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/v042-code82-final-windows-lifecycle' && github.repository == 'abonla599/fenver'
+    runs-on: windows-2022
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: powershell
+    env:
+      POWERSHELL_TELEMETRY_OPTOUT: '1'
+      PYTHONUTF8: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      OLD_COMMIT: c35a9d5c1e7c50b4462e640c81aaaee5889cf284
+      OLD_TREE: 3eb254066b87bda0aa27ce24a9026ce446d2777f
+      NEW_COMMIT: c1caecba70b87c61f22b9170b53d45f312a01ad4
+      NEW_TREE: 220cdf8d1dd3f5e91b9587fc02b4f17b8e4aef28
+      NEW_FRONTEND_MARKER: 'taskCenter = createTaskCenter'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Fail closed unless hosted Windows scope and resources are available
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+              $env:RUNNER_OS -ne 'Windows' -or $env:ImageOS -ne 'win22' -or
+              $env:GITHUB_EVENT_NAME -ne 'push' -or
+              $env:GITHUB_REF -ne 'refs/heads/test/v042-code82-final-windows-lifecycle' -or
+              $env:GITHUB_REPOSITORY -ne 'abonla599/fenver') { throw 'wrong rehearsal scope' }
+          if ($PSVersionTable.PSEdition -ne 'Desktop' -or
+              $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 Desktop is required'
+          }
+          $currentUser = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $currentUser.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'isolated worker lacks actual scheduler/firewall privileges'
+          }
+          $root = Join-Path $env:RUNNER_TEMP "fenver-real-lifecycle-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'rehearsal root already exists' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $drive = (Get-Item -LiteralPath $root).PSDrive.Name
+          if ((Get-Volume -DriveLetter $drive).FileSystem -ne 'NTFS') { throw 'NTFS required' }
+          if ((Get-PSDrive $drive).Free -lt 8GB) { throw 'insufficient free disk for isolated package builds' }
+          $memory = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+          if ($memory -lt 6GB) { throw 'insufficient memory for packaging' }
+          "FENVER_REHEARSAL_ROOT=$root" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "REHEARSAL-SCOPE OK environment=github-hosted OS=Windows disk=NTFS; not release evidence yet"
+          # Parse the actual harness using the same native PowerShell 5.1 engine
+          # before downloading or compiling either package.
+          $harness = Join-Path $env:GITHUB_WORKSPACE 'deploy\rehearse-real-windows-lifecycle.ps1'
+          if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) { throw 'rehearsal harness missing' }
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile($harness,[ref]$tokens,[ref]$parseErrors)
+          if ($parseErrors.Count -ne 0) {
+            $parseErrors | ForEach-Object { Write-Host $_.Message }
+            throw 'native Windows PowerShell 5.1 harness parse failed'
+          }
+          # Exercise mixed CIM-action projections with the native PS5.1 parser
+          # and pure fixtures before either potentially expensive package build.
+          $guardRegression = Join-Path $env:GITHUB_WORKSPACE 'deploy\test-rehearsal-guard-matches.ps1'
+          if (-not (Test-Path -LiteralPath $guardRegression -PathType Leaf)) { throw 'offline guard regression missing' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $guardRegression
+          if ($LASTEXITCODE -ne 0) { throw 'offline mixed action regression failed' }
+          $healthRegression = Join-Path $env:GITHUB_WORKSPACE 'deploy\test-rehearsal-health-gate.ps1'
+          if (-not (Test-Path -LiteralPath $healthRegression -PathType Leaf)) { throw 'offline health regression missing' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $healthRegression
+          if ($LASTEXITCODE -ne 0) { throw 'offline exact health gate regression failed' }
+          $exitRegression = Join-Path $env:GITHUB_WORKSPACE 'deploy\test-rehearsal-child-exit.ps1'
+          if (-not (Test-Path -LiteralPath $exitRegression -PathType Leaf)) { throw 'offline child exit regression missing' }
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $exitRegression
+          if ($LASTEXITCODE -ne 0) { throw 'offline native child exit regression failed' }
+
+
+      - name: Build two actual onedir packages from frozen source commits
+        timeout-minutes: 36
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = $env:FENVER_REHEARSAL_ROOT
+          if (-not $root -or -not (Test-Path -LiteralPath $root -PathType Container)) { throw 'isolated root missing' }
+          $tagCommit = & git rev-parse 'refs/tags/v0.40.1^{commit}'
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $env:OLD_COMMIT) { throw 'old real source tag mismatch' }
+          & git merge-base --is-ancestor $env:NEW_COMMIT HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'rehearsal branch does not descend from frozen 0.42 source' }
+          $packagingLock = Join-Path $root 'packaging.lock'
+          # Exact Windows wheels from PyPI version metadata; project runtime
+          # dependencies remain individually hash-locked in each source tree.
+          @'
+          pyinstaller==6.20.0 --hash=sha256:d588844e890ee80c4365867f98146636e1849bbca8e4284bbf0c809aff0f161a
+          pyinstaller-hooks-contrib==2026.4 --hash=sha256:1de1a5e49a878122010b88c7e295502bc69776c157c4a4dc78741a4e6178b00f
+          altgraph==0.17.5 --hash=sha256:f3a22400bce1b0c701683820ac4f3b159cd301acab067c51c653e06961600597
+          pefile==2024.8.26 --hash=sha256:76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f
+          pywin32-ctypes==0.2.3 --hash=sha256:8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8
+          '@ | Set-Content -LiteralPath $packagingLock -Encoding Ascii
+          # The exact frozen development source has no v0.42 release-comment
+          # yet. Use an actual existing new-source symbol, not an inserted
+          # marker or edited app.js. Prove discriminating before building.
+          $oldJs = & git show "${env:OLD_COMMIT}:backend/app/web/static/app.js"
+          if ($LASTEXITCODE -ne 0 -or ($oldJs -join "`n").Contains($env:NEW_FRONTEND_MARKER)) { throw 'old source marker mismatch' }
+          $newJs = & git show "${env:NEW_COMMIT}:backend/app/web/static/app.js"
+          if ($LASTEXITCODE -ne 0 -or -not ($newJs -join "`n").Contains($env:NEW_FRONTEND_MARKER)) { throw 'new source marker mismatch' }
+          $records = @()
+          foreach ($side in @('old','new')) {
+            $drive = (Get-Item -LiteralPath $root).PSDrive.Name
+            if ((Get-PSDrive $drive).Free -lt 8GB) { throw "insufficient disk before $side package" }
+            if ($side -eq 'old') {
+              $commit = $env:OLD_COMMIT; $tree = $env:OLD_TREE; $version = 'v0.40.1'
+            } else {
+              $commit = $env:NEW_COMMIT; $tree = $env:NEW_TREE; $version = 'v0.42.0'
+            }
+            $source = Join-Path $root "$side-source"
+            $venv = Join-Path $root "$side-venv"
+            $work = Join-Path $root "$side-build"
+            $dist = Join-Path $root "$side-dist"
+            & git worktree add --detach $source $commit
+            if ($LASTEXITCODE -ne 0) { throw 'worktree checkout failed' }
+            if ((& git -C $source rev-parse HEAD) -ne $commit -or
+                (& git -C $source rev-parse 'HEAD^{tree}') -ne $tree -or
+                (& git -C $source status --porcelain)) { throw "source provenance mismatch: $side" }
+            $runtimeLock = Join-Path $source 'backend\requirements.lock'
+            $runtimeHash = (Get-FileHash -LiteralPath $runtimeLock -Algorithm SHA256).Hash.ToLowerInvariant()
+            & python -m venv $venv
+            if ($LASTEXITCODE -ne 0) { throw 'venv creation failed' }
+            $python = Join-Path $venv 'Scripts\python.exe'
+            & $python -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r $runtimeLock -r $packagingLock
+            if ($LASTEXITCODE -ne 0) { throw "hash-locked package install failed: $side" }
+            & $python -m pip check
+            if ($LASTEXITCODE -ne 0) { throw "dependency validation failed: $side" }
+            Push-Location $source
+            try {
+              if (Test-Path -LiteralPath 'version.txt') { throw 'unexpected version stamp in checkout' }
+              # Test-only version stamp in disposable checkout, never use a
+              # fabricated tag or bypass the formal release pre-tag gate.
+              Set-Content -LiteralPath 'version.txt' -Value $version -Encoding Ascii
+              & $python -m PyInstaller run_backend.spec --noconfirm --clean --workpath $work --distpath $dist
+              if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed: $side" }
+            } finally { Pop-Location }
+            $package = Join-Path $dist 'run_backend'
+            $exe = Join-Path $package 'run_backend.exe'
+            $stamp = Join-Path $package '_internal\version.txt'
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf) -or
+                -not (Test-Path -LiteralPath $stamp -PathType Leaf) -or
+                (Get-Content -LiteralPath $stamp -Raw).Trim() -ne $version) { throw "unusable package: $side" }
+            $marker = Join-Path $package '_internal\app\web\static\app.js'
+            if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'packaged frontend missing' }
+            $newMarker = [IO.File]::ReadAllText($marker).Contains($env:NEW_FRONTEND_MARKER)
+            if ($newMarker -ne ($side -eq 'new')) { throw 'package marker mismatch' }
+            # Bind the entire onedir tree, including bundled binaries, not just
+            # the launcher EXE. Hash canonical file-path/length/digest records.
+            $inventoryProgram = @'
+          import hashlib, json, pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          digest = hashlib.sha256()
+          files = total_bytes = 0
+          for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+              info = path.lstat()
+              if path.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                  raise SystemExit("unexpected package reparse point")
+              if path.is_dir():
+                  continue
+              if not path.is_file():
+                  raise SystemExit("unexpected non-file package entry")
+              content = hashlib.sha256()
+              size = 0
+              with path.open("rb") as stream:
+                  while chunk := stream.read(1024 * 1024):
+                      size += len(chunk)
+                      content.update(chunk)
+              if size != info.st_size:
+                  raise SystemExit("package file changed while hashing")
+              record = [path.relative_to(root).as_posix(), size, content.hexdigest()]
+              digest.update((json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii"))
+              files += 1
+              total_bytes += size
+          if files == 0 or total_bytes == 0:
+              raise SystemExit("empty package inventory")
+          print(json.dumps({"sha256": digest.hexdigest(), "files": files, "bytes": total_bytes}))
+          '@
+            $inventoryJson = $inventoryProgram | & $python - $package
+            if ($LASTEXITCODE -ne 0) { throw "package inventory failed: $side" }
+            $inventory = $inventoryJson | ConvertFrom-Json
+            $records += [ordered]@{
+              side=$side; source_commit=$commit; source_tree=$tree; version=$version
+              version_stamp_kind='isolated rehearsal only'; runtime_lock_sha256=$runtimeHash
+              package_exe_sha256=(Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+              package_exe_bytes=(Get-Item -LiteralPath $exe).Length
+              package_tree_inventory_sha256=$inventory.sha256
+              package_tree_files=$inventory.files
+              package_tree_bytes=$inventory.bytes
+              frontend_sha256=(Get-FileHash -LiteralPath $marker -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            # Reclaim disk only within this unique root after successful build.
+            Remove-Item -LiteralPath $venv,$work -Recurse -Force
+          }
+          $provenance = Join-Path $root 'provenance.json'
+          [ordered]@{
+            kind='isolated actual Windows packages; not a public release'
+            workflow_commit=$env:GITHUB_SHA
+            old_release_tag='v0.40.1'; new_rehearsal_version='v0.42.0'
+            new_frontend_marker=$env:NEW_FRONTEND_MARKER
+            marker_kind='existing source symbol, not release metadata'
+            packaging_lock_sha256=(Get-FileHash -LiteralPath $packagingLock -Algorithm SHA256).Hash.ToLowerInvariant()
+            packages=$records
+          } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $provenance -Encoding UTF8
+      - name: Actual forward swap, rollback, and forward recovery
+        timeout-minutes: 24
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CI = 'false'
+          $env:USE_FAKE_STORE = 'false'
+          $root = $env:FENVER_REHEARSAL_ROOT
+          if (-not (Test-Path -LiteralPath (Join-Path $root 'provenance.json') -PathType Leaf)) { throw 'package provenance absent' }
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\deploy\rehearse-real-windows-lifecycle.ps1 `
+            -OldPackage (Join-Path $root 'old-dist\run_backend') `
+            -NewPackage (Join-Path $root 'new-dist\run_backend') `
+            -OldVersion 'v0.40.1' -NewVersion 'v0.42.0' `
+            -EvidenceDir (Join-Path $root 'evidence')
+          if ($LASTEXITCODE -ne 0) { throw 'actual lifecycle rehearsal failed' }
+      - name: Archive only isolated rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-real-lifecycle-evidence
+          path: |
+            ${{ runner.temp }}/fenver-real-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}/provenance.json
+            ${{ runner.temp }}/fenver-real-lifecycle-${{ github.run_id }}-${{ github.run_attempt }}/evidence/
+          retention-days: 3
+          if-no-files-found: error
