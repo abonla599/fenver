@@ -7,8 +7,9 @@
   var root = document.documentElement;
   root.classList.add("js");
 
-  var reduceMotion = window.matchMedia &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  var motionPreference = window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)");
+  var reduceMotion = !!(motionPreference && motionPreference.matches);
 
   var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
   var cancel = window.cancelAnimationFrame || clearTimeout;
@@ -39,23 +40,66 @@
     }, { passive: true });
   }
 
-  /* ---------- 滚动渐显 ---------- */
-  var reveals = [].slice.call(document.querySelectorAll(".reveal"));
-  function showAll() { reveals.forEach(function (el) { el.classList.add("in"); }); }
-  if (reveals.length) {
-    if (!("IntersectionObserver" in window) || reduceMotion) {
-      showAll();
-    } else {
-      var io = new IntersectionObserver(function (entries) {
-        entries.forEach(function (en) {
-          if (en.isIntersecting) { en.target.classList.add("in"); io.unobserve(en.target); }
+  /* ---------- 一次性进入动效 ---------- */
+  // Content stays fully visible by default, even if the observer fails.
+  // Animate small independent groups, not an entire tall section or its layout.
+  var motionTargets = [].slice.call(document.querySelectorAll(
+    ".landing main > section > .section-head, .landing .feature-grid > li, " +
+    ".landing .diff-list > li, .landing .mobile-list > li, .landing .shot-grid > figure, " +
+    ".landing .steps > li, .landing .boundary-list > li, .landing .source-grid, " +
+    ".landing .faq-list > details, .landing .footer-cta"
+  ));
+  var motionObserver = null;
+  var motionCompleted = [];
+  function stopMotion() {
+    root.classList.remove("motion-ready");
+    if (motionObserver) motionObserver.disconnect();
+    motionTargets.forEach(function (el) {
+      el.classList.remove("motion-enter", "motion-order-1", "motion-order-2", "motion-order-3");
+    });
+  }
+  if (!reduceMotion && "IntersectionObserver" in window) {
+    root.classList.add("motion-ready");
+    if (motionTargets.length) {
+      try {
+        motionObserver = new IntersectionObserver(function (entries) {
+          var order = 0;
+          entries.forEach(function (en) {
+            if (!en.isIntersecting || motionCompleted.indexOf(en.target) !== -1) return;
+            // Unobserve before any animation; a later reverse scroll must not replay it.
+            motionCompleted.push(en.target);
+            motionObserver.unobserve(en.target);
+            if (reduceMotion || !root.classList.contains("motion-ready") ||
+                en.target.contains(document.activeElement)) return;
+            en.target.classList.add("motion-enter");
+            if (order > 0) en.target.classList.add("motion-order-" + Math.min(order, 3));
+            order++;
+          });
+        }, { rootMargin: "0px 0px -4% 0px", threshold: 0.01 });
+        motionTargets.forEach(function (el) {
+          // Elements already visible on load stay put. Only later entries get a reveal.
+          if (el.getBoundingClientRect().top >= window.innerHeight)
+            motionObserver.observe(el);
         });
-      }, { rootMargin: "0px 0px -8% 0px", threshold: 0.08 });
-      reveals.forEach(function (el) { io.observe(el); });
-      setTimeout(showAll, 1500);
-      window.addEventListener("pageshow", showAll);
+      } catch (_) {
+        // No hidden state, timers or polyfill needed: unsupported observers are static.
+        stopMotion();
+      }
     }
   }
+  if (motionPreference) {
+    var updateMotionPreference = function (ev) {
+      reduceMotion = !!ev.matches;
+      // Disable active transitions immediately. Turning motion back on needn't replay
+      // old entry animations; it takes effect the next time a page is opened.
+      if (reduceMotion) stopMotion();
+    };
+    if (motionPreference.addEventListener) motionPreference.addEventListener("change", updateMotionPreference);
+    else if (motionPreference.addListener) motionPreference.addListener(updateMotionPreference);
+  }
+  window.addEventListener("pageshow", function (ev) {
+    if (ev.persisted) stopMotion();
+  });
 
   /* ---------- 导航高亮 ---------- */
   var links = [].slice.call(document.querySelectorAll(".navlinks a"));
