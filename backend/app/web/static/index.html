@@ -395,6 +395,9 @@
             <button class="set-row" id="rowReminders">
               <span class="set-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#fv-reminder"/></svg></span>
               <span class="set-lbl">提醒</span><span class="set-val" id="remindersVal"></span><span class="set-go">›</span></button>
+            <button class="set-row hidden" id="rowDeviceContext">
+              <span class="set-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#fv-info"/></svg></span>
+              <span class="set-lbl">设备感知</span><span class="set-go">›</span></button>
           </div>
 
           <p class="set-group">关于</p>
@@ -565,6 +568,23 @@
         <!-- 提醒：整块内容由 app.js 的 renderReminders 铺——这一页要么只有壳，
              要么只有一个空壳，HTML 里写死任何一行都会在浏览器里露出一个按不动的表单。 -->
         <section class="set-page hidden" data-page="reminders" id="paneReminders"></section>
+
+        <section class="set-page hidden" data-page="devicecontext" id="paneDeviceContext">
+          <p class="pane-note">此处仅查询服务器暂存的只读快照，不代表手机在线。网页无法读取手机屏幕或启用权限；真实设备屏幕共享入口尚未开放。</p>
+          <div class="set-card">
+            <div class="set-row set-plain"><span class="set-lbl">快照状态</span></div>
+            <p class="pane-note" id="deviceContextState" aria-live="polite">尚未查询</p>
+            <div class="set-row set-plain"><span class="set-lbl">最近接收及有效期</span></div>
+            <p class="pane-note" id="deviceContextAge">暂无可用记录</p>
+            <div class="set-row set-plain"><span class="set-lbl">数据范围和授权状态</span></div>
+            <p class="pane-note" id="deviceContextScope">当前授权状态未知</p>
+          </div>
+          <p class="pane-note">撤销只清除当前账号服务器暂存的快照，不会改变手机系统权限，也不能追回已经发给模型服务商的数据。</p>
+          <div class="row">
+            <button class="btn" type="button" id="deviceContextRefresh" disabled>刷新状态</button>
+            <button class="btn" type="button" id="deviceContextRevoke" disabled>撤销全部快照</button>
+          </div>
+        </section>
 
         <!-- 日程（v0.23 T2.6）：结构逐块对位 T0.1 同构设计稿——面板 → 顶栏 → 日期条 →
              组头 → 条目 → 新增行 → 保存条。骨架留在 HTML（可访问性名字与静态文案），
@@ -985,6 +1005,7 @@
   <script src="chat-trace.js"></script>
   <script src="settings-feedback.js"></script>
   <script src="schedule-page.js"></script>
+  <script src="device-context-page.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

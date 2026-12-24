@@ -65,6 +65,14 @@ docs-internal/
 # config.yml 本来就落在 %USERPROFILE%\.cloudflared\ 不在这里，所以没有任何凭据被带进来。
 # （这里曾经有一条 !tools/make-invite.bat 例外，随邀请码机制一起删除了。）
 /tools/*
+# Synthetic host-side source only; ignore generated evidence and scratch data.
+!/tools/v043-private-context-loopback/
+/tools/v043-private-context-loopback/*
+!/tools/v043-private-context-loopback/README.md
+!/tools/v043-private-context-loopback/LoopbackFlow.kt
+!/tools/v043-private-context-loopback/fixture_server.py
+!/tools/v043-private-context-loopback/run_all.py
+!/tools/v043-private-context-loopback/run_kotlin.py
 !/tools/start-ai-stack.bat
 # 发版/运维脚本也是源码：签名工具与离线建 admin 的工具必须进仓库，否则换一台
 # 机器就不知道更新清单该怎么签、真实管理员该怎么建。

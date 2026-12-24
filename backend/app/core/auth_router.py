@@ -1451,8 +1451,8 @@ class ConfigUpdateRequest(BaseModel):
     # 既读不到（GET /v1/config 剔除）也写不了（POST 在依赖处就 403）。空列表是
     # 合法值（= 工具下线）；条目形状由 config_store 整表判，坏的进 rejected。
     fetch_allowed_hosts: Optional[List[str]] = None
-    # v0.40 移动端感知（只读）的能力开关。默认关；管理员在配置面打开后，还要
-    # 设备侧真的授予权限并上报一份快照，device_context 工具才对模型可见。
+    # 设备上下文能力开关仍默认关；服务端开关不替代单次显式授权。
+    # v0.43 私密问答只接受绑定的临时引用，普通 device_context 工具不打开。
     # 环境变量 FENVER_DEVICE_CONTEXT_ENABLED=0 是更高优先级的急停（见 core/device_context.py）。
     device_context_enabled: Optional[bool] = None
 

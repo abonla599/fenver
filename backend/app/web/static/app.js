@@ -298,7 +298,7 @@ const state = {
 
 // 实例只在三个工厂齐备后建立。旧缓存 HTML 可能仍只有 app.js。
 let accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop;
-let feedbackPage, taskCenter, schedulePage;
+let feedbackPage, taskCenter, schedulePage, deviceContextPage;
 
 function initializePageModules() {
   if (taskCenter) return;
@@ -306,6 +306,17 @@ function initializePageModules() {
     accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop,
   } = createChatTrace($));
   feedbackPage = createFeedbackPage({ $, API });
+  // Optional feature: old cached HTML or an absent/newer factory cannot block login or chat.
+  if ($("rowDeviceContext") && $("paneDeviceContext") && $("deviceContextState")
+      && $("deviceContextAge") && $("deviceContextScope") && $("deviceContextRefresh")
+      && $("deviceContextRevoke") && typeof API.deviceContextStatus === "function"
+      && typeof API.revokeDeviceContext === "function" && typeof createDeviceContextPage !== "undefined"
+      && pageModuleReady(createDeviceContextPage)) {
+    deviceContextPage = createDeviceContextPage({ $, API, ownerId: () => {
+      const confirmed = state.me && state.me.user_id;
+      return confirmed && confirmed === pref.userId ? confirmed : "";
+    } });
+  }
   schedulePage = createSchedulePage({ $, API, needsAuth, ownerId: () => {
     const confirmed = state.me && state.me.user_id;
     return confirmed && confirmed === pref.userId ? confirmed : "";
@@ -3811,7 +3822,7 @@ $("sdSearchForm").onsubmit = async (e) => {
  */
 const SET_PAGES = { providers: "模型服务", accounts: "账户",
                     persona: "角色设定", memory: "长期记忆", reminders: "提醒",
-                    schedule: "日程", tasks: "任务", feedback: "意见反馈", searchkeys: "搜索源" };
+                    schedule: "日程", tasks: "任务", feedback: "意见反馈", searchkeys: "搜索源", devicecontext: "设备感知" };
 
 function openSettings(page) {
   // 从侧栏点进别的页面，也是离开日程页：先确认，再把弹层换掉。
@@ -3821,10 +3832,14 @@ function openSettings(page) {
   showSetList();
   if (page) openSetPage(page);
 }
-function hideSettings() { $("settings").classList.add("hidden"); }
+function hideSettings() {
+  if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
+  $("settings").classList.add("hidden");
+}
 function closeSettings() { Layers.close("settings"); }
 
 function showSetList() {
+  if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   $("setPages").classList.add("hidden");
   $("setList").classList.remove("hidden");
 }
@@ -3834,6 +3849,7 @@ function openSetPage(name) {
   if (!page) { showSetList(); return; }
   // 从日程页换去别的二级页同样是"离开这一页"：先问一句，别让人以为改动还在。
   if (name !== "schedule" && !schedulePage.canLeave()) return;
+  if (typeof deviceContextPage !== "undefined" && deviceContextPage && name !== "devicecontext") deviceContextPage.reset();
   $("setPageTitle").textContent = SET_PAGES[name];
   $("setList").classList.add("hidden");
   $("setPages").classList.remove("hidden");
@@ -3844,6 +3860,7 @@ function openSetPage(name) {
   if (name === "memory") loadMemories();
   if (name === "persona") syncPersonaChip();
   if (name === "reminders") renderReminders($("paneReminders"));
+  if (name === "devicecontext" && typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.show();
   if (name === "schedule") schedulePage.load();
   // 任务面每次进来都重读一遍（v0.35 #133）：卡片状态只在 GET 里，而这一页开着的这几秒
   // 可能正好有一次编排在外面跑完了——不缓存、不猜，进来就问。
@@ -4389,6 +4406,7 @@ function resetViewForIdentity() {
   taskCenter.reset();
   feedbackPage.reset();
   schedulePage.reset();
+  if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   // 刻意不动 lastSessionId：setCurrent 之后 pref.sessionId 读到的就是新那个人自己
   // 记着的那条。把上一个人的指针一起擦掉，切回来就变成"我刚才聊的呢？"（实测）。
   renderMessages();
@@ -4885,6 +4903,17 @@ function bind() {
   $("rowPersona").onclick = () => openSetPage("persona");
   $("rowMemory").onclick = () => openSetPage("memory");
   $("rowReminders").onclick = () => openSetPage("reminders");
+  if (deviceContextPage) {
+    $("rowDeviceContext").classList.remove("hidden");
+    $("rowDeviceContext").onclick = () => openSetPage("devicecontext");
+    deviceContextPage.bind();
+    // No polling. Discard status when backgrounded; enforce expiry on return.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") deviceContextPage.pause();
+      else deviceContextPage.expireIfDue();
+    });
+    window.addEventListener("storage", () => deviceContextPage.expireIfDue());
+  }
   $("rowSchedule").onclick = () => openSetPage("schedule");
   $("rowFeedback").onclick = () => openSetPage("feedback");
   $("rowSearchKeys").onclick = () => openSetPage("searchkeys");

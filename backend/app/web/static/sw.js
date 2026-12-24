@@ -19,6 +19,7 @@ const ASSETS = [
   "chat-trace.js",
   "settings-feedback.js",
   "schedule-page.js",
+  "device-context-page.js",
   "api.js",
   "shell.js",
   "layers.js",

@@ -11,7 +11,7 @@ streaming 里的那份重复且互不同步，是"界面模型与实际调用不
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Iterator, List, Dict, Optional, Any
+from typing import Callable, Iterator, List, Dict, Optional, Any
 
 from app.core import task_progress, usage
 from app.core.model_usage import empty_usage, set_usage
@@ -63,6 +63,8 @@ def get_llm_response(
     user_id: str = None,
     thinking_index: int = None,
     *, max_tokens: int = None, timeout: float = None, expected_provider: dict = None,
+    private_messages_factory: Optional[Callable[[], List[Dict[str, Any]]]] = None,
+    private_dispatch_gate: Optional[Callable[[], None]] = None,
 ) -> str:
     """统一 LLM 调用。
 
@@ -75,6 +77,16 @@ def get_llm_response(
     同一个口径：数取上游回传的 usage，上游没回就 0 并留 unknown_usage，
     抛出去的异常也要落一行 failed。
     """
+    if (private_messages_factory is None) != (private_dispatch_gate is None):
+        raise ValueError("private model dispatch requires both gates")
+    if private_messages_factory is not None:
+        # Internal foreground privacy lane only: raw content must not be
+        # materialized until provider/DNS/client preparation is complete, and
+        # tools, default route fallback and SDK retries are not allowed.
+        if (messages or tools or not provider_id or not user_id
+                or expected_provider is None or timeout is None
+                or max_tokens is None):
+            raise ValueError("invalid private model dispatch")
     provider = resolve_call_provider(store, provider_id, legacy_model=model, user_id=user_id)
     if expected_provider is not None and provider != expected_provider:
         raise ValueError("model configuration changed")
@@ -96,11 +108,30 @@ def get_llm_response(
     # `none`）都得到空字典。
     params.update(thinking_kwargs_for(provider, thinking_index))
 
+    if private_messages_factory is not None:
+        # Check the actual admitted route before claim, then consume the ref
+        # exactly once at the dispatch boundary. Shared consent rejection or
+        # route invalidation before dispatch records zero paid model calls.
+        require_current_route(store)
+        private_messages = private_messages_factory()
+        if (not isinstance(private_messages, list) or len(private_messages) != 1
+                or not isinstance(private_messages[0], dict)
+                or private_messages[0].get("role") != "user"
+                or not isinstance(private_messages[0].get("content"), str)):
+            raise ValueError("invalid private model message")
+        params["messages"] = private_messages
+        require_current_route(store)
+
     billed = empty_usage()
+    # The final local consent/route check must follow rendering and precede
+    # the billed call block. It cannot restore a consumed reference.
+    if private_dispatch_gate is not None:
+        private_dispatch_gate()
     usage_reported = False
     ok = True
     try:
-        require_current_route(store)
+        if private_messages_factory is None:
+            require_current_route(store)
         response = client.chat.completions.create(**params)
         u = getattr(response, "usage", None)
         if u is not None:

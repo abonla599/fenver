@@ -57,6 +57,8 @@ PUT /v1/auth/avatar
 GET /v1/auth/avatar/image
 PUT /v1/auth/avatar/image
 POST /v1/device/context
+GET /v1/device/context
+POST /v1/device/context/provider-binding
 DELETE /v1/device/context
 """,
     # 管理员也只可修改自己的记忆权重。

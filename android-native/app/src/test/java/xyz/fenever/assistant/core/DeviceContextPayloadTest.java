@@ -37,8 +37,8 @@ public class DeviceContextPayloadTest {
 
     private static DeviceContextPayload.Built build(String permission,
                                                     DeviceContextPayload.Node... nodes) {
-        return DeviceContextPayload.build("dev-1", 1752000000L, "com.example.app",
-                "示例窗口", permission, Arrays.asList(nodes));
+        return DeviceContextPayload.build("fixture-device-id-01", 1752000000L, "com.example.app",
+                "示例窗口", permission, Arrays.asList(nodes), true);
     }
 
     @SuppressWarnings("unchecked")
@@ -153,8 +153,8 @@ public class DeviceContextPayloadTest {
         for (String pkg : Arrays.asList("com.example.app", "com.passwordvault.app",
                                         "com.otpbank.app")) {
             DeviceContextPayload.Built b = DeviceContextPayload.build(
-                    "dev-1", 1L, pkg, "t", "accessibility",
-                    Collections.<DeviceContextPayload.Node>emptyList());
+                    "fixture-device-id-01", 1L, pkg, "t", "accessibility",
+                    Collections.<DeviceContextPayload.Node>emptyList(), true);
             assertTrue(b.reason, b.ok);
             assertEquals("合法包名被误脱敏：" + pkg, pkg, decoded(b.json).get("package"));
         }
@@ -166,8 +166,8 @@ public class DeviceContextPayloadTest {
         for (String pkg : Arrays.asList("not-a-package", "com.example.app;rm", "验证码",
                                         "com.example.app ", "a/b", "single", "1abc.def")) {
             DeviceContextPayload.Built b = DeviceContextPayload.build(
-                    "dev-1", 1L, pkg, "t", "accessibility",
-                    Collections.<DeviceContextPayload.Node>emptyList());
+                    "fixture-device-id-01", 1L, pkg, "t", "accessibility",
+                    Collections.<DeviceContextPayload.Node>emptyList(), true);
             assertTrue(b.reason, b.ok);
             assertEquals("不合形状的包名没被整段换掉：" + pkg,
                     DeviceContextPayload.REDACTED, decoded(b.json).get("package"));
@@ -178,8 +178,8 @@ public class DeviceContextPayloadTest {
     public void emptyPackageRendersEmptyNotRedacted() {
         // 空串没有包名可脱敏：渲染为空，不是 [已脱敏]（那是对模型说假话）。
         DeviceContextPayload.Built b = DeviceContextPayload.build(
-                "dev-1", 1L, "", "t", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
+                "fixture-device-id-01", 1L, "", "t", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), true);
         assertTrue(b.reason, b.ok);
         assertEquals("空包名应渲染为空", "", decoded(b.json).get("package"));
     }
@@ -187,28 +187,30 @@ public class DeviceContextPayloadTest {
     @Test
     public void sensitiveWindowTitleIsRedactedButOrdinaryOnePasses() {
         DeviceContextPayload.Built secret = DeviceContextPayload.build(
-                "dev-1", 1L, "com.example.app", "验证码 123456", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
+                "fixture-device-id-01", 1L, "com.example.app", "验证码 123456", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), true);
         assertTrue(secret.reason, secret.ok);
         assertEquals(DeviceContextPayload.REDACTED, decoded(secret.json).get("window_title"));
         assertFalse("验证码原文漏进成品", secret.json.contains("123456"));
         DeviceContextPayload.Built plain = DeviceContextPayload.build(
-                "dev-1", 1L, "com.example.app", "首页", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
+                "fixture-device-id-01", 1L, "com.example.app", "首页", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), true);
         assertEquals("首页", decoded(plain.json).get("window_title"));
     }
 
     @Test
-    public void sensitiveDeviceIdIsRedactedButOrdinaryOnePasses() {
-        DeviceContextPayload.Built secret = DeviceContextPayload.build(
-                "验证码设备A", 1L, "com.example.app", "t", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
-        assertTrue(secret.reason, secret.ok);
-        assertEquals(DeviceContextPayload.REDACTED, decoded(secret.json).get("device_id"));
-        DeviceContextPayload.Built plain = DeviceContextPayload.build(
-                "dev-1", 1L, "com.example.app", "t", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
-        assertEquals("dev-1", decoded(plain.json).get("device_id"));
+    public void invalidDeviceIdIsRefusedAndOpaqueOnePreservedExactly() {
+        assertFalse(DeviceContextPayload.build("验证码设备A", 1L, "com.example.app", "t", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), true).ok);
+        String candidate = "password_abcdef0123456789";
+        DeviceContextPayload.Built opaque = DeviceContextPayload.build(candidate, 1L,
+                "com.example.app", "t", "accessibility", Collections.<DeviceContextPayload.Node>emptyList(), true);
+        assertTrue(opaque.ok);
+        assertEquals(candidate, decoded(opaque.json).get("device_id"));
+        String a = DeviceContextPayload.newDeviceId(), b = DeviceContextPayload.newDeviceId();
+        assertTrue(DeviceContextPayload.validDeviceId(a));
+        assertTrue(DeviceContextPayload.validDeviceId(b));
+        assertFalse(a.equals(b));
     }
 
     @Test
@@ -220,17 +222,16 @@ public class DeviceContextPayloadTest {
                 "身份证 110", "PASSWORD: abc", "passwd entry", "OTP 987654", "cvv 123",
                 "card no 6222", "id card 110")) {
             DeviceContextPayload.Built win = DeviceContextPayload.build(
-                    "dev-1", 1L, "com.example.app", trigger, "accessibility",
-                    Collections.<DeviceContextPayload.Node>emptyList());
+                    "fixture-device-id-01", 1L, "com.example.app", trigger, "accessibility",
+                    Collections.<DeviceContextPayload.Node>emptyList(), true);
             assertTrue(win.reason, win.ok);
             assertEquals("window_title 没整段脱敏：" + trigger,
                     DeviceContextPayload.REDACTED, decoded(win.json).get("window_title"));
             DeviceContextPayload.Built dev = DeviceContextPayload.build(
                     trigger, 1L, "com.example.app", "t", "accessibility",
-                    Collections.<DeviceContextPayload.Node>emptyList());
-            assertTrue(dev.reason, dev.ok);
-            assertEquals("device_id 没整段脱敏：" + trigger,
-                    DeviceContextPayload.REDACTED, decoded(dev.json).get("device_id"));
+                    Collections.<DeviceContextPayload.Node>emptyList(), true);
+            assertFalse(dev.ok);
+            assertEquals("", dev.json);
         }
     }
 
@@ -256,7 +257,7 @@ public class DeviceContextPayloadTest {
             many.add(node("n" + i));
         }
         DeviceContextPayload.Built b = DeviceContextPayload.build(
-                "dev-1", 1L, "p", "t", "accessibility", many);
+                "fixture-device-id-01", 1L, "p", "t", "accessibility", many, true);
         assertFalse("第 401 枚就该被拦", b.ok);
     }
 
@@ -280,11 +281,11 @@ public class DeviceContextPayloadTest {
             longId.append('a');
         }
         assertFalse(DeviceContextPayload.build(longId.toString(), 1L, "p", "t",
-                "accessibility", Collections.<DeviceContextPayload.Node>emptyList()).ok);
+                "accessibility", Collections.<DeviceContextPayload.Node>emptyList(), true).ok);
         assertFalse(DeviceContextPayload.build("   ", 1L, "p", "t",
-                "accessibility", Collections.<DeviceContextPayload.Node>emptyList()).ok);
+                "accessibility", Collections.<DeviceContextPayload.Node>emptyList(), true).ok);
         assertTrue(DeviceContextPayload.build("   ", 1L, "p", "t",
-                "accessibility", Collections.<DeviceContextPayload.Node>emptyList())
+                "accessibility", Collections.<DeviceContextPayload.Node>emptyList(), true)
                 .reason.contains("设备标识"));
     }
 
@@ -300,7 +301,7 @@ public class DeviceContextPayloadTest {
             full.add(node(text.toString()));
         }
         DeviceContextPayload.Built b = DeviceContextPayload.build(
-                "dev-1", 1L, "p", "t", "accessibility", full);
+                "fixture-device-id-01", 1L, "p", "t", "accessibility", full, true);
         assertFalse("超 128KB 还让它发出去，服务端只会回 413", b.ok);
         assertTrue(b.reason, b.reason.contains("负载"));
     }
@@ -320,13 +321,14 @@ public class DeviceContextPayloadTest {
         Map<String, Object> payload = decoded(b.json);
         // 键与顺序都钉：docs/设备上下文接口-v0.40.md 那张表就是这份顺序。
         assertEquals(Arrays.asList("device_id", "captured_at", "package",
-                        "window_title", "permission", "nodes"),
+                        "window_title", "permission", "nodes", "share_intent"),
                 new ArrayList<>(payload.keySet()));
-        assertEquals("dev-1", payload.get("device_id"));
+        assertEquals("fixture-device-id-01", payload.get("device_id"));
         assertEquals(Long.valueOf(1752000000L), payload.get("captured_at"));
         assertEquals("com.example.app", payload.get("package"));
         assertEquals("示例窗口", payload.get("window_title"));
         assertEquals("accessibility", payload.get("permission"));
+        assertEquals(Boolean.TRUE, payload.get("share_intent"));
 
         Map<String, Object> first = (Map<String, Object>) nodesOf(payload).get(0);
         assertEquals(Arrays.asList("text", "bounds", "clickable", "editable",
@@ -343,9 +345,79 @@ public class DeviceContextPayloadTest {
     @Test
     public void emptyNodeListStillProducesAValidPayload() {
         DeviceContextPayload.Built b = DeviceContextPayload.build(
-                "dev-1", 1L, "p", "t", "accessibility",
-                Collections.<DeviceContextPayload.Node>emptyList());
+                "fixture-device-id-01", 1L, "p", "t", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), true);
         assertTrue(b.reason, b.ok);
         assertEquals(0, nodesOf(decoded(b.json)).size());
     }
+
+    @Test
+    public void oldPermissionAndUnconfirmedCallsFailClosed() {
+        for (String permission : Arrays.asList("notification", "clipboard", "screenshot", "none")) {
+            assertFalse(build(permission, node("not shared")).ok);
+        }
+        assertFalse(DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList(), false).ok);
+        assertFalse(DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t", "accessibility",
+                Collections.<DeviceContextPayload.Node>emptyList()).ok);
+    }
+
+    @Test
+    public void fullInputBeforeTruncationEditableNumericObfuscationAndAdjacentLabelAreRedacted() {
+        String prefix = new String(new char[600]).replace('\0', '文');
+        DeviceContextPayload.Node edit = node("private arbitrary typed value");
+        edit.editable = true;
+        DeviceContextPayload.Built b = build("accessibility", node(prefix + " password"), edit,
+                node("１２３４５６"), node("pa\u202Essword"), node("1234 5678 9012 3456"),
+                node("11010519491231002X"), node("验证码："), node("arbitrary code value"), node("普通标签"));
+        assertTrue(b.reason, b.ok);
+        List<Object> out = nodesOf(decoded(b.json));
+        for (int i = 0; i < 8; i++) assertEquals(REDACTED(), ((Map<?, ?>)out.get(i)).get("text"));
+        assertEquals("普通标签", ((Map<?, ?>)out.get(8)).get("text"));
+        assertFalse(b.json.contains("private arbitrary typed value"));
+        assertFalse(b.json.contains("arbitrary code value"));
+        assertFalse(b.json.contains("\u202E"));
+        assertEquals("abc", DeviceContextPayload.cleanText("a\u200Db\u0085c"));
+        DeviceContextPayload.Built title = DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b",
+                prefix + " secret", "accessibility", Collections.<DeviceContextPayload.Node>emptyList(), true);
+        assertEquals(REDACTED(), decoded(title.json).get("window_title"));
+    }
+
+    private static String REDACTED() { return DeviceContextPayload.REDACTED; }
+
+
+    @Test
+    public void compositeLabelAndResourceTailProtectNextValueButNotFollowingCaption() {
+        DeviceContextPayload.Node resource = node("输入字段");
+        resource.resourceId = "com.example:id/login_password_label";
+        DeviceContextPayload.Built b = build("accessibility", node("登录密码："), node("arbitrary one"),
+                node("账户密码"), node("arbitrary two"), resource, node("arbitrary three"),
+                node("密码 hunter2"), node("普通说明"));
+        assertTrue(b.reason, b.ok);
+        List<Object> out = nodesOf(decoded(b.json));
+        for (int i = 0; i < 7; i++) assertEquals(REDACTED(), ((Map<?, ?>)out.get(i)).get("text"));
+        assertEquals("普通说明", ((Map<?, ?>)out.get(7)).get("text"));
+        assertFalse(b.json.contains("arbitrary"));
+    }
+
+
+    @Test
+    public void privateBindingTripleIsStrictAllOrNoneAndPreserved() {
+        List<DeviceContextPayload.Node> nodes = Collections.singletonList(node("visible synthetic text"));
+        String ref = new String(new char[43]).replace('\0', 'B');
+        DeviceContextPayload.Built b = DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t",
+                "accessibility", nodes, true, "provider-exact", "model/exact", ref);
+        assertTrue(b.reason, b.ok);
+        Map<String, Object> payload = decoded(b.json);
+        assertEquals("provider-exact", payload.get("provider"));
+        assertEquals("model/exact", payload.get("model"));
+        assertEquals(ref, payload.get("binding_ref"));
+        assertFalse(DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t", "accessibility", nodes, true,
+                "provider-exact", null, ref).ok);
+        assertFalse(DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t", "accessibility", nodes, true,
+                "provider-exact", "model/exact", ref.substring(1)).ok);
+        assertFalse(DeviceContextPayload.build("fixture-device-id-01", 1L, "a.b", "t", "accessibility", nodes, true,
+                "provider-exact", new String(new char[513]).replace('\0', 'm'), ref).ok);
+    }
+
 }

@@ -59,7 +59,7 @@ function req(path,mode="same-origin",method="GET"){return {url:origin+path,metho
   assert.equal(skipped,0);
   await event("install");
   assert.equal(skipped,1);
-  const modules=["task-center.js","chat-trace.js","settings-feedback.js","schedule-page.js","app.js","vendor/highlight.min.js"];
+  const modules=["task-center.js","chat-trace.js","settings-feedback.js","schedule-page.js","device-context-page.js","app.js","vendor/highlight.min.js"];
   for(const p of modules) assert.ok(data.has(key(p+"?v=1234")),p);
 
   generation="5678"; // online HTML advances but old worker's offline bundle must not change.
@@ -74,6 +74,8 @@ function req(path,mode="same-origin",method="GET"){return {url:origin+path,metho
   assert.equal(event("fetch",req("/app/chat-trace.js?v=5678")),undefined);
   assert.equal(event("fetch",req("/app/sw.js?build-check=1")),undefined);
   assert.equal(event("fetch",req("/v1/tasks")),undefined);
+  assert.equal(event("fetch",req("/v1/device/context")),undefined);
+  assert.equal(event("fetch",req("/v1/device/context","same-origin","DELETE")),undefined);
   assert.equal(event("fetch",req("/app/admin/export")),undefined);
   assert.equal(event("fetch",req("/app/task-center.js?v=1234","same-origin","POST")),undefined);
 

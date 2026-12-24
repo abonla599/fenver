@@ -345,6 +345,21 @@ object Prefs {
         ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .getString("current_id", "")?.takeIf { it.isNotBlank() }
 
+    /** One random id per installed app and owner/server, generated only for an
+     * explicit future device-sharing authority. No hardware ID or screen value
+     * is ever used. Stale generation and failed private persistence fail closed. */
+    @Synchronized
+    internal fun deviceContextDeviceId(identity: RenewalIdentity): String? {
+        if (identity != requestIdentity() || identity.owner.isBlank() || identity.server.isBlank()) return null
+        val pair = "${identity.owner.length}:${identity.owner}${identity.server.length}:${identity.server}"
+        val key = "device_context_id_" + java.security.MessageDigest.getInstance("SHA-256")
+            .digest(pair.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val existing = runCatching { sp.getString(key, null) }.getOrElse { return null }
+        if (existing != null) return existing.takeIf { xyz.fenever.assistant.core.DeviceContextPayload.validDeviceId(it) }
+        val generated = xyz.fenever.assistant.core.DeviceContextPayload.newDeviceId()
+        return if (runCatching { sp.edit().putString(key, generated).commit() }.getOrDefault(false)) generated else null
+    }
+
     /** Also captures anonymous and explicit-token override requests: switching
      * accounts or same-origin re-entry must invalidate them even without a token. */
     @Synchronized

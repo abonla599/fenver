@@ -336,7 +336,7 @@ const API = (() => {
     });
   }
 
-  async function request(path, { method = "GET", body, signal } = {}, healed = false,
+  async function request(path, { method = "GET", body, signal, expectedOwner } = {}, healed = false,
                          reauthTried = false) {
     // A displayed task is bound to the account which saw the request. Do not replay a
     // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
@@ -345,22 +345,32 @@ const API = (() => {
     const scopedWrite = taskWrite || (method === "PUT" && path === "/v1/schedule")
       || (method === "POST" && path === "/v1/me/providers/default")
       || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
+    // A device status read and revoke must never be retried under a newly adopted Cookie.
+    const deviceContext = path === "/v1/device/context" && (method === "GET" || method === "DELETE");
+    // The Cookie may have changed in another tab. A new Web request must carry
+    // the authenticated owner's captured scope; never omit it on a retry.
+    if (deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
+        || expectedOwner !== expectedOwner.trim())) {
+      throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
+    }
     let res;
     try {
       res = await fetch(path, {
         method,
         signal,
-        ...(scopedWrite ? { redirect: "error" } : {}),
+        ...(scopedWrite || deviceContext ? { redirect: "error" } : {}),
+        ...(deviceContext ? { cache: "no-store" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
           ...authHeaders(),
           ...csrfHeaders(method),
+          ...(deviceContext ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) { NetMinder.note(e); throw e; }
-    if (res.status === 428 && !scopedWrite) {
+    if (res.status === 428 && !scopedWrite && !deviceContext) {
       if (reauthTried) throw await parseError(res);
       const pw = await askAdminReauth();
       if (!pw) throw new Error("已取消二次验证");
@@ -380,7 +390,7 @@ const API = (() => {
       }
       return request(path, { method, body, signal }, healed, true);
     }
-    if (res.status === 401 && !scopedWrite && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
+    if (res.status === 401 && !scopedWrite && !deviceContext && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
       /* 绝对上限到点的那一次 401：先试阶梯第三层，成了就把原来这一枪原样重打一次。
        * `healed` 是递归闸门——重打那一枪再 401 就照老路抛给 needsAuth 落登录页，
        * 一次失败最多两发请求，绝不在这条缝里循环。 */
@@ -388,6 +398,16 @@ const API = (() => {
       if (outcome === "reauthed") return request(path, { method, body, signal }, true);
     }
     if (!res.ok) throw await parseError(res);
+    if (deviceContext) {
+      // Without an explicit no-store receipt, the guarded metadata protocol
+      // is not established. Do not adopt a stale or intermediary-cached answer.
+      const cacheControl = res.headers && res.headers.get("Cache-Control");
+      if (res.status !== 200 || !cacheControl || !cacheControl.split(",").some(v => v.trim().toLowerCase() === "no-store")) {
+        throw Object.assign(new Error("无法确认设备快照响应"), { status: 502 });
+      }
+      NetMinder.ok();
+      return res.json();
+    }
     NetMinder.ok();
     noteSessionExpiry(res);
     sessionTick();                       // 续期在后台发生，不占这一请求的时间
@@ -764,6 +784,10 @@ const API = (() => {
       (day ? "?day=" + encodeURIComponent(day) : "")),
     putSchedule: (day, items) => request("/v1/schedule",
       { method: "PUT", body: { day, items } }),
+
+    // Metadata only. Web does not upload snapshots or read screen content.
+    deviceContextStatus: (expectedOwner) => request("/v1/device/context", { expectedOwner }),
+    revokeDeviceContext: (expectedOwner) => request("/v1/device/context", { method: "DELETE", expectedOwner }),
 
     createSession: (model) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST" }),
     listSessions: () => request("/v1/sessions"),
