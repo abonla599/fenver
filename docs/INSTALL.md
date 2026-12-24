@@ -1,11 +1,52 @@
 # Fenver 安装指南
 
-> 目标：从 `git clone` 到浏览器打开自己的助理界面。两条路任选：**A. Windows 裸机**（一台家用电脑/NAS 就够）、**B. Docker**（机器上有 Docker 就一条命令）。
-> 全程只需要：Python 3.12（路线 A）、你自己的模型 API Key、约 10 分钟。
+## 先选择使用方式
 
-## 路线 A：Windows 裸机（venv）
+| 你想做什么 | 应该看哪一部分 |
+| --- | --- |
+| 在 Android 手机上使用 Fenver | [手机安装](#手机安装android) |
+| 在电脑或其他设备的浏览器使用 | [网页版](#网页版) |
+| 把 Fenver 服务部署到自己的电脑或服务器 | [Windows 自部署](#windows-自部署) 或 [Docker 自部署](#docker-自部署) |
 
-### 1. 拿代码、建环境
+普通用户只需要安装 Android 客户端，或打开网页版。**不需要安装 Python、Docker，也不需要配置模型 API 密钥。**
+
+## 手机安装（Android）
+
+1. 打开 [Fenver 官方 Releases](https://github.com/abonla599/fenver/releases)，选择已发布的正式 Android 版本。
+2. 展开版本下方的 **Assets**，下载文件名为 `fenver-版本号.apk` 的安装包。不要下载 Source code 压缩包。
+3. 在手机文件管理器中打开 APK，按照系统提示完成安装。如需允许安装未知来源应用，仅对本次可信来源授权，安装后可关闭该权限。
+4. 打开 Fenver，使用注册或登录入口进入对话界面。使用在线版时，保留默认服务地址即可。
+
+如需升级，先备份重要会话，不必卸载旧版；使用来源可信、签名一致的正式安装包覆盖安装。测试预览包不是正式升级包。
+
+## 网页版
+
+直接打开 [Fenver 网页版](https://ai.fenever.xyz/app/)，按页面提示注册或登录，无需安装软件。
+
+目前尚未提供 iOS、Windows 或 macOS 原生客户端；这些设备可通过浏览器使用。
+
+---
+
+## Windows 自部署
+
+以下步骤只适用于想运行自己服务端的用户。建议先在本机跑通，再决定是否让其他设备连接。
+
+### 1. 准备环境
+
+安装 [Git](https://git-scm.com/downloads) 和 [Python 3.12](https://www.python.org/downloads/)。安装 Python 时勾选添加到 PATH 的选项。
+
+打开 PowerShell，检查版本：
+
+```powershell
+git --version
+python --version
+```
+
+Python 应显示 3.12.x。
+
+### 2. 下载代码并安装依赖
+
+在准备存放项目的文件夹中打开 PowerShell，依次执行：
 
 ```powershell
 git clone https://github.com/abonla599/fenver.git
@@ -14,109 +55,144 @@ python -m venv venv
 venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 ```
 
-Python 版本钉 3.12：CI、测试、打包全在 3.12 上验过，别的版本不承诺能装齐依赖（chromadb 对版本上限敏感）。
+这一步会下载项目代码和运行所需的 Python 依赖。以后在同一目录启动，无需重复安装。
 
-### 2. 配一份 .env
+### 3. 配置服务
+
+首次安装时，在项目根目录执行：
 
 ```powershell
 copy .env.example .env
 notepad .env
 ```
 
-要填的就三样，其余保持注释状态即可：
+已有 `.env` 时直接编辑，不要覆盖原文件。打开文件后，主要配置两项：
 
-| 变量 | 填什么 |
-|------|--------|
-| `DEEPSEEK_API_KEY`（或 `OPENAI_API_KEY`） | 你自己买的模型 Key，至少一家 |
-| `api_key` + `EMBEDDINGS_BASE_URL` + `EMBEDDINGS_MODEL` | 向量嵌入服务，记忆模块用语义检索；不填会降级为本地模型，能跑但检索质量差一档。v0.36.2 起密钥推荐**单源**配进「设置 → 模型服务」，`.env` 只留非密指针 `EMBEDDINGS_PROVIDER_ID=<provider id>`（改 provider 后重启生效）；这里的 `api_key` 降为旧回退/可选，过渡期后可删 |
-| `ACCESS_TOKEN` | 管理员口令，自己定一个长随机串。只有拿这把 token 的请求是管理员；普通用户走「注册/登录」，令牌与密码都是摘要存储 |
+| 配置项 | 填什么 |
+| --- | --- |
+| `DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY` | 填入所使用模型服务的实际 API 密钥，未使用的服务留空。 |
+| `ACCESS_TOKEN` | 自行保管的强随机管理口令，只用于初始化和管理自部署服务。 |
 
-三条安全底线（代码里都有测试钉着，别绕）：
-- `.env` 不进版本库（`.gitignore` 已挡）；历史上有人把它提交上去过，Key 公开了五个月。
-- `ACCESS_TOKEN` 只留给自己。发给任何人，对方就是能改模型配置、删用户的管理员。
-- 不要把 ACCESS_TOKEN 打进 APK 或前端页面；用户侧一律用用户名密码。
-
-### 3. 起服务
+可以用下面的命令生成随机管理口令，并将输出填入 `ACCESS_TOKEN=` 后面：
 
 ```powershell
-cd backend
-..\venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+venv\Scripts\python.exe -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-看到启动日志里一行中文的配置口径（注册开关、更新仓库）就算起来了。浏览器打开 **http://127.0.0.1:8000/app/** ——这就是助理界面；`/admin` 是管理页（v0.24 起三 Tab 控制台）。
+保存文件。首次不要修改其他配置；如果需要语义记忆，参考下方的[进阶配置](#进阶配置)。
 
-只监听 127.0.0.1 意味着只有本机可访问，这是默认也是建议。要给别人用，先读完 [DEPLOY.md](DEPLOY.md) 的 HTTPS 一节再开口 `--host 0.0.0.0`。
+**安全提醒：** 不要将 `.env`、模型密钥或 `ACCESS_TOKEN` 分享给别人，也不要把它们提交到 GitHub、写进 APK 或网页。普通用户只使用自己的账号和密码。不要关闭服务鉴权。
 
-流式回答有个计费防护默认值：关掉页面后最多再跑完当前这一轮就停，不会因为你不在就接着起新轮子花钱；默认 120 秒内重开可以接着看（改法：`data/config.json` 的 `stream_no_reader_grace_seconds`，或 `.env` 里 `STREAM_NO_READER_GRACE_SECONDS` 覆盖，0 表示不留宽限）。
+### 4. 启动并进入 Fenver
 
-v0.35 A2 起，一次性审批票据（点「允许」才执行的那张票）**活得过一次重启**，有效期也改成了可配的：`data/config.json` 的 `approval_ticket_ttl_seconds`，或 `.env` 里 `APPROVAL_TICKET_TTL_SECONDS` 覆盖，**默认仍是 60 秒**（没配过的部署一切照旧）。跑多步长任务、第二次确认落在 60 秒之外的，把它调到 300–600；0 表示每张票都必须现批。这一格改的是"等多久算过期"，**不是**上面那条"没有读者就不起新一轮"的钱闸——那道闸门与它的判据一点没动。票据文件落在 `data\approvals.json`（可用 `APPROVALS_DB_PATH` 指走），里面只存票据 id 的 sha256 摘要，不存明文。
+在项目根目录执行：
 
-### 3b. 模型单价与积分口径（v0.25 R4b，部署者必读）
-
-本版没有钱包、不扣积分，但**影子积分**从第一次调用就在算：每次按「真实 token × 你配的单价」算出"本应消耗多少"。这是你垫了多少钱的唯一记录，也是 1.0 定价的唯一依据——所以**每个在用的模型都该把 `pricing` 配上**。没配价的模型会被如实标成「未定价」（显示 `?x`），算不出就绝不当成 0（那等于白烧你的钱还报"没花钱"）。
-
-给模型配单价：管理员 `PUT /v1/providers/{id}`、用户 `PUT /v1/me/providers/{id}`，请求体加一格：
-
-```json
-{"pricing": {"mode": "token", "currency": "CNY",
-             "input_per_m": 1.0, "output_per_m": 4.0,
-             "price_checked_on": "2026-10-01", "free_until": null}}
+```powershell
+venv\Scripts\python.exe run_backend.py
 ```
 
-- `input_per_m` / `output_per_m`：**每百万 token** 的现价（去各家官网核对后填，`price_checked_on` 记核价日期）。两档必须一起给，半套价格会被拒绝。
-- `free_until`：显式免费期的截止日期（如 `"2099-12-31"`）。免费期内显示 `0.00x`、对用户分文不扣，但影子照常按真实单价算——"0.00x"和"?x"是两种东西，别混。
-- `mode: "per_call"`（按次/按张计价）：结构已预留，**本版结算未实现**，碰到它会明确拒绝并说明原因，不会偷偷按 token 公式折算。
-- 单价任何改动都会落 `audit.jsonl`（谁、哪格、从多少到多少）；请求里不带 `pricing` 键 = 不改价，显式 `pricing: {}` 才是取消定价。
+保持运行窗口打开，浏览器访问下面两个地址：
 
-下面是一张**示例价表**（截至 2026-10 各家公开牌价的形状，仅供照抄格式，下单前务必自己核对当日价格——代码里没有任何内置默认价）：
+- [初始化与配置](http://127.0.0.1:8000/admin/)：使用自己设置的管理口令，创建使用账号和配置模型服务。
+- [Fenver 对话界面](http://127.0.0.1:8000/app/)：使用创建的普通账号登录。
 
-| 模型（示例） | mode | currency | input_per_m | output_per_m | 备注 |
-|---|---|---|---|---|---|
-| DeepSeek flash | token | CNY | 1.0 | 4.0 | 官方长期牌价形状；若厂商限免，`free_until` 填限免截止日 |
-| DeepSeek pro | token | CNY | 3.0 | 6.0 | 缓存命中便宜，但本口径 `cached_tokens` **不打折**（打折就是把账算成猜的） |
-| 通义千问 plus | token | CNY | 0.8 | 2.0 | `reasoning_tokens` 含在输出里按输出档计，不另加一遍 |
-| 未核价的模型 | —— | —— | —— | —— | 先别配 `pricing`，让它显示 `?x`，比猜一个价诚实 |
+新装自部署默认关闭公开注册，这是正常的安全设置。发送一条测试消息，确认模型能够正常回复即可。
 
-基准价（¥→积分的锚，"1 积分 = 基准价跑 1000 个混合 token"）住在 `data/config.json` 的 `credit_benchmark`，默认 输入 ¥1/百万 + 输出 ¥4/百万 = 1.00x、折算比例 4:1，部署者可改；**倍率只是展示**（选模型时的直觉），结算与影子一律真实单价，倍率不是合同价。
+关闭服务：回到运行窗口，按 `Ctrl+C`。
 
-每日影子护栏默认**关**（`credit_shadow_daily_limit = 0`）：只算不拦。想让它拦人，`POST /v1/admin/config` 设一个正数（或 `.env` 里 `CREDIT_SHADOW_DAILY_LIMIT`）——某用户当日影子到线后，新的付费轮在轮次边界停在「等待你确认是否继续」，且不再向模型出网。管理端 `GET /v1/admin/usage` 的 `credits` 字段给按天、按 provider 的影子合计与「免费期已垫付 N 积分」。
+## Docker 自部署
 
-### 4. 注册没开，怎么进第一个账号
+适合已经安装 Docker 和 Docker Compose 的用户。不要与上面的 Windows 源码服务同时运行。
 
-新装默认**注册关闭**（防公网裸奔）。管理员在 `.env` 场景下用 ACCESS_TOKEN 直接以「本机管理员」身份用 `/admin` 建号；或者临时打开注册：`.env` 里加一行 `REGISTRATION_OPEN=1` 重启，注册完删掉这行再重启。注册入口的开关在 `data/config.json`，管理员也可以登录后用接口改（`POST /v1/admin/config`）。
+1. 下载代码并进入项目目录：
 
-## 路线 B：Docker
+   ```bash
+   git clone https://github.com/abonla599/fenver.git
+   cd fenver
+   cp .env.example .env
+   ```
 
-```bash
-git clone https://github.com/abonla599/fenver.git
-cd fenver
-cp .env.example .env    # 同样只填上表那三样
-docker compose up -d --build
-```
+   在 Windows PowerShell 中，最后一条使用 `copy .env.example .env`。已有配置时不要覆盖。
 
-打开 `http://<机器IP>:8000/app/`。数据落在挂载的 `./data/` 与 `./chroma_db/`，删容器不丢记忆。
+2. 按 Windows 自部署第 3 步配置模型密钥和独立管理口令。
 
-镜像里的服务进程不是 root（uid 10001）。容器对**挂载进来的目录**有没有写权限，由宿主机上那两个目录的属主决定，所以第一次用这份 compose 前先执行一次：
+3. 首次在 Linux 部署时，创建数据目录并赋予容器运行用户访问权限：
 
-```bash
-sudo chown -R 10001:10001 data chroma_db
-```
+   ```bash
+   mkdir -p data chroma_db
+   sudo chown -R 10001:10001 data chroma_db
+   ```
 
-漏掉这一步的症状是容器启动即 `PermissionError`，不会静默丢数据。
+   仅对新建的项目数据目录执行。已有数据请先停服备份并核对权限，不要对系统目录执行。
 
-注意：**不要**把 docker compose 和裸机 exe/uvicorn 同时起——两个进程同写一份 `data/` 会静默互相覆盖，没有任何报错。一个数据目录只允许一个服务进程。
+4. 如果只在本机测试，将本地 `docker-compose.yml` 的端口映射 `"8000:8000"` 修改为 `"127.0.0.1:8000:8000"`，避免将服务直接暴露到网络。
 
-## 装完自检
+5. 启动：
 
-```bash
-curl http://127.0.0.1:8000/          # 官网页
-curl -H "Authorization: Bearer <你的ACCESS_TOKEN>" http://127.0.0.1:8000/v1/config
-```
+   ```bash
+   docker compose up -d --build
+   ```
 
-第二条应返回注册开关与更新仓库的当前值。全量测试约 1150 条（`venv\Scripts\python.exe -m pytest backend/tests -q`），CI 每次推送都跑。
+6. 在部署机浏览器打开 [初始化与配置](http://127.0.0.1:8000/admin/) 和 [对话界面](http://127.0.0.1:8000/app/)，完成账号与模型配置。
+
+停止服务使用 `docker compose down`。运行数据位于 `data/` 与 `chroma_db/`，请保留备份。
+
+## 让自己的手机连接自部署服务
+
+本机的 `127.0.0.1` 只对本机有效，不能直接填进另一台手机。
+
+如果需要让手机连接自己的服务器，请先按[安全部署指南](DEPLOY.md)配置可信 HTTPS 域名或受控网络，再在 Fenver 登录页或连接设置中填写该服务地址，例如 `https://ai.example.com/`（替换为自己的实际域名）。使用普通账号登录，不要填写管理口令作为用户凭据。
 
 ## 常见问题
 
-- **装依赖报版本冲突**：确认用的是 3.12（`venv\Scripts\python.exe --version`），不要混用系统 Python。
-- **503「服务端未配置访问凭据」**：`ACCESS_TOKEN` 为空且 `data\users.json` 里没有管理员，这是刻意的 fail-closed——填上 token 重启即可，不算 bug。
-- **手机端**：装 GitHub Releases 上的 APK，它是指向你部署地址的壳；在应用内「设置 → 连接」填你的 `https://` 地址即可。网页端浏览器直接开 `/app/` 也支持 PWA 装到桌面。
+| 遇到的问题 | 处理方法 |
+| --- | --- |
+| 手机 APK 无法安装 | 确认下载的是正式 APK 而非源码压缩包；升级时核对签名与版本，不要为解决签名冲突随意卸载或删除数据。 |
+| Python 依赖安装失败 | 检查 `venv\Scripts\python.exe --version` 是否为 3.12，使用虚拟环境自己的解释器。 |
+| 无法打开本机网页 | 确认服务正在运行，在浏览器打开 `http://127.0.0.1:8000/health` 检查状态，再查看启动窗口。 |
+| 提示服务端未配置访问凭据 | 自部署首次安装时确认 `.env` 中 `ACCESS_TOKEN` 已设置，保存后重启。 |
+| 注册入口关闭 | 在自部署管理入口创建普通账号，不要为了登录关闭鉴权。 |
+| 对话没有回复 | 检查自己的模型配置、密钥、网络连接和服务商额度。 |
+| 端口 8000 已被占用 | 检查是否已经运行另一份 Fenver，勿让多个进程同时使用同一数据根。 |
+
+## 进阶配置
+
+以下选项并非普通安装必需，按具体用途展开。
+
+<details>
+<summary>长期记忆与向量嵌入服务</summary>
+
+长期记忆的语义检索需要可用的嵌入模型。推荐在「设置 → 模型服务」内管理嵌入密钥，并在 `.env` 填写：
+
+- `EMBEDDINGS_PROVIDER_ID`：对应的模型服务 ID（非密钥）。
+- `EMBEDDINGS_BASE_URL`：嵌入服务接口地址。
+- `EMBEDDINGS_MODEL`：嵌入模型名称。
+
+旧配置可通过小写 `api_key` 作为回退。修改这些设置后需要重启；未配置云端嵌入时会尝试本地模型，降级结果不保证可靠。已存在记忆库不要随意更换嵌入维度，迁移前先备份并确认兼容性、健康检查及记忆检索正常。
+
+</details>
+
+<details>
+<summary>模型用量、预算与审批</summary>
+
+用量记录用于估算实际模型调用成本，不等同于对用户结算。为模型配置 `pricing` 时，`mode=token`、`currency`、`input_per_m` 和 `output_per_m` 应同时对应服务商实际计价（每百万 token 的单价）。`price_checked_on` 记录核价日期，`free_until` 记录明确的免费有效期；未核价不应默认为零。按次结算（`per_call`）尚未实现。
+
+`data/config.json` 中的 `credit_benchmark` 可配置展示基准；`credit_shadow_daily_limit` 默认 0，表示只记录不拦截，可按部署需要设置正数预算。模型价格变动记录于审计日志。修改模型价格与配置接口详见[安装部署指南](安装部署指南.md)。
+
+- `stream_no_reader_grace_seconds`（环境变量 `STREAM_NO_READER_GRACE_SECONDS`）：默认 120 秒，页面断开后保留当前轮的接续窗口。
+- `approval_ticket_ttl_seconds`（环境变量 `APPROVAL_TICKET_TTL_SECONDS`）：默认 60 秒，一次性审批票据持久化到 `data/approvals.json`；0 表示每次审批需现场确认。
+
+以上设置改变前先阅读对应版本更新说明，勿把取消审批或无限预算当作排障方式。
+
+</details>
+
+<details>
+<summary>数据备份、安全部署、更新与开发测试</summary>
+
+- 自部署运行数据包含 `data/`、`chroma_db/` 和 `.env`。停服后备份，密钥与备份妥善保管；同一数据根只允许一个服务进程。
+- 域名、TLS、反向代理、更新通道与数据迁移：[部署指南](DEPLOY.md)。
+- Windows 正式服务打包、运维与高级配置：[安装部署指南](安装部署指南.md)。
+- Android 源码构建：[客户端开发指南](../android-native/README.md)。
+- 开发者测试（Windows）：`venv\Scripts\python.exe -m pytest backend/tests -q`。
+
+</details>
