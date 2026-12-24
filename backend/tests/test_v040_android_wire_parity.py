@@ -177,8 +177,16 @@ def _java_field_predicate_problems(src: str):
         problems.append("sensitiveText does not scan full normalized raw value")
     if _java_pattern(code, "PACKAGE_SHAPE") != device_context._PACKAGE_RE.pattern:
         problems.append("package shape differs")
-    if _java_pattern(code, "NUMERIC_SENSITIVE") != "|".join(p.pattern for p in device_context._NUMERIC_RE):
+    # Android cannot compile Pattern.UNICODE_CHARACTER_CLASS. Derive the
+    # portable decimal/word classes from the same server-authoritative table.
+    # The explicit word class appears solely in a negative lookahead.
+    numeric = "|".join(p.pattern for p in device_context._NUMERIC_RE)
+    numeric = numeric.replace(r"\d", r"\p{Nd}").replace(
+        r"\w", r"[\p{L}\p{M}\p{Nl}\p{Nd}\p{Pc}\u200C\u200D]")
+    if _java_pattern(code, "NUMERIC_SENSITIVE") != numeric:
         problems.append("numeric sensitive-pattern mismatch")
+    if "Pattern.UNICODE_CHARACTER_CLASS" in code:
+        problems.append("Android unsupported Unicode regex flag")
     if not all(marker in code for marker in ("adjacentSensitiveLabel || n.editable", "sensitiveLabelOnly(n.text)", "sensitiveResourceLabelOnly(n.resourceId)")):
         problems.append("editable/adjacent-label redaction missing")
     if _java_pattern(code, "LABEL_PREFIX") != device_context._LABEL_PREFIX_RE.pattern:

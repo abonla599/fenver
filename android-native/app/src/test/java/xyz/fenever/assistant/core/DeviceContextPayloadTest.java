@@ -383,6 +383,28 @@ public class DeviceContextPayloadTest {
         assertEquals(REDACTED(), decoded(title.json).get("window_title"));
     }
 
+    @Test
+    public void unicodeDecimalDigitsSpacesAndBoundariesKeepSecretsRedacted() {
+        String osmanyaDigits = new String(new int[] {0x104A1, 0x104A2, 0x104A3, 0x104A4}, 0, 4);
+        for (String secret : Arrays.asList(
+                "\u0661\u0662\u0663\u0664", // Arabic-Indic, not NFKC ASCII
+                "\u0967\u0968\u0969\u096A", // Devanagari
+                "\uFF11\uFF12\uFF13\uFF14", // fullwidth, NFKC ASCII
+                osmanyaDigits,
+                "caption\u0661\u0662\u0663\u0664caption",
+                "1234\u00A05678\u20079012\u202F3456", // Unicode spaces, NFKC ASCII
+                "11010519491231002X",
+                "A11010519491231002X\u4E2D",
+                "pin\u3000fixture")) {
+            assertEquals("Unicode secret must remain redacted", REDACTED(),
+                    DeviceContextPayload.fieldText(secret));
+        }
+        assertEquals("label \u0661\u0662\u0663", DeviceContextPayload.fieldText("label \u0661\u0662\u0663"));
+        assertEquals("123456789", DeviceContextPayload.fieldText("123456789"));
+        assertEquals("spinning", DeviceContextPayload.fieldText("spinning"));
+        assertEquals("ordinary caption", DeviceContextPayload.fieldText("ordinary caption"));
+    }
+
     private static String REDACTED() { return DeviceContextPayload.REDACTED; }
 
 

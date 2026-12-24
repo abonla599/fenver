@@ -39,9 +39,12 @@ public final class DeviceContextPayload {
     private static final Pattern SENSITIVE = Pattern.compile(
             "(?i)(密码|口令|验证码|动态码|卡号|身份证|授权码|password|passwd|passcode|otp|cvv|card.?no|card.?number|id.?card|verification.?code|one.?time.?code|\\bpin\\b|access.?token|secret)",
             Pattern.UNICODE_CASE);
+    // Android does not support the desktop UNICODE_CHARACTER_CLASS flag.
+    // Explicit decimal digits keep the same Unicode coverage on both runtimes.
+    // The terminal word class uses portable general categories + join controls;
+    // as a negative lookahead it may redact more, never less.
     private static final Pattern NUMERIC_SENSITIVE = Pattern.compile(
-            "(?<!\\d)\\d{4,8}(?!\\d)|(?<!\\d)(?:\\d[ -]?){12,18}\\d(?!\\d)|(?<!\\d)\\d{17}[\\dXx](?!\\w)",
-            Pattern.UNICODE_CHARACTER_CLASS);
+            "(?<!\\p{Nd})\\p{Nd}{4,8}(?!\\p{Nd})|(?<!\\p{Nd})(?:\\p{Nd}[ -]?){12,18}\\p{Nd}(?!\\p{Nd})|(?<!\\p{Nd})\\p{Nd}{17}[\\p{Nd}Xx](?![\\p{L}\\p{M}\\p{Nl}\\p{Nd}\\p{Pc}\\u200C\\u200D])");
     private static final Pattern CONTROL = Pattern.compile("[\\p{Cc}\\p{Cf}&&[^\\t\\n\\r]]");
     private static final Pattern PACKAGE_SHAPE = Pattern.compile(
             "^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$");
