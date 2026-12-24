@@ -20,10 +20,9 @@
 `/v1/update/info` 双双长期不可用，只能人工回填——重新备齐它要走一趟发布与代取，
 不是随手可得。所以摘要不符时改成**隔离保留**（改名到 `*.rejected-<时间戳>`，
 见 `_quarantine`）——既不销毁那串字节，也不让它被端出去。
-摘要计算本身按 `(路径, mtime, size, ino)` 记账缓存（见 `_digest`）：清单 TTL 从 10 分钟
-收到约 30 秒（见 releases.CACHE_SECONDS）之后，同一份字节在一分钟内会被问好几次，
-缓存把"重复读盘"与"重复哈希"分开了；字节真被换掉时（store 的原子 rename 会同时换掉
-ino 与 mtime）键必然改变，缓存不会把旧摘要借给新字节。
+Every disk-cache admission verifies the actual file digest. Windows may report
+identical metadata after a same-size in-place write; cached hashes cannot prove
+that the current bytes still match the published digest.
 
 预取（`prefetch`）：壳每次「检查更新」打到 `/v1/update/info` 时顺手让服务端看一眼
 "最新那版在不在盘上"，不在就后台补一趟。用户在手机上看到"发现新版本"的那一刻，
@@ -51,12 +50,6 @@ _warmed = set()
 _warm_lock = threading.Lock()
 _warm_busy = threading.Semaphore(1)
 
-# 摘要缓存：键 (路径, mtime_ns, size, ino)，值 sha256。封顶很小——正常只有"最新那一版"
-# 一个条目，多出来的多半是改名/替换留下的旧 inode，退谁无所谓（被退的下次重算一遍）。
-_DIGEST_CAP = 16
-_DIGEST_CACHE = {}
-_DIGEST_LOCK = threading.Lock()
-
 
 def cache_dir() -> str:
     """缓存目录：$APK_CACHE_DIR > <项目根>/data/apk。
@@ -78,44 +71,23 @@ def path_for(version: str) -> str:
 
 
 def _digest(path: str):
-    """流式算文件的 sha256；读不动（被删/截断/权限）返回 (空串, 理由)。
-
-    结果按 `(路径, mtime_ns, size, ino)` 缓存。理由：清单 TTL 从 10 分钟收到约 30 秒
-    之后，同一份没变过的字节在一分钟里会被问好几次（快照层一次、download_plan 一次、
-    预取一次），而那 6.8 MB 的哈希实测约 4.5~5 ms——不缓存就是拿 CPU 换时间。键里带着
-    ino 与 mtime，所以任何**真**改动（store 的原子 rename 换掉整个 inode、掉电截断改掉
-    size）都必然换一个键；缓存的是"某个 inode 的摘要"，不是"某个路径的摘要"。
-    """
+    """Hash the current bytes, never infer integrity from cached stat metadata."""
     try:
         before = os.stat(path)
-    except OSError as e:
-        return "", f"读缓存文件失败：{type(e).__name__}"
-    key = (path, before.st_mtime_ns, before.st_size, before.st_ino)
-    with _DIGEST_LOCK:
-        hit = _DIGEST_CACHE.get(key)
-    if hit is not None:
-        return hit, ""
-    sha = hashlib.sha256()
-    try:
+        sha = hashlib.sha256()
         with open(path, "rb") as fh:
             while True:
                 chunk = fh.read(256 * 1024)
                 if not chunk:
                     break
                 sha.update(chunk)
+        after = os.stat(path)
     except OSError as e:
         return "", f"读缓存文件失败：{type(e).__name__}"
-    digest = sha.hexdigest()
-    try:
-        after = os.stat(path)
-    except OSError:                      # 读着读着文件被换了/删了：不落缓存，下次再说
-        return digest, ""
-    if (after.st_mtime_ns, after.st_size, after.st_ino) == key[1:]:
-        with _DIGEST_LOCK:
-            _DIGEST_CACHE[key] = digest
-            while len(_DIGEST_CACHE) > _DIGEST_CAP:
-                _DIGEST_CACHE.pop(next(iter(_DIGEST_CACHE)))
-    return digest, ""
+    if (before.st_mtime_ns, before.st_size, before.st_ino) != (
+            after.st_mtime_ns, after.st_size, after.st_ino):
+        return "", "校验过程中缓存文件发生改变"
+    return sha.hexdigest(), ""
 
 
 def cached_file_state(version: str, sha256: str):
@@ -308,8 +280,6 @@ def _warm(plan: dict) -> None:
 
 
 def reset_for_tests() -> None:
-    """清掉进程内的预取记账与摘要缓存（测试用它等价于"换一台刚起来的机器"）。"""
+    """Reset in-process prefetch bookkeeping for tests."""
     with _warm_lock:
         _warmed.clear()
-    with _DIGEST_LOCK:
-        _DIGEST_CACHE.clear()

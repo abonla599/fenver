@@ -528,7 +528,7 @@ def test_gap_in_buffer_is_an_explicit_cannot_resume(client, monkeypatch):
     assert "id: " not in body, "这条是临时帧：它没有 seq，不占协议里的序号"
 
 
-def test_expired_run_resume_says_cannot_resume_and_stores_nothing(client, monkeypatch):
+def test_expired_run_resume_says_cannot_resume_and_stores_nothing(client):
     """过了保留期被清出表的 run：410 与"编一个 id"逐字节相同，且顺手不落任何新行。
 
     这就是"什么不活过重启/回收"的行为化说法：表是这一进程内存里的，清掉之后
@@ -541,8 +541,10 @@ def test_expired_run_resume_says_cannot_resume_and_stores_nothing(client, monkey
     run_id = _run_id_from(_frames(res.text))
     rows_before = _session_rows(client, sid)
 
-    # 把保留窗压成 0 再触发清扫（sweep 挂在新 run 创建时，与生产同一入口）
-    monkeypatch.setattr(stream_runs, "FINISHED_RETAIN_SECONDS", 0)
+    # Simulate elapsed retention time, even when the wall clock has not ticked.
+    run = stream_runs.get_run(run_id)
+    assert run is not None and run.finished
+    run.finished_at -= stream_runs.FINISHED_RETAIN_SECONDS + 1
     client.post("/v1/chat/stream", json={
         "provider": "fake-model", "messages": [{"role": "user", "content": "另一轮"}]})
 

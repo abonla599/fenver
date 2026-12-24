@@ -295,7 +295,7 @@ def test_detached_holder_is_alive_and_lock_is_respected(tmp_path):
             capture_output=True, text=True, timeout=60)
 
 
-def test_lock_file_is_gitignored():
+def test_lock_file_is_gitignored(monkeypatch):
     """锁必须在 `.gitignore` 里：它是运行时产物，入库会让"工作区干净"这个门禁失效。
 
     换包与发版流程都拿 `git status` 判干净（见 `deploy/swap-backend.ps1` 与
@@ -316,7 +316,13 @@ def test_lock_file_is_gitignored():
     # 锁的**真实落点**：data_root() + LOCK_NAME。用运行时值而不是写死".data-root.lock"，
     # 于是将来若真把它搬进 data/，这条测试照样锁得住。
     from app.core.data_root import LOCK_NAME
-    data_root_dir = paths.data_root()
+    # This is a read-only gitignore check of the default source data root.
+    # conftest redirects DATA_ROOT outside the checkout for write isolation;
+    # query the actual default, then restore the isolated environment.
+    with monkeypatch.context() as context:
+        context.delenv("DATA_ROOT", raising=False)
+        context.chdir(repo_root)
+        data_root_dir = paths.data_root()
     assert os.path.isabs(data_root_dir), "data_root() 应返回绝对路径"
     rel = os.path.relpath(os.path.join(data_root_dir, LOCK_NAME), repo_root)
     if rel.startswith(os.pardir):

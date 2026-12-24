@@ -255,10 +255,12 @@ def _run_bash_e(script: str, env: dict):
     """
     import subprocess
 
-    if not shutil.which("bash"):
+    bash = shutil.which("bash")
+    # Use the verified executable, not Windows CreateProcess search order.
+    if not bash:
         pytest.skip("这台机器上没有 bash，跑不了这段 shell")
     full = {**os.environ, **env}
-    return subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True,
+    return subprocess.run([bash, "-e", "-c", script], capture_output=True, text=True,
                           timeout=120, env=full)
 
 

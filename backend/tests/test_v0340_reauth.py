@@ -102,8 +102,11 @@ def test_reauth_resets_the_absolute_cap_and_lets_the_old_session_die(store):
     token, secret = _login(store)
     record = _record_of(store, token)
     digest = hash_token(token)
-    cap = record["token_absolute_deadline"][digest]
-    record["token_absolute_deadline"][digest] = time.time() - 1   # 模拟已过 180 天
+    # Model a recently renewed token whose original session has reached its cap.
+    # Age the anchor as well as the cap; do not rely on a wall-clock tick.
+    cap = time.time() - 1
+    record["session_anchor"] = cap - SESSION_TOKEN_ABSOLUTE_CAP_SECONDS
+    record["token_absolute_deadline"][digest] = cap
     assert store.resolve(token) is None, "过了绝对上限的令牌必须失效"
 
     _p, new_token, _s, payload = store.reauth(secret)

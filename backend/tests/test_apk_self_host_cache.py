@@ -97,6 +97,25 @@ def test_a_corrupted_cache_file_is_quarantined_not_served_nor_destroyed():
         assert fh.read().startswith(b"corrupted"), "留下的必须是那串对不上的原字节（可恢复性）"
 
 
+def test_same_size_corruption_with_unchanged_stat_metadata_is_quarantined():
+    # Windows can preserve mtime during immediate in-place writes; a restored
+    # timestamp also reproduces that metadata collision deterministically.
+    assert apk_cache.store(_VERSION, _PKG, _SHA)[0]
+    path = apk_cache.cached_file(_VERSION, _SHA)
+    before = os.stat(path)
+    corrupt = bytes([_PKG[0] ^ 0xff]) + _PKG[1:]
+    Path(path).write_bytes(corrupt)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (before.st_mtime_ns, before.st_size, before.st_ino) == (
+        after.st_mtime_ns, after.st_size, after.st_ino)
+    assert apk_cache.cached_file(_VERSION, _SHA) == ""
+    assert not os.path.exists(path)
+    quarantined = list(Path(path).parent.glob("*.rejected-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_bytes() == corrupt
+
+
 def test_a_quarantined_copy_survives_the_next_version_swap():
     """隔离文件不以 `.apk` 结尾，所以 store 的"只留最新一版"那一趟不会顺手把它删掉。
 
@@ -118,14 +137,8 @@ def test_a_quarantined_copy_survives_the_next_version_swap():
         "换版时把隔离保留的唯一副本一起清掉了"
 
 
-def test_the_digest_of_unchanged_bytes_is_computed_once(monkeypatch):
-    """摘要按 (路径, mtime, size, ino) 缓存：同一次窗口内同一份字节只许哈希一次。
-
-    P3 把清单 TTL 从 600 秒收到 30 秒之后，同一分钟内快照层、download_plan、预取会各
-    问一次判定；没有这层缓存就是拿 CPU 换时间（本机实测那份 6.8 MB 的哈希约 4.5~5 ms
-    一次）。这条同时钉住"缓存键必须跟着字节走"：只动 mtime 就得重算，绝不把旧摘要
-    借给新字节。
-    """
+def test_every_disk_admission_hashes_the_current_bytes(monkeypatch):
+    """Integrity outranks the old metadata-only memoization optimization."""
     assert apk_cache.store(_VERSION, _PKG, _SHA)[0]
     path = apk_cache.path_for(_VERSION)
     counts = {"n": 0}
@@ -138,13 +151,12 @@ def test_the_digest_of_unchanged_bytes_is_computed_once(monkeypatch):
     monkeypatch.setattr(apk_cache.hashlib, "sha256", counting)
     for _ in range(5):
         assert apk_cache.cached_file(_VERSION, _SHA)
-    assert counts["n"] == 1, f"5 次判定算了 {counts['n']} 次摘要，缓存没生效"
+    assert counts["n"] == 5, "Repeated checks must not reuse a stale digest"
 
-    # 字节没变但 mtime 动了（等价于有人原地重写过同一份内容）：键变 → 必须重算。
     st = os.stat(path)
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
     assert apk_cache.cached_file(_VERSION, _SHA)
-    assert counts["n"] == 2, "mtime 变了却不重算：旧摘要会借给新字节"
+    assert counts["n"] == 6, "Every admission must verify the current bytes"
 
 
 def test_only_the_newest_version_stays_on_disk():
