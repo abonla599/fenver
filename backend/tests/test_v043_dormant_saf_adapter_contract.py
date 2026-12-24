@@ -1,4 +1,4 @@
-"""B2 dormant source boundary. Real resolver, picker and device file access not exercised."""
+"""B2 adapter boundary; only the approved B3 staging host may call it. No device I/O in tests."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -6,7 +6,7 @@ APP = ROOT / "android-native/app/src"
 STAGING = APP / "staging/java/xyz/fenever/assistant/nativeapp/retrieval"
 
 
-def test_dormant_saf_is_staging_only_no_production_or_existing_ui_caller():
+def test_dormant_saf_is_staging_only_single_b3_host():
     names = ("DormantSafMetadataAdapter.kt", "ExactDocumentSelection.kt",
              "ExactDocumentBatchSelection.kt", "DormantDocumentRetrievalPort.kt")
     for name in names:
@@ -14,7 +14,7 @@ def test_dormant_saf_is_staging_only_no_production_or_existing_ui_caller():
         assert list(APP.rglob(name)) == [STAGING / name]
     for variant in ("main", "debug", "release", "staging"):
         for path in (APP / variant).rglob("*.kt"):
-            if path.parent == STAGING:
+            if path.parent == STAGING or path == STAGING.parent / "ui/RealDocumentAuthorizationPage.kt":
                 continue
             code = path.read_text(encoding="utf-8")
             assert "DormantSafPicker" not in code
