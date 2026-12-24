@@ -19,10 +19,12 @@ def test_readme_distinguishes_local_storage_from_external_processing():
     assert '已有任务记录持久化不是定时调度' in readme
 
 
-def test_public_privacy_faq_names_admin_task_and_external_provider_visibility():
+def test_public_privacy_notice_names_service_access_and_external_provider_visibility():
     page = (ROOT / 'backend/app/web/site/index.html').read_text(encoding='utf-8')
     faq = page.split('谁能看到我的数据？', 1)[1].split('</details>', 1)[0]
-    assert '管理员查看任务目标、状态与结果' in faq
-    assert '相关请求内容仍会发送给所选服务商' in faq
-    assert '其他普通注册用户不能读取' in faq
-    assert '应用里也没有一条把它们交给管理员的路' not in faq
+    assert 'href="/site/privacy.html"' in faq
+    notice = (ROOT / 'backend/app/web/site/privacy.html').read_text(encoding='utf-8')
+    assert '服务提供者可查看反馈正文及附图、任务目标、状态与结果' in notice
+    assert '相关请求内容仍会发送给所选服务商' in notice
+    assert '其他普通注册用户不能读取' in notice
+    assert '应用里也没有一条把它们交给管理员的路' not in notice

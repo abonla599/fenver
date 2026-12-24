@@ -700,28 +700,28 @@ footer > .note { margin-top: 12px; }
 .journal-entries div { padding: 12px 0; border-top: 1px solid var(--field-line); }
 .journal-entries dt { display: flex; gap: 10px; align-items: baseline; font-weight: 650; font-size: .93rem; }
 .journal-entries dt span { font: 550 .72rem/1 var(--mono); color: var(--brand-bright); }
-.journal-entries dd { margin: 5px 0 0 26px; font-size: .82rem; color: var(--field-ink); line-height: 1.65; }
+.journal-entries dd { margin: 5px 0 0; font-size: .82rem; color: var(--field-ink); line-height: 1.65; }
 .journal-entries dd.journal-note { color: var(--field-soft); font-size: .75rem; }
 .journal-footer { padding-top: 12px; border-top: 1px solid var(--field-line); color: var(--field-soft); font-size: .73rem; line-height: 1.6; }
 .hero-endnote { grid-column: 1/-1; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; border-top: 1px solid var(--line-strong); padding-top: 20px; color: var(--ink-soft); font-size: .79rem; }
 .hero-endnote a { color: var(--brand-bright); font-weight: 650; text-decoration: underline; text-underline-offset: 4px; }
 
 .landing main > section, .landing footer { max-width: var(--landing-w); }
-.landing main > section { padding-block: clamp(62px, 7vw, 100px); }
+.landing main > section { padding-block: clamp(42px, 5vw, 78px); }
 .landing .section-head { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .65fr); align-items: end; gap: 8px 32px; margin-bottom: clamp(26px, 4vw, 50px); text-align: left; }
 .landing .section-no { grid-column: 1/-1; margin: 0 0 13px; color: var(--brand-bright); }
 .landing .section-head h2 { margin: 0; font-family: var(--display); font-size: clamp(2rem, 4.8vw, 4.6rem); font-weight: 730; line-height: 1.13; letter-spacing: -.04em; }
 .landing .section-head > p:not(.section-no) { margin: 0; max-width: 36em; font-size: .96rem; }
 
 .landing .feature-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 10px; }
-.landing .feature { grid-column: span 3; min-height: 240px; position: relative; display: flex; flex-direction: column; padding: clamp(20px, 2.6vw, 34px); border: 1px solid var(--line); background: var(--surface); border-radius: 6px; box-shadow: none; overflow: hidden; }
+.landing .feature { grid-column: span 3; min-height: 190px; position: relative; display: flex; flex-direction: column; padding: clamp(20px, 2.6vw, 34px); border: 1px solid var(--line); background: var(--surface); border-radius: 6px; box-shadow: none; overflow: hidden; }
 .landing .feature:nth-child(1), .landing .feature:nth-child(4) { grid-column: span 6; }
 .landing .feature:nth-child(1) { background: var(--field-notes); border-color: var(--field-line); }
 .landing .feature:nth-child(4) { background: var(--surface-2); }
 .landing .feature:hover { transform: translateY(-2px); border-color: var(--brand); box-shadow: none; }
 .landing .feature-icon { width: 50px; height: 50px; margin: 0 0 auto; border-radius: 50%; border: 1px solid var(--line-strong); color: var(--brand-bright); background: var(--brand-soft); }
 .landing .feature-no { position: absolute; top: 26px; right: 25px; font-size: .74rem; color: var(--ink-soft); }
-.landing .feature h3 { margin-top: 33px; font-size: clamp(1.1rem, 2vw, 1.6rem); line-height: 1.25; }
+.landing .feature h3 { margin-top: 22px; font-size: clamp(1.1rem, 2vw, 1.6rem); line-height: 1.25; }
 .landing .feature:nth-child(1) h3, .landing .feature:nth-child(4) h3 { font-size: clamp(1.6rem, 3vw, 2.5rem); letter-spacing: -.04em; }
 .landing .feature p { margin-top: 10px; color: var(--ink-soft); font-size: .9rem; }
 .landing .feature:nth-child(1) p { color: var(--field-soft); }
@@ -796,6 +796,10 @@ footer > .note { margin-top: 12px; }
 .archive .release-status { margin-bottom: 14px; font: 600 .72rem/1.4 var(--mono); color: var(--brand-bright); }
 .archive .release-candidate { border-color: var(--line-strong); border-top: 3px solid var(--brand); }
 .archive footer { max-width: 1440px; }
+.privacy-page .archive-main { display: block; max-width: 850px; }
+.privacy-page .archive-hero { max-width: 850px; padding-bottom: 12px; }
+.privacy-page .archive-hero h1 { font-size: clamp(2.2rem, 6vw, 4.2rem); }
+.privacy-page .release h2:not(:first-child) { margin-top: 32px; }
 
 @media (max-width: 1080px) {
   .landing .hero { gap: 30px; }
@@ -811,7 +815,7 @@ footer > .note { margin-top: 12px; }
   .landing #different .section-head, .landing #shell-only .section-head { margin-bottom: 28px; }
   .landing .section-head { grid-template-columns: 1fr; }
   .landing .shot-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
-  .landing .feature { min-height: 210px; }
+  .landing .feature { min-height: 180px; }
 }
 @media (max-width: 640px) {
   .landing .topbar, .archive .topbar { min-height: 62px; padding-inline: 16px; }

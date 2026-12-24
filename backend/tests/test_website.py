@@ -251,7 +251,7 @@ def test_the_alarm_permission_claim_matches_the_manifest():
 # 新的谎。两个方向各自当场红——这半枚顺序就是"锁不是为已有结果写的"的证据。
 # 字段名单**从响应现取**，测试里不留第三份抄本（本仓反复付钱的那一族）。
 
-ADMIN_READS_FEEDBACK_CLAIM = "管理员处理反馈时读得到"
+ADMIN_READS_FEEDBACK_CLAIM = "服务提供者可查看反馈正文"
 SOLE_VIEWER_CLAIM = "只有你"
 # 只用于自检"派生被换成手抄"：这几枚键名一旦以字面量出现在下面两枚锁的源码里，
 # 就说明名单被抄了第三份。`text` 与 `id` 不在其列——那是这把锁真正要判的两枚键名。
@@ -259,16 +259,22 @@ _ROSTER_NAMES = ("user_id", "email", "image_count", "created_at", "read_at")
 
 
 def _privacy_faq_answer() -> str:
-    """FAQ 里「谁能看到我的数据？」那一条的答句正文。
+    """首页的简短隐私入口必须指向同源、可公开读取的完整数据处理说明。
 
-    只取那一条，不取整页：注册步骤里还有一句「只有你知道答案的问题」（找回题面，
-    与数据可见性无关），整页扫「只有你」会把那句真话判成谎。
+    实际反馈路由值仍由下方用例即时取证；不能因首页删减文案而隐藏可见范围。
     """
     page = _page()
     at = page.find("谁能看到我的数据")
-    assert at != -1, "FAQ 里「谁能看到我的数据？」这一条不见了：断言悄悄消失也是谎"
-    answer = re.search(r"<p>(.*?)</p>", page[at:], re.S)
-    assert answer, "「谁能看到我的数据？」那一条没有答句：这条锁没东西可判了"
+    assert at != -1
+    faq = page[at:page.find("</details>", at)]
+    assert 'href="/site/privacy.html"' in faq, "首页没有链接完整的数据与隐私说明"
+    res = client.get("/site/privacy.html")
+    assert res.status_code == 200
+    assert res.headers["content-type"].startswith("text/html")
+    assert "frame-ancestors 'none'" in res.headers["content-security-policy"]
+    assert "其他普通注册用户不能读取" in res.text
+    answer = re.search(r"<h2>服务处理范围</h2>\s*<p>(.*?)</p>", res.text, re.S)
+    assert answer, "缺少服务处理范围的实质说明"
     return answer.group(1)
 
 
@@ -557,7 +563,7 @@ def test_calculator_card_states_it_uses_a_tool():
     cut = page.find('<section id="can-do">')
     assert cut != -1
     card = page[cut:page.find("</section>", cut)]
-    assert "会算数" in card, "计算器实测通过了，这张卡片还没回来"
+    assert "计算工具" in card, "计算器实测通过了，这张卡片还没回来"
     assert "计算器" in card, "只说会算数不说怎么走：读者会以为是模型心算"
     assert "心算" in card or "不是" in card, "要把它和'模型自己算'区分开"
 

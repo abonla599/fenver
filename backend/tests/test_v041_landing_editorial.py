@@ -39,18 +39,25 @@ def test_editorial_layout_has_accessible_first_party_navigation():
         assert any(a.get("href") == href for a in page.links)
     assert all("download" in a for a in page.links if a.get("href") == "/site/android.apk")
     assert all(path.startswith("/site/") for path in page.resources)
-    assert 'aria-label="日常工作场景示意"' in PAGE
+    assert 'aria-label="产品架构示意"' in PAGE
     assert 'class="skip" href="#can-do"' in PAGE
     assert len(re.findall(r'<h1\b', PAGE)) == 1
 
 
-def test_narrative_is_explicit_about_demo_and_future_features():
-    assert "这是日常使用场景示意，并非实时任务或正式功能界面" in PAGE
-    assert "任务中心的后台接续与跨端恢复正在开发和验收" in PAGE
-    assert "实际可用能力以在线版本与更新日志为准" in PAGE
-    assert "外部模型、嵌入及搜索服务仍会接收相关请求" in PAGE
-    assert "管理员查看任务目标、状态与结果" in PAGE
+def test_product_copy_is_concise_and_future_features_stay_explicit():
+    assert "产品架构示意" in PAGE
+    limits = PAGE.split('<section id="not-now">', 1)[1].split("</section>", 1)[0]
+    assert "后台任务接续与跨端恢复" in limits
+    assert "正在开发和验收" in limits
+    assert "实际可用能力以在线版本与更新日志为准" in limits
     assert "默认关闭自助注册" in PAGE
+    assert "管理员" not in PAGE and "/admin" not in PAGE
+    assert 'href="/site/privacy.html"' in PAGE
+    privacy = (SITE / "privacy.html").read_text(encoding="utf-8")
+    assert "服务提供者可查看反馈正文及附图、任务目标、状态与结果" in privacy
+    assert "相关请求内容仍会发送给所选服务商" in privacy
+    for filler in ("不止一轮", "从问题到日常", "需要什么", "让下一次对话", "带在身边", "从一个问题开始"):
+        assert filler not in PAGE
 
 
 def test_paper_composition_is_landing_only_and_preserves_shared_dark_theme():
@@ -95,7 +102,7 @@ def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
 
 
 def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
-    assert '<h1 class="hero-title"><span>不止一轮</span>' in PAGE
+    assert '<h1 class="hero-title"><span>个人 AI</span><span class="hero-emphasis">智能助手</span>' in PAGE
     assert '<div class="journal-trace" aria-hidden="true">' in PAGE
     assert 'class="trace-illustration" viewBox="0 0 360 132"' in PAGE
     assert 'grid-template-columns: repeat(12, minmax(0, 1fr))' in CSS
