@@ -197,6 +197,7 @@ private const val ABOUT_LICENSE = "Apache-2.0"
 internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                   cachedProviderScope: ProviderScopeKey?,
                   accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
+                  variantRouteToken: Any, variantRouteCurrent: () -> Boolean,
                   accountAvatar: AvatarController, onEditAccountAvatar: () -> Unit,
                   onRefreshAccountAvatar: () -> Unit,
                   onOpenPage: (String?) -> Unit,
@@ -358,7 +359,10 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     "reminders" -> key(accountIdentity) {
                         RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
                     }
-                    else -> SettingsList(onOpenPage, onOpenUrl,
+                    else -> if (VariantSettingsExtras.handles(page)) {
+                        VariantSettingsExtras.Page(variantRouteToken, accountIdentity, variantRouteCurrent,
+                            onClose = { onOpenPage("") })
+                    } else SettingsList(onOpenPage, onOpenUrl,
                         accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
                         accountAvatar = accountAvatar, providerScope = providerScope, providers = providers, memoryCount = memoryCount,
                         scheduleVal = scheduleVal,
@@ -376,7 +380,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
 @Composable
 private fun SetBar(page: String, onOpenPage: (String?) -> Unit) {
     if (page.isNotEmpty()) {
-        FenverTopBar(title = SET_PAGES[page] ?: "设置", onBack = { onOpenPage("") })
+        FenverTopBar(title = VariantSettingsExtras.title(page) ?: SET_PAGES[page] ?: "设置", onBack = { onOpenPage("") })
     } else {
         FenverTopBar(title = "设置", leading = { Spacer(Modifier.width(8.dp)) },
             actions = {
@@ -816,6 +820,8 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
                 onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
         }
     }
+
+    VariantSettingsExtras.Entry(onOpenPage)
 
     SetGroup("关于")
     SetNote(ABOUT_TAGLINE)
