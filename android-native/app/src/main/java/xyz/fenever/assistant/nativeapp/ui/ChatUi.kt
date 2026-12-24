@@ -1152,7 +1152,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     /* app.js ensureSession：会话不在清单里（或压根还没有）才建一条，model 记当前 provider。 */
     suspend fun ensureSession(onCreatedForSend: ((String) -> Boolean)? = null,
-                              requestCurrent: () -> Boolean = { true }): Boolean {
+                              requestCurrent: () -> Boolean = { true },
+                              onPublishedForSend: ((SessionReadTicket) -> Unit)? = null): Boolean {
         if (!requestCurrent() || !allowHistoryWrite()) return false
         if (!drawerCurrent()) return false
         if (sessionId.isNotEmpty() && sessions.any { it.session_id == sessionId }) return true
@@ -1182,6 +1183,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             Prefs.lastSessionId = created.session_id
             messages = emptyList()
             val createdTicket = navigation.capture()
+            // A reservation alone does not prove adoption. Only this published
+            // navigation, after the catalogue accepted it, can carry draft recovery.
+            onPublishedForSend?.invoke(createdTicket)
             persistStartupSnapshot()
             try {
                 if (!currentCreation()) return false
@@ -1228,6 +1232,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,
                    preparation: TurnTicket? = null, onAccepted: (() -> Unit)? = null,
                    onUndispatched: (() -> Unit)? = null,
+                   onTransportMarked: (() -> Unit)? = null,
                    queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
                    requestIdentity: RenewalIdentity = Prefs.requestIdentity(),
                    runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer)): Boolean {
@@ -1288,6 +1293,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         queuedDispatch == null || relayDispatch.accept(queuedDispatch)
                     }
                 }) return@launch
+                // Once the marker is set, recovery must fail closed even if
+                // the owning coroutine exits before streamInto returns.
+                onTransportMarked?.invoke()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1730,7 +1738,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val replyLease = if (reply != null) currentReply()?.takeIf { it.target == reply } else null
         val replyScope = replyLease?.scope
         val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)
-        if (!sameRequest() || runScope.renewal?.identity != requestIdentity || !runScope.current()) { retainUnsentQueue(); return }
+        if (!sameRequest() || runScope.renewal?.identity != requestIdentity || !runScope.current()) {
+            keepVoiceDraft(); retainUnsentQueue(); return
+        }
         val replyEpoch = sessionEpoch
         val replySid = sessionId
         if (reply != null && (busy || streamVisible)) {
@@ -1744,6 +1754,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             messages.any { it.messageRef == reply.message_ref && !it.transient })
         if (!validReply()) {
             setStatus("引用的消息已变化，请重新选择", true)
+            keepVoiceDraft()
             retainUnsentQueue()
             return
         }
@@ -1773,11 +1784,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val draftAtClick = draftCapture.value
         val historyAtClick = messages
         val modelAtClick = currentProvider()?.id
-        var reservation = outgoingPreflight.reserve(origin, historyReady = true, foreground = foreground,
+        val initialReservation = outgoingPreflight.reserve(origin, historyReady = true, foreground = foreground,
             claim = queuedItem?.let { TurnQueueClaim(it.id, origin) })
-        if (reservation == null) { retainUnsentQueue(); return }
+        if (initialReservation == null) { keepVoiceDraft(); retainUnsentQueue(); return }
+        var reservation: TurnTicket? = initialReservation
+        val voiceRecovery = voiceSource?.let { VoicePreparationDraft(it, initialReservation, text) }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var accepted = false
+            var transportMayHaveStarted = false
             fun stillPreparing(): Boolean = reservation?.let {
                 sameRequest() && runScope.current() && hostCurrent() && outgoingPreflight.canPublish(it, turnScope()) &&
                     !busy && !historyWritesBlocked() && (queuedItem == null || foreground)
@@ -1807,6 +1821,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             else null
                         if (bound != null) reservation = bound
                         bound != null
+                    }, onPublishedForSend = { created ->
+                        reservation?.let { bound ->
+                            voiceRecovery?.bindCreatedSession(bound, created, Prefs.requestIdentity()) {
+                                navigation.current(it, ::identityCurrent)
+                            }
+                        }
                     })) return@launch
                 if (!stillPreparing()) return@launch
                 if (!validReply()) { setStatus("引用的消息已变化，请重新选择", true); return@launch }
@@ -1838,21 +1858,31 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     }
                 }, onUndispatched = {
                     if (queuedItem == null) {
-                        if (input.text.isEmpty()) input = if (draftAtClick.text.isNotEmpty()) draftAtClick
-                            else TextFieldValue(intent.text, selection = TextRange(intent.text.length))
+                        // Voice text has one restoration owner in the outer
+                        // preparation finally; keep the normal attachment rollback.
+                        if (voiceSource == null && input.text.isEmpty())
+                            input = if (draftAtClick.text.isNotEmpty()) draftAtClick
+                                else TextFieldValue(intent.text, selection = TextRange(intent.text.length))
                         val currentIds = pending.map { it.id }.toSet()
                         pending = pending + intent.attachments.filterNot { it.id in currentIds }
                     }
-                })
+                }, onTransportMarked = { transportMayHaveStarted = true })
             } finally {
                 reservation?.let { outgoingPreflight.abandonPreparation(it) }
+                val retainedVoice = voiceRecovery?.restoreBeforeTransport(
+                    accepted || transportMayHaveStarted, Prefs.requestIdentity(),
+                    { navigation.current(it, ::identityCurrent) }, composer.owns(draftCapture), input.text)
+                if (retainedVoice != null && retainedVoice != input.text)
+                    input = TextFieldValue(retainedVoice, selection = TextRange(retainedVoice.length))
                 if (!accepted) {
                     retainUnsentQueue()
-                    // Voice may not have text in the composer. Recover only
-                    // into the same still-current empty draft, never another session.
-                    if (queuedItem == null && sameRequest() && navigation.current(originNavigation, ::identityCurrent) &&
-                        composer.current(draftCapture) && input.text.isEmpty() && intent.text.isNotBlank())
-                        input = TextFieldValue(intent.text, selection = TextRange(intent.text.length))
+                    // Keep the existing strict recovery rule for ordinary text.
+                    // Speech has its own exact-origin, one-shot recovery above.
+                    if (voiceSource == null) {
+                        if (queuedItem == null && sameRequest() && navigation.current(originNavigation, ::identityCurrent) &&
+                            composer.current(draftCapture) && input.text.isEmpty() && intent.text.isNotBlank())
+                            input = TextFieldValue(intent.text, selection = TextRange(intent.text.length))
+                    }
                 }
             }
         }

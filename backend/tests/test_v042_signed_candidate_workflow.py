@@ -10,11 +10,11 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[2]
-GUARD = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-candidate'"
+GUARD = "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-voice-parity-candidate'"
 VERIFY = "Verify and stage v0.42.0 signed candidate"
 UPLOAD = "Upload v0.42.0 signed candidate (not a Release)"
 SIGNATURE = "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002"
-BADGING = "package: name='xyz.fenever.assistant.native' versionCode='77' versionName='0.42.0' platformBuildVersionName='14'"
+BADGING = "package: name='xyz.fenever.assistant.native' versionCode='78' versionName='0.42.0' platformBuildVersionName='14'"
 CERT = ("Verified using v2 scheme (APK Signature Scheme v2): true\n"
         "Number of signers: 1\nSigner #1 certificate SHA-256 digest: " + SIGNATURE)
 
@@ -39,7 +39,7 @@ def test_candidate_artifact_is_branch_only_and_publication_remains_tag_only():
     assert names.index(VERIFY) < names.index(UPLOAD)
     assert steps[UPLOAD]["uses"].startswith("actions/upload-artifact@")
     assert steps[UPLOAD]["with"] == {
-        "name": "fenver-0.42.0-code77-signed-candidate",
+        "name": "fenver-0.42.0-code78-signed-candidate",
         "path": "candidate-output/fenver-0.42.0.apk\ncandidate-output/fenver-0.42.0.apk.sha256\n",
         "retention-days": 3,
         "if-no-files-found": "error",
@@ -59,7 +59,8 @@ def test_candidate_artifact_is_branch_only_and_publication_remains_tag_only():
     (BADGING, CERT + "\n" + V2_CERT.splitlines()[-1], "0", False),
     (BADGING, V2_CERT.replace("Number of signers: 1", "Number of signers: 2"), "0", False),
     (BADGING, V2_CERT.replace("v2): true", "v2): false"), "0", False),
-    (BADGING.replace("versionCode='77'", "versionCode='76'"), CERT, "0", False),
+    (BADGING.replace("versionCode='78'", "versionCode='77'"), CERT, "0", False),
+    (BADGING.replace("versionCode='78'", "versionCode='76'"), CERT, "0", False),
     (BADGING.replace("0.42.0", "0.41.0"), CERT, "0", False),
     (BADGING.replace(".native", ".native.preview"), CERT, "0", False),
     (BADGING + "\napplication-debuggable", CERT, "0", False),

@@ -377,7 +377,7 @@ jobs:
       # v0.42 独立稳定候选：复用正式签名链，不打 tag、不触发公开 Release。
       # 候选必须与已验证的正式签名连续；即便普通签名守卫获豁免，这道闸也不放行。
       - name: Verify and stage v0.42.0 signed candidate
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-candidate'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-voice-parity-candidate'
         run: |
           set -euo pipefail
           apk=android-native/app/build/outputs/apk/release/app-release.apk
@@ -385,7 +385,7 @@ jobs:
           bt=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
           test -x "${bt}aapt" && test -x "${bt}apksigner"
           badging=$("${bt}aapt" dump badging "$apk")
-          printf '%s\n' "$badging" | grep -E "^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='77' versionName='0[.]42[.]0'( |$)"
+          printf '%s\n' "$badging" | grep -E "^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='78' versionName='0[.]42[.]0'( |$)"
           if printf '%s\n' "$badging" | grep -q '^application-debuggable'; then
             echo "::error::候选不得是 debug 包"
             exit 1
@@ -410,17 +410,17 @@ jobs:
           (cd candidate-output && sha256sum fenver-0.42.0.apk > fenver-0.42.0.apk.sha256 && sha256sum -c fenver-0.42.0.apk.sha256)
 
       - name: Upload v0.42.0 signed candidate (not a Release)
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-candidate'
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0420-voice-parity-candidate'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: fenver-0.42.0-code77-signed-candidate
+          name: fenver-0.42.0-code78-signed-candidate
           path: |
             candidate-output/fenver-0.42.0.apk
             candidate-output/fenver-0.42.0.apk.sha256
           retention-days: 3
           if-no-files-found: error
 
-      # tag lane 会重新构建；同证书/版本并不证明字节相同。实际即将上传的
+      # 普通 tag lane 会重新构建；0.42 必须提升已验的候选原字节。同证书/版本并不证明字节相同。实际即将上传的
       # APK 必须与本版签名种子逐字节一致，否则禁止发布（不替代本地部署验收）。
       - name: Verify publish APK against signed seed manifest
         if: startsWith(github.ref, 'refs/tags/')

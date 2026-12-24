@@ -35,8 +35,11 @@ internal class ComposerDraftState<D, A>(
         writeDraft(value)
     }
     fun capture() = ComposerDraftCapture(readDraft(), revision, owner)
+    // An edited draft is still the same mounted composer; recovery may append
+    // a valid unsent speech transcript without treating a new edit as disposable.
+    fun owns(capture: ComposerDraftCapture<D>): Boolean = mounted && capture.owner === owner
     fun current(capture: ComposerDraftCapture<D>): Boolean =
-        mounted && capture.owner === owner && capture.revision == revision && readDraft() == capture.value
+        owns(capture) && capture.revision == revision && readDraft() == capture.value
     fun accepted(capture: ComposerDraftCapture<D>, sentText: String, sentAttachments: List<A>) {
         if (!mounted || capture.owner !== owner) return
         val sentIds = sentAttachments.map(attachmentId).toSet()

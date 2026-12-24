@@ -847,6 +847,32 @@ def git_branch(repo_root: str) -> str:
     return (out.stdout or "").strip() or "unknown"
 
 
+def check_v042_candidate_materials(root: str, runtime: bool):
+    """Read-only v0.42 revision guard; same versionName does not prove same APK.
+
+    No code77 pin/manifest fallback. The new artifact's independently verified
+    run/head/pin and genuinely signed seed must be present before production
+    build; after deployment the runtime announcement must name those bytes too.
+    """
+    from pathlib import Path
+    try:
+        from promote_v042_candidate import (
+            load_candidate_materials, require_seed_binding,
+            verify_candidate_source, verify_signature,
+        )
+        pin, _seed = load_candidate_materials(Path(root))
+        verify_candidate_source(Path(root))
+        if runtime:
+            manifest, why, path = load_announcement(root)
+            if manifest is None:
+                return False, "runtime manifest unavailable: " + why
+            require_seed_binding(pin, manifest)
+            verify_signature(manifest)
+        return True, "verified revised code78 candidate binding"
+    except (ImportError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="block tagging unless the LIVE build is the target version")
     ap.add_argument("--expect", required=True,
@@ -899,6 +925,11 @@ def main(argv=None) -> int:
         print("PRETAG expect=%s branch=%s mode=pre-build" % (tag, git_branch(root)))
         ok, token, detail = check_build_provenance(root, tag)
         if ok:
+            if tag == "v0.42.0":
+                revision_ok, revision_detail = check_v042_candidate_materials(root, runtime=False)
+                if not revision_ok:
+                    return _fail("v042-candidate-unverified: " + revision_detail)
+                print("PRETAG v042-candidate=ok " + revision_detail)
             print("PRETAG pre-build=ok %s" % detail)
             return 0
         print("PRETAG pre-build=REFUSED token=%s %s" % (token, detail))
@@ -1031,6 +1062,15 @@ def main(argv=None) -> int:
                      "本版确实不发新 APK 就显式带 --backend-only" % token, code)
     else:
         print("PRETAG apk-materials=ok %s" % detail)
+
+    # The old user-tested code77 is NOT the revised code78 candidate.
+    # This guard is mandatory even if the operator uses --backend-only or
+    # --allow-unreachable. Both APKs share versionName 0.42.0.
+    if tag == "v0.42.0":
+        revision_ok, revision_detail = check_v042_candidate_materials(root, runtime=True)
+        if not revision_ok:
+            return _fail("v042-candidate-unverified: " + revision_detail)
+        print("PRETAG v042-candidate=ok " + revision_detail)
 
     # 6) 泄露隔离闸：**任何一个还可能被推出去的 ref 能走到被隔离的提交，就不许封这一版**。
     #    放在 PASS 之前、五条判据都跑完之后：沿用第 5 条"挂最后"的手法，前面各条的红先按

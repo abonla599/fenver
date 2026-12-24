@@ -3,7 +3,8 @@
 No private signing key is used. A pinned artifact ID and archive digest, exact
 run/head, and independently signed seed are mandatory. Missing or expired
 artifacts fail; never rebuild as a fallback. This does not replace deployment
-or physical-device acceptance. The pin is populated after artifact verification.
+or physical-device acceptance. The revised code78 pin and immutable run/head
+are populated only after actual artifact verification; the original code77 pin and seed are archival only.
 """
 import hashlib
 import json
@@ -15,19 +16,24 @@ import sys
 import tempfile
 import zipfile
 
-from verify_release_apk import verify_release_apk
+from verify_release_apk import verify_release_apk, verify_signature
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "abonla599/fenver"
 TAG = "v0.42.0"
-RUN = 51378529908
-HEAD = "cabde5a1558d2dc8cf94d241df0603550acbd761"
-BRANCH = "release-prep/v0420-candidate"
-ARTIFACT = "fenver-0.42.0-code77-signed-candidate"
+# Filled with the immutable code78 workflow_dispatch run and source commit
+# only after independent artifact/APK verification. No old candidate fallback.
+RUN = None
+HEAD = None
+BRANCH = "release-prep/v0420-voice-parity-candidate"
+ARTIFACT = "fenver-0.42.0-code78-signed-candidate"
 APK = "fenver-0.42.0.apk"
 CERT = "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002"
-PIN = ROOT / "docs/v042-candidate-artifact.json"
-SEED = ROOT / "backend/app/web/site/version.json"
+PIN_PATH = Path("docs/v042-voice-parity-candidate-artifact.json")
+SEED_PATH = Path("backend/app/web/site/version.json")
+OLD_APK_SHA256 = "d58329b9a50cd5d87c2a40285ee4a534745566418c82b8d158163eb639c2b4e0"
+OLD_ARCHIVE_SHA256 = "c1619b73731057d950c5f97c3315403ea688dc89a3dbe53aa01cb636d7d5352b"
+OLD_ARTIFACT_ID = 17681867395
 MAX_ARCHIVE = 100 * 1024 * 1024
 
 
@@ -36,14 +42,43 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def validate_binding():
+    require(type(RUN) is int and RUN > 0, "revised code78 candidate run not verified")
+    require(isinstance(HEAD, str) and re.fullmatch(r"[0-9a-f]{40}", HEAD), "revised code78 candidate head not verified")
+    require(RUN != 51378529908 and HEAD != "cabde5a1558d2dc8cf94d241df0603550acbd761", "retired code77 candidate binding")
+
+
 def validate_pin(pin):
-    require(isinstance(pin, dict) and set(pin) == {"artifact_id", "archive_sha256", "run_attempt"}, "missing or unexpected promotion pin fields")
+    require(isinstance(pin, dict) and set(pin) == {"artifact_id", "archive_sha256", "run_attempt", "apk_sha256", "apk_size"}, "missing or unexpected promotion pin fields")
     require(type(pin["artifact_id"]) is int and pin["artifact_id"] > 0, "invalid artifact ID")
     require(type(pin["run_attempt"]) is int and pin["run_attempt"] > 0, "invalid run attempt")
     require(isinstance(pin["archive_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", pin["archive_sha256"]), "invalid archive digest")
+    require(isinstance(pin["apk_sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", pin["apk_sha256"]), "invalid APK digest")
+    require(type(pin["apk_size"]) is int and 0 < pin["apk_size"] <= MAX_ARCHIVE, "invalid APK size")
+    require(pin["artifact_id"] != OLD_ARTIFACT_ID and pin["archive_sha256"] != OLD_ARCHIVE_SHA256
+            and pin["apk_sha256"] != OLD_APK_SHA256, "retired code77 candidate pin")
+
+
+def require_seed_binding(pin, manifest):
+    validate_pin(pin)
+    require(isinstance(manifest, dict) and manifest.get("version") == TAG[1:]
+            and manifest.get("apk_name") == APK, "wrong revised candidate seed identity")
+    require(manifest.get("sha256") == pin["apk_sha256"] and type(manifest.get("size")) is int
+            and manifest["size"] == pin["apk_size"], "seed does not match verified code78 pin")
+
+
+def load_candidate_materials(root=ROOT):
+    """Read only the revised pin and repository signed seed; fail before API/build."""
+    validate_binding()
+    pin = json.loads((root / PIN_PATH).read_text(encoding="utf-8"))
+    manifest = json.loads((root / SEED_PATH).read_text(encoding="utf-8"))
+    require_seed_binding(pin, manifest)
+    verify_signature(manifest)
+    return pin, manifest
 
 
 def verify_metadata(pin, run, artifact):
+    validate_binding()
     validate_pin(pin)
     require(run.get("id") == RUN and run.get("run_attempt") == pin["run_attempt"], "run/attempt mismatch")
     require(run.get("head_sha") == HEAD and run.get("head_branch") == BRANCH, "candidate branch/head mismatch")
@@ -61,6 +96,7 @@ def verify_metadata(pin, run, artifact):
 
 
 def verify_archive(archive, dest, pin, size, manifest):
+    require_seed_binding(pin, manifest)
     require(archive.stat().st_size == size and size <= MAX_ARCHIVE, "archive length mismatch")
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -89,7 +125,7 @@ def verify_archive(archive, dest, pin, size, manifest):
 
 def verify_badging(badging, certs):
     packages = [line for line in badging.splitlines() if line.startswith("package:")]
-    require(len(packages) == 1 and re.match(r"^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='77' versionName='0[.]42[.]0'( |$)", packages[0]), "wrong candidate package metadata")
+    require(len(packages) == 1 and re.match(r"^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='78' versionName='0[.]42[.]0'( |$)", packages[0]), "wrong candidate package metadata")
     require(not any(line.startswith("application-debuggable") for line in badging.splitlines()), "debuggable candidate")
     lines = certs.splitlines()
     require(lines.count("Verified using v2 scheme (APK Signature Scheme v2): true") == 1 and lines.count("Number of signers: 1") == 1, "not single signer v2 candidate")
@@ -97,8 +133,17 @@ def verify_badging(badging, certs):
     require(digests in (["Signer #1 certificate SHA-256 digest: " + CERT], ["V2 Signer: certificate SHA-256 digest: " + CERT]), "wrong official certificate")
 
 
-def command(*args):
-    return subprocess.check_output(args, cwd=ROOT, text=True, timeout=60).strip()
+def command(*args, root=ROOT):
+    return subprocess.check_output(args, cwd=root, text=True, timeout=60).strip()
+
+
+def verify_candidate_source(root=ROOT):
+    validate_binding()
+    # The new promotion pin binds the exact built source and Android subtree.
+    command("git", "merge-base", "--is-ancestor", HEAD, "HEAD", root=root)
+    require(command("git", "rev-parse", HEAD + ":android-native", root=root)
+            == command("git", "rev-parse", "HEAD:android-native", root=root),
+            "Android source differs from tested candidate")
 
 
 def api(path):
@@ -109,12 +154,9 @@ def main():
     import os
     try:
         require(os.environ.get("GITHUB_REPOSITORY") == REPO and os.environ.get("GITHUB_REF") == "refs/tags/" + TAG, "not official v0.42 tag context")
-        pin = json.loads(PIN.read_text(encoding="utf-8"))
-        validate_pin(pin)
+        pin, manifest = load_candidate_materials()
         # Full history checkout; fail closed if ancestry cannot be proved.
-        command("git", "merge-base", "--is-ancestor", HEAD, "HEAD")
-        require(command("git", "rev-parse", HEAD + ":android-native") == command("git", "rev-parse", "HEAD:android-native"), "Android source differs from tested candidate")
-        manifest = json.loads(SEED.read_text(encoding="utf-8"))
+        verify_candidate_source()
         size = verify_metadata(pin, api(f"actions/runs/{RUN}"), api(f"actions/artifacts/{pin['artifact_id']}"))
         with tempfile.TemporaryDirectory(prefix="fenver-promotion-") as td:
             tmp = Path(td)
