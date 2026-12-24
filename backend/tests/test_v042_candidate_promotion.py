@@ -67,12 +67,12 @@ def test_archive_is_exact_bounded_and_manifest_checked(tmp_path, monkeypatch, fa
 
 
 def test_official_cert_and_version():
-    badging="package: name='xyz.fenever.assistant.native' versionCode='79' versionName='0.42.0'"
+    badging="package: name='xyz.fenever.assistant.native' versionCode='80' versionName='0.42.0'"
     cert='Verified using v2 scheme (APK Signature Scheme v2): true\nNumber of signers: 1\nSigner #1 certificate SHA-256 digest: '+p.CERT
     p.verify_badging(badging,cert)
     p.verify_badging(badging,cert.replace('Signer #1 certificate','V2 Signer: certificate'))
-    for b,c in [(badging.replace("'79'","'78'"),cert),(badging.replace("'79'","'77'"),cert),
-                (badging.replace("'79'","'76'"),cert),(badging+'\napplication-debuggable',cert),
+    for b,c in [(badging.replace("'80'","'79'"),cert),(badging.replace("'80'","'78'"),cert),(badging.replace("'80'","'77'"),cert),
+                (badging.replace("'80'","'76'"),cert),(badging+'\napplication-debuggable',cert),
                 (badging+'\n'+badging,cert),(badging,cert+'\nNumber of signers: 2'),
                 (badging,cert+'\nVerified using v2 scheme (APK Signature Scheme v2): false'),
                 (badging,cert.replace(p.CERT,'0'*64)),(badging,cert+'\n'+cert.splitlines()[-1])]:
@@ -106,7 +106,7 @@ def test_unverified_revision_stops_before_api_or_artifact_write(monkeypatch, cap
     monkeypatch.setattr(p, "api", refused)
     monkeypatch.setattr(p, "command", refused)
     assert p.main() == 1
-    assert "code79 candidate run not verified" in capsys.readouterr().err
+    assert "code80 candidate run not verified" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("old_binding", [(51378529908, "d"*40),
@@ -147,6 +147,23 @@ def test_code78_pin_values_cannot_be_reused(key):
         p.validate_pin(pin)
 
 
+@pytest.mark.parametrize("run,head", [(51504348918, "d"*40),
+    (123, "29deb5fb78d68234ff9d1d3ea9b063a29026f926")])
+def test_exact_code79_run_and_head_cannot_be_reused(monkeypatch, run, head):
+    monkeypatch.setattr(p, "RUN", run)
+    monkeypatch.setattr(p, "HEAD", head)
+    with pytest.raises(ValueError, match="retired code79"):
+        p.validate_binding()
+
+
+@pytest.mark.parametrize("key", ["artifact_id", "archive_sha256", "apk_sha256"])
+def test_code79_pin_values_cannot_be_reused(key):
+    pin, _, _ = records()
+    pin[key] = p.CODE79_PIN[key]
+    with pytest.raises(ValueError, match="retired code79"):
+        p.validate_pin(pin)
+
+
 @pytest.mark.parametrize("key,value", [
     ("artifact_id", 41), ("archive_sha256", "a"*64), ("apk_sha256", "c"*64),
     ("run_attempt", 2), ("apk_size", 42),
@@ -160,6 +177,7 @@ def test_only_verified_artifact_pin_allowed(key, value):
 
 def test_checked_in_pin_is_exact_and_historical_pin_files_preserved():
     assert json.loads((ROOT / p.PIN_PATH).read_text()) == p.VERIFIED_PIN
+    assert json.loads((ROOT / "docs/v042-code79-candidate-artifact.json").read_text()) == p.CODE79_PIN
     assert json.loads((ROOT / "docs/v042-voice-parity-candidate-artifact.json").read_text()) == p.CODE78_PIN
     assert json.loads((ROOT / "docs/v042-candidate-artifact.json").read_text())["artifact_id"] == p.OLD_ARTIFACT_ID
 
@@ -194,6 +212,7 @@ def test_revised_loader_requires_new_pin_and_seed_digest(monkeypatch, tmp_path):
     old_pin = tmp_path / "docs/v042-candidate-artifact.json"
     old_pin.write_text(json.dumps(pin))
     (tmp_path / "docs/v042-voice-parity-candidate-artifact.json").write_text(json.dumps(p.CODE78_PIN))
+    (tmp_path / "docs/v042-code79-candidate-artifact.json").write_text(json.dumps(p.CODE79_PIN))
     with pytest.raises(FileNotFoundError):
         p.load_candidate_materials(tmp_path)
     (tmp_path / p.PIN_PATH).write_text(json.dumps(pin))

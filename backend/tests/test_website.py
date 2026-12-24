@@ -487,7 +487,7 @@ def test_public_landing_is_static_for_mobile_scroll_performance():
 def test_public_demo_does_not_request_screenshot_images():
     page = _page()
     assert not re.findall(r"<img\b[^>]*>", page)
-    assert "0.42 预览 · 交互示意（尚未发布）" in page
+    assert "0.42 · 界面交互示意（非实机画面）" in page
     assert "不会发送消息" in page
 
 
@@ -563,7 +563,7 @@ def test_public_interface_demo_is_not_a_carousel_or_live_service():
     block = page[cut:page.find("</section>", cut)]
     assert "demo-phone" in block and "demoProfile" in block and "demoDeckList" in block
     assert "data-demo-prompt" in block and "data-demo-topic" in block
-    assert "0.42 预览 · 交互示意（尚未发布）" in block and "不会发送消息" in block
+    assert "0.42 · 界面交互示意（非实机画面）" in block and "不会发送消息" in block
     assert "data-carousel" not in block and 'aria-label="暂停轮播"' not in block
     assert "setInterval" not in _js()
     assert "<form" not in block and "<img" not in block

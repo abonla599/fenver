@@ -45,7 +45,7 @@ def test_editorial_layout_has_accessible_first_party_navigation():
 
 
 def test_product_copy_is_concise_and_future_features_stay_explicit():
-    assert "0.42 预览 · 交互示意（尚未发布）" in PAGE
+    assert "0.42 · 界面交互示意（非实机画面）" in PAGE
     limits = PAGE.split('<section id="not-now">', 1)[1].split("</section>", 1)[0]
     assert "后台任务接续与跨端恢复" in limits
     assert "正在开发和验收" in limits
@@ -106,7 +106,7 @@ def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
 def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
     assert '<h1 class="hero-title"><span>个人 AI</span><span class="hero-emphasis">智能助手</span>' in PAGE
     assert '<div class="demo-phone" aria-describedby="previewCaption demoNotice">' in PAGE
-    assert "0.42 预览 · 交互示意（尚未发布）" in PAGE
+    assert "0.42 · 界面交互示意（非实机画面）" in PAGE
     assert "今天，想推进哪件事？" in PAGE and "问问 Fenver" in PAGE
     assert PAGE.index('id="shots"') < PAGE.index('id="can-do"')
     assert 'id="demoAvatar"' in PAGE and 'id="demoDeckToggle"' in PAGE
@@ -134,7 +134,7 @@ def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
 
 def test_current_preview_is_interactive_local_and_old_images_absent():
     demo = PAGE.split('<section id="shots"', 1)[1].split("</section>", 1)[0]
-    assert "尚未发布" in demo and "交互示意" in demo and "不会发送消息" in demo
+    assert "非实机画面" in demo and "交互示意" in demo and "不会发送消息" in demo
     assert "<img" not in demo and "<form" not in demo
     assert 'id="demoInput"' in demo and 'id="demoProfileClose"' in demo
     assert "data-demo-topic" in demo and "data-demo-prompt" in demo

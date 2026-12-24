@@ -62,13 +62,13 @@ venv\Scripts\python.exe run_backend.py
 
 ## 开发进度
 
-**0.42.0 处于候选验收阶段，尚未正式发布。**
+**0.42.0 产品更新**
 
-本阶段主要推进 Android MVVM 重构、会话与输入状态管理、服务端模块化、任务执行的可靠性，以及独立开发和测试环境。正式安装包以 [Releases](https://github.com/abonla599/fenver/releases) 为准；候选构建不是正式版。
+本版本主要推进 Android MVVM 重构、会话与输入状态管理、服务端模块化、任务执行的可靠性，以及独立开发和测试环境。正式安装包以 [Releases](https://github.com/abonla599/fenver/releases) 为准；独立测试包不作正式升级使用。
 
 自主定时唤醒和服务端推送提醒尚未实现，已有任务记录持久化不是定时调度。
 
-- [0.42 候选更新说明](docs/releases/v0.42.0.md)
+- [0.42 更新说明](docs/releases/v0.42.0.md)
 - [开发路线图](docs/开发路线图-v0.41-v1.0.md)
 - [测试与发布流程](docs/0.42-test-and-release-workflow.md)
 
