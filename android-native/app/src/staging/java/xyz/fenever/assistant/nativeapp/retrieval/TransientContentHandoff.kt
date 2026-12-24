@@ -5,13 +5,48 @@ import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.CancellationException
 
+/** Separate explicit launch and receipt modes; never a retry or fallback. */
+internal enum class TransientContentMode { DIRECT, CHOOSER_COMPAT }
+
+private const val CHOOSER_FIXTURE_NAME = "Fenver-B3-Test.txt"
+private const val CHOOSER_FIXTURE_MIME = "text/plain"
+
+internal fun transientFixtureNameMatches(mode: TransientContentMode, name: String): Boolean =
+    if (mode == TransientContentMode.CHOOSER_COMPAT) name == CHOOSER_FIXTURE_NAME else isB3FixtureName(name)
+
 /** GET_CONTENT only. Neither this syntax nor a provider-returned name proves
  * DocumentsProvider status, provenance, or SAF acceptance. The initial test
- * deliberately supports only a narrow document-shaped content locator. */
+ * deliberately supports only a narrow document-shaped content locator in DIRECT. */
 internal object TransientContentUri {
     private val authority = Regex("[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)*")
     private val id = Regex("[A-Za-z0-9._~:%-]+")
     fun valid(raw: String): Boolean = classify(raw) == null
+
+    private val literalSegment = Regex("[A-Za-z0-9._~-]{1,128}")
+    private val forbiddenLiteralSegments = setOf(".", "..", "document", "tree",
+        "children", "root", "roots", "search", "recent")
+
+    /** Only the separately chosen system chooser may additionally admit a
+     * literal terminal fixture name. Never decode, canonicalize, enumerate or
+     * treat this lexical match as provenance. All common URI checks must have
+     * passed before the existing parser reports URI_PATH_SHAPE. */
+    fun classifyForMode(raw: String, mode: TransientContentMode): TransientContentRefusal? {
+        val strict = classify(raw)
+        if (mode == TransientContentMode.DIRECT || strict != TransientContentRefusal.URI_PATH_SHAPE)
+            return strict
+        val path = try { URI(raw).rawPath?.split('/') } catch (_: Exception) { null }
+            ?: return TransientContentRefusal.URI_COMPAT_PATH_LENGTH
+        if (path.size !in 2..9 || path[0].isNotEmpty())
+            return TransientContentRefusal.URI_COMPAT_PATH_LENGTH
+        val segments = path.drop(1)
+        if (segments.any { !literalSegment.matches(it) })
+            return TransientContentRefusal.URI_COMPAT_LITERAL_SEGMENT
+        if (segments.any { it.lowercase(Locale.ROOT) in forbiddenLiteralSegments })
+            return TransientContentRefusal.URI_COMPAT_RESERVED_SEGMENT
+        if (segments.last() != CHOOSER_FIXTURE_NAME)
+            return TransientContentRefusal.URI_COMPAT_FIXTURE_TERMINAL
+        return null
+    }
 
     /** Same refusal boundary as valid(); only finite reasons, never selected data. */
     fun classify(raw: String): TransientContentRefusal? {
@@ -59,7 +94,8 @@ internal enum class TransientContentRefusal {
     UNEXPECTED_WRITE_PERSIST_PREFIX, URI_MISSING, URI_LENGTH, URI_RAW_CHARACTERS,
     URI_MALFORMED, URI_SCHEME, URI_AUTHORITY, URI_QUERY_OR_FRAGMENT,
     URI_PATH_SHAPE, URI_DOCUMENT_ID, URI_DECODED_INVALID, URI_TRAVERSAL,
-    MALFORMED_CALLBACK, NOT_STAGING
+    URI_COMPAT_PATH_LENGTH, URI_COMPAT_LITERAL_SEGMENT, URI_COMPAT_RESERVED_SEGMENT,
+    URI_COMPAT_FIXTURE_TERMINAL, MALFORMED_CALLBACK, NOT_STAGING
 }
 
 internal sealed interface TransientContentParse {
@@ -88,18 +124,23 @@ internal enum class TransientClipShape { CLIP_ABSENT, CLIP_AGREES, CLIP_CONTRADI
 
 /** Distinct from SAF batches or share receipts; only parser may create it.
  * Only the mounted GET_CONTENT callback may supply this envelope. */
-internal class TransientContentResult private constructor(internal val uri: String) {
+internal class TransientContentResult private constructor(internal val uri: String,
+    internal val mode: TransientContentMode) {
     override fun toString() = "TransientContentResult(redacted)"
     companion object {
         fun parse(dataUri: String?, clipUris: List<String>?, read: Boolean,
-                  write: Boolean, persist: Boolean, prefix: Boolean): TransientContentResult? =
-            (parseDiagnostic(dataUri, clipUris, read, write, persist, prefix) as? TransientContentParse.Accepted)?.receipt
+                  write: Boolean, persist: Boolean, prefix: Boolean,
+                  mode: TransientContentMode = TransientContentMode.DIRECT): TransientContentResult? =
+            (parseDiagnostic(dataUri, clipUris, read, write, persist, prefix, mode) as? TransientContentParse.Accepted)?.receipt
 
         fun parseDiagnostic(dataUri: String?, clipUris: List<String>?, read: Boolean,
-                            write: Boolean, persist: Boolean, prefix: Boolean): TransientContentParse {
+                            write: Boolean, persist: Boolean, prefix: Boolean,
+                            mode: TransientContentMode = TransientContentMode.DIRECT): TransientContentParse {
             val raw = dataUri ?: return TransientContentParse.Refused(TransientContentRefusal.URI_MISSING)
             if (!read) return TransientContentParse.Refused(TransientContentRefusal.MISSING_READ_FLAG)
-            if (write || persist || prefix) {
+            // A returned persistable OFFER is not persistence. Only the chooser
+            // permits a read-only offer; never accept write or prefix in either mode.
+            if (write || prefix || (persist && mode == TransientContentMode.DIRECT)) {
                 val reason = when {
                     write && persist && prefix -> TransientContentRefusal.UNEXPECTED_WRITE_PERSIST_PREFIX
                     write && persist -> TransientContentRefusal.UNEXPECTED_WRITE_PERSIST
@@ -114,20 +155,20 @@ internal class TransientContentResult private constructor(internal val uri: Stri
                     clipUris == listOf(raw) -> TransientClipShape.CLIP_AGREES
                     else -> TransientClipShape.CLIP_CONTRADICTS
                 }
-                // Diagnostic only. All seven combinations still reject, even
+                // Diagnostic only. Any forbidden combination still rejects, even
                 // when URI shape and clip agree; never issue a receipt here.
                 return TransientContentParse.Refused(reason, FlagRefusalDetail(
-                    TransientContentUri.classify(raw), clip))
+                    TransientContentUri.classifyForMode(raw, mode), clip))
             }
             if (clipUris != null && clipUris != listOf(raw))
                 return TransientContentParse.Refused(TransientContentRefusal.CLIP_SHAPE)
-            TransientContentUri.classify(raw)?.let { return TransientContentParse.Refused(it) }
-            return TransientContentParse.Accepted(TransientContentResult(raw))
+            TransientContentUri.classifyForMode(raw, mode)?.let { return TransientContentParse.Refused(it) }
+            return TransientContentParse.Accepted(TransientContentResult(raw, mode))
         }
     }
 }
 
-internal class TransientContentTicket internal constructor() {
+internal class TransientContentTicket internal constructor(internal val mode: TransientContentMode = TransientContentMode.DIRECT) {
     override fun toString() = "TransientContentTicket(redacted)"
 }
 
@@ -150,6 +191,7 @@ internal class TransientContentHandoff(
     private val resolver: TransientContentMetadataResolver,
     private val currentScope: () -> Boolean,
     private val workerAllowed: () -> Boolean = { false },
+    private val mode: TransientContentMode = TransientContentMode.DIRECT,
 ) {
     private enum class Phase { IDLE, WAITING, ACCEPTED, READING, READY, SEARCHING, DISPLAYED, CLOSED }
     private class Selection(val ticket: TransientContentTicket, val uri: String) {
@@ -170,12 +212,13 @@ internal class TransientContentHandoff(
 
     @Synchronized fun begin(explicit: Boolean): TransientContentTicket? {
         if (!current() || !explicit || phase != Phase.IDLE) return null
-        return TransientContentTicket().also { pending = it; phase = Phase.WAITING }
+        return TransientContentTicket(mode).also { pending = it; phase = Phase.WAITING }
     }
 
     @Synchronized fun accept(ticket: TransientContentTicket, result: TransientContentResult?): Boolean {
         if (!current() || pending !== ticket) return false
-        if (phase != Phase.WAITING || result == null || !TransientContentUri.valid(result.uri)) {
+        if (phase != Phase.WAITING || result == null || ticket.mode != mode || result.mode != mode ||
+            TransientContentUri.classifyForMode(result.uri, mode) != null) {
             close(); return false
         }
         selection = Selection(ticket, result.uri)
@@ -207,11 +250,12 @@ internal class TransientContentHandoff(
         try {
             if (!grant(item, Phase.READING)) return fail()
             val fields = resolver.queryOpenableMetadata(item.uri)
-            if (!grant(item, Phase.READING) || fields == null || !isB3FixtureName(fields.displayName) ||
+            if (!grant(item, Phase.READING) || fields == null || !transientFixtureNameMatches(mode, fields.displayName) ||
                 (fields.sizeBytes != null && fields.sizeBytes < 0)) return fail()
             if (!grant(item, Phase.READING)) return fail()
             val mime = resolver.declaredMimeType(item.uri)
-            if (!grant(item, Phase.READING)) return fail()
+            if (!grant(item, Phase.READING) ||
+                (mode == TransientContentMode.CHOOSER_COMPAT && mime != CHOOSER_FIXTURE_MIME)) return fail()
             val metadata = SelectedDocumentMetadata(fields.displayName, mime, fields.sizeBytes, null)
             if (!ExactDocumentSelection.validMetadata(metadata)) return fail()
             return synchronized(this) {
@@ -232,7 +276,7 @@ internal class TransientContentHandoff(
             if (!grant(item, Phase.SEARCHING)) { close(); return null }
             return synchronized(this) {
                 if (!live(item, Phase.SEARCHING)) { close(); null }
-                else item.metadata?.takeIf { isB3FixtureName(it.displayName) }?.also {
+                else item.metadata?.takeIf { transientFixtureNameMatches(mode, it.displayName) }?.also {
                     item.metadata = null
                     phase = Phase.DISPLAYED
                 }

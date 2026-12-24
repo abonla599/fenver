@@ -23,6 +23,7 @@ import xyz.fenever.assistant.nativeapp.BuildConfig
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.StagingNetwork
+import xyz.fenever.assistant.nativeapp.retrieval.TransientContentMode
 
 /** This implementation, labels and fixture route exist only in src/staging. */
 internal object VariantSettingsExtras {
@@ -44,15 +45,22 @@ internal object VariantSettingsExtras {
         var retrieval by remember(routeToken, identity) { mutableStateOf(false) }
         var realDocument by remember(routeToken, identity) { mutableStateOf(false) }
         var compatDocument by remember(routeToken, identity) { mutableStateOf(false) }
+        var chooserDocument by remember(routeToken, identity) { mutableStateOf(false) }
         if (!allowed() || !routeCurrent() || Prefs.requestIdentity() != identity) {
             Text("合成验证不可用。")
             FenverButton("返回设置", onClick = onClose)
             return
         }
-        if (compatDocument) {
+        if (chooserDocument) {
             TransientContentAuthorizationPage(routeToken, identity,
-                routeCurrent = { compatDocument && allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
-                onBack = { compatDocument = false }, onClose = onClose)
+                routeCurrent = { chooserDocument && !compatDocument && allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
+                onBack = { chooserDocument = false }, onClose = onClose,
+                mode = TransientContentMode.CHOOSER_COMPAT)
+        } else if (compatDocument) {
+            TransientContentAuthorizationPage(routeToken, identity,
+                routeCurrent = { compatDocument && !chooserDocument && allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
+                onBack = { compatDocument = false }, onClose = onClose,
+                mode = TransientContentMode.DIRECT)
         } else if (realDocument) {
             RealDocumentAuthorizationPage(routeToken, identity,
                 routeCurrent = { allowed() && routeCurrent() && Prefs.requestIdentity() == identity },
@@ -70,6 +78,9 @@ internal object VariantSettingsExtras {
                 kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
             FenverButton("进入临时内容选择兼容验证（独立测试）",
                 onClick = { if (allowed() && routeCurrent() && Prefs.requestIdentity() == identity) compatDocument = true },
+                kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
+            FenverButton("进入系统应用选择兼容验证（独立测试）",
+                onClick = { if (allowed() && routeCurrent() && Prefs.requestIdentity() == identity) chooserDocument = true },
                 kind = FenverButtonKind.Secondary, modifier = Modifier.fillMaxWidth())
             ContextPage(routeToken, identity, routeCurrent, onClose)
         }

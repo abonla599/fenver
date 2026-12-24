@@ -13,7 +13,7 @@ def test_distinct_staging_route_and_shared_worker():
     variant = (UI / "VariantSettingsExtras.kt").read_text(encoding="utf8")
     assert list(APP.rglob(PAGE.name)) == [PAGE]
     assert "TransientContentAuthorizationPage(routeToken, identity" in variant
-    assert "routeCurrent = { compatDocument && allowed()" in variant
+    assert "routeCurrent = { compatDocument && !chooserDocument && allowed()" in variant
     assert "RealDocumentAuthorizationPage(routeToken, identity" in variant
     assert "SyntheticRetrievalPage(routeToken, identity" in variant
     assert "ContextPage(routeToken, identity, routeCurrent, onClose)" in variant
@@ -38,7 +38,7 @@ def test_explicit_separate_picker_and_confirmation():
     assert "registry?.register(mount.registrationKey" in source
     assert "launcher?.unregister()" in source
     launch = source.split("fun launchPicker()", 1)[1].split("fun onResult(", 1)[0]
-    assert launch.index("TransientContentPicker.newIntent(true)") < launch.index("actualLauncher.launch(intent)")
+    assert launch.index("TransientContentPicker.newIntent(true, mode)") < launch.index("actualLauncher.launch(intent)")
     assert launch.index("handoff.begin(true)") < launch.index("gate.markLaunched(ticket)") < launch.index("actualLauncher.launch(intent)")
     callback = source.split("fun onResult(", 1)[1].split("fun approveMetadata()", 1)[0]
     assert "slot.take() ?: return" in callback and "current !== both" in callback
@@ -97,3 +97,31 @@ def test_refusal_code_is_finite_sticky_and_does_not_expose_payload():
     assert "CompatMountRefusal.HANDOFF_REJECTED" in callback
     for marker in ("result.data.toString()", "exception.message", "stackTrace", "parsed.toString()", "receipt.toString()"):
         assert marker not in source
+
+
+def test_explicit_chooser_mount_is_mode_bound_and_independently_disclosed():
+    source = PAGE.read_text(encoding="utf8")
+    variant = (UI / "VariantSettingsExtras.kt").read_text(encoding="utf8")
+    assert "进入临时内容选择兼容验证（独立测试）" in variant
+    assert "进入系统应用选择兼容验证（独立测试）" in variant
+    assert "mode = TransientContentMode.CHOOSER_COMPAT" in variant
+    assert "mode = TransientContentMode.DIRECT" in variant
+    assert "routeCurrent = { chooserDocument && !compatDocument && allowed()" in variant
+    assert "onBack = { chooserDocument = false }" in variant
+    assert "private val mode: TransientContentMode" in source
+    assert "remember(routeToken, identity, owner, registry, mode)" in source
+    assert "TransientContentTestMount(context.applicationContext, identity, mode)" in source
+    assert "TransientContentPicker.newIntent(true, mode)" in source
+    assert "TransientContentPicker.resultDiagnostic(result.resultCode, result.data, mode)" in source
+    assert "AndroidTransientContentMetadataResolver(context.applicationContext, mode = mode)" in source
+    assert "mode = mode)" in source
+    assert "fenver-stage-b3-chooser-content-" in source
+    assert 'it.displayName == "Fenver-B3-Test.txt" && it.mimeType == "text/plain"' in source
+    assert "即使系统提供可持久化授权选项，本应用也不会领取持久权限或保存 URI" in source
+    assert "写入及前缀授权一律拒绝" in source
+    for folder in ("main", "debug", "release"):
+        for path in (APP / folder).rglob("*.kt"):
+            text = path.read_text(encoding="utf8")
+            for marker in ("TransientContentMode.CHOOSER_COMPAT", "fenver-stage-b3-chooser-content-",
+                           "进入系统应用选择兼容验证"):
+                assert marker not in text

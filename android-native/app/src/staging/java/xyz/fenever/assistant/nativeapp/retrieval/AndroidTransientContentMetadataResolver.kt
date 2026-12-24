@@ -13,17 +13,21 @@ import xyz.fenever.assistant.nativeapp.BuildConfig
 
 /** Independent test picker, not a fallback from strict OPEN_DOCUMENT. */
 internal object TransientContentPicker {
-    fun newIntent(explicitUserAction: Boolean): Intent? =
-        if (!explicitUserAction || !BuildConfig.STAGING_ONLY) null else
-            Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
-                .setType("*/*").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
-                .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+    fun newIntent(explicitUserAction: Boolean, mode: TransientContentMode = TransientContentMode.DIRECT): Intent? {
+        if (!explicitUserAction || !BuildConfig.STAGING_ONLY) return null
+        val target = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType(if (mode == TransientContentMode.CHOOSER_COMPAT) "text/plain" else "*/*")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, false)
+            .putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+        return if (mode == TransientContentMode.CHOOSER_COMPAT)
+            Intent.createChooser(target, null) else target
+    }
 
-    fun result(resultCode: Int, data: Intent?): TransientContentResult? =
-        (resultDiagnostic(resultCode, data) as? TransientContentParse.Accepted)?.receipt
+    fun result(resultCode: Int, data: Intent?, mode: TransientContentMode = TransientContentMode.DIRECT): TransientContentResult? =
+        (resultDiagnostic(resultCode, data, mode) as? TransientContentParse.Accepted)?.receipt
 
-    fun resultDiagnostic(resultCode: Int, data: Intent?): TransientContentParse {
+    fun resultDiagnostic(resultCode: Int, data: Intent?, mode: TransientContentMode = TransientContentMode.DIRECT): TransientContentParse {
         if (!BuildConfig.STAGING_ONLY) return TransientContentParse.Refused(TransientContentRefusal.NOT_STAGING)
         if (resultCode != Activity.RESULT_OK) return TransientContentParse.Refused(TransientContentRefusal.CANCELLED)
         if (data == null) return TransientContentParse.Refused(TransientContentRefusal.MISSING_DATA)
@@ -42,7 +46,7 @@ internal object TransientContentPicker {
                 data.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0,
                 data.flags and Intent.FLAG_GRANT_WRITE_URI_PERMISSION != 0,
                 data.flags and Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION != 0,
-                data.flags and Intent.FLAG_GRANT_PREFIX_URI_PERMISSION != 0)
+                data.flags and Intent.FLAG_GRANT_PREFIX_URI_PERMISSION != 0, mode)
         } catch (_: RuntimeException) { TransientContentParse.Refused(TransientContentRefusal.MALFORMED_CALLBACK) }
     }
 }
@@ -50,13 +54,14 @@ internal object TransientContentPicker {
 /** No reliance on DocumentsContract recognition, no broad provider permission,
  * no file opening. Run only on the bounded worker via the handoff. */
 internal class AndroidTransientContentMetadataResolver(private val context: Context,
+    private val mode: TransientContentMode = TransientContentMode.DIRECT,
     private val workerLease: () -> Boolean) :
     TransientContentMetadataResolver {
     private fun live(): Boolean = try { workerLease() } catch (_: RuntimeException) { false }
 
     private fun exact(raw: String): Uri? {
         if (!BuildConfig.STAGING_ONLY || !live() || Looper.myLooper() == Looper.getMainLooper() ||
-            !TransientContentUri.valid(raw)) return null
+            TransientContentUri.classifyForMode(raw, mode) != null) return null
         val uri = Uri.parse(raw)
         if (uri.toString() != raw || uri.authority?.startsWith(context.packageName, ignoreCase = true) != false)
             return null
@@ -79,7 +84,7 @@ internal class AndroidTransientContentMetadataResolver(private val context: Cont
             if (nameColumn < 0 || row.isNull(nameColumn) || row.getType(nameColumn) != Cursor.FIELD_TYPE_STRING)
                 return@use null
             val name = row.getString(nameColumn)
-            if (!isB3FixtureName(name)) return@use null
+            if (!transientFixtureNameMatches(mode, name)) return@use null
             val sizeColumn = row.getColumnIndex(OpenableColumns.SIZE)
             val size = if (sizeColumn < 0 || row.isNull(sizeColumn)) null else {
                 if (row.getType(sizeColumn) != Cursor.FIELD_TYPE_INTEGER) return@use null

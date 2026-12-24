@@ -37,6 +37,7 @@ import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.StagingNetwork
 import xyz.fenever.assistant.nativeapp.retrieval.ExplicitPickerRoundtripGate
 import xyz.fenever.assistant.nativeapp.retrieval.PickerRoundtripTicket
+import xyz.fenever.assistant.nativeapp.retrieval.TransientContentMode
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentParse
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentPicker
 import xyz.fenever.assistant.nativeapp.retrieval.TransientContentTicket
@@ -70,6 +71,7 @@ private data class CompatPickerTickets(val lifecycle: PickerRoundtripTicket, val
  * No URI is returned to the UI, saved in a bundle or sent to a model. */
 private class TransientContentTestMount(
     context: Context, private val identity: RenewalIdentity,
+    private val mode: TransientContentMode,
     private val routeCurrent: () -> Boolean,
 ) {
     private val mounted = AtomicBoolean(true)
@@ -86,14 +88,16 @@ private class TransientContentTestMount(
     )
     init {
         handoff = TransientContentHandoff(
-            resolver = AndroidTransientContentMetadataResolver(context.applicationContext) { currentScope() && gate.workerScope() && compatMetadataWorker.isWorker() && workerDeadlineLive() },
+            resolver = AndroidTransientContentMetadataResolver(context.applicationContext, mode = mode) { currentScope() && gate.workerScope() && compatMetadataWorker.isWorker() && workerDeadlineLive() },
             currentScope = { currentScope() && gate.scope() },
-            workerAllowed = { compatMetadataWorker.isWorker() && workerDeadlineLive() && gate.workerScope() })
+            workerAllowed = { compatMetadataWorker.isWorker() && workerDeadlineLive() && gate.workerScope() },
+            mode = mode)
     }
 
     // Unique per mounted page, intentionally NOT rememberSaveable. A result for
     // an unregistered key cannot attach to a new attempt after navigation or recreation.
-    val registrationKey = "fenver-stage-b3-get-content-" + UUID.randomUUID().toString()
+    val registrationKey = (if (mode == TransientContentMode.CHOOSER_COMPAT)
+        "fenver-stage-b3-chooser-content-" else "fenver-stage-b3-get-content-") + UUID.randomUUID().toString()
     private var launcher: ActivityResultLauncher<Intent>? = null
     private var current: CompatPickerTickets? = null
     private var timeout: Runnable? = null
@@ -198,7 +202,7 @@ private class TransientContentTestMount(
     /** Only this explicit UI action constructs and launches one transient-content request. */
     fun launchPicker() {
         if (step != CompatDocumentTestStep.Start || !available() || !registered) return
-        val intent = TransientContentPicker.newIntent(true) ?: run { refuse(CompatMountRefusal.PICKER_UNAVAILABLE); return }
+        val intent = TransientContentPicker.newIntent(true, mode) ?: run { refuse(CompatMountRefusal.PICKER_UNAVAILABLE); return }
         val actualLauncher = launcher ?: run { refuse(CompatMountRefusal.REGISTRY_UNAVAILABLE); return }
         val ticket = gate.begin(true) ?: run { refuse(CompatMountRefusal.GATE_BEGIN); return }
         val handoffTicket = handoff.begin(true) ?: run { refuse(CompatMountRefusal.HANDOFF_BEGIN); return }
@@ -218,7 +222,7 @@ private class TransientContentTestMount(
         if (step != CompatDocumentTestStep.Picker || current !== both || !mainScopeCurrent()) {
             refuse(CompatMountRefusal.CALLBACK_SCOPE); return
         }
-        val parsed = TransientContentPicker.resultDiagnostic(result.resultCode, result.data)
+        val parsed = TransientContentPicker.resultDiagnostic(result.resultCode, result.data, mode)
         val gateAccepted = gate.acceptReceipt(both.lifecycle, parsed is TransientContentParse.Accepted)
         when (parsed) {
             is TransientContentParse.Refused -> { refuse(parsed); return }
@@ -270,7 +274,11 @@ private class TransientContentTestMount(
         beginWorkerDeadline(CompatDocumentTestStep.Searching)
         val submitted = compatMetadataWorker.tryExecute {
             val result = try {
-                handoff.searchFixture(both.handoff, true)?.takeIf { isB3FixtureName(it.displayName) }
+                handoff.searchFixture(both.handoff, true)?.takeIf {
+                    isB3FixtureName(it.displayName) &&
+                        (mode == TransientContentMode.DIRECT ||
+                            (it.displayName == "Fenver-B3-Test.txt" && it.mimeType == "text/plain"))
+                }
             } catch (_: Exception) { null }
             main.post {
                 if (mounted.get() && current === both && step == CompatDocumentTestStep.Searching) {
@@ -293,13 +301,14 @@ private class TransientContentTestMount(
 
 @Composable
 internal fun TransientContentAuthorizationPage(routeToken: Any, identity: RenewalIdentity,
-    routeCurrent: () -> Boolean, onBack: () -> Unit, onClose: () -> Unit) {
+    routeCurrent: () -> Boolean, onBack: () -> Unit, onClose: () -> Unit,
+    mode: TransientContentMode = TransientContentMode.DIRECT) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
     val registry = LocalActivityResultRegistryOwner.current?.activityResultRegistry
     val latestRoute by rememberUpdatedState(routeCurrent)
-    val mount = remember(routeToken, identity, owner, registry) {
-        TransientContentTestMount(context.applicationContext, identity) { latestRoute() }
+    val mount = remember(routeToken, identity, owner, registry, mode) {
+        TransientContentTestMount(context.applicationContext, identity, mode) { latestRoute() }
     }
     DisposableEffect(mount, owner, registry) {
         val observer = LifecycleEventObserver { _, event -> mount.onLifecycle(event) }
@@ -317,18 +326,27 @@ internal fun TransientContentAuthorizationPage(routeToken: Any, identity: Renewa
     }
     SideEffect { mount.verifyRoute() }
     BackHandler { mount.clear(); onBack() }
+    val chooser = mode == TransientContentMode.CHOOSER_COMPAT
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("临时内容选择兼容验证（独立测试）", style = MaterialTheme.typography.titleLarge)
-        Text("仅用于独立测试环境。请先自行制作一个名为 Fenver-B3-Test 的虚构测试文档（可有文件扩展名），不得选取个人资料。名称只是测试约定，不能证明资料来源。",
-            style = MaterialTheme.typography.bodyMedium)
-        Text("这是独立的 GET_CONTENT 选择方式，不替代原 SAF 验证，不证明资料来自本地。只选一个测试文档；确认后仅核验本次选择 URI 的临时读取权限并获取名称、声明类型和大小，不读取内容、不打开、不保存 URI、不上传。切换账号、退出或普通退后台即清除本应用的临时范围。",
-            style = MaterialTheme.typography.bodySmall)
+        if (chooser) {
+            Text("系统应用选择兼容验证（独立测试）", style = MaterialTheme.typography.titleLarge)
+            Text("仅用于独立测试环境。请选择自行制作的虚构文本文件 Fenver-B3-Test.txt，不得选取个人资料。文件名称只是测试约定，不证明资料来源。", style = MaterialTheme.typography.bodyMedium)
+            Text("由你明确选择系统处理应用及一个测试文本文件，不替代原 SAF 或直接 GET_CONTENT 验证，不证明资料来自本地。即使系统提供可持久化授权选项，本应用也不会领取持久权限或保存 URI；写入及前缀授权一律拒绝。再次确认后只核验本次临时读取权限并获取名称、声明类型和大小。不会读取文件内容、打开、保存 URI 或上传。退出、切换账号或普通退后台即清除应用内临时范围。", style = MaterialTheme.typography.bodySmall)
+        } else {
+            Text("临时内容选择兼容验证（独立测试）", style = MaterialTheme.typography.titleLarge)
+            Text("仅用于独立测试环境。请先自行制作一个名为 Fenver-B3-Test 的虚构测试文档（可有文件扩展名），不得选取个人资料。名称只是测试约定，不能证明资料来源。",
+                style = MaterialTheme.typography.bodyMedium)
+            Text("这是独立的 GET_CONTENT 选择方式，不替代原 SAF 验证，不证明资料来自本地。只选一个测试文档；确认后仅核验本次选择 URI 的临时读取权限并获取名称、声明类型和大小，不读取内容、不打开、不保存 URI、不上传。切换账号、退出或普通退后台即清除本应用的临时范围。",
+                style = MaterialTheme.typography.bodySmall)
+        }
         when (mount.step) {
-            CompatDocumentTestStep.Start -> FenverButton("临时选择我自行制作的测试文档", mount::launchPicker,
+            CompatDocumentTestStep.Start -> FenverButton(
+                if (chooser) "通过系统选择器挑选测试文本文件" else "临时选择我自行制作的测试文档", mount::launchPicker,
                 enabled = mount.available() && mount.registered, modifier = Modifier.fillMaxWidth())
             CompatDocumentTestStep.Picker -> Text("等待本次系统选择结果；未读取任何元数据。")
             CompatDocumentTestStep.Confirm -> {
-                Text("已收到单个选择结果，尚未读取元数据。再次确认这只是你自行制作的虚构测试文档。")
+                Text(if (chooser) "已收到单个选择结果，尚未读取元数据；即使系统提供可持久化授权选项，本应用也不会领取持久权限或保存 URI。再次确认这是你自行制作的虚构文本文件 Fenver-B3-Test.txt。" else
+                    "已收到单个选择结果，尚未读取元数据。再次确认这只是你自行制作的虚构测试文档。")
                 FenverButton("确认仅读取本次测试文档元数据", mount::approveMetadata,
                     enabled = mount.canApproveMetadata(), modifier = Modifier.fillMaxWidth())
             }

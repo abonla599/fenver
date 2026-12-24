@@ -289,4 +289,142 @@ class TransientContentHandoffTest {
         }
         assertNotNull(TransientContentResult.parse(raw, listOf(raw), true, false, false, false))
     }
+
+    private val chooser = TransientContentMode.CHOOSER_COMPAT
+    private val literal = "content://vendor.fixture/files/Download/Fenver-B3-Test.txt"
+
+    private fun chooserResult(locator: String = literal, read: Boolean = true,
+                              write: Boolean = false, persist: Boolean = true,
+                              prefix: Boolean = false, clip: List<String>? = null) =
+        TransientContentResult.parse(locator, clip, read, write, persist, prefix, chooser)
+
+    @Test fun chooserOnlyAcceptsNarrowLiteralFixturePathAndReadOffer() {
+        assertNull(result(literal))
+        assertNull(result(raw, persist = true))
+        for (locator in listOf(literal, raw, "content://vendor.fixture/Fenver-B3-Test.txt")) {
+            for (read in listOf(false, true)) {
+                for (write in listOf(false, true)) {
+                    for (persist in listOf(false, true)) {
+                        for (prefix in listOf(false, true)) {
+                            assertEquals(read && !write && !prefix,
+                                chooserResult(locator, read, write, persist, prefix) != null)
+                        }
+                    }
+                }
+            }
+        }
+        assertNotNull(chooserResult(clip = listOf(literal)))
+        assertNull(chooserResult(clip = listOf(raw)))
+        assertNull(chooserResult(clip = listOf(literal, literal)))
+        assertNull(chooserResult(clip = emptyList()))
+        assertFalse(chooserResult().toString().contains(literal))
+    }
+
+    @Test fun chooserLiteralPathRejectsAmbiguityTreesNumericAndNonFixture() {
+        val suffix = "Fenver-B3-Test.txt"
+        val invalid = listOf(
+            "content://vendor.fixture/files/Fenver-B3-Outside.txt",
+            "content://vendor.fixture/files/Fenver-B3-Test",
+            "content://vendor.fixture/files/Fenver-B3-Test.pdf",
+            "content://vendor.fixture/files/fenver-b3-test.txt",
+            "content://media/external/file/1234",
+            "content://vendor.fixture/files//" + suffix,
+            "content://vendor.fixture/files/../" + suffix,
+            "content://vendor.fixture/files/%2E%2E/" + suffix,
+            "content://vendor.fixture/files/a%2Fb/" + suffix,
+            "content://vendor.fixture/files/a%5Cb/" + suffix,
+            "content://vendor.fixture/files/%252F/" + suffix,
+            "content://vendor.fixture/files/a%20b/" + suffix,
+            "content://vendor.fixture/files/a:b/" + suffix,
+            "content://vendor.fixture/files/a;b/" + suffix,
+            "content://vendor.fixture/files/children/" + suffix,
+            "content://vendor.fixture/files/tree/" + suffix,
+            "content://vendor.fixture/files/ROOT/" + suffix,
+            "content://vendor.fixture/files/roots/" + suffix,
+            "content://vendor.fixture/files/recent/" + suffix,
+            "content://vendor.fixture/files/search/" + suffix,
+            "content://vendor.fixture/document/id/" + suffix,
+            "content://vendor.fixture/files/" + suffix + "/",
+            "content://vendor.fixture/" + "a".repeat(129) + "/" + suffix,
+            "content://vendor.fixture/a/b/c/d/e/f/g/h/" + suffix,
+            literal + "?private",
+            literal + "#private",
+            "content://10@vendor.fixture/files/" + suffix,
+            "content://vendor.fixture:22/files/" + suffix,
+            "content://xyz.fenever.assistant.native/files/" + suffix
+        )
+        invalid.forEach { assertNull(it, chooserResult(it)) }
+        val refused = TransientContentResult.parseDiagnostic("content://vendor.fixture/files/private",
+            null, true, false, true, false, chooser) as TransientContentParse.Refused
+        assertEquals(TransientContentRefusal.URI_COMPAT_FIXTURE_TERMINAL, refused.reason)
+        assertFalse(refused.diagnosticCode().contains("private"))
+    }
+
+    @Test fun chooserAndDirectReceiptsCannotCrossMountModeOrTicket() {
+        val f = Fake()
+        val direct = handoff(f)
+        val dt = direct.begin(true)!!
+        assertFalse(direct.accept(dt, chooserResult(raw)))
+        assertFalse(direct.complete(dt, true))
+        val c = TransientContentHandoff(f, { true }, { true }, chooser)
+        val ct = c.begin(true)!!
+        assertFalse(c.accept(ct, result(raw)))
+        assertFalse(c.complete(ct, true))
+        val live = TransientContentHandoff(f, { true }, { true }, chooser)
+        val t = live.begin(true)!!
+        assertFalse(live.accept(dt, chooserResult()))
+        assertTrue(live.accept(t, chooserResult()))
+        assertFalse(live.complete(dt, true))
+        assertEquals(0, f.queryCalls)
+        assertTrue(live.complete(t, true))
+        assertEquals(literal, f.actualUri)
+        assertEquals("Fenver-B3-Test.txt", live.searchFixture(t, true)!!.displayName)
+        assertEquals(1, f.queryCalls)
+        assertEquals(1, f.typeCalls)
+    }
+
+    @Test fun chooserRequiresExactProviderNameAndDeclaredTextMimeForAllShapes() {
+        for (locator in listOf(literal, raw)) {
+            for (name in listOf("Fenver-B3-Test", "Fenver-B3-Test.pdf", "fenver-b3-test.txt", "Fenver-B3-Outside.txt")) {
+                val f = Fake().apply { this.name = name }
+                val h = TransientContentHandoff(f, { true }, { true }, chooser)
+                val t = h.begin(true)!!
+                assertTrue(h.accept(t, chooserResult(locator)))
+                assertFalse(h.complete(t, true))
+                assertEquals(0, f.typeCalls)
+                assertNull(h.searchFixture(t, true))
+            }
+            for (mime in listOf(null, "application/pdf", "TEXT/PLAIN", "text/plain; charset=utf-8")) {
+                val f = Fake().apply { this.mime = mime }
+                val h = TransientContentHandoff(f, { true }, { true }, chooser)
+                val t = h.begin(true)!!
+                assertTrue(h.accept(t, chooserResult(locator)))
+                assertFalse(h.complete(t, true))
+                assertEquals(1, f.typeCalls)
+                assertNull(h.searchFixture(t, true))
+            }
+        }
+    }
+
+    @Test fun chooserOfferDoesNotSkipSecondConfirmationOrExactGrantRevalidation() {
+        val f = Fake().apply { grant = false }
+        val h = TransientContentHandoff(f, { true }, { true }, chooser)
+        val t = h.begin(true)!!
+        assertTrue(h.accept(t, chooserResult()))
+        assertEquals(0, f.grantCalls)
+        assertFalse(h.complete(t, true))
+        assertEquals(0, f.queryCalls)
+        val second = Fake()
+        val b = TransientContentHandoff(second, { true }, { true }, chooser)
+        val bt = b.begin(true)!!
+        assertTrue(b.accept(bt, chooserResult()))
+        assertFalse(b.complete(bt, false))
+        assertEquals(0, second.queryCalls)
+        val third = Fake().apply { queryAction = { grant = false } }
+        val c = TransientContentHandoff(third, { true }, { true }, chooser)
+        val ct = c.begin(true)!!
+        assertTrue(c.accept(ct, chooserResult()))
+        assertFalse(c.complete(ct, true))
+        assertEquals(0, third.typeCalls)
+    }
 }
