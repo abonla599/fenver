@@ -38,14 +38,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
@@ -55,7 +56,6 @@ import xyz.fenever.assistant.nativeapp.ApiException
 import xyz.fenever.assistant.nativeapp.AuthResult
 import xyz.fenever.assistant.nativeapp.BuildConfig
 import xyz.fenever.assistant.nativeapp.Prefs
-import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderStore
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
 import xyz.fenever.assistant.nativeapp.theme.text3Color
@@ -277,20 +277,25 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
         if (canGoBack) {
-            Box(Modifier.align(Alignment.TopEnd).size(44.dp).clip(CircleShape)
-                .clickable(onClick = { goBack() }),
+            Box(Modifier.align(Alignment.TopEnd).size(48.dp).clip(CircleShape)
+                .clickable(role = Role.Button, onClick = { goBack() })
+                .semantics { contentDescription = "返回" },
                 contentAlignment = Alignment.Center) {
                 Text("×", style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        Column(Modifier.widthIn(max = 360.dp).fillMaxWidth()
+        Column(Modifier.widthIn(max = 392.dp).fillMaxWidth()
+            // Keep the close target above the scroll viewport, and keep the
+            // keyboard inset outside the scroll content.
+            .padding(top = if (canGoBack) 48.dp else 0.dp)
+            .imePadding()
             .verticalScroll(rememberScrollState())
-            .imePadding().padding(horizontal = 16.dp)
+            .padding(horizontal = 16.dp)
             .align(Alignment.Center),
             horizontalAlignment = Alignment.CenterHorizontally) {
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
 
             // .auth-brand：icon 30px 圆角 + 「Fenver」品牌字（面板外）
             Row(verticalAlignment = Alignment.CenterVertically,
@@ -298,14 +303,14 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                 AiBrandMark(30)
                 BrandText("Fenver", 24)
             }
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
 
             // .auth-sheet：中性表面表单，两张表单（登录/注册 与 找回）都在它里面
             FenverSurface(
                 modifier = Modifier.fillMaxWidth(),
                 color = MaterialTheme.colorScheme.surface,
-                shape = RoundedCornerShape(16.dp),
-                contentPadding = PaddingValues(20.dp),
+                shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 24.dp),
             ) {
                 Column(Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -343,11 +348,14 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
 
                     if (!recovering) {
                         val reg = mode == "register"
-                        // .auth-sub（登录/注册那张表单的第一句）
-                        Text(if (reg) "两步：先定用户名和密码，再留三道找回题的答案。"
-                             else "登录后继续。没有账号就点「立即注册」。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        AuthHeading(
+                            title = if (reg) "注册账号" else "登录账号",
+                            subtitle = when {
+                                !reg -> "使用你的账号登录。"
+                                regStep == 1 -> "第 1/2 步 · 设置用户名和密码"
+                                else -> "第 2/2 步 · 设置找回密码的答案"
+                            }
+                        )
 
                         AuthField("请输入用户名", user,
                             { user = it; userErr = "" }, error = userErr)
@@ -374,28 +382,6 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                             }
                         }
 
-                        // .auth-note
-                        Text("对话与记忆保存在你连接的服务器上；登录凭据只保存在本机安全存储中。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = text3Color())
-
-                        // .auth-links：两端对齐
-                        Row(Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically) {
-                            if (reg && regStep == 2) {
-                                AuthLink("上一步") { if (!busy) regStep = 1 }
-                            } else if (reg) {
-                                // 注册时收起「忘记密码」：还没有账号就没有可找回的东西
-                                Spacer(Modifier.width(1.dp))
-                            } else {
-                                AuthLink("忘记密码") { if (!busy) { recovering = true; rcStep = 1; rcHint = ""; hint = "" } }
-                            }
-                            AuthLink(if (reg) "已有账号？去登录" else "立即注册") {
-                                if (!busy) { mode = if (reg) "login" else "register"; regStep = 1; hint = "" }
-                            }
-                        }
-
                         AuthGo(enabled = !busy,
                             text = when {
                                 busy -> if (mode == "register") "注册中…" else "登录中…"
@@ -411,12 +397,30 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                             }
                         }
                         HintLine(hint, failLike(hint))
+
+                        // Primary action first; secondary navigation stays below it.
+                        Row(Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            if (reg && regStep == 2) {
+                                AuthLink("上一步", Modifier.weight(1f), enabled = !busy) { if (!busy) regStep = 1 }
+                            } else if (!reg) {
+                                AuthLink("忘记密码", Modifier.weight(1f), enabled = !busy) {
+                                    if (!busy) { recovering = true; rcStep = 1; rcHint = ""; hint = "" }
+                                }
+                            }
+                            AuthLink(if (reg) "已有账号？去登录" else "立即注册",
+                                Modifier.weight(1f), enabled = !busy) {
+                                if (!busy) { mode = if (reg) "login" else "register"; regStep = 1; hint = "" }
+                            }
+                        }
                     } else {
                         // —— 找回视图（recoverForm）：同一张面板里的另一块，第一步只收用户名 ——
-                        Text(if (rcStep == 2) "第 2 步：三道题的答案和新密码一起提交。"
-                             else "第 1 步：先输入你的用户名。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        AuthHeading(
+                            title = "找回密码",
+                            subtitle = if (rcStep == 2) "第 2/2 步 · 验证答案并设置新密码"
+                                       else "第 1/2 步 · 输入用户名"
+                        )
 
                         AuthField("请输入用户名", if (rcStep == 2) rcName else user,
                             { if (rcStep == 1) user = it },
@@ -447,15 +451,29 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                         // 「回去登录」按用户要求撤掉：改完密码就地续用；
                         // 中途想走有返回键和右上角 ×（见 goBack）。
                     }
+                    Text("对话与记忆保存在你连接的服务器上；登录凭据只保存在本机安全存储中。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = text3Color())
                 }
             }
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(16.dp))
         }
     }
 }
 
-/* .auth-field input：placeholder 就是它唯一的标签；密码格的遮蔽与行尾眼睛
- * 走 FenverTextField 的可选参数，输入框本体不再各页各写一套。 */
+@Composable
+private fun AuthHeading(title: String, subtitle: String) {
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(title, style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface)
+        Text(subtitle, style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/* Use the same measured trailing slot in every auth field. FenverTextField adds
+ * 11dp padding top and bottom; the 48dp touch target therefore needs a 70dp
+ * minimum. A min rather than fixed height lets large text expand if necessary. */
 @Composable
 private fun AuthField(placeholder: String, value: String, onValue: (String) -> Unit,
                       secret: Boolean = false, enabled: Boolean = true,
@@ -473,8 +491,13 @@ private fun AuthField(placeholder: String, value: String, onValue: (String) -> U
             imeAction = ImeAction.Next,
             visualTransformation = if (secret) PasswordVisualTransformation()
                                    else VisualTransformation.None,
-            trailing = trailing,
-            minHeight = 48.dp,
+            modifier = Modifier.fillMaxWidth(),
+            trailing = {
+                Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    trailing?.invoke()
+                }
+            },
+            minHeight = 70.dp,
         )
         if (error.isNotEmpty()) {
             // .field-err：只有用户名那一格有这种"就地报错"
@@ -488,7 +511,9 @@ private fun AuthField(placeholder: String, value: String, onValue: (String) -> U
 /* .auth-eye：密码格右侧的眼睛（网页 SVG 眼形，这里同形制画出来；划斜线 = 隐藏态）。 */
 @Composable
 private fun EyeToggle(shown: Boolean, onToggle: () -> Unit) {
-    Box(Modifier.size(44.dp).clickable(onClick = onToggle),
+    Box(Modifier.size(48.dp)
+        .clickable(role = Role.Button, onClick = onToggle)
+        .semantics { contentDescription = if (shown) "隐藏密码" else "显示密码" },
         contentAlignment = Alignment.Center) {
         val col = MaterialTheme.colorScheme.onSurfaceVariant
         Canvas(Modifier.size(18.dp)) {
@@ -508,16 +533,19 @@ private fun EyeToggle(shown: Boolean, onToggle: () -> Unit) {
 }
 
 @Composable
-private fun AuthLink(text: String, onClick: () -> Unit) {
-    Box(Modifier.heightIn(min = 44.dp).clickable(onClick = onClick)
+private fun AuthLink(text: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+                     onClick: () -> Unit) {
+    Box(modifier.heightIn(min = 48.dp)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .padding(horizontal = 4.dp),
         contentAlignment = Alignment.Center) {
         Text(text, style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.primary)
+            color = if (enabled) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
-/* .auth-go：48dp 实心强调色主按钮；进行中留那句「…中」并置灰不可点。 */
+/* .auth-go：主按钮至少 52dp，允许大字体自然扩展；进行中留那句「…中」并置灰不可点。 */
 @Composable
 private fun AuthGo(text: String, enabled: Boolean, onClick: () -> Unit) {
     FenverButton(
@@ -525,7 +553,7 @@ private fun AuthGo(text: String, enabled: Boolean, onClick: () -> Unit) {
         onClick = onClick,
         kind = FenverButtonKind.Primary,
         enabled = enabled,
-        modifier = Modifier.fillMaxWidth().height(48.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
     )
 }
 
