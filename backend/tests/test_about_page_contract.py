@@ -55,7 +55,7 @@ def _web_about() -> str:
 def _native_about() -> str:
     """原生侧「关于」那一组：SetGroup("关于") 起、到退出登录那一行为止。
     v0.36.1 图标语言批：行首字形换成 FenverIcon 枚举报，切片止点跟着改读。"""
-    return _slice(_native_raw(), 'SetGroup("关于")', 'AccountLogoutRow(accountIdentity, accountHostCurrent, onLoggedOut)')
+    return _slice(_native_raw(), 'SetGroup("关于")', 'if (confirmClearCache) {')
 
 
 def test_both_corpuses_are_real_ones():
@@ -119,19 +119,14 @@ def test_the_row_labels_match_too():
 
 
 def test_the_row_order_matches():
-    """行序：开源仓库 → 许可证 → 服务地址，两端同序（这一屏的行序本身就是契约）。"""
-    markers = {
-        "开源仓库": (f'href="{REPO_URL}"', '"开源仓库"'),
-        "许可证": (">许可证<", '"许可证"'),
-        "服务地址": ('id="connRow"', '"服务地址"'),
-    }
+    """Keep common About items in order; Android's service address belongs uniquely to account details."""
     web, native = _web_about(), _native_about()
-    order = ("开源仓库", "许可证", "服务地址")
-    web_at = {k: web.index(v[0]) for k, v in markers.items()}
-    native_at = {k: native.index(v[1]) for k, v in markers.items()}
-    assert [web_at[k] for k in order] == sorted(web_at[k] for k in order), f"网页行序变了：{web_at}"
-    assert [native_at[k] for k in order] == sorted(native_at[k] for k in order), f"原生行序变了：{native_at}"
-
+    assert web.index(f'href="{REPO_URL}"') < web.index(">许可证<") < web.index('id="connRow"')
+    assert native.index('"开源仓库"') < native.index('"许可证"')
+    assert 'FenverIcon.ServiceAddress' not in native
+    details = _native_raw().split("private fun AccountDetailsPage(", 1)[1].split("private fun AccountLogoutRow(", 1)[0]
+    assert 'SetRow(FenverIcon.ServiceAddress, "登录服务"' in details
+    assert "hostOf(identity.server)" in details
 
 def test_the_tagline_is_a_note_not_a_row_on_both_ends():
     """那句定位语在两端都是"组标题下面的一条注脚"，不是卡片里一行能点的东西。

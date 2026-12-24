@@ -339,10 +339,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                         onOpenPage, onRequireAuth, onLoggedOut)
                     "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
                         onTick = { identityTick++ },
-                        onRequireAuth = onRequireAuth,
                         onSwitched = { reenterRequested = true; onLoggedOut() })
                     "persona" -> PersonaPage(onNote = { setStatus(it) },
-                        onClose = { onOpenPage(null) })
+                        onClose = { onOpenPage("") })
                     "memory" -> key(memoryScope) {
                         MemoryPage(memoryScope, onCountChanged = {
                             if (currentMemoryScope() == memoryScope) memoryCount = it
@@ -359,7 +358,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     "reminders" -> key(accountIdentity) {
                         RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
                     }
-                    else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
+                    else -> SettingsList(onOpenPage, onOpenUrl,
                         accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
                         accountAvatar = accountAvatar, providerScope = providerScope, providers = providers, memoryCount = memoryCount,
                         scheduleVal = scheduleVal,
@@ -556,8 +555,7 @@ private fun SetMiniPrimary(text: String, icon: FenverIcon? = null,
 
 @Composable
 private fun SettingsList(onOpenPage: (String?) -> Unit,
-                         onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
-                         onLoggedOut: () -> Unit,
+                         onOpenUrl: (String) -> Unit,
                          accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
                          accountAvatar: AvatarController, providerScope: ProviderScopeKey?, providers: List<ModelInfo>, memoryCount: String,
                          scheduleVal: String,
@@ -718,18 +716,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         }
     }
 
-    SetGroup("账户")
-    SetCard {
-        SetRow(FenverIcon.SwapAccounts, "切换账户", valSlot = {
-            identityTick
-            SetValText("${Prefs.readIdentities().size} 个已登录")
-        }) { onOpenPage("accounts") }
-        SetRow(FenverIcon.PasswordKey, "改密码", divider = false) { onRequireAuth("recover") }
-
-        // —— 模型 ——
-    }
-
-    SetGroup("模型")
+    SetGroup("模型与对话")
     SetCard {
         ModelPickRow(providers, current, identityTick, modelsLoading) { id, p ->
             if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
@@ -762,16 +749,18 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         // v0.39.x Task 10：模型上限与本会话预算都不再是这一页的输入项（模型卡是它们唯一的
         // 入口）。这一行只是指路，不放第二个控件——两处都能改就两处都可能不一样。
         SetNote("模型上限与思考能力在「选择模型」里管理；这里只留连接配置。")
-
-        // —— 对话 ——
-    }
-
-    SetGroup("对话与记忆")
-    SetCard {
         SetRow(FenverIcon.Edit, "角色设定", valSlot = {
             identityTick
             SetValText(if (Prefs.persona(Prefs.lastSessionId).trim().isNotEmpty()) "已填写" else "")
         }) { onOpenPage("persona") }
+        SetRow(FenverIcon.Model, "智能追问建议", divider = false, trailing = null, valSlot = {
+            SetSwitch(smartFollowUp) { setSmartFollowUp(it) }
+        }) { setSmartFollowUp(!smartFollowUp) }
+        SetNote("仅对已有对话完成的回复生效。关闭时使用本地建议；开启后用服务端默认模型生成下一问（可能和当前对话模型不同），可能额外消耗少量模型额度。新聊天始终使用本地创意建议。")
+    }
+
+    SetGroup("数据与存储")
+    SetCard {
         SetRow(FenverIcon.Export, "导出本次对话", divider = true) {
             // v0.23 T2.4：逐条对齐网页 exportCurrent（app.js:2672）——空会话守卫 →
             // 签票 → 兑换。网页把 location.href 指过去、文件名由 Content-Disposition
@@ -790,11 +779,15 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         }
 
         // —— 记忆 ——
-        SetRow(FenverIcon.Memory, "长期记忆", divider = false, valSlot = { SetValText(memoryCount) }) {
+        SetRow(FenverIcon.Memory, "长期记忆", divider = true, valSlot = { SetValText(memoryCount) }) {
             onOpenPage("memory")
         }
-
-        // —— 日程 ——
+        SetRow(FenverIcon.ClearCache, "清理缓存", divider = true, valSlot = {
+            SetValText(if (cacheBytes < 0) "计算中…" else fmtBytes(cacheBytes))
+        }) { confirmClearCache = true }
+        SetRow(FenverIcon.License, "数据与隐私说明", divider = false, trailing = FenverIcon.OpenExternal) {
+            if (accountCurrent()) onOpenUrl(accountIdentity.server.trimEnd('/') + "/site/privacy.html")
+        }
     }
 
     SetGroup("任务与日程")
@@ -809,9 +802,6 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
             val n = if (accountCurrent()) ReminderStore.list(accountIdentity.owner).size else 0
             SetValText(if (n > 0) "$n 条" else "")
         }) { onOpenPage("reminders") }
-
-        // —— 应用 ——（借鉴 WorkBuddy 的「触感反馈」「消息通知设置」与 Qoder 的「清理缓存」：
-        //    通知行值槽直读系统授权状态、点下去进系统那一页；缓存行报出大小、清完重量）
     }
 
     SetGroup("应用偏好")
@@ -819,21 +809,12 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         SetRow(FenverIcon.Haptic, "触感反馈", trailing = null, valSlot = {
             SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
         }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
-        SetRow(FenverIcon.Model, "智能追问建议", divider = false, trailing = null, valSlot = {
-            SetSwitch(smartFollowUp) { setSmartFollowUp(it) }
-        }) { setSmartFollowUp(!smartFollowUp) }
-        SetNote("仅对已有对话完成的回复生效。关闭时使用本地建议；开启后用服务端默认模型生成下一问（可能和当前对话模型不同），可能额外消耗少量模型额度。新聊天始终使用本地创意建议。")
-        SetRow(FenverIcon.Notification, "消息通知设置", valSlot = {
+        SetRow(FenverIcon.Notification, "消息通知设置", divider = false, valSlot = {
             SetValText(if (notifGranted) "已开启" else "已关闭")
         }) {
             if (!openSystemNotificationSettings(appCtx))
                 onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
         }
-        SetRow(FenverIcon.ClearCache, "清理缓存", divider = false, valSlot = {
-            SetValText(if (cacheBytes < 0) "计算中…" else fmtBytes(cacheBytes))
-        }) { confirmClearCache = true }
-
-        // —— 关于（renderAboutRows）——
     }
 
     SetGroup("关于")
@@ -879,16 +860,8 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
             onOpenUrl(ABOUT_REPO_URL)
         }
         SetRow(FenverIcon.License, "许可证", plain = true, trailing = null,
-            valSlot = { SetValText(ABOUT_LICENSE) })
-        SetRow(FenverIcon.ServiceAddress, "服务地址", plain = true, trailing = null, divider = false, valSlot = {
-            SetValText(hostOf(Prefs.baseUrl))
-        })
-
-        // —— 退出（.set-last + .set-danger）——
+            divider = false, valSlot = { SetValText(ABOUT_LICENSE) })
     }
-
-    Spacer(Modifier.height(24.dp))
-    AccountLogoutRow(accountIdentity, accountHostCurrent, onLoggedOut)
 
     // —— 清理缓存（Qoder「清理缓存」的对位）：只动 cacheDir/externalCacheDir 的内容，
     //    目录本身留给系统；会话、设置、登录态都不住在这里。IO 线程算字节 + 删。
@@ -1140,7 +1113,7 @@ private fun AccountLogoutRow(accountIdentity: RenewalIdentity, accountHostCurren
 @Composable
 private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -> Boolean,
                          onTick: () -> Unit,
-                         onRequireAuth: (String) -> Unit, onSwitched: () -> Unit) {
+                         onSwitched: () -> Unit) {
     tick
     val scope = rememberCoroutineScope()
     val accountActions = remember(identity) { AccountPageAuthority(identity) }
@@ -1194,15 +1167,7 @@ private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -
             )
         }
     }
-    val me = list.find { it.userId == here }
-    Spacer(Modifier.height(12.dp))
-    // .pane-note whoInfo：当前身份那一行
-    Text(if (me == null) "未登录"
-    else "当前身份：${me.username.ifBlank { me.userId }}" +
-            "（${if (me.role == "admin") "管理员" else "普通用户"}）",
-        fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(bottom = 14.dp))
-    SetMini("添加账户") { if (current()) onRequireAuth("register") }
+
 }
 
 /* ---------------- 角色设定页（personaInput + 保存/清除） ---------------- */
@@ -1232,7 +1197,7 @@ private fun PersonaPage(onNote: (String) -> Unit, onClose: () -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         SetMiniPrimary("保存") {
             Prefs.setPersona(Prefs.lastSessionId, text.trim())
-            onClose()   // 网页保存后直接收整层设置
+            onClose()   // Return to the unified settings root.
         }
         SetMini("清除") {
             Prefs.setPersona(Prefs.lastSessionId, "")

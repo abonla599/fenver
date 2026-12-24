@@ -5,7 +5,6 @@ ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp"
 UI = NATIVE / "ui"
 CHAT = (UI / "ChatUi.kt").read_text()
-PROFILE = (UI / "ProfileCenter.kt").read_text()
 EDITOR = (UI / "AvatarUi.kt").read_text()
 CONTROLLER = (UI / "AvatarController.kt").read_text()
 AUTHORITY = (UI / "AvatarAuthority.kt").read_text()
@@ -15,39 +14,25 @@ TRANSPORT = (NATIVE / "AvatarTransport.kt").read_text()
 PREFS = (NATIVE / "Prefs.kt").read_text()
 
 
-def test_topbar_profile_same_mounted_scope_and_editor_back_keeps_profile():
+def test_topbar_and_settings_use_same_scoped_avatar_and_editor_returns_details():
     assert "remember(navigationStore) { AvatarController(catalogIdentity) }" in CHAT
     assert "DisposableEffect(avatarController) { onDispose { avatarController.dispose() } }" in CHAT
     assert "LaunchedEffect(avatarController) { avatarController.load() }" in CHAT
     assert "avatar = if (drawerCurrent()) avatarController.display else AvatarDisplay(null)" in CHAT
-    assert "avatar = avatarController" in CHAT
-    assert "fun avatarRouteCurrent() = profileIdentity === displayedProfile" in CHAT
-    assert "settingsPage == displayedSettingsPage" in CHAT
+    assert "fun avatarRouteCurrent() = settingsRoute === displayedRoute" in CHAT
     assert "drawerCurrent()" in CHAT.split("fun avatarRouteCurrent()", 1)[1].split("fun openAccountAvatar()", 1)[0]
     assert "avatarRouteCurrent() && !voice.listening && avatarController.editor == null" in CHAT
     assert "avatarController.selectionCurrent(acceptedTicket)" in CHAT
     assert "avatarController.save(acceptedTicket, choice)" in CHAT
-    # Old profile callbacks can already be dispatched when the editor opens; only the
-    # editor receives dismissal/navigation until that editor is closed.
-    profile_callbacks = CHAT.split("ProfileCenter(displayedIdentity,", 1)[1].split("avatar = avatarController,", 1)[0]
-    close_callback, route_callback = profile_callbacks.split("onOpenRoute = {", 1)
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null)" in close_callback
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening && settingsPage == null)" in route_callback
-    assert "Dialog(" not in PROFILE and "if (avatar.editor == null)" not in PROFILE
-    assert "val profileScroll = rememberScrollState()" in PROFILE
-    assert "verticalScroll(profileScroll)" in PROFILE
-    assert "AvatarEditor(" not in PROFILE
+    # A dispatched parent back/navigation action must not leave details during edit.
+    assert "if (avatarController.editor != null || settingsRoute !== displayedRoute) return@BackHandler" in CHAT
+    assert "settingsRoute === displayedRoute && avatarController.editor == null && drawerCurrent()" in CHAT
     assert "AvatarEditor(avatarController, ticket)" in CHAT
     assert "if (avatarRouteCurrent()) avatarController.editor?.let { ticket ->" in CHAT
-    assert "onEditAvatar = ::openAccountAvatar" in CHAT
     assert "accountAvatar = avatarController" in CHAT
     assert "onEditAccountAvatar = ::openAccountAvatar" in CHAT
     assert "onRefreshAccountAvatar = ::refreshAccountAvatar" in CHAT
-    assert "onClick = onEditAvatar" in PROFILE
-    assert 'contentDescription = "编辑头像"' in PROFILE and "Modifier.size(60.dp)" in PROFILE
-    assert "avatar.editable && !avatar.loading && !avatar.saving" in PROFILE
-    assert "if (avatar.refreshNeeded) TextButton" in PROFILE
-    assert "ProfileCenterRoute.Accounts" in PROFILE and "ProfileCenterRoute.Settings" in PROFILE
+    assert not (UI / "ProfileCenter.kt").exists()
 
 
 def test_photo_picker_only_normalizes_explicit_selection_before_save():

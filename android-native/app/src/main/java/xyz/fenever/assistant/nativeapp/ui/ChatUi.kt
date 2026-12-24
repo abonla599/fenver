@@ -493,12 +493,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         modelCardError = ""
     }
     var drawerTick by remember { mutableStateOf(0) }
-    var settingsPage by remember(navigationStore) { mutableStateOf<String?>(null) }  // null=关；""=一级列表
-    // A top-bar avatar opens its own display-only profile, not the settings list.
-    // Keep the origin only while navigating a real settings/account subpage.
-    var profileIdentity by remember(navigationStore) { mutableStateOf<ProfileCenterIdentity?>(null) }
-    var profileDirectPage by remember(navigationStore) { mutableStateOf<String?>(null) }
-    val profileOpen = profileIdentity != null && settingsPage == null
+    var settingsRoute by remember(navigationStore) { mutableStateOf<SettingsRoute?>(null) }
+    val settingsPage by remember(navigationStore) { derivedStateOf { settingsRoute?.page } }
+    fun setSettingsPage(page: String?) {
+        settingsRoute = page?.let { SettingsRoute(it) }
+    }
 
     // 这一轮的 run_id：从 start 帧/onRun 抓来存着——"停止"要打服务端 cancel 就认它，
     // 断线续播也认它。没有它就退化成只能本地断连（等于没停生产）。
@@ -1824,7 +1823,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     setStatus(if (Prefs.role == "admin")
                         "当前没有可用模型，请在「设置 → 模型服务」中配置"
                     else "当前没有可用模型：可在「设置 → 模型服务」用自己的 API Key 添加模型，或联系管理员配置", true)
-                    settingsPage = "providers"
+                    if (settingsPage == null) setSettingsPage("providers")
                     return@launch
                 }
                 if (modelAtClick != null && provider.id != modelAtClick) {
@@ -2196,7 +2195,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         else {
             // Wait for the pending composition to mount/expand the TextField.
             withFrameNanos { }
-            if (!fieldPending || !hostCurrent() || voiceMode || voice.listening || profileIdentity != null) {
+            if (!fieldPending || !hostCurrent() || voiceMode || voice.listening || settingsPage != null) {
                 fieldPending = false
                 return@LaunchedEffect
             }
@@ -2229,13 +2228,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val voiceHoldMod = Modifier.voiceHold(
         // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
         // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
-        enabled = { voiceCurrent(voiceOrigin) && profileIdentity == null && !busy && !voice.listening && !preparingSend &&
+        enabled = { voiceCurrent(voiceOrigin) && settingsPage == null && !busy && !voice.listening && !preparingSend &&
             (voiceMode || (input.text.isEmpty() && !keyboardUp)) &&
             (voiceMode || (!fieldPending && !hardwareTyping)) },
         // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
-        onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode && profileIdentity == null) fieldPending = true },
+        onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode && settingsPage == null) fieldPending = true },
         onStart = start@{
-            if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening || profileIdentity != null) return@start
+            if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening || settingsPage != null) return@start
             if (!voice.available) {
                 setStatus("这台设备没有语音识别服务，用不了按住说话", true)
             } else if (ctx.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
@@ -2298,6 +2297,23 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         ?.ifBlank { "新对话" } ?: "新对话"
 
     fun closeDrawer() { scope.launch { drawerState.close() } }
+    // Both account entry controls open exactly the same settings center.
+    // Drawer shortcuts keep their real destinations, using this same host.
+    fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false) {
+        if (!drawerCurrent() || voice.listening || settingsPage != null || avatarController.editor != null) return
+        val me = synchronized(Prefs) {
+            if (drawerCurrent()) Prefs.readIdentities().find { it.userId == catalogIdentity.owner } else null
+        }
+        if (me == null || !drawerCurrent()) return
+        stashIme()
+        attachOpen = false; closeModelMenu()
+        // Leave an already-open drawer in place for gear-origin return. No
+        // deferred reopen can target a different account after logout.
+        if (!fromDrawer || drawerState.currentValue != DrawerValue.Open ||
+            drawerState.targetValue != DrawerValue.Open) closeDrawer()
+        setSettingsPage(page)
+    }
+
 
     /* 任务卡片的可画字段只在"详情/在途"变了才重算：打字只改 draft，不该每次都把
      * 那份 JSON 再解析一遍。visible 为假就整块不挂——一条不在等人的任务不该占位。 */
@@ -2322,13 +2338,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))
     val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())
     val showHome = homeContentReady && homeInputReady && !voice.listening
-    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null && !profileOpen &&
+    val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
         selectedHomeRecommendation == null && !attachOpen &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
     val currentHomeAllowed by rememberUpdatedState(homeDeckInteractive)
     val homeFocusInteractive = homeContentReady && !preparingSend && selectedHomeRecommendation != null &&
         pending.isEmpty() && replyDraft == null && !voice.listening &&
-        !modelMenuOpen && !attachOpen && settingsPage == null && !profileOpen &&
+        !modelMenuOpen && !attachOpen && settingsPage == null &&
         drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
     val currentHomeFocusAllowed by rememberUpdatedState(homeFocusInteractive)
     LaunchedEffect(homeContentReady, pending.isEmpty(), replyDraft, voice.listening) {
@@ -2352,7 +2368,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Paid prediction is opt-in, one-shot and non-blocking. Local phrases are immediate.
     val modelSuggestionsOn = Prefs.followUpModelEnabled(identityId, homeServer)
     val turnPredictionKey = followUps.modelKey(sessionId, sessionEpoch, finalAssistant)
-    val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null && !profileOpen &&
+    val predictionRequestKey = if (modelSuggestionsOn && foreground && settingsPage == null &&
         !modelMenuOpen && drawerState.currentValue == DrawerValue.Closed) {
         if (showTurnFollowUps) turnPredictionKey else null
     } else null
@@ -2487,7 +2503,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // 「非常影响观感」）：录音进行中锁死抽屉滑动手势——手指正占在语音状态机上，
         // 任何横向拖拽都不该再被第二套手势抢走。松手退场即恢复。
         // （此参数名按 material3 BOM 2024.06.00 定；新版改名了，别照旧名写——CI 红过一次）
-        gesturesEnabled = !voice.listening && !profileOpen,
+        gesturesEnabled = !voice.listening && settingsPage == null,
         drawerContent = {
             SessionDrawer(
                 tick = drawerTick,
@@ -2512,10 +2528,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         openSession(id); closeDrawer()
                     }
                 },
-                onMemory = { profileIdentity = null; profileDirectPage = null; settingsPage = "memory"; closeDrawer() },
-                onTasks = { profileIdentity = null; profileDirectPage = null; settingsPage = "tasks"; closeDrawer() },
-                onSettings = { profileIdentity = null; profileDirectPage = null; settingsPage = ""; closeDrawer() },
-                onModelService = { profileIdentity = null; profileDirectPage = null; settingsPage = "providers"; closeDrawer() },
+                onMemory = { openSettingsCenter("memory") },
+                onTasks = { openSettingsCenter("tasks") },
+                onSettings = { openSettingsCenter(fromDrawer = true) },
+                onModelService = { openSettingsCenter("providers") },
                 hostCurrent = ::drawerCurrent,
                 onPrepareDelete = ::prepareSessionDelete,
                 deleteIntentCurrent = ::pendingSessionDelete,
@@ -2541,23 +2557,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     avatar = if (drawerCurrent()) avatarController.display else AvatarDisplay(null),
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
-                    onOpenAccount = {
-                        if (drawerCurrent() && !voice.listening && settingsPage == null) {
-                            val me = synchronized(Prefs) {
-                                if (drawerCurrent()) Prefs.readIdentities()
-                                    .find { it.userId == catalogIdentity.owner } else null
-                            }
-                            if (me != null && drawerCurrent()) {
-                                stashIme()
-                                attachOpen = false; closeModelMenu()
-                                closeDrawer()
-                                profileDirectPage = null
-                                profileIdentity = ProfileCenterIdentity(
-                                    me.username.ifBlank { "当前账号" },
-                                    if (me.role == "admin") "当前账号 · 管理员" else "当前账号 · 普通用户")
-                            }
-                        }
-                    },
+                    onOpenAccount = { openSettingsCenter() },
                 )
 
                 // ---------- v0.36.1 动效批：会话切换「挤入卡片」（方案 A） ----------
@@ -3307,21 +3307,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    val displayedProfile = profileIdentity
-    val profileCurrent = displayedProfile == null || drawerCurrent()
-    if (displayedProfile != null) {
-        LaunchedEffect(displayedProfile, profileCurrent) {
-            if (!profileCurrent && profileIdentity === displayedProfile) {
-                profileIdentity = null; profileDirectPage = null; settingsPage = null
+    val displayedRoute = settingsRoute
+    val settingsOwnerCurrent = displayedRoute == null || drawerCurrent()
+    if (displayedRoute != null) {
+        LaunchedEffect(displayedRoute, settingsOwnerCurrent) {
+            if (!settingsOwnerCurrent && settingsRoute === displayedRoute) {
+                avatarController.editor?.let { avatarController.closeEditor(it) }
+                setSettingsPage(null)
+                closeDrawer()
             }
         }
     }
 
-    // Profile and settings are mutually exclusive pages in one opaque window. Keep
-    // this host in the composition across every route switch, including direct
-    // subpage back navigation: independent Dialog exit/enter transitions expose chat.
-    val displayedSettingsPage = settingsPage
-    if (accountPageHostVisible(displayedProfile != null, profileCurrent, displayedSettingsPage)) {
+    // The avatar and drawer gear use this single opaque host and real settings root.
+    // Keep it mounted across child navigation, including account-details and accounts.
+    if (accountPageHostVisible(displayedRoute, settingsOwnerCurrent) && displayedRoute != null) {
         Dialog(onDismissRequest = { /* Route-specific BackHandler owns dismissal. */ },
             properties = DialogProperties(usePlatformDefaultWidth = false,
                 dismissOnClickOutside = false, dismissOnBackPress = false,
@@ -3343,24 +3343,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 onDispose { }
             }
             BackHandler(enabled = avatarController.editor == null) {
-                // A back press can already be dispatched when an editor opens.
-                if (avatarController.editor != null) return@BackHandler
-                val p = settingsPage
-                if (p != null) {
-                    settingsPage = profileSettingsDestination(p, profileDirectPage,
-                        if (p.isNotEmpty()) "" else null)
-                    if (settingsPage == null) profileDirectPage = null
-                } else if (profileIdentity === displayedProfile && avatarController.editor == null) {
-                    profileIdentity = null; profileDirectPage = null
-                }
+                // A back press may already be dispatched when an editor opens.
+                if (avatarController.editor != null || settingsRoute !== displayedRoute) return@BackHandler
+                setSettingsPage(settingsBackDestination(displayedRoute.page))
             }
-            // Captured route and identity must still be current even for a late
-            // click/picker result. The controller independently scopes the ticket
-            // to the authenticated owner and server.
-            fun avatarRouteCurrent() = profileIdentity === displayedProfile &&
-                settingsPage == displayedSettingsPage &&
-                accountAvatarRouteAllowsEditing(displayedProfile != null, displayedSettingsPage) &&
-                drawerCurrent()
+            // A route ticket is never reused, including A -> B -> A or a rapid
+            // close/reopen. The editor independently scopes its ticket to owner/server.
+            fun avatarRouteCurrent() = settingsRoute === displayedRoute &&
+                accountAvatarRouteAllowsEditing(displayedRoute.page) && drawerCurrent()
             fun openAccountAvatar() {
                 if (avatarRouteCurrent() && !voice.listening && avatarController.editor == null &&
                     avatarController.editable && !avatarController.loading && !avatarController.saving)
@@ -3370,66 +3360,46 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 if (avatarRouteCurrent() && !voice.listening && avatarController.editor == null)
                     scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
             }
-            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-                if (displayedSettingsPage == null && displayedProfile != null && profileCurrent) {
-                    val displayedIdentity = displayedProfile
-                    ProfileCenter(displayedIdentity,
-                        onClose = {
-                            if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null) {
-                                profileIdentity = null; profileDirectPage = null
-                            }
-                        },
-                        onOpenRoute = { route ->
-                            if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening && settingsPage == null) {
-                                profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }
-                                settingsPage = route.settingsPage
-                            }
-                        },
-                        avatar = avatarController,
-                        onRefreshAvatar = ::refreshAccountAvatar,
-                        onEditAvatar = ::openAccountAvatar)
-                } else if (displayedSettingsPage != null) {
-                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
-                        SettingsSheet(
-                            page = settingsContentPage(displayedSettingsPage),
-                            cachedProviders = providers,
-                            cachedProviderScope = providerProvenance,
-                            accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
-                            accountAvatar = avatarController,
-                            onEditAccountAvatar = ::openAccountAvatar,
-                            onRefreshAccountAvatar = ::refreshAccountAvatar,
-                            onOpenPage = { destination ->
-                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile && avatarController.editor == null) {
-                                    settingsPage = profileSettingsDestination(settingsPage, profileDirectPage, destination)
-                                    if (settingsPage == null) profileDirectPage = null
-                                }
-                            },
-                            onRequireAuth = { mode ->
-                                // TaskCenter clears a rejected login before this callback;
-                                // still allow its current-route re-auth flow after that clear.
-                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile &&
-                                    avatarController.editor == null && (mode == "login" || drawerCurrent())) {
-                                    settingsPage = null; profileIdentity = null; profileDirectPage = null
-                                    onRequireAuth(mode)
-                                }
-                            },
-                            onOpenUrl = onOpenUrl,
-                            onModelsChanged = {
-                                invalidateProviderRecords()
-                                modelListReads.invalidate()
-                                scope.launch { loadModelsNow() }
-                            },
-                            onLoggedOut = {
-                                settingsPage = null; profileIdentity = null; profileDirectPage = null
-                                onLoggedOut()
-                            },
-                            // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
-                            canExport = messages.any { !it.transient },
-                        )
-                    }
-                }
-                // Keep the invoking page underneath the editor. It closes back
-                // to the same profile or account-details page, never via chat.
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {
+                SettingsSheet(
+                    page = settingsContentPage(displayedRoute.page),
+                    cachedProviders = providers,
+                    cachedProviderScope = providerProvenance,
+                    accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
+                    accountAvatar = avatarController,
+                    onEditAccountAvatar = ::openAccountAvatar,
+                    onRefreshAccountAvatar = ::refreshAccountAvatar,
+                    onOpenPage = { destination ->
+                        if (settingsRoute === displayedRoute && avatarController.editor == null && drawerCurrent()) {
+                            setSettingsPage(if (destination == null) settingsBackDestination(displayedRoute.page)
+                                else settingsDestination(displayedRoute.page, destination))
+                        }
+                    },
+                    onRequireAuth = { mode ->
+                        // TaskCenter clears a rejected login before this callback;
+                        // still allow its current-route re-auth flow after that clear.
+                        if (settingsRoute === displayedRoute &&
+                            avatarController.editor == null && (mode == "login" || drawerCurrent())) {
+                            setSettingsPage(null)
+                            closeDrawer()
+                            onRequireAuth(mode)
+                        }
+                    },
+                    onOpenUrl = onOpenUrl,
+                    onModelsChanged = {
+                        invalidateProviderRecords()
+                        modelListReads.invalidate()
+                        scope.launch { loadModelsNow() }
+                    },
+                    onLoggedOut = {
+                        setSettingsPage(null)
+                        closeDrawer()
+                        onLoggedOut()
+                    },
+                    // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
+                    canExport = messages.any { !it.transient },
+                )
+                // Keep account details underneath the editor; close returns there.
                 if (avatarRouteCurrent()) avatarController.editor?.let { ticket ->
                     key(ticket) {
                         AvatarEditor(avatarController, ticket) { acceptedTicket, choice ->

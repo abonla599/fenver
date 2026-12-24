@@ -200,7 +200,7 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                 FenverSurface(
                     modifier = Modifier.weight(0.9f),
                     color = scheme.secondaryContainer, border = null, shape = RoundedCornerShape(24.dp),
-                    onClick = { onSettings(); onClose() },
+                    onClick = onSettings,
                 ) {
                     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,

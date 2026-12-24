@@ -46,7 +46,7 @@ def test_footer_is_outside_weighted_scroll_and_uses_system_insets():
     actions = DRAWER[footer:DRAWER.index("pendingDelete?.let", footer)]
     assert actions.count("FenverSurface(") == 2
     assert actions.count(".heightIn(min = 48.dp)") == 2
-    assert "onClick = { onSettings(); onClose() }" in actions
+    assert "onClick = onSettings" in actions and "onSettings(); onClose()" not in actions
     assert "onClick = onNewChat," in actions
     assert ".heightIn(min = 56.dp)" in actions
     assert "Spacer(Modifier.height" not in actions
@@ -70,7 +70,7 @@ def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
     assert ".semantics { selected = active }" in DRAWER
     assert "onRefreshSessions()" in DRAWER and "Api.listSessions(" not in DRAWER
     assert "gesturesEnabled = !voice.listening" in CHAT
-    assert 'onSettings = { profileIdentity = null; profileDirectPage = null; settingsPage = ""; closeDrawer() }' in CHAT
+    assert 'onSettings = { openSettingsCenter(fromDrawer = true) }' in CHAT
 
 
 
@@ -131,9 +131,10 @@ def test_compact_chat_navigation_keeps_account_and_model_accessible():
     assert 'accountName = Prefs.username.ifBlank { "未登录" }' in wire
     assert 'onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }' in wire
     assert 'settingsPage = "accounts"' not in wire
-    assert "drawerCurrent() && !voice.listening && settingsPage == null" in wire
-    assert "profileIdentity = ProfileCenterIdentity(" in wire
-    assert "Prefs.readIdentities()" in wire and ".find { it.userId == catalogIdentity.owner }" in wire
+    assert "onOpenAccount = { openSettingsCenter() }" in wire
+    opener = CHAT.split('fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false)', 1)[1].split("setSettingsPage(page)", 1)[0]
+    assert "!drawerCurrent() || voice.listening || settingsPage != null" in opener
+    assert "Prefs.readIdentities()" in opener and ".find { it.userId == catalogIdentity.owner }" in opener
     assert "onOpenDrawer = { scope.launch { drawerState.open() } }" in wire
     assert "Modifier.fillMaxWidth().heightIn(min = 56.dp).background(scheme.surface)" in top
     assert "Column(" not in top
@@ -200,7 +201,7 @@ def test_edge_to_edge_keeps_activity_bars_visible_and_content_safe():
         (0, "SystemBarStyle.auto(", "SystemBarStyle.dark("),
         (0, "darkScrim = Color.TRANSPARENT", "darkScrim = Color.BLACK"),
         (1, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "safeDrawingPadding().background(MaterialTheme.colorScheme.background)"),
-        (1, "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {\n                        SettingsSheet(", "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {\n                        SettingsSheet("),
+        (1, "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding()) {\n                SettingsSheet(", "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {\n                SettingsSheet("),
         (1, "ModalNavigationDrawer(", "ModalNavigationDrawer(modifier = Modifier.safeDrawingPadding(),"),
         (1, "imeKeyboardUp || frameKeyboardUp", "imeKeyboardUp"),
         (1, "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }", "mutableStateOf(true)"),

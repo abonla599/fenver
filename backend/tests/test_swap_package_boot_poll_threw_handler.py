@@ -166,6 +166,11 @@ _CASES = {
 _HARNESS_TEMPLATE = r"""$ErrorActionPreference = 'Stop'
 $case = $args[0]
 $StartTimeoutSeconds = 4
+$SwapTimeoutSeconds = 30
+$script:swapStartedAt = Get-Date
+$script:backupDone = $true
+$script:watchdogDisabled = $true
+__REAL_SWAP_BUDGET__
 $LiveExe = 'X:/not-a-real-package/run_backend.exe'
 $ExpectedVersion = 'v9.9.9'
 $Port = 1
@@ -500,7 +505,7 @@ def _witness_is_report_only(text: str) -> bool:
 
 
 # ------------------------------------------------------------------ 生成的探针
-def _build_harness(region_text: str, stage_required: bool = True):
+def _build_harness(region_text: str, budget_text: str, stage_required: bool = True):
     """把脚本自己那段轮询原文塞进探针；校验不过一律 None（绝不退回去跑「另一段」）。"""
     if not region_text or not region_text.strip():
         return None
@@ -510,7 +515,8 @@ def _build_harness(region_text: str, stage_required: bool = True):
         return None
     if stage_required and ("Stop-AfterFailure '" + _STAGE + "'") not in region_text:
         return None
-    text = _HARNESS_TEMPLATE.replace("__REGION__", region_text)
+    text = (_HARNESS_TEMPLATE.replace("__REGION__", region_text)
+            .replace("__REAL_SWAP_BUDGET__", budget_text))
     if region_text not in text or "__REGION__" in text or not text.isascii():
         return None
     # 探针绝不联网：现网就服务在这台机器的 127.0.0.1:8000 上
@@ -526,7 +532,13 @@ def _harness_for(text: str, stage_required: bool = True):
     reg = _boot_region(text)
     if reg is None:
         return None
-    return _build_harness(reg["region_text"], stage_required)
+    # Execute the production elapsed-time and total-budget guards too. The probe
+    # supplies a finite budget much larger than its synthetic four-second poll.
+    elapsed = _func_body(text, "Get-SwapElapsedSeconds")
+    budget = _func_body(text, "Assert-SwapWithinBudget")
+    if elapsed is None or budget is None:
+        return None
+    return _build_harness(reg["region_text"], "\n".join(elapsed + budget), stage_required)
 
 
 def _build_real_stop_text(text: str):

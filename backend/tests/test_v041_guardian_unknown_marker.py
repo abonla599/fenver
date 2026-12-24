@@ -17,6 +17,16 @@ GUARDIAN = ROOT / "deploy" / "watchdog-guardian.ps1"
 SWAP = ROOT / "deploy" / "swap-package.ps1"
 
 
+def _run_disposable_probe(command, cwd):
+    # Windows PowerShell 5.1 can report localized stderr in the active code page.
+    # Decode diagnostics explicitly; a decoding error must not mask the exit code
+    # or the ASCII machine-readable tokens.
+    result = subprocess.run(command, capture_output=True, timeout=20, cwd=cwd)
+    result.stdout = result.stdout.decode("utf-8", "replace")
+    result.stderr = result.stderr.decode("utf-8", "replace")
+    return result
+
+
 def test_unknown_marker_aborts_before_any_enable():
     source = GUARDIAN.read_text(encoding="ascii")
     decision = source[source.index("$age = Get-MarkerAgeMinutes"):]
@@ -70,7 +80,7 @@ exit $LASTEXITCODE
     command = [shell, "-NoProfile", "-NonInteractive", "-File", str(wrapper), "-Script", str(copy)]
     if dry_run:
         command.append("-DryRun")
-    result = subprocess.run(command, capture_output=True, text=True, timeout=20, cwd=tmp_path)
+    result = _run_disposable_probe(command, tmp_path)
     assert result.returncode == 2, result.stdout + result.stderr
     expected = "manual-recovery" if marker is None or marker.isdigit() and int(marker) < int(time.time()) else "marker-unproven"
     assert f"action={expected}" in result.stdout
@@ -105,7 +115,7 @@ def test_reservation_is_exclusive_in_disposable_root(tmp_path, existing):
     )
     command = [shell, "-NoProfile", "-NonInteractive", "-File", str(wrapper),
                "-ProjectRoot", str(tmp_path)]
-    first = subprocess.run(command, capture_output=True, text=True, timeout=20, cwd=tmp_path)
+    first = _run_disposable_probe(command, tmp_path)
     if existing:
         assert first.returncode != 0, first.stdout + first.stderr
         assert "SWAP-MARKER-FAILED before-disable=yes" in first.stdout
@@ -114,7 +124,7 @@ def test_reservation_is_exclusive_in_disposable_root(tmp_path, existing):
     assert first.returncode == 0, first.stdout + first.stderr
     owner = marker.read_text(encoding="ascii")
     assert re.fullmatch(r"pending-v1:[0-9a-f]{32}", owner)
-    second = subprocess.run(command, capture_output=True, text=True, timeout=20, cwd=tmp_path)
+    second = _run_disposable_probe(command, tmp_path)
     assert second.returncode != 0, second.stdout + second.stderr
     assert "SWAP-MARKER-FAILED before-disable=yes" in second.stdout
     assert marker.read_text(encoding="ascii") == owner

@@ -1,104 +1,87 @@
-"""Top avatar mounts only a scoped display-only profile; existing pages own writes."""
+"""One owner-scoped settings center for both avatar and drawer gear."""
 from pathlib import Path
 
 UI = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
-CHAT = (UI / "ChatUi.kt").read_text()
-PROFILE = (UI / "ProfileCenter.kt").read_text()
-NAV = (UI / "ProfileCenterNavigation.kt").read_text()
-SETTINGS = (UI / "SettingsUi.kt").read_text()
+CHAT = (UI / "ChatUi.kt").read_text(encoding="utf-8")
+NAV = (UI / "ProfileCenterNavigation.kt").read_text(encoding="utf-8")
+SETTINGS = (UI / "SettingsUi.kt").read_text(encoding="utf-8")
+HOST = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
 
 
-def test_profile_open_does_not_mount_settings_or_modify_chat():
-    callback = CHAT.split("onOpenAccount = {", 1)[1].split("// ---------- v0.36.1", 1)[0]
-    assert "drawerCurrent() && !voice.listening && settingsPage == null" in callback
+def test_avatar_and_gear_enter_one_settings_root_without_mutating_chat():
+    assert "onOpenAccount = { openSettingsCenter() }" in CHAT
+    assert "onSettings = { openSettingsCenter(fromDrawer = true) }" in CHAT
+    # Inspect the complete helper, including the synchronized current account guard.
+    callback = CHAT.split('fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false)', 1)[1].split("setSettingsPage(page)", 1)[0]
+    assert "!drawerCurrent() || voice.listening || settingsPage != null || avatarController.editor != null" in callback
     assert "synchronized(Prefs)" in callback
     assert ".find { it.userId == catalogIdentity.owner }" in callback
-    assert "if (me != null && drawerCurrent())" in callback
+    assert "if (me == null || !drawerCurrent()) return" in callback
     assert "stashIme()" in callback and "closeModelMenu()" in callback and "closeDrawer()" in callback
-    assert "profileIdentity = ProfileCenterIdentity(" in callback
-    for forbidden in ('settingsPage = "accounts"', "input =", "sessionId =", "messages =", "token", "homeRecommendationFocus ="):
+    assert "if (!fromDrawer || drawerState.currentValue != DrawerValue.Open ||" in callback
+    assert "drawerState.targetValue != DrawerValue.Open) closeDrawer()" in callback
+    for forbidden in ("input =", "sessionId =", "messages =", "token", "homeRecommendationFocus ="):
         assert forbidden not in callback
-    assert "val profileOpen = profileIdentity != null && settingsPage == null" in CHAT
-    assert "if (displayedSettingsPage == null && displayedProfile != null && profileCurrent)" in CHAT
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null)" in CHAT
-    assert "profileIdentity = null; profileDirectPage = null" in CHAT
-    assert "Dialog(" not in PROFILE
-    assert "dismissOnClickOutside = false, dismissOnBackPress = false" in CHAT
-    assert "FenverTopBarAction(onClose)" in PROFILE
-    assert "Box(Modifier.align(Alignment.CenterEnd))" in PROFILE
-    assert "decorFitsSystemWindows = false" in CHAT and ".safeDrawingPadding()" in PROFILE
-    assert "SettingsSheet(" not in PROFILE
+    for removed in ("ProfileCenter(", "profileIdentity", "profileDirectPage", "profileOpen"):
+        assert removed not in CHAT
+    assert not (UI / "ProfileCenter.kt").exists()
 
 
-def test_real_routes_and_display_only_identity():
-    for route in ('Accounts("accounts")', 'Settings("")', 'Feedback("feedback")'):
-        assert route in NAV
-    for route in ("Accounts", "Settings", "Feedback"):
-        assert f"onOpenRoute(ProfileCenterRoute.{route})" in PROFILE
-    assert 'Text("管理或切换账号"' in PROFILE and 'title = "意见反馈"' in PROFILE
+def test_routes_preserve_existing_shortcuts_and_no_duplicate_state():
+    for name, page in (("onMemory", "memory"), ("onTasks", "tasks"), ("onModelService", "providers")):
+        assert f'{name} = {{ openSettingsCenter("{page}") }}' in CHAT
+    assert 'if (settingsPage == null) setSettingsPage("providers")' in CHAT
     assert '"accounts" -> AccountsPage(' in SETTINGS and '"feedback" -> FeedbackPage(' in SETTINGS
-    assert "ProfileCenterIdentity(val name: String, val accountLabel: String)" in NAV
-    assert "identity.name" in PROFILE and "identity.accountLabel" in PROFILE
-    for forbidden in ("Api.", "Prefs.", "https://", "升级", "隐私政策", "服务条款"):
-        assert forbidden not in PROFILE
+    assert '"account-details" -> AccountDetailsPage(' in SETTINGS
+    assert "internal class SettingsRoute(val page: String)" in NAV
+    assert "var settingsRoute by remember(navigationStore)" in CHAT
+    assert "derivedStateOf { settingsRoute?.page }" in CHAT
+    assert "settingsRoute = page?.let { SettingsRoute(it) }" in CHAT
+    assert "if (!settingsOwnerCurrent && settingsRoute === displayedRoute)" in CHAT
+    assert "settingsRoute === displayedRoute && avatarController.editor == null && drawerCurrent()" in HOST
 
 
-def test_profile_origin_navigation_and_identity_guards():
-    assert "profileIdentity by remember(navigationStore)" in CHAT
-    assert "profileDirectPage by remember(navigationStore)" in CHAT
-    assert "profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening" in CHAT
-    assert "profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }" in CHAT
-    assert "settingsPage = route.settingsPage" in CHAT
-    assert "profileSettingsDestination(p, profileDirectPage," in CHAT
-    assert "profileSettingsDestination(settingsPage, profileDirectPage, destination)" in CHAT
-    assert CHAT.count("settingsPage = null; profileIdentity = null; profileDirectPage = null") == 2
-    assert "if (!profileCurrent && profileIdentity === displayedProfile)" in CHAT
-    assert 'onSettings = { profileIdentity = null; profileDirectPage = null; settingsPage = ""; closeDrawer() }' in CHAT
-    assert "settingsPage == null && !profileOpen" in CHAT
-
-
-def test_profile_blocks_late_home_keyboard_and_voice_actions():
+def test_settings_blocks_late_home_keyboard_and_voice_actions():
     ime = CHAT.split("LaunchedEffect(fieldPending, keyboardUp)", 1)[1].split("val voiceHoldMod", 1)[0]
-    assert "voice.listening || profileIdentity != null" in ime
+    assert "voice.listening || settingsPage != null" in ime
     voice = CHAT.split("val voiceHoldMod = Modifier.voiceHold(", 1)[1].split("onFinish = {", 1)[0]
-    assert "voiceCurrent(voiceOrigin) && profileIdentity == null" in voice
-    assert "!voiceMode && profileIdentity == null" in voice
-    assert "voice.listening || profileIdentity != null) return@start" in voice
-    assert "gesturesEnabled = !voice.listening && !profileOpen" in CHAT
+    assert "voiceCurrent(voiceOrigin) && settingsPage == null" in voice
+    assert "!voiceMode && settingsPage == null" in voice
+    assert "voice.listening || settingsPage != null) return@start" in voice
+    assert "gesturesEnabled = !voice.listening && settingsPage == null" in CHAT
 
-def test_profile_and_settings_share_opaque_window_for_rapid_route_switches():
-    host = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
-    assert host.count("Dialog(") == 1
-    assert "DisposableEffect(hostView)" in host and "setWindowAnimations(0)" in host
-    assert "window.statusBarColor = android.graphics.Color.TRANSPARENT" in host
-    assert "window.navigationBarColor = android.graphics.Color.TRANSPARENT" in host
-    assert "isAppearanceLightStatusBars = false" in host
-    assert "isAppearanceLightNavigationBars = false" in host
-    assert "isNavigationBarContrastEnforced = false" not in host
-    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))" in host
-    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding())" in host
-    assert "scrim" not in host and "AnimatedContent" not in host
-    assert "if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile && avatarController.editor == null)" in host
-    assert "BackHandler(enabled = avatarController.editor == null)" in host
-    assert "if (avatarController.editor != null) return@BackHandler" in host
-    assert "if (p != null)" in host
-    assert "else if (profileIdentity === displayedProfile && avatarController.editor == null)" in host
 
-def test_account_details_avatar_editor_reuses_profile_host_and_live_owner():
-    host = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
-    assert host.count("AvatarEditor(") == 1
-    assert host.index("SettingsSheet(") < host.index("AvatarEditor(")
-    assert "accountAvatarRouteAllowsEditing(displayedProfile != null, displayedSettingsPage)" in host
-    assert 'settingsPage == "account-details" || (profilePresent && settingsPage == null)' in NAV
-    assert "drawerCurrent() && !voice.listening" in host
-    assert "avatarController.editable && !avatarController.loading && !avatarController.saving" in host
-    assert "if (avatarRouteCurrent() && !voice.listening && avatarController.selectionCurrent(acceptedTicket))" in host
-    assert "avatarController.saving" in host
-    assert 'avatarController.editor == null && (mode == "login" || drawerCurrent())' in host
+def test_settings_share_one_opaque_window_for_rapid_route_switches():
+    assert HOST.count("Dialog(") == 1 and HOST.count("SettingsSheet(") == 1
+    assert "DisposableEffect(hostView)" in HOST and "setWindowAnimations(0)" in HOST
+    assert "window.statusBarColor = android.graphics.Color.TRANSPARENT" in HOST
+    assert "window.navigationBarColor = android.graphics.Color.TRANSPARENT" in HOST
+    assert "isAppearanceLightStatusBars = false" in HOST
+    assert "isAppearanceLightNavigationBars = false" in HOST
+    assert "isNavigationBarContrastEnforced = false" not in HOST
+    assert "dismissOnClickOutside = false, dismissOnBackPress = false" in HOST
+    assert "decorFitsSystemWindows = false" in HOST
+    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding())" in HOST
+    assert "scrim" not in HOST and "AnimatedContent" not in HOST
+    assert "BackHandler(enabled = avatarController.editor == null)" in HOST
+    assert "if (avatarController.editor != null || settingsRoute !== displayedRoute) return@BackHandler" in HOST
+    assert "setSettingsPage(settingsBackDestination(displayedRoute.page))" in HOST
+    assert "if (destination == null) settingsBackDestination(displayedRoute.page)" in HOST
+
+
+def test_account_details_avatar_editor_reuses_settings_host_and_live_owner():
+    assert HOST.count("AvatarEditor(") == 1
+    assert HOST.index("SettingsSheet(") < HOST.index("AvatarEditor(")
+    assert "accountAvatarRouteAllowsEditing(displayedRoute.page) && drawerCurrent()" in HOST
+    assert 'settingsPage == "account-details"' in NAV
+    assert "avatarController.editable && !avatarController.loading && !avatarController.saving" in HOST
+    assert "if (avatarRouteCurrent() && !voice.listening && avatarController.selectionCurrent(acceptedTicket))" in HOST
+    assert 'avatarController.editor == null && (mode == "login" || drawerCurrent())' in HOST
+
 
 def test_nested_account_switch_preserves_details_origin():
     assert 'ACCOUNTS_FROM_DETAILS = "account-details/accounts"' in NAV
     assert 'currentPage == "account-details" && requested == "accounts" -> ACCOUNTS_FROM_DETAILS' in NAV
     assert 'currentPage == ACCOUNTS_FROM_DETAILS && requested == "" -> "account-details"' in NAV
     assert 'if (route == ACCOUNTS_FROM_DETAILS) "accounts" else route' in NAV
-    assert "page = settingsContentPage(displayedSettingsPage)" in CHAT
+    assert "page = settingsContentPage(displayedRoute.page)" in CHAT

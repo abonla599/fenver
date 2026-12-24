@@ -20,7 +20,7 @@ def test_logout_mount_and_exact_commit():
     assert 'title = { Text("退出登录？") }' in body
     assert body.index("confirming?.let { ref ->") < body.index("accountActions.claimLogout")
     assert "!stillCurrent(ref) || !accountActions.claimLogout" in body
-    assert SETTINGS.count("AccountLogoutRow(") == 3  # two entry points plus declaration
+    assert SETTINGS.count("AccountLogoutRow(") == 2  # unique account-detail entry plus declaration
 
 
 def test_noncurrent_target_and_revoke_scope():

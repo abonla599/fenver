@@ -750,7 +750,7 @@ def test_group_order_in_settings_is_the_same_on_both_ends():
                   kt.index('SetRow(FenverIcon.Schedule, "日程"'),
                   kt.index('SetRow(FenverIcon.Reminder, "提醒"')]
     assert pos_native == sorted(pos_native)
-    assert kt.index('SetGroup("对话与记忆")') < pos_native[0] < kt.index('SetGroup("任务与日程")')
+    assert kt.index('SetGroup("数据与存储")') < pos_native[0] < kt.index('SetGroup("任务与日程")')
     assert kt.index('SetGroup("任务与日程")') < pos_native[1] < pos_native[2] < kt.index('SetGroup("应用偏好")')
 
 

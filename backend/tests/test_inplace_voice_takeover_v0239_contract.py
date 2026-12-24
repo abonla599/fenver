@@ -63,7 +63,7 @@ def test_short_tap_forwards_to_remount_field():
         "else if (!movedOut && released) { settled = true; tap() }" in VOICE
     assert "down.consume()" in VOICE, \
         "闸门生效就把按下在 Initial 段吃掉：把『绝不冒键盘』钉死在事件源头"
-    assert re.search(r"onTap = \{ if \(voiceCurrent\(voiceOrigin\) && !voiceMode && profileIdentity == null\) fieldPending = true \}", CHAT), \
+    assert re.search(r"onTap = \{ if \(voiceCurrent\(voiceOrigin\) && !voiceMode && settingsPage == null\) fieldPending = true \}", CHAT), \
         "短按记一笔 fieldPending：语音模式里的短按不该抢着挂字"
     assert "LaunchedEffect(fieldPending, keyboardUp)" in CHAT, \
         "挂回走效果：等重组把文本框挂上再聚焦请键盘"

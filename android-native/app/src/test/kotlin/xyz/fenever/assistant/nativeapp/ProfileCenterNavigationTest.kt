@@ -4,76 +4,54 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ProfileCenterNavigationTest {
-    @Test fun directAccountAndFeedbackPagesReturnToProfileNotSettingsList() {
-        for (route in listOf(ProfileCenterRoute.Accounts, ProfileCenterRoute.Feedback)) {
-            val destination = route.settingsPage
-            assertNull(profileSettingsDestination(destination, destination, ""))
+    @Test fun childBackReturnsToRootAndRootBackReturnsToChat() {
+        for (page in listOf("accounts", "feedback", "providers", "memory", "account-details", "tasks")) {
+            assertEquals("", settingsBackDestination(page))
         }
+        assertNull(settingsBackDestination(""))
     }
 
-    @Test fun ordinarySettingsChildrenAndDrawerRoutesRetainBackBehavior() {
-        for (page in listOf("accounts", "feedback", "providers", "memory")) {
-            assertEquals("", profileSettingsDestination(page, null, ""))
-        }
-        assertNull(profileSettingsDestination("", null, null))
-    }
-
-    @Test fun enteringExistingSettingsRootOrChildIsUnchanged() {
-        assertEquals("", profileSettingsDestination(null, null, ProfileCenterRoute.Settings.settingsPage))
-        assertEquals("accounts", profileSettingsDestination("", null, ProfileCenterRoute.Accounts.settingsPage))
-        assertEquals("feedback", profileSettingsDestination("", null, ProfileCenterRoute.Feedback.settingsPage))
-    }
-
-    @Test fun rapidProfileSettingsSwitchesKeepOneHostUntilProfileCloses() {
-        assertTrue(accountPageHostVisible(true, true, null))
+    @Test fun rapidSettingsChildSwitchesMaintainHostUntilRootCloses() {
         repeat(20) {
-            assertTrue(accountPageHostVisible(true, true, ""))
-            assertTrue(accountPageHostVisible(true, true, "providers"))
-            val root = profileSettingsDestination("providers", null, "")
-            assertTrue(accountPageHostVisible(true, true, root))
-            val profile = profileSettingsDestination(root, null, null)
-            assertNull(profile)
-            assertTrue(accountPageHostVisible(true, true, profile))
-            val direct = ProfileCenterRoute.Feedback.settingsPage
-            assertTrue(accountPageHostVisible(true, true, direct))
-            assertTrue(accountPageHostVisible(true, true, profileSettingsDestination(direct, direct, "")))
+            val root = SettingsRoute("")
+            assertTrue(accountPageHostVisible(root, true))
+            val details = SettingsRoute(settingsDestination(root.page, "account-details")!!)
+            assertTrue(accountPageHostVisible(details, true))
+            val child = SettingsRoute(settingsDestination(details.page, "accounts")!!)
+            assertTrue(accountPageHostVisible(child, true))
+            assertEquals("account-details", settingsBackDestination(child.page))
+            val detailsAgain = SettingsRoute(settingsBackDestination(child.page)!!)
+            assertNotSame(details, detailsAgain)
+            assertTrue(accountPageHostVisible(detailsAgain, true))
+            val rootAgain = SettingsRoute(settingsBackDestination(detailsAgain.page)!!)
+            assertNotSame(root, rootAgain)
+            assertEquals("", rootAgain.page)
+            assertTrue(accountPageHostVisible(rootAgain, true))
+            assertNull(settingsBackDestination(rootAgain.page))
+            assertFalse(accountPageHostVisible(null, true))
         }
-        assertFalse(accountPageHostVisible(false, true, null))
     }
 
-    @Test fun invalidProfileClosesHostAndDrawerSettingsRemainIndependent() {
-        for (page in listOf(null, "", "accounts", "feedback")) {
-            assertFalse(accountPageHostVisible(true, false, page))
+    @Test fun staleAccountClosesEveryHostAndCanNeverOpenAnEditor() {
+        for (page in listOf("", "account-details", "accounts", "feedback", "providers")) {
+            assertFalse(accountPageHostVisible(SettingsRoute(page), false))
         }
-        assertTrue(accountPageHostVisible(false, true, "accounts"))
-        assertTrue(accountPageHostVisible(false, true, ""))
-        assertFalse(accountPageHostVisible(false, true, null))
+        assertFalse(accountPageHostVisible(null, true))
     }
 
-    @Test fun onlyProfileAndAccountDetailsCanOpenAvatarEditor() {
-        assertTrue(accountAvatarRouteAllowsEditing(true, null))
-        for (profile in listOf(false, true)) {
-            assertTrue(accountAvatarRouteAllowsEditing(profile, "account-details"))
-            for (page in listOf("", "accounts", "feedback", "providers", "tasks")) {
-                assertFalse(accountAvatarRouteAllowsEditing(profile, page))
-            }
-            assertEquals("", profileSettingsDestination("account-details", null, ""))
-            assertTrue(accountPageHostVisible(profile, true, "account-details"))
+    @Test fun onlyUniqueDetailsPageOwnsAvatarEditor() {
+        assertTrue(accountAvatarRouteAllowsEditing("account-details"))
+        for (page in listOf(null, "", "accounts", "feedback", "providers", "tasks", "account-details/accounts")) {
+            assertFalse(accountAvatarRouteAllowsEditing(page))
         }
-        assertFalse(accountAvatarRouteAllowsEditing(false, null))
     }
 
-    @Test fun accountSwitchFromDetailsReturnsToDetailsWithoutChangingOtherOrigins() {
-        repeat(10) {
-            val nested = profileSettingsDestination("account-details", null, "accounts")!!
-            assertEquals("accounts", settingsContentPage(nested))
-            assertTrue(accountPageHostVisible(true, true, nested))
-            assertFalse(accountAvatarRouteAllowsEditing(true, nested))
-            assertEquals("account-details", profileSettingsDestination(nested, null, ""))
-        }
-        assertEquals("", profileSettingsDestination("accounts", null, ""))
-        assertNull(profileSettingsDestination("accounts", "accounts", ""))
-        assertEquals("accounts", settingsContentPage("accounts"))
+    @Test fun nestedAccountSwitchReturnsToDetailsAndNormalAccountsToRoot() {
+        val nested = settingsDestination("account-details", "accounts")!!
+        assertEquals("accounts", settingsContentPage(nested))
+        assertEquals("account-details", settingsBackDestination(nested))
+        assertEquals("accounts", settingsDestination("", "accounts"))
+        assertEquals("", settingsBackDestination("accounts"))
         assertEquals("account-details", settingsContentPage("account-details"))
     }
 }
