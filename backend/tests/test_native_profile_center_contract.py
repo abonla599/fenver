@@ -20,7 +20,7 @@ def test_profile_open_does_not_mount_settings_or_modify_chat():
         assert forbidden not in callback
     assert "val profileOpen = profileIdentity != null && settingsPage == null" in CHAT
     assert "if (profileOpen && profileCurrent)" in CHAT
-    assert "if (profileIdentity === displayedIdentity)" in CHAT
+    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null)" in CHAT
     assert "profileIdentity = null; profileDirectPage = null" in CHAT
     assert "Dialog(onDismissRequest = onClose," in PROFILE
     assert "dismissOnClickOutside = false, dismissOnBackPress = true" in PROFILE
@@ -46,7 +46,7 @@ def test_real_routes_and_display_only_identity():
 def test_profile_origin_navigation_and_identity_guards():
     assert "profileIdentity by remember(navigationStore)" in CHAT
     assert "profileDirectPage by remember(navigationStore)" in CHAT
-    assert "profileIdentity === displayedIdentity && drawerCurrent() && !voice.listening" in CHAT
+    assert "profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening" in CHAT
     assert "profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }" in CHAT
     assert "settingsPage = route.settingsPage" in CHAT
     assert "profileSettingsDestination(p, profileDirectPage," in CHAT
