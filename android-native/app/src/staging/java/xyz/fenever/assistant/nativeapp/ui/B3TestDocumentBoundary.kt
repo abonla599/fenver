@@ -1,11 +1,8 @@
 package xyz.fenever.assistant.nativeapp.ui
 
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.SynchronousQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import xyz.fenever.assistant.nativeapp.retrieval.MetadataType
+import xyz.fenever.assistant.nativeapp.retrieval.SingleFileMetadataWorker
 import xyz.fenever.assistant.nativeapp.retrieval.RetrievalResult
 import xyz.fenever.assistant.nativeapp.retrieval.isB3FixtureName
 
@@ -40,20 +37,10 @@ internal class B3MountLease(initiallyLive: Boolean) {
  * just one process-wide worker. A later mount must fail closed while it is busy.
  * UI cancellation retires authority, not a blocking IPC; the main thread never waits. */
 internal class B3BoundedMetadataWorker {
-    private val onWorker = ThreadLocal<Boolean>()
-    private val executor = ThreadPoolExecutor(1, 1, 15L, TimeUnit.SECONDS,
-        SynchronousQueue<Runnable>(), { task ->
-            Thread(task, "fenver-stage-b3-metadata").apply { isDaemon = true }
-        }, ThreadPoolExecutor.AbortPolicy()).apply { allowCoreThreadTimeOut(true) }
+    private val delegate = SingleFileMetadataWorker()
+    fun isWorker(): Boolean = delegate.isWorker()
+    fun tryExecute(action: () -> Unit): Boolean = delegate.tryExecute(action)
 
-    fun isWorker(): Boolean = onWorker.get() == true
-    fun tryExecute(action: () -> Unit): Boolean = try {
-        executor.execute {
-            onWorker.set(true)
-            try { action() } finally { onWorker.remove() }
-        }
-        true
-    } catch (_: RejectedExecutionException) { false }
 }
 
 /** Staging display only: the fixed name is a test convention, NOT provenance

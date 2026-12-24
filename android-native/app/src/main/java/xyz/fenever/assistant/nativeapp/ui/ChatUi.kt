@@ -452,6 +452,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var ringTick by remember { mutableIntStateOf(0) }
     var contextPanelOpen by remember { mutableStateOf(false) }
     var attachOpen by remember { mutableStateOf(false) }
+    // Metadata retrieval is intentionally separate from attachment upload.
+    var fileMetadataRoute by remember(navigationStore) { mutableStateOf<SingleFileMetadataRoute?>(null) }
+    DisposableEffect(navigationStore) { onDispose { fileMetadataRoute?.retire() } }
+    fun retireFileMetadataRoute() {
+        fileMetadataRoute?.retire()
+        fileMetadataRoute = null
+    }
     var modelMenuOpen by remember { mutableStateOf(false) }
     /* v0.39.x 驾驶舱 Task 10「模型卡」的四格本机态 + 一条记录缓存：
      * - providerRecords：/v1/me/providers 那份**完整**记录（含 base_url/api_key_masked/
@@ -496,6 +503,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var settingsRoute by remember(navigationStore) { mutableStateOf<SettingsRoute?>(null) }
     val settingsPage by remember(navigationStore) { derivedStateOf { settingsRoute?.page } }
     fun setSettingsPage(page: String?) {
+        if (page != null) retireFileMetadataRoute()
         settingsRoute = page?.let { SettingsRoute(it) }
     }
 
@@ -797,6 +805,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (!sessionCatalog.completeDelete(ticket, sessions, Prefs.requestIdentity()) { it.session_id }) return null
             if (intent.shouldResetSelection(navigation, Prefs.requestIdentity())) {
                 swappedOnce = true
+                retireFileMetadataRoute()
                 sessionEpoch++
                 sessionId = ""; Prefs.lastSessionId = ""; messages = emptyList()
                 sessionLoading = false
@@ -833,6 +842,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun openSession(id: String) {
         if (!drawerCurrent()) return
         val mayResolveMutationLock = !busy && !preparingSend
+        retireFileMetadataRoute()
         val ticket = navigation.beginRead(id)
         swappedOnce = true   // v0.36.1 动效：从这一次起切换才走「挤入卡片」转场
         Prefs.lastSessionId = id
@@ -1060,6 +1070,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 回空态重开，绝不让用户对着一条不存在的会话继续编辑重试。
                 e is ApiException && e.status == 404 -> {
                     setStatus("这个会话已在其他端被删除，已为你刷新", true)
+                    retireFileMetadataRoute()
                     sessionEpoch++   // v0.36.1：这条会话已经没了，在途的读取/落地一并作废
                     sessionId = ""
                     Prefs.lastSessionId = ""
@@ -1194,6 +1205,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (onCreatedForSend != null && !onCreatedForSend(created.session_id)) return false
             val summary = SessionSummary(created.session_id, created.title, created.created_at, created.model)
             if (!sessionCatalog.recordCreated(creation, sessions, summary, Prefs.requestIdentity()) { it.session_id }) return false
+            retireFileMetadataRoute()
             sessionId = created.session_id
             Prefs.lastSessionId = created.session_id
             messages = emptyList()
@@ -2514,6 +2526,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 网页 newChat：先清空再 ensureSession —— 新对话立刻建出来
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         if (!drawerCurrent() || sessionCatalog.creationBusy()) return@launch
+                        retireFileMetadataRoute()
                         sessionId = ""; Prefs.lastSessionId = ""
                         // v0.36.1：换会话根同样先作废在途的 getSession、清屏再走，
                         // 旧列表不许挂到"新对话"标题下。
@@ -3135,12 +3148,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                             shape = RoundedCornerShape(16.dp),
                         ) {
-                            Row(Modifier.fillMaxWidth().padding(10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                val tileInk = MaterialTheme.colorScheme.onSurfaceVariant
-                                AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") { attachOpen = false; beginAttachment(cameraSlot) { camera.launch(null) } }
-                                AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("image/*") } }
-                                AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("*/*") } }
+                            Column(Modifier.fillMaxWidth()) {
+                                Row(Modifier.fillMaxWidth().padding(10.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val tileInk = MaterialTheme.colorScheme.onSurfaceVariant
+                                    AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") { attachOpen = false; beginAttachment(cameraSlot) { camera.launch(null) } }
+                                    AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("image/*") } }
+                                    AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("*/*") } }
+                                }
+                                FenverRow(title = "查找已选文件",
+                                    subtitle = "在本机核对文件名，不发送附件",
+                                    leading = { FenverIcon(FenverIcon.File, MaterialTheme.colorScheme.primary, Modifier.size(20.dp)) },
+                                    onClick = {
+                                        if (drawerCurrent() && fileMetadataRoute == null && settingsRoute == null &&
+                                            !voice.listening && !modelMenuOpen) {
+                                            attachOpen = false
+                                            stashIme()
+                                            fileMetadataRoute = SingleFileMetadataRoute(catalogIdentity, navigation.capture())
+                                        }
+                                    })
                             }
                         }
                     }
@@ -3305,6 +3331,24 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
             }
         }
+    }
+
+    // This private modal owns no chat draft, attachment, network, or send authority.
+    val displayedFileRoute = fileMetadataRoute
+    if (displayedFileRoute != null) {
+        fun fileRouteCurrent() = displayedFileRoute.isLive() && fileMetadataRoute === displayedFileRoute && drawerCurrent() &&
+            displayedFileRoute.identity == Prefs.requestIdentity() &&
+            navigation.current(displayedFileRoute.navigation, ::identityCurrent) &&
+            settingsRoute == null && !modelMenuOpen && !voice.listening
+        val fileRouteLive = fileRouteCurrent()
+        LaunchedEffect(displayedFileRoute, fileRouteLive) {
+            if (!fileRouteLive && fileMetadataRoute === displayedFileRoute) retireFileMetadataRoute()
+        }
+        if (fileRouteLive) SingleFileMetadataDialog(
+            routeToken = displayedFileRoute,
+            routeCurrent = ::fileRouteCurrent,
+            onClose = { if (fileMetadataRoute === displayedFileRoute) retireFileMetadataRoute() },
+        )
     }
 
     val displayedRoute = settingsRoute

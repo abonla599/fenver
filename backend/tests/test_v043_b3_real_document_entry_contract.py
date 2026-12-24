@@ -58,8 +58,12 @@ def test_metadata_is_explicit_bounded_current_route_and_never_opened():
     helper = (UI / "B3TestDocumentBoundary.kt").read_text(encoding="utf8")
     assert "B3FixtureMetadataResolver(DormantSafMetadataResolver(context.applicationContext))" in source
     assert "private val realMetadataWorker = B3BoundedMetadataWorker()" in source
-    assert "ThreadPoolExecutor(1, 1" in helper and "SynchronousQueue<Runnable>()" in helper
-    assert "ThreadLocal<Boolean>()" in helper
+    worker = (APP / "main/java/xyz/fenever/assistant/nativeapp/retrieval/SingleFileMetadataWorker.kt").read_text(encoding="utf8")
+    assert "private val delegate = SingleFileMetadataWorker()" in helper
+    assert "delegate.isWorker()" in helper and "delegate.tryExecute(action)" in helper
+    assert "ThreadPoolExecutor(" not in helper
+    assert "ThreadPoolExecutor(1, 1" in worker and "SynchronousQueue<Runnable>()" in worker
+    assert "ThreadLocal<Boolean>()" in worker and "SingleFileMetadataExecutor.executor.execute" in worker
     assert "workerAllowed = { realMetadataWorker.isWorker() && gate.workerScope() }" in source
     assert source.index("gate.approveMetadata(both.lifecycle, true)") < source.index("handoff.complete(both.handoff, true)")
     assert "mount::approveMetadata" in source and "确认仅读取本次测试文档元数据" in source
