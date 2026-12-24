@@ -23,8 +23,8 @@ REPO = "abonla599/fenver"
 TAG = "v0.42.0"
 # Filled with the immutable code78 workflow_dispatch run and source commit
 # only after independent artifact/APK verification. No old candidate fallback.
-RUN = None
-HEAD = None
+RUN = 51474335912
+HEAD = "0a2cb9e4d165bea03c56bb47197cd6041f681862"
 BRANCH = "release-prep/v0420-voice-parity-candidate"
 ARTIFACT = "fenver-0.42.0-code78-signed-candidate"
 APK = "fenver-0.42.0.apk"
