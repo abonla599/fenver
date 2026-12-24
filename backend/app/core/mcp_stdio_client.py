@@ -53,6 +53,7 @@ import time
 from collections import deque
 from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
+from app.core import mcp_client
 from app.core.mcp_client import (
     DEFAULT_PROTOCOL_VERSION,
     MAX_LIST_PAGES,
@@ -183,14 +184,7 @@ def _extract_result(message: Dict[str, Any]) -> Any:
 
 
 def _tool_error_text(result: Dict[str, Any]) -> str:
-    content = result.get("content")
-    if isinstance(content, list):
-        for item in content:
-            if isinstance(item, dict) and item.get("type") == "text":
-                text = item.get("text")
-                if isinstance(text, str):
-                    return text[:500]
-    return "工具执行失败（无错误文本）"
+    return mcp_client.tool_error_text(result)
 
 
 class _Pending:

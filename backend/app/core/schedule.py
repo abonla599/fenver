@@ -23,7 +23,7 @@ import threading
 from datetime import datetime
 
 from app.core.atomic_write import write_json_atomic
-from app.core.paths import data_file, ensure_parent
+from app.core.paths import data_file
 
 MAX_ITEMS_PER_DAY = 40
 MAX_TEXT_CHARS = 200

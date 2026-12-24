@@ -705,11 +705,6 @@ function clientContextK() {
   return { known, msgs, persona };
 }
 
-function sessionQueueK() {
-  const q = (state.queues && state.queues[queueKey(pref.sessionId)]) || { items: [] };
-  return q.items.reduce((n, x) => n + (Number(x.k) || 0), 0);
-}
-
 function renderContextRing() {
   // v0.40 退场占位：上下文环已从界面移除，但 renderContextRing() 仍被
   // renderMessages / renderModelChip / queueUiRefresh 等十来处当"账本变了"的

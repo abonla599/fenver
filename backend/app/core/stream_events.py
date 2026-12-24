@@ -80,6 +80,20 @@ def source_display_name(source: Any) -> str:
     return SEARCH_SOURCE_LABELS.get(name, name)
 
 
+def tool_label(name: str, args: Any) -> str:
+    """流式 / 非流式共用的收起态标题；字符封顶在构造过程帧时进行。"""
+    if isinstance(args, dict):
+        if name == "web_search":
+            q = str(args.get("query", "")).strip()
+            if q:
+                return f"搜索「{q}」"
+        if name == "calculator":
+            expr = str(args.get("expression", "")).strip()
+            if expr:
+                return f"计算 {expr}"
+    return f"调用 {name}"
+
+
 def _cap(value: Any, limit: int) -> str:
     """转成字符串并按**字符**封顶，超出补一个省略号。
 

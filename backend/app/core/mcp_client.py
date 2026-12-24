@@ -968,7 +968,8 @@ def _extract_result(msg: Dict[str, Any], request_id: Any) -> Any:
     return msg["result"]
 
 
-def _tool_error_text(result: Dict[str, Any]) -> str:
+def tool_error_text(result: Dict[str, Any]) -> str:
+    """HTTP / stdio 共用错误正文提取；传输层各自判断错误状态。"""
     content = result.get("content")
     if isinstance(content, list):
         for item in content:
@@ -977,3 +978,7 @@ def _tool_error_text(result: Dict[str, Any]) -> str:
                 if isinstance(text, str):
                     return text[:500]
     return "工具执行失败（无错误文本）"
+
+
+def _tool_error_text(result: Dict[str, Any]) -> str:
+    return tool_error_text(result)

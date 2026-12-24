@@ -1,0 +1,269 @@
+{
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "scope": "synthetic isolated process, actual store + TaskService actual query projection and extracted task-center pure read functions; no HTTP/TLS/UI/model",
+  "python": "3.12.16",
+  "fixture": "10 owners, completed-heavy + ~10% waiting, four running; UTF-8 synthetic outputs",
+  "results": [
+    {
+      "records": 100,
+      "record_bytes": 251380,
+      "owners": 10,
+      "restore_ms": 2.976,
+      "checkpoint": {
+        "n": 40,
+        "p50_ms": 1.387,
+        "p95_ms": 1.794,
+        "max_ms": 2.194
+      },
+      "checkpoint_cpu": {
+        "n": 40,
+        "p50_ms": 1.388,
+        "p95_ms": 1.795,
+        "max_ms": 2.196
+      },
+      "json_dump": {
+        "n": 40,
+        "p50_ms": 1.265,
+        "p95_ms": 1.61,
+        "max_ms": 2.019
+      },
+      "fsync": {
+        "n": 40,
+        "p50_ms": 0.0,
+        "p95_ms": 0.001,
+        "max_ms": 0.002
+      },
+      "uncontended_reads": {
+        "owner_scan": {
+          "n": 80,
+          "p50_ms": 0.002,
+          "p95_ms": 0.002,
+          "max_ms": 0.002
+        },
+        "detail_view": {
+          "n": 80,
+          "p50_ms": 0.005,
+          "p95_ms": 0.007,
+          "max_ms": 0.014
+        },
+        "page_20": {
+          "n": 80,
+          "p50_ms": 0.017,
+          "p95_ms": 0.018,
+          "max_ms": 0.033
+        },
+        "filtered_page_20": {
+          "n": 80,
+          "p50_ms": 0.016,
+          "p95_ms": 0.017,
+          "max_ms": 0.043
+        },
+        "offset_page_20": {
+          "n": 80,
+          "p50_ms": 0.013,
+          "p95_ms": 0.013,
+          "max_ms": 0.03
+        },
+        "admin_page_20": {
+          "n": 80,
+          "p50_ms": 0.11,
+          "p95_ms": 0.147,
+          "max_ms": 0.216
+        }
+      },
+      "mixed": {
+        "writers": 4,
+        "readers": 2,
+        "write_latency": {
+          "n": 48,
+          "p50_ms": 1.783,
+          "p95_ms": 2.59,
+          "max_ms": 6.083
+        },
+        "page_latency": {
+          "n": 60,
+          "p50_ms": 0.088,
+          "p95_ms": 1.126,
+          "max_ms": 2.022
+        },
+        "elapsed_s": 0.617,
+        "write_ops_per_s_total_window": 77.77,
+        "verified_all_rows_and_final_checkpoints": true
+      }
+    },
+    {
+      "records": 1000,
+      "record_bytes": 2588050,
+      "owners": 10,
+      "restore_ms": 26.416,
+      "checkpoint": {
+        "n": 40,
+        "p50_ms": 14.305,
+        "p95_ms": 26.243,
+        "max_ms": 40.824
+      },
+      "checkpoint_cpu": {
+        "n": 40,
+        "p50_ms": 14.308,
+        "p95_ms": 26.246,
+        "max_ms": 40.893
+      },
+      "json_dump": {
+        "n": 40,
+        "p50_ms": 13.051,
+        "p95_ms": 20.339,
+        "max_ms": 38.189
+      },
+      "fsync": {
+        "n": 40,
+        "p50_ms": 0.001,
+        "p95_ms": 0.003,
+        "max_ms": 0.044
+      },
+      "uncontended_reads": {
+        "owner_scan": {
+          "n": 80,
+          "p50_ms": 0.015,
+          "p95_ms": 0.015,
+          "max_ms": 0.038
+        },
+        "detail_view": {
+          "n": 80,
+          "p50_ms": 0.005,
+          "p95_ms": 0.008,
+          "max_ms": 0.05
+        },
+        "page_20": {
+          "n": 80,
+          "p50_ms": 0.123,
+          "p95_ms": 0.14,
+          "max_ms": 0.16
+        },
+        "filtered_page_20": {
+          "n": 80,
+          "p50_ms": 0.124,
+          "p95_ms": 0.14,
+          "max_ms": 0.359
+        },
+        "offset_page_20": {
+          "n": 80,
+          "p50_ms": 0.123,
+          "p95_ms": 0.181,
+          "max_ms": 0.253
+        },
+        "admin_page_20": {
+          "n": 80,
+          "p50_ms": 1.113,
+          "p95_ms": 1.383,
+          "max_ms": 5.424
+        }
+      },
+      "mixed": {
+        "writers": 4,
+        "readers": 2,
+        "write_latency": {
+          "n": 48,
+          "p50_ms": 49.569,
+          "p95_ms": 67.211,
+          "max_ms": 74.878
+        },
+        "page_latency": {
+          "n": 60,
+          "p50_ms": 0.269,
+          "p95_ms": 53.916,
+          "max_ms": 57.62
+        },
+        "elapsed_s": 1.141,
+        "write_ops_per_s_total_window": 42.07,
+        "verified_all_rows_and_final_checkpoints": true
+      }
+    },
+    {
+      "records": 10000,
+      "record_bytes": 25999750,
+      "owners": 10,
+      "restore_ms": 461.354,
+      "checkpoint": {
+        "n": 40,
+        "p50_ms": 174.681,
+        "p95_ms": 208.986,
+        "max_ms": 215.423
+      },
+      "checkpoint_cpu": {
+        "n": 40,
+        "p50_ms": 173.966,
+        "p95_ms": 208.985,
+        "max_ms": 215.329
+      },
+      "json_dump": {
+        "n": 40,
+        "p50_ms": 141.229,
+        "p95_ms": 173.313,
+        "max_ms": 182.984
+      },
+      "fsync": {
+        "n": 40,
+        "p50_ms": 0.003,
+        "p95_ms": 0.004,
+        "max_ms": 0.005
+      },
+      "uncontended_reads": {
+        "owner_scan": {
+          "n": 80,
+          "p50_ms": 0.177,
+          "p95_ms": 0.226,
+          "max_ms": 0.518
+        },
+        "detail_view": {
+          "n": 80,
+          "p50_ms": 0.005,
+          "p95_ms": 0.007,
+          "max_ms": 0.014
+        },
+        "page_20": {
+          "n": 80,
+          "p50_ms": 1.479,
+          "p95_ms": 1.631,
+          "max_ms": 14.515
+        },
+        "filtered_page_20": {
+          "n": 80,
+          "p50_ms": 1.439,
+          "p95_ms": 1.836,
+          "max_ms": 12.397
+        },
+        "offset_page_20": {
+          "n": 80,
+          "p50_ms": 1.482,
+          "p95_ms": 1.809,
+          "max_ms": 12.663
+        },
+        "admin_page_20": {
+          "n": 80,
+          "p50_ms": 14.617,
+          "p95_ms": 30.14,
+          "max_ms": 71.768
+        }
+      },
+      "mixed": {
+        "writers": 4,
+        "readers": 2,
+        "write_latency": {
+          "n": 48,
+          "p50_ms": 681.076,
+          "p95_ms": 760.863,
+          "max_ms": 792.895
+        },
+        "page_latency": {
+          "n": 60,
+          "p50_ms": 4.075,
+          "p95_ms": 705.007,
+          "max_ms": 780.141
+        },
+        "elapsed_s": 8.994,
+        "write_ops_per_s_total_window": 5.34,
+        "verified_all_rows_and_final_checkpoints": true
+      }
+    }
+  ]
+}

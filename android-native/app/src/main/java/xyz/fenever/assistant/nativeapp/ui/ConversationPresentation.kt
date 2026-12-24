@@ -325,8 +325,6 @@ private fun ConversationRoleLabel(label: String, mine: Boolean) {
     }
 }
 
-private fun UiMsg.textOrEmpty(): String = content
-
 
 /* .msg-tools button：无边、透明底、12px text-3、padding 3/8、圆角 7；.on 吃强调色对。
  * enabled=false 是 R1 的"流式中编辑置灰"：字色再淡一档、不吃点击，按钮还在原位。

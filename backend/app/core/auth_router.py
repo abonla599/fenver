@@ -39,7 +39,7 @@ from app.core import audit
 # 这里绝不能直接写文件——这些调用点全在请求热路径上。
 from app.core import security_log
 # 来源 IP 的唯一口径搬到了 client_ip（authz 也要用，且不能反向 import 本模块）。
-from app.core.client_ip import LOOPBACK, client_ip
+from app.core.client_ip import client_ip
 # 只 import AuthError：找回那一支要不要计费看的是 e.charge 这个显式标记，
 # 不再需要把 RESET_FAIL 那句文案搬进路由层（终审 F4）。
 from app.core.auth import (AuthError, DEVICE_SECRET_INACTIVE_SECONDS,

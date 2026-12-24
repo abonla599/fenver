@@ -33,12 +33,17 @@ from app.core.auth_router import _client_ip
 APK_MEDIA_TYPE = "application/vnd.android.package-archive"
 
 
-def _static_dir() -> str:
-    """定位静态目录，兼容 PyInstaller 打包后的解包路径。"""
+def _web_resource_dir(name: str) -> str:
+    """统一源码与 PyInstaller 解包后的静态资源定位。"""
     if getattr(sys, "frozen", False):
         base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-        return os.path.join(base, "app", "web", "static")
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+        return os.path.join(base, "app", "web", name)
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+def _static_dir() -> str:
+    """定位聊天 PWA 的静态目录。"""
+    return _web_resource_dir("static")
 
 
 STATIC_DIR = _static_dir()
@@ -47,10 +52,7 @@ STATIC_DIR = _static_dir()
 def _admin_dir() -> str:
     """管理员页的位置。与 PWA 同层但分目录：它不属于聊天前端，
     不该被 /app 那份 service worker 的作用域覆盖。"""
-    if getattr(sys, "frozen", False):
-        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-        return os.path.join(base, "app", "web", "admin")
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "admin")
+    return _web_resource_dir("admin")
 
 
 ADMIN_DIR = _admin_dir()
@@ -388,10 +390,7 @@ def mount_admin(app: FastAPI) -> None:
 def _site_dir() -> str:
     """官网文件的位置。和 PWA 同层、分目录：它是给人看的一页,不是聊天前端,
     不该被 /app 那份 service worker 的作用域覆盖。"""
-    if getattr(sys, "frozen", False):
-        base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
-        return os.path.join(base, "app", "web", "site")
-    return os.path.join(os.path.dirname(os.path.abspath(__file__)), "site")
+    return _web_resource_dir("site")
 
 
 SITE_DIR = _site_dir()

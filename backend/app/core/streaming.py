@@ -112,22 +112,8 @@ def end_trace() -> None:
 
 
 def _tool_label(name: str, args: Any) -> str:
-    """服务端算一句短的中文一行文案（收起态标题）。
-
-    为什么在服务端算、不在两个客户端各排一遍：客户端各写一份"看到工具名拼什么话"
-    迟早漂移，而这条文案是过程面板的标题，必须跨端一致。搜什么、算什么各给一句人话，
-    其余工具退回"调用 <name>"。真正的裁剪（封顶 TOOL_LABEL_MAX 字）在 stream_events。
-    """
-    if isinstance(args, dict):
-        if name == "web_search":
-            q = str(args.get("query", "")).strip()
-            if q:
-                return f"搜索「{q}」"
-        if name == "calculator":
-            expr = str(args.get("expression", "")).strip()
-            if expr:
-                return f"计算 {expr}"
-    return f"调用 {name}"
+    """保留既有接缝，文案规则在 stream_events 的唯一实现中。"""
+    return se.tool_label(name, args)
 
 
 def stream_chat(

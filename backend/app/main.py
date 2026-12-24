@@ -13,7 +13,7 @@ import uuid
 import threading
 import time
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
@@ -377,7 +377,7 @@ class FeedbackRequest(BaseModel):
 
 
 # ---------- 会话存储 ----------
-from app.session.session_store import REACTION_EMOJI, SessionLimitError, SessionStore
+from app.session.session_store import SessionStore
 
 # ⚠️ 导入期副作用：这一行会把 $SESSION_DB_PATH 指向的文件读进来并做 owner 回填，
 # 未设置该变量时就是仓库真实的 data/sessions.json —— 也就是说"只是 import 一下
@@ -1212,7 +1212,6 @@ def cancel_stream_run(run_id: str, principal: Principal = CurrentPrincipal):
 # - 确认请求：{ticket_id, tool_name, plan_summary, created_at, expires_at, user_id}
 # - 确认动作：POST /v1/approval/confirm {ticket_id, decision: "allow"|"reject"}
 # - 双端文案：标题「执行代码确认」、正文「模型想要执行一段 {language} 代码」、按钮「允许」/「拒绝」
-from pydantic import BaseModel
 
 class ApprovalConfirmRequest(BaseModel):
     ticket_id: str

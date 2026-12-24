@@ -954,27 +954,28 @@ def test_tool_label_is_the_same_rule_on_both_chat_paths():
 
     过程面板的标题是用户判断"它到底去算了什么"的唯一一句人话，同一个工具在两条路径上写出
     两种句子（流式说「搜索「西安 人口」」、非流式说「调用 web_search」）就是 UX 分裂，而且
-    流断兜底到 /v1/chat 那一刻人会看见标题变。两份实现的理由写在 pipeline.py 的注释里
-    （不跨模块引私有 helper）——那就用行为把它们钉在一起：判据不同表就红。
+    流断兜底到 /v1/chat 那一刻人会看见标题变。两路共用 stream_events 的纯函数，
+    用独立的预期文案把两路都钉住：同错也会红。
     """
     import app.core.streaming as streaming
     import app.pipeline as pipeline
 
     table = [
-        ("web_search", {"query": "西安 人口"}),
-        ("web_search", {"query": "   "}),
-        ("web_search", {}),
-        ("calculator", {"expression": "17*24+12"}),
-        ("calculator", {"expression": ""}),
-        ("execute_code", {"code": "print(1)"}),
-        ("unknown_tool", {"a": 1}),
-        ("web_search", "不是字典"),
-        ("web_search", None),
+        ("web_search", {"query": "西安 人口"}, "搜索「西安 人口」"),
+        ("web_search", {"query": "   "}, "调用 web_search"),
+        ("web_search", {}, "调用 web_search"),
+        ("calculator", {"expression": "17*24+12"}, "计算 17*24+12"),
+        ("calculator", {"expression": ""}, "调用 calculator"),
+        ("execute_code", {"code": "print(1)"}, "调用 execute_code"),
+        ("unknown_tool", {"a": 1}, "调用 unknown_tool"),
+        ("web_search", "不是字典", "调用 web_search"),
+        ("web_search", None, "调用 web_search"),
+        ("web_search", {"query": "  课程表  "}, "搜索「课程表」"),
+        ("calculator", {"expression": 123}, "计算 123"),
     ]
-    for name, args in table:
-        got = streaming._tool_label(name, args)      # noqa: SLF001 —— 钉的就是这两份实现
-        want = pipeline._tool_label(name, args)      # noqa: SLF001
-        assert got == want, f"{name}({args!r})：流式说 {got!r}，非流式说 {want!r}"
+    for name, args, expected in table:
+        assert streaming._tool_label(name, args) == expected
+        assert pipeline._tool_label(name, args) == expected
     # 而真正出门的那一句一定被封顶过（长度在 stream_events 里算，不在两处各写一遍）
     long_label = streaming._tool_label("web_search", {"query": "词" * 500})
     assert len(se.tool_call_frame("c", "web_search", {"query": "词" * 500},

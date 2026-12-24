@@ -1524,3 +1524,19 @@ def test_https_construction_does_not_touch_network():
         budget=MCPConnectionBudget(),
     )
     c.close()
+
+
+@pytest.mark.parametrize("result,expected", [
+    ({}, "工具执行失败（无错误文本）"),
+    ({"content": "not an array"}, "工具执行失败（无错误文本）"),
+    ({"content": [None, {"type": "image", "text": "ignored"},
+                  {"type": "text", "text": 3}, {"type": "text", "text": "中文错误"},
+                  {"type": "text", "text": "后续"}]}, "中文错误"),
+    ({"content": [{"type": "text", "text": ""}]}, ""),
+    ({"content": [{"type": "text", "text": "错" * 600}]}, "错" * 500),
+])
+def test_transport_error_text_has_same_unchanged_output(result, expected):
+    from app.core import mcp_client, mcp_stdio_client
+
+    assert mcp_client._tool_error_text(result) == expected
+    assert mcp_stdio_client._tool_error_text(result) == expected

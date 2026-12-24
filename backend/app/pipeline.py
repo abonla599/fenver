@@ -25,23 +25,8 @@ from app.tools.builtin_tools import *
 
 
 def _tool_label(name: str, args) -> str:
-    """工具过程步的一句短中文标题（收起态文案）。
-
-    与 core/streaming.py 里那份是同一个口径：搜什么/算什么各给一句人话，其余退回
-    "调用 <name>"。这里刻意不复用 streaming 的私有函数（跨模块引私有 helper 会在
-    那模块被 reload 时留一份旧引用），逻辑小而纯、两处不会各自漂移。真正的封顶
-    （TOOL_LABEL_MAX）在 stream_events 的构造里做。
-    """
-    if isinstance(args, dict):
-        if name == "web_search":
-            q = str(args.get("query", "")).strip()
-            if q:
-                return f"搜索「{q}」"
-        if name == "calculator":
-            expr = str(args.get("expression", "")).strip()
-            if expr:
-                return f"计算 {expr}"
-    return f"调用 {name}"
+    """保留既有接缝，文案规则在 stream_events 的唯一实现中。"""
+    return se.tool_label(name, args)
 
 
 def _today_line() -> str:

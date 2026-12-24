@@ -3,7 +3,7 @@
 负责将复杂目标分解为子任务，并协调ReAct Agent逐步执行
 支持任务状态持久化，可断点续传，支持任务取消
 """
-from typing import List, Optional, Dict, Any, Tuple
+from typing import Optional, Dict, Any, Tuple
 from contextlib import ExitStack
 from .task_store import (IllegalTaskTransition, Task, TaskStatus, can_transition,
                          checkpoint, claim_execution, expire_parked_task, is_executing,
