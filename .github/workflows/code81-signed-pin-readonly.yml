@@ -1,0 +1,76 @@
+name: Code81 Signed Candidate Read-only Rehearsal
+
+on:
+  push:
+    branches:
+      - test/v042-code81-signed-pin-readonly
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/test/v042-code81-signed-pin-readonly' && github.repository == 'abonla599/fenver' && github.event.repository.fork == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Read exact pinned release candidate history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 980aecd84374b761b5259ec763a454600fe30ad4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify signed seed, source ancestry and authenticated Actions metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 980aecd84374b761b5259ec763a454600fe30ad4
+          test "$(git rev-parse HEAD^{tree})" = 0adaebfca00f0bdc0e34977c7c6871489b81d740
+          python3 - <<'PY'
+          import sys
+          sys.path.insert(0, "tools")
+          import promote_v042_candidate as p
+
+          pin, manifest = p.load_candidate_materials()
+          p.verify_candidate_source()
+          run = p.api(f"actions/runs/{p.RUN}")
+          artifact = p.api(f"actions/artifacts/{pin['artifact_id']}")
+          size = p.verify_metadata(pin, run, artifact)
+          p.require(run["run_attempt"] == 1, "first signing attempt required")
+          print(f"READONLY-METADATA=ok run={p.RUN} attempt={run['run_attempt']} head={p.HEAD} artifact={pin['artifact_id']} archive_bytes={size}")
+          PY
+      - name: Verify immutable archive, APK bytes and official signing certificate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+          sys.path.insert(0, "tools")
+          import promote_v042_candidate as p
+
+          pin, manifest = p.load_candidate_materials()
+          size = p.verify_metadata(pin, p.api(f"actions/runs/{p.RUN}"),
+                                   p.api(f"actions/artifacts/{pin['artifact_id']}"))
+          with tempfile.TemporaryDirectory(prefix="fenver-readonly-pin-", dir=os.environ["RUNNER_TEMP"]) as td:
+              tmp = Path(td)
+              archive = tmp / "candidate.zip"
+              with archive.open("xb") as stream:
+                  subprocess.run(["gh", "api", f"repos/{p.REPO}/actions/artifacts/{pin['artifact_id']}/zip"],
+                                 stdout=stream, cwd=p.ROOT, timeout=180, check=True)
+              candidate = tmp / p.APK
+              p.verify_archive(archive, candidate, pin, size, manifest)
+              print(f"READONLY-ARCHIVE=ok sha256={pin['archive_sha256']} apk_sha256={pin['apk_sha256']} apk_bytes={pin['apk_size']}")
+              sdk = Path(os.environ["ANDROID_HOME"]) / "build-tools"
+              bt = max((d for d in sdk.iterdir() if (d / "aapt").is_file() and (d / "apksigner").is_file()),
+                       key=lambda d: tuple(map(int, d.name.split("."))))
+              p.verify_badging(p.command(str(bt / "aapt"), "dump", "badging", str(candidate)),
+                               p.command(str(bt / "apksigner"), "verify", "--verbose", "--print-certs", str(candidate)))
+              print(f"READONLY-APK-SIGNATURE=ok certificate={p.CERT}")
+          PY
