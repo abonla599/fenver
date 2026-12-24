@@ -1,0 +1,72 @@
+name: v0.42 hosted Windows full QA
+on:
+  push:
+    branches:
+      - qa/v042-code82-windows-full-20261224
+permissions:
+  contents: read
+jobs:
+  full-windows:
+    if: github.repository == 'abonla599/fenver' && github.ref == 'refs/heads/qa/v042-code82-windows-full-20261224'
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c1caecba70b87c61f22b9170b53d45f312a01ad4
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm exact frozen test source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'c1caecba70b87c61f22b9170b53d45f312a01ad4') { throw 'Checkout is not the candidate SHA' }
+          if (git status --porcelain) { throw 'Checkout is dirty' }
+          git rev-parse HEAD
+          git rev-parse 'HEAD^{tree}'
+          if ((git rev-parse --is-shallow-repository) -ne 'false') { throw 'Full history required' }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: '3.12'
+      - name: Locate native Windows tools
+        shell: pwsh
+        run: |
+          $gitExe = (Get-Command git.exe -ErrorAction Stop).Source
+          $gitRoot = Split-Path -Parent (Split-Path -Parent $gitExe)
+          foreach ($relative in @('bin', 'ucrt64\bin', 'mingw64\bin', 'usr\bin')) {
+            $directory = Join-Path $gitRoot $relative
+            if (Test-Path -LiteralPath $directory -PathType Container) {
+              Add-Content -LiteralPath $env:GITHUB_PATH -Value $directory
+            }
+          }
+          Get-Command git.exe, powershell.exe | Select-Object Name, Source
+      - name: Install and verify locked Python dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --no-cache-dir --require-hashes -r backend/requirements.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/check_requirements_lock.py backend/requirements.txt backend/requirements.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip check
+          exit $LASTEXITCODE
+      - name: Full native Windows regression (unfiltered)
+        shell: pwsh
+        run: |
+          $qa = Join-Path $env:RUNNER_TEMP 'fenver-windows-full-qa'
+          New-Item -ItemType Directory -Path $qa -Force | Out-Null
+          $env:PYTHONIOENCODING = 'utf-8'
+          python --version
+          Get-Command bash.exe, openssl.exe -ErrorAction SilentlyContinue | Select-Object Name, Source
+          $PSNativeCommandUseErrorActionPreference = $false
+          python -m pytest backend/tests/ -q --tb=short --junitxml (Join-Path $qa 'pytest.xml') 2>&1 | Tee-Object -FilePath (Join-Path $qa 'pytest.log')
+          $rc = $LASTEXITCODE
+          exit $rc
+      - name: Upload full Windows diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fenver-v042-code82-hosted-windows-full
+          path: ${{ runner.temp }}/fenver-windows-full-qa/
+          retention-days: 3
+          if-no-files-found: warn
