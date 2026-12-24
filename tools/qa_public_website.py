@@ -76,21 +76,17 @@ def inspect_home(page, out, name, demo=True, reduced=False):
     if reduced:
         assert page.evaluate("matchMedia('(prefers-reduced-motion: reduce)').matches")
         assert page.evaluate("document.getAnimations().filter(a=>a.playState==='running').length") == 0, "motion rendered despite reduced-motion"
-    mt=page.locator("#motionToggle")
-    if not reduced and mt.count() and mt.is_visible():
-        expect(mt).to_have_attribute("aria-pressed","false")
-        active_motion = "() => document.getAnimations().filter(a=>a.playState==='running' && a.effect && (a.animationName==='ambient-drift' || !Number.isFinite(a.effect.getComputedTiming().endTime))).length"
-        if not reduced:
-            page.wait_for_function(active_motion, timeout=3000)
-            initial['ambientMotion']=page.evaluate(active_motion)
-            ambient=page.locator('.ambient-field'); expect(ambient).to_have_count(1)
-            transform=ambient.evaluate('(el) => getComputedStyle(el).transform')
-            page.wait_for_function("before => getComputedStyle(document.querySelector('.ambient-field')).transform !== before", arg=transform, timeout=3000)
-            initial['ambientTransforms']=[transform,ambient.evaluate('(el) => getComputedStyle(el).transform')]
-            initial['ambientBackground']=ambient.evaluate('(el) => getComputedStyle(el).backgroundImage')
-        mt.click(); expect(mt).to_have_attribute("aria-pressed","true")
-        page.wait_for_function("() => document.getAnimations().filter(a=>a.playState==='running' && a.effect && (a.animationName==='ambient-drift' || !Number.isFinite(a.effect.getComputedTiming().endTime))).length===0", timeout=3000)
-        mt.click(); expect(mt).to_have_attribute("aria-pressed","false")
+    if demo:
+        for selector in ('#motionToggle', '#progressBar', '.ambient-field', '#different'):
+            expect(page.locator(selector)).to_have_count(0)
+        assert page.evaluate("document.getAnimations().length") == 0
+        assert page.evaluate("getComputedStyle(document.documentElement).scrollBehavior") == "auto"
+        assert page.evaluate("""() => [...document.querySelectorAll('*')].every(el => {
+            const css = getComputedStyle(el);
+            return !css.backgroundImage.includes('gradient') && css.backdropFilter === 'none';
+        })""")
+        expect(page.locator('footer a[href="/site/privacy.html"]')).to_have_count(1)
+        expect(page.locator('main a[href="/site/privacy.html"]')).to_have_count(0)
     page.screenshot(path=str(out/f'{name}-home.png'))
     if name.startswith(('390-', '1440-')):
         page.screenshot(path=str(out/f'{name}-full.png'), full_page=True)
@@ -148,6 +144,16 @@ def inspect_home(page, out, name, demo=True, reduced=False):
         # Keyboard access to the actual interactive control, without sending data.
         deck.focus(); page.keyboard.press('Enter'); expect(deck_list).to_be_visible()
         deck.focus(); page.keyboard.press('Enter'); expect(deck_list).to_be_hidden()
+    if demo:
+        android = page.locator('#shell-only')
+        android.scroll_into_view_if_needed()
+        assert android.locator('.mobile-list li').last.evaluate("(el) => getComputedStyle(el).borderBottomWidth") == "0px"
+        assert page.locator('#not-now').evaluate("(el) => getComputedStyle(el).borderTopWidth") == "0px"
+        gap = page.evaluate("""() => document.querySelector('#not-now').getBoundingClientRect().top -
+            document.querySelector('#shell-only').getBoundingClientRect().bottom""")
+        assert gap >= 24, f'Android panel too close to following section: {gap}'
+        initial['androidGap'] = gap
+        android.screenshot(path=str(out/f'{name}-android.png'))
     summary=page.locator('#faq details summary').first
     expect(summary).to_be_visible(); summary.click()
     expect(summary.locator('..')).to_have_attribute('open','')
@@ -160,7 +166,6 @@ def inspect_home(page, out, name, demo=True, reduced=False):
     if not reduced and demo:
         page.emulate_media(reduced_motion='reduce'); stable(page)
         page.wait_for_function("() => document.getAnimations().filter(a=>a.playState==='running').length === 0", timeout=3000)
-        if mt.count(): expect(mt).to_be_hidden()
         page.emulate_media(reduced_motion='no-preference')
     return initial
 

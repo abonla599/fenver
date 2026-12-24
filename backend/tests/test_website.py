@@ -267,7 +267,8 @@ def _privacy_faq_answer() -> str:
     at = page.find("谁能看到我的数据")
     assert at != -1
     faq = page[at:page.find("</details>", at)]
-    assert 'href="/site/privacy.html"' in faq, "首页没有链接完整的数据与隐私说明"
+    assert "只有你" not in faq and "按账号隔离" in faq
+    assert 'href="/site/privacy.html"' in page.split("<footer", 1)[1], "页脚须链接完整的数据与隐私说明"
     res = client.get("/site/privacy.html")
     assert res.status_code == 200
     assert res.headers["content-type"].startswith("text/html")
@@ -476,16 +477,11 @@ def test_historical_assets_retained_but_not_displayed_on_new_public_demo():
     assert 'id="demoInput"' in _page() and 'id="demoAvatar"' in _page()
 
 
-def test_gradients_are_restrained_to_public_landing_design():
-    """The owner explicitly requested flowing, translucent gradient effects.
-    Keep the canonical tokens and old shared/app styling untouched.
-    """
+def test_public_landing_is_static_for_mobile_scroll_performance():
     css = _css()
-    before, editorial = css.split("/* Public editorial pages.", 1)
-    assert "gradient" not in before.lower()
-    assert "linear-gradient" in editorial and "radial-gradient" in editorial
-    assert ".ambient-field" in editorial and "backdrop-filter" in editorial
-    assert "prefers-reduced-motion: reduce" in editorial
+    assert "gradient" not in css.lower()
+    assert "backdrop-filter" not in css and "@keyframes" not in css
+    assert "prefers-reduced-motion: reduce" in css
 
 
 def test_public_demo_does_not_request_screenshot_images():

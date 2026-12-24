@@ -64,10 +64,11 @@ def test_paper_composition_is_landing_only_and_preserves_shared_dark_theme():
     assert '<body class="landing">' in PAGE
     assert 'class="landing"' not in (SITE / "changelog.html").read_text(encoding="utf-8")
     assert '.landing .hero {' in CSS
-    assert '.landing #different {' in CSS
+    assert 'id="different"' not in PAGE
+    assert '跨设备访问已保存的会话与记忆' in PAGE
     assert '.landing .feature-grid {' in CSS
     assert 'gradient' not in CSS.split('/* Public editorial pages.', 1)[0].lower()
-    assert 'linear-gradient' in CSS and 'radial-gradient' in CSS
+    assert 'gradient' not in CSS
     assert 'prefers-color-scheme' not in CSS
     assert 'name="color-scheme" content="dark"' in PAGE
 

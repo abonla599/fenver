@@ -22,7 +22,8 @@ def test_readme_distinguishes_local_storage_from_external_processing():
 def test_public_privacy_notice_names_service_access_and_external_provider_visibility():
     page = (ROOT / 'backend/app/web/site/index.html').read_text(encoding='utf-8')
     faq = page.split('谁能看到我的数据？', 1)[1].split('</details>', 1)[0]
-    assert 'href="/site/privacy.html"' in faq
+    assert "按账号隔离" in faq and "只有你" not in faq
+    assert 'href="/site/privacy.html"' in page.split("<footer", 1)[1]
     notice = (ROOT / 'backend/app/web/site/privacy.html').read_text(encoding='utf-8')
     assert '服务提供者可查看反馈正文及附图、任务目标、状态与结果' in notice
     assert '相关请求内容仍会发送给所选服务商' in notice

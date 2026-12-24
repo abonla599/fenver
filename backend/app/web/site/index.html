@@ -11,8 +11,8 @@
 </head>
 <body class="landing">
 
+<span id="pageTop" aria-hidden="true"></span>
 <a class="skip" href="#can-do">跳到正文</a>
-<div class="progress" aria-hidden="true"><span id="progressBar"></span></div>
 
 <nav class="topbar" aria-label="页面导航">
   <a class="brand-link" href="/" aria-label="Fenver 首页">
@@ -23,7 +23,6 @@
   <button class="menubtn" id="menuBtn" type="button" aria-expanded="false" aria-controls="navlinks">菜单</button>
   <ul class="navlinks" id="navlinks">
     <li><a href="#can-do">功能</a></li>
-    <li><a href="#different">账号与数据</a></li>
     <li><a href="#shell-only">安卓版</a></li>
     <li><a href="#shots">应用界面</a></li>
     <li><a href="#open-source">开源</a></li>
@@ -34,7 +33,6 @@
 
 <main>
   <div class="product-intro" id="productIntro">
-    <div class="ambient-field" aria-hidden="true"></div>
     <header class="hero">
       <div class="hero-inner">
         <div class="hero-masthead"><span class="hero-kicker"><span class="status-dot"></span>开源 · 可自部署</span></div>
@@ -44,8 +42,7 @@
           <a class="btn primary" href="https://ai.fenever.xyz/app/">打开网页版 <span aria-hidden="true">↗</span></a>
           <a class="btn" href="/site/android.apk" download>安卓版 <span aria-hidden="true">↓</span></a>
         </p>
-        <div class="hero-meta"><p class="note hero-assurances">在线版不需要邀请码或个人 API 密钥。</p>
-        <button id="motionToggle" class="motion-toggle" type="button" aria-pressed="false" hidden>暂停背景动效</button></div>
+        <div class="hero-meta"><p class="note hero-assurances">在线版不需要邀请码或个人 API 密钥。</p></div>
       </div>
     </header>
     <section id="shots" class="demo-panel" aria-labelledby="proofTitle">
@@ -122,6 +119,7 @@
   <section id="can-do">
     <header class="section-head">
       <h2>核心功能</h2>
+      <p>登录同一账号，可跨设备访问已保存的会话与记忆。</p>
     </header>
     <ul class="feature-grid">
       <li class="feature feature-pair">
@@ -157,16 +155,6 @@
           <div><h4>日程管理</h4><p>创建、查看及管理账号日程。</p></div>
         </div>
       </li>
-    </ul>
-  </section>
-
-  <section id="different" class="reveal">
-    <header class="section-head">
-      <h2>账号与数据</h2>
-    </header>
-    <ul class="diff-list">
-      <li><h3>跨设备访问</h3><p>登录同一账号，访问已保存的会话与记忆。</p></li>
-      <li><h3>账号隔离</h3><p>会话、附件和记忆按账号隔离。</p><a class="diff-vs" href="/site/privacy.html">数据与隐私说明</a></li>
     </ul>
   </section>
 
@@ -224,7 +212,7 @@
       <h2>常见问题</h2>
     </header>
     <div class="faq-list">
-      <details><summary>谁能看到我的数据？</summary><p>会话、附件与记忆按账号隔离。详见<a href="/site/privacy.html">数据与隐私说明</a>。</p></details>
+      <details><summary>谁能看到我的数据？</summary><p>会话、附件与记忆按账号隔离。</p></details>
       <details><summary>是否支持 iOS？</summary><p>暂未提供 iOS 客户端，可使用<a href="https://ai.fenever.xyz/app/">网页版</a>。</p></details>
     </div>
   </section>
@@ -248,9 +236,9 @@
   <p class="note" id="copyHint" role="status"></p>
 </footer>
 
-<button class="totop" type="button" id="topBtn" aria-label="回到顶部" hidden>
+<a class="totop" href="#pageTop" id="topBtn" aria-label="回到顶部">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19.4V5.6M7.9 12.4L6.5 11 12 5.6 17.5 11 16.1 12.4"/></svg>
-</button>
+</a>
 
 <script src="/site/site.js" defer></script>
 </body>
