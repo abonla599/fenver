@@ -12,3 +12,9 @@ internal enum class ProfileCenterRoute(val settingsPage: String) {
  * settings list. Ordinary settings subpages continue to return to settings. */
 internal fun profileSettingsDestination(currentPage: String?, directPage: String?, requested: String?): String? =
     if (requested == "" && directPage != null && currentPage == directPage) null else requested
+
+
+// One host for any valid profile or settings page. A stale profile must not
+// keep settings visible while its identity invalidation effect clears the route.
+internal fun accountPageHostVisible(profilePresent: Boolean, profileCurrent: Boolean, settingsPage: String?): Boolean =
+    if (profilePresent) profileCurrent else settingsPage != null

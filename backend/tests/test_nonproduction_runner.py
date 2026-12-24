@@ -165,6 +165,16 @@ def test_busy_port_never_stops_existing_listener():
             accepted.close()
 
 
+def test_parser_explicit_workspace_without_home(monkeypatch, tmp_path):
+    def unavailable_home():
+        raise RuntimeError("Could not determine home directory.")
+
+    monkeypatch.setattr(Path, "home", unavailable_home)
+    parsed = runner.parser().parse_args(["dev", "--workspace", str(tmp_path), "--prepare"])
+    assert parsed.workspace == str(tmp_path)
+    assert runner.parser().parse_args(["dev", "--prepare"]).workspace is None
+
+
 def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     isolated = tmp_path / "new"
     env = {k: v for k, v in os.environ.items() if k.upper() in runner.OS_ENV}
@@ -175,6 +185,7 @@ def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     denied = subprocess.run(command, env=env, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=10)
     assert denied.returncode == 2 and PROD_TOKEN not in (denied.stdout + denied.stderr)
+    assert "Provide a separate" in denied.stderr
     assert not (isolated / "staging/data/users.json").exists()
 
 

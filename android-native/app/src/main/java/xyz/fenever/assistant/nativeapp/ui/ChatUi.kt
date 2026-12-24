@@ -154,7 +154,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -3306,87 +3308,105 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     val displayedProfile = profileIdentity
+    val profileCurrent = displayedProfile == null || drawerCurrent()
     if (displayedProfile != null) {
-        val profileCurrent = drawerCurrent()
         LaunchedEffect(displayedProfile, profileCurrent) {
             if (!profileCurrent && profileIdentity === displayedProfile) {
                 profileIdentity = null; profileDirectPage = null; settingsPage = null
             }
         }
-        if (profileOpen && profileCurrent) {
-            val displayedIdentity = displayedProfile
-            ProfileCenter(displayedIdentity,
-                onClose = {
-                    if (profileIdentity === displayedIdentity && avatarController.editor == null) {
-                        profileIdentity = null; profileDirectPage = null
-                    }
-                },
-                onOpenRoute = { route ->
-                    if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening) {
-                        profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }
-                        settingsPage = route.settingsPage
-                    }
-                },
-                avatar = avatarController,
-                onRefreshAvatar = {
-                    if (profileIdentity === displayedIdentity && drawerCurrent())
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
-                },
-                onSaveAvatar = { ticket, choice ->
-                    if (profileIdentity === displayedIdentity && drawerCurrent())
-                        scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.save(ticket, choice) }
-                })
-        }
     }
 
-    // 设置弹层（.modal 手机档：底部出、一张弹层内换 view，不开第二层）。
-    // 用户钦定出口只有两个：返回键 和 一级页右上角 ×。M3 1.6 的 ModalBottomSheet
-    // 遮罩点击/下拉手势和返回键共用 onDismissRequest 分不开，也没有关手势的参数，
-    // 所以这里用全屏 Dialog 自己拼底部弹层：dismissOnClickOutside=false 让点遮罩
-    // 彻底无响应，无拖拽手势可关，返回键由弹层内 BackHandler 接管——二级页先退回
-    // 一级列表（同 ‹），一级页关整层。
-    if (settingsPage != null) {
-        Dialog(onDismissRequest = { /* 只有 ×/返回键会改 settingsPage，这里轮不到 */ },
+    // Profile and settings are mutually exclusive pages in one opaque window. Keep
+    // this host in the composition across every route switch, including direct
+    // subpage back navigation: independent Dialog exit/enter transitions expose chat.
+    val displayedSettingsPage = settingsPage
+    if (accountPageHostVisible(displayedProfile != null, profileCurrent, displayedSettingsPage)) {
+        Dialog(onDismissRequest = { /* Route-specific BackHandler owns dismissal. */ },
             properties = DialogProperties(usePlatformDefaultWidth = false,
-                                          dismissOnClickOutside = false,
-                                          dismissOnBackPress = false)) {
-            BackHandler {
-                val p = settingsPage ?: ""
-                settingsPage = profileSettingsDestination(p, profileDirectPage,
-                    if (p.isNotEmpty()) "" else null)
-                if (settingsPage == null) profileDirectPage = null
+                dismissOnClickOutside = false, dismissOnBackPress = false,
+                decorFitsSystemWindows = false)) {
+            val hostView = LocalView.current
+            DisposableEffect(hostView) {
+                (hostView.parent as? DialogWindowProvider)?.window?.let { window ->
+                    window.setWindowAnimations(0)
+                    // Match the always-dark Fenver activity palette with visible
+                    // light icons; the opaque page draws behind the system bars.
+                    window.statusBarColor = android.graphics.Color.TRANSPARENT
+                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                    WindowCompat.getInsetsController(window, hostView).apply {
+                        isAppearanceLightStatusBars = false
+                        isAppearanceLightNavigationBars = false
+                    }
+                    // Keep system-managed navigation contrast protection.
+                }
+                onDispose { }
             }
-            Box(Modifier.fillMaxSize()
-                .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.4f))) {
-                Column(Modifier.fillMaxWidth().align(Alignment.BottomCenter)
-                    .clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp))
-                    .background(MaterialTheme.colorScheme.surface)) {
-                    SettingsSheet(
-                        page = settingsPage ?: "",
-                        cachedProviders = providers,
-                        cachedProviderScope = providerProvenance,
-                        accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
-                        onOpenPage = { destination ->
-                            settingsPage = profileSettingsDestination(settingsPage, profileDirectPage, destination)
-                            if (settingsPage == null) profileDirectPage = null
+            BackHandler(enabled = displayedSettingsPage != null || avatarController.editor == null) {
+                val p = settingsPage
+                if (p != null) {
+                    settingsPage = profileSettingsDestination(p, profileDirectPage,
+                        if (p.isNotEmpty()) "" else null)
+                    if (settingsPage == null) profileDirectPage = null
+                } else if (profileIdentity === displayedProfile && avatarController.editor == null) {
+                    profileIdentity = null; profileDirectPage = null
+                }
+            }
+            Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+                if (displayedSettingsPage == null && displayedProfile != null && profileCurrent) {
+                    val displayedIdentity = displayedProfile
+                    ProfileCenter(displayedIdentity,
+                        onClose = {
+                            if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null) {
+                                profileIdentity = null; profileDirectPage = null
+                            }
                         },
-                        onRequireAuth = { mode ->
-                            settingsPage = null; profileIdentity = null; profileDirectPage = null
-                            onRequireAuth(mode)
+                        onOpenRoute = { route ->
+                            if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening && settingsPage == null) {
+                                profileDirectPage = route.settingsPage.takeIf { it.isNotEmpty() }
+                                settingsPage = route.settingsPage
+                            }
                         },
-                        onOpenUrl = onOpenUrl,
-                        onModelsChanged = {
-                            invalidateProviderRecords()
-                            modelListReads.invalidate()
-                            scope.launch { loadModelsNow() }
+                        avatar = avatarController,
+                        onRefreshAvatar = {
+                            if (profileIdentity === displayedIdentity && drawerCurrent())
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.load() }
                         },
-                        onLoggedOut = {
-                            settingsPage = null; profileIdentity = null; profileDirectPage = null
-                            onLoggedOut()
-                        },
-                        // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
-                        canExport = messages.any { !it.transient },
-                    )
+                        onSaveAvatar = { ticket, choice ->
+                            if (profileIdentity === displayedIdentity && drawerCurrent())
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { avatarController.save(ticket, choice) }
+                        })
+                } else if (displayedSettingsPage != null) {
+                    Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding()) {
+                        SettingsSheet(
+                            page = displayedSettingsPage,
+                            cachedProviders = providers,
+                            cachedProviderScope = providerProvenance,
+                            accountIdentity = catalogIdentity, accountHostCurrent = ::drawerCurrent,
+                            onOpenPage = { destination ->
+                                if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile) {
+                                    settingsPage = profileSettingsDestination(settingsPage, profileDirectPage, destination)
+                                    if (settingsPage == null) profileDirectPage = null
+                                }
+                            },
+                            onRequireAuth = { mode ->
+                                settingsPage = null; profileIdentity = null; profileDirectPage = null
+                                onRequireAuth(mode)
+                            },
+                            onOpenUrl = onOpenUrl,
+                            onModelsChanged = {
+                                invalidateProviderRecords()
+                                modelListReads.invalidate()
+                                scope.launch { loadModelsNow() }
+                            },
+                            onLoggedOut = {
+                                settingsPage = null; profileIdentity = null; profileDirectPage = null
+                                onLoggedOut()
+                            },
+                            // 网页 exportCurrent 的空会话判据：transient 的 ⚠️ 气泡不算话
+                            canExport = messages.any { !it.transient },
+                        )
+                    }
                 }
             }
         }

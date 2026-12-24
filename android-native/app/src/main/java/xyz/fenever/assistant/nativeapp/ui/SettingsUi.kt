@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -322,45 +323,46 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp))
         }
         // 一级列表整行铺满（行内自带 16dp 内距）；二级页保留页面边距。
-        Column(Modifier.weight(1f, fill = false).verticalScroll(pageScroll)
-            .padding(start = if (page.isEmpty()) 0.dp else 16.dp,
-                end = if (page.isEmpty()) 0.dp else 16.dp,
-                top = 4.dp, bottom = 22.dp)) {
-            when (page) {
-                "providers" -> key(providerScope) {
-                    ProvidersPage(providerScope, onChanged = { reloadProviders() },
-                        onAdopted = { reenterRequested = true; onLoggedOut() })
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(pageScroll),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            Column(Modifier.widthIn(max = 560.dp).fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)) {
+                when (page) {
+                    "providers" -> key(providerScope) {
+                        ProvidersPage(providerScope, onChanged = { reloadProviders() },
+                            onAdopted = { reenterRequested = true; onLoggedOut() })
+                    }
+                    "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
+                        onTick = { identityTick++ },
+                        onRequireAuth = onRequireAuth,
+                        onSwitched = { reenterRequested = true; onLoggedOut() })
+                    "persona" -> PersonaPage(onNote = { setStatus(it) },
+                        onClose = { onOpenPage(null) })
+                    "memory" -> key(memoryScope) {
+                        MemoryPage(memoryScope, onCountChanged = {
+                            if (currentMemoryScope() == memoryScope) memoryCount = it
+                        }, onNote = { setStatus(it, true) })
+                    }
+                    "tasks" -> TaskCenterPage(onRequireAuth)
+                    "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
+                        onRequireAuth = onRequireAuth,
+                        onValChanged = {
+                            if (currentScheduleScope() == scheduleScope) scheduleVal = it
+                        })
+                    "feedback" -> FeedbackPage(onNote = { t, err -> setStatus(t, err) },
+                        onClose = { onOpenPage("") })
+                    "reminders" -> key(accountIdentity) {
+                        RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
+                    }
+                    else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
+                        accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
+                        providerScope = providerScope, providers = providers, memoryCount = memoryCount,
+                        scheduleVal = scheduleVal,
+                        identityTick = identityTick,
+                        modelsLoading = !modelsLoaded,
+                        onTick = { identityTick++ }, onNote = { t, err -> setStatus(t, err) },
+                        onModelsChanged = { reloadProviders() }, canExport = canExport)
                 }
-                "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
-                    onTick = { identityTick++ },
-                    onRequireAuth = onRequireAuth,
-                    onSwitched = { reenterRequested = true; onLoggedOut() })
-                "persona" -> PersonaPage(onNote = { setStatus(it) },
-                    onClose = { onOpenPage(null) })
-                "memory" -> key(memoryScope) {
-                    MemoryPage(memoryScope, onCountChanged = {
-                        if (currentMemoryScope() == memoryScope) memoryCount = it
-                    }, onNote = { setStatus(it, true) })
-                }
-                "tasks" -> TaskCenterPage(onRequireAuth)
-                "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
-                    onRequireAuth = onRequireAuth,
-                    onValChanged = {
-                        if (currentScheduleScope() == scheduleScope) scheduleVal = it
-                    })
-                "feedback" -> FeedbackPage(onNote = { t, err -> setStatus(t, err) },
-                    onClose = { onOpenPage("") })
-                "reminders" -> key(accountIdentity) {
-                    RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
-                }
-                else -> SettingsList(onOpenPage, onRequireAuth, onOpenUrl, onLoggedOut,
-                    accountIdentity = accountIdentity, accountHostCurrent = accountHostCurrent,
-                    providerScope = providerScope, providers = providers, memoryCount = memoryCount,
-                    scheduleVal = scheduleVal,
-                    identityTick = identityTick,
-                    modelsLoading = !modelsLoaded,
-                    onTick = { identityTick++ }, onNote = { t, err -> setStatus(t, err) },
-                    onModelsChanged = { reloadProviders() }, canExport = canExport)
             }
         }
     }
@@ -417,18 +419,18 @@ private fun SetSwitch(on: Boolean, onChange: (Boolean) -> Unit) {
 private fun SetCard(content: @Composable ColumnScope.() -> Unit) {
     FenverSurface(
         modifier = Modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(22.dp),
     ) {
-        Column(content = content)
+        Column(Modifier.fillMaxWidth().padding(vertical = 4.dp), content = content)
     }
 }
 
 @Composable
 private fun SetGroup(title: String) {
-    Text(title, fontSize = 13.sp, color = text3Color(),
-        modifier = Modifier.padding(start = 16.dp, top = 20.dp, bottom = 6.dp))
+    Text(title, style = MaterialTheme.typography.labelLarge,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(start = 12.dp, top = 20.dp, bottom = 8.dp))
 }
 
 /** 网页 .pane-note（13px / --text-2 / 下留白 14px）的原生化，与 SetGroup 同样的左边距。
@@ -476,7 +478,7 @@ private fun SetRow(ico: FenverIcon, label: String,
     FenverRow(
         title = label,
         leading = {
-            FenverIcon(ico, scheme.onSurfaceVariant, Modifier.size(20.dp))
+            FenverIcon(ico, scheme.primary, Modifier.size(20.dp))
         },
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically,
@@ -487,15 +489,17 @@ private fun SetRow(ico: FenverIcon, label: String,
         },
         onClick = click,
         divider = divider && !plain,
-        minHeight = 52.dp,
+        minHeight = 60.dp,
     )
 }
 
 @Composable
 private fun SetValText(text: String) {
     if (text.isNotEmpty()) {
-        Text(text, fontSize = 14.sp, color = text3Color(), maxLines = 1,
-            overflow = TextOverflow.Ellipsis)
+        Text(text, style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2,
+            overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 144.dp),
+            textAlign = TextAlign.End)
     }
 }
 
@@ -676,213 +680,230 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         cacheBytes = b; SettingsCache.cacheBytes = b
     }
 
-    // .set-me：身份头行，平铺在一级列表之上
-    Spacer(Modifier.height(8.dp))
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp)
-        .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Box(Modifier.size(40.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
-            contentAlignment = Alignment.Center) {
-            Text(name.take(1).ifBlank { "·" }, fontSize = 16.sp,
-                color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-        }
-        Text(name.ifBlank { "未登录" }, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onSurface, maxLines = 1,
-            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-        if (name.isNotEmpty()) {
-            Box(Modifier.clip(CircleShape).background(MaterialTheme.colorScheme.primaryContainer)
-                .padding(horizontal = 8.dp, vertical = 3.dp)) {
-                Text(if (admin) "管理员" else "普通用户", fontSize = 11.5.sp,
-                    color = MaterialTheme.colorScheme.primary)
+    // The profile center already owns the real avatar; settings shows the account
+    // identity without presenting a second, inconsistent avatar or edit affordance.
+    Spacer(Modifier.height(4.dp))
+    FenverSurface(modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceVariant, shape = RoundedCornerShape(24.dp)) {
+        Row(Modifier.fillMaxWidth().padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Box(Modifier.size(48.dp).background(MaterialTheme.colorScheme.primaryContainer, CircleShape),
+                contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Profile, MaterialTheme.colorScheme.primary, Modifier.size(26.dp))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(name.ifBlank { "未登录" }, style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface, maxLines = 2,
+                    overflow = TextOverflow.Ellipsis)
+                if (name.isNotEmpty()) Text(if (admin) "管理员" else "普通用户",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }
 
-    // —— 账户 ——
     SetGroup("账户")
-    SetRow(FenverIcon.SwapAccounts, "切换账户", valSlot = {
-        identityTick
-        SetValText("${Prefs.readIdentities().size} 个已登录")
-    }) { onOpenPage("accounts") }
-    SetRow(FenverIcon.PasswordKey, "改密码", divider = false) { onRequireAuth("recover") }
+    SetCard {
+        SetRow(FenverIcon.SwapAccounts, "切换账户", valSlot = {
+            identityTick
+            SetValText("${Prefs.readIdentities().size} 个已登录")
+        }) { onOpenPage("accounts") }
+        SetRow(FenverIcon.PasswordKey, "改密码", divider = false) { onRequireAuth("recover") }
 
-    // —— 模型 ——
+        // —— 模型 ——
+    }
+
     SetGroup("模型")
-    ModelPickRow(providers, current, identityTick, modelsLoading) { id, p ->
-        if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
-        if (!p.usable) {
-            onNote(if (admin) "这个模型还没配密钥，先去「设置 → 模型服务」补上"
-            else "这个模型还没配密钥，找管理员处理", true)
-            return@ModelPickRow
-        }
-        val (ticket, credential) = synchronized(Prefs) {
+    SetCard {
+        ModelPickRow(providers, current, identityTick, modelsLoading) { id, p ->
             if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
-            if (id == Prefs.defaultProviderId) { onNote("", false); return@ModelPickRow }
-            val action = defaultActions.begin(currentProviderScope()) ?: return@ModelPickRow
-            val captured = captureProviderDefault(action.scope)
-            Prefs.defaultProviderId = id
-            action to captured
+            if (!p.usable) {
+                onNote(if (admin) "这个模型还没配密钥，先去「设置 → 模型服务」补上"
+                else "这个模型还没配密钥，找管理员处理", true)
+                return@ModelPickRow
+            }
+            val (ticket, credential) = synchronized(Prefs) {
+                if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
+                if (id == Prefs.defaultProviderId) { onNote("", false); return@ModelPickRow }
+                val action = defaultActions.begin(currentProviderScope()) ?: return@ModelPickRow
+                val captured = captureProviderDefault(action.scope)
+                Prefs.defaultProviderId = id
+                action to captured
+            }
+            onNote("", false)
+            if (credential != null) scope.launch {
+                if (!defaultActions.current(ticket, currentProviderScope()) || !credential.current()) return@launch
+                try { Api.setMyDefaultProvider(id, credential) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* local fallback */ }
+            }
+            onModelsChanged()
+            onTick()
         }
-        onNote("", false)
-        if (credential != null) scope.launch {
-            if (!defaultActions.current(ticket, currentProviderScope()) || !credential.current()) return@launch
-            try { Api.setMyDefaultProvider(id, credential) }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { /* local fallback */ }
+        SetRow(FenverIcon.ModelService, "模型服务", divider = false, valSlot = { SetValText(chatNote) }) {
+            onOpenPage("providers")
         }
-        onModelsChanged()
-        onTick()
-    }
-    SetRow(FenverIcon.ModelService, "模型服务", divider = false, valSlot = { SetValText(chatNote) }) {
-        onOpenPage("providers")
-    }
-    // v0.39.x Task 10：模型上限与本会话预算都不再是这一页的输入项（模型卡是它们唯一的
-    // 入口）。这一行只是指路，不放第二个控件——两处都能改就两处都可能不一样。
-    SetNote("模型上限与思考能力在「选择模型」里管理；这里只留连接配置。")
+        // v0.39.x Task 10：模型上限与本会话预算都不再是这一页的输入项（模型卡是它们唯一的
+        // 入口）。这一行只是指路，不放第二个控件——两处都能改就两处都可能不一样。
+        SetNote("模型上限与思考能力在「选择模型」里管理；这里只留连接配置。")
 
-    // —— 对话 ——
-    SetGroup("对话")
-    SetRow(FenverIcon.Edit, "角色设定", valSlot = {
-        identityTick
-        SetValText(if (Prefs.persona(Prefs.lastSessionId).trim().isNotEmpty()) "已填写" else "")
-    }) { onOpenPage("persona") }
-    SetRow(FenverIcon.Export, "导出本次对话", divider = false) {
-        // v0.23 T2.4：逐条对齐网页 exportCurrent（app.js:2672）——空会话守卫 →
-        // 签票 → 兑换。网页把 location.href 指过去、文件名由 Content-Disposition
-        // 说话；原生没有这层浏览器，文件名自己按同源规则算（ExportName），
-        // 字节流交给 DownloadManager 落 App 私有外部目录（M-8 第 5 条），
-        // 完成通知是系统下载队列的。
-        // 曾经这里是 onOpenUrl(票据)：把一次性兑换权递给外部浏览器，既拿不到
-        // 落盘通知也多一个能看见 URL 的人，按 R2-AC-3 判负，别再改回去。
-        //
-        // v0.23 T2.5 补上三条异常路径（R2-AC-2/3）：空会话文案沿用 T2.4（与网页
-        // 逐字同值）；签票/取标题阶段的断网给专属文案，不是"未知错误"。
-        // 票据过期（DownloadManager 侧的秒失败/迟到失败）由 ExportTracker 轮询
-        // 识别后自动重签一次，仍失败才发通知报错。
-        if (!canExport) { onNote("当前没有可导出的对话", true); return@SetRow }
-        startExport(Prefs.lastSessionId)
+        // —— 对话 ——
     }
 
-    // —— 记忆 ——
-    SetGroup("记忆")
-    SetRow(FenverIcon.Memory, "长期记忆", divider = false, valSlot = { SetValText(memoryCount) }) {
-        onOpenPage("memory")
+    SetGroup("对话与记忆")
+    SetCard {
+        SetRow(FenverIcon.Edit, "角色设定", valSlot = {
+            identityTick
+            SetValText(if (Prefs.persona(Prefs.lastSessionId).trim().isNotEmpty()) "已填写" else "")
+        }) { onOpenPage("persona") }
+        SetRow(FenverIcon.Export, "导出本次对话", divider = true) {
+            // v0.23 T2.4：逐条对齐网页 exportCurrent（app.js:2672）——空会话守卫 →
+            // 签票 → 兑换。网页把 location.href 指过去、文件名由 Content-Disposition
+            // 说话；原生没有这层浏览器，文件名自己按同源规则算（ExportName），
+            // 字节流交给 DownloadManager 落 App 私有外部目录（M-8 第 5 条），
+            // 完成通知是系统下载队列的。
+            // 曾经这里是 onOpenUrl(票据)：把一次性兑换权递给外部浏览器，既拿不到
+            // 落盘通知也多一个能看见 URL 的人，按 R2-AC-3 判负，别再改回去。
+            //
+            // v0.23 T2.5 补上三条异常路径（R2-AC-2/3）：空会话文案沿用 T2.4（与网页
+            // 逐字同值）；签票/取标题阶段的断网给专属文案，不是"未知错误"。
+            // 票据过期（DownloadManager 侧的秒失败/迟到失败）由 ExportTracker 轮询
+            // 识别后自动重签一次，仍失败才发通知报错。
+            if (!canExport) { onNote("当前没有可导出的对话", true); return@SetRow }
+            startExport(Prefs.lastSessionId)
+        }
+
+        // —— 记忆 ——
+        SetRow(FenverIcon.Memory, "长期记忆", divider = false, valSlot = { SetValText(memoryCount) }) {
+            onOpenPage("memory")
+        }
+
+        // —— 日程 ——
     }
 
-    // —— 日程 ——
-    SetGroup("日程")
-    SetRow(FenverIcon.StepDone, "任务中心", divider = true) { onOpenPage("tasks") }
-    SetRow(FenverIcon.Schedule, "日程", divider = false, valSlot = { SetValText(scheduleVal) }) {
-        onOpenPage("schedule")
+    SetGroup("任务与日程")
+    SetCard {
+        SetRow(FenverIcon.StepDone, "任务中心", divider = true) { onOpenPage("tasks") }
+        SetRow(FenverIcon.Schedule, "日程", divider = true, valSlot = { SetValText(scheduleVal) }) {
+            onOpenPage("schedule")
+        }
+
+        // —— 设备 ——
+        SetRow(FenverIcon.Reminder, "提醒", divider = false, valSlot = {
+            val n = if (accountCurrent()) ReminderStore.list(accountIdentity.owner).size else 0
+            SetValText(if (n > 0) "$n 条" else "")
+        }) { onOpenPage("reminders") }
+
+        // —— 应用 ——（借鉴 WorkBuddy 的「触感反馈」「消息通知设置」与 Qoder 的「清理缓存」：
+        //    通知行值槽直读系统授权状态、点下去进系统那一页；缓存行报出大小、清完重量）
     }
 
-    // —— 设备 ——
-    SetGroup("设备")
-    SetRow(FenverIcon.Reminder, "提醒", divider = false, valSlot = {
-        val n = if (accountCurrent()) ReminderStore.list(accountIdentity.owner).size else 0
-        SetValText(if (n > 0) "$n 条" else "")
-    }) { onOpenPage("reminders") }
+    SetGroup("应用偏好")
+    SetCard {
+        SetRow(FenverIcon.Haptic, "触感反馈", trailing = null, valSlot = {
+            SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
+        }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
+        SetRow(FenverIcon.Model, "智能追问建议", divider = false, trailing = null, valSlot = {
+            SetSwitch(smartFollowUp) { setSmartFollowUp(it) }
+        }) { setSmartFollowUp(!smartFollowUp) }
+        SetNote("仅对已有对话完成的回复生效。关闭时使用本地建议；开启后用服务端默认模型生成下一问（可能和当前对话模型不同），可能额外消耗少量模型额度。新聊天始终使用本地创意建议。")
+        SetRow(FenverIcon.Notification, "消息通知设置", valSlot = {
+            SetValText(if (notifGranted) "已开启" else "已关闭")
+        }) {
+            if (!openSystemNotificationSettings(appCtx))
+                onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
+        }
+        SetRow(FenverIcon.ClearCache, "清理缓存", divider = false, valSlot = {
+            SetValText(if (cacheBytes < 0) "计算中…" else fmtBytes(cacheBytes))
+        }) { confirmClearCache = true }
 
-    // —— 应用 ——（借鉴 WorkBuddy 的「触感反馈」「消息通知设置」与 Qoder 的「清理缓存」：
-    //    通知行值槽直读系统授权状态、点下去进系统那一页；缓存行报出大小、清完重量）
-    SetGroup("应用")
-    SetRow(FenverIcon.Haptic, "触感反馈", trailing = null, valSlot = {
-        SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
-    }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
-    SetRow(FenverIcon.Model, "智能追问建议", trailing = null, valSlot = {
-        SetSwitch(smartFollowUp) { setSmartFollowUp(it) }
-    }) { setSmartFollowUp(!smartFollowUp) }
-    SetNote("仅对已有对话完成的回复生效。关闭时使用本地建议；开启后用服务端默认模型生成下一问（可能和当前对话模型不同），可能额外消耗少量模型额度。新聊天始终使用本地创意建议。")
-    SetRow(FenverIcon.Notification, "消息通知设置", valSlot = {
-        SetValText(if (notifGranted) "已开启" else "已关闭")
-    }) {
-        if (!openSystemNotificationSettings(appCtx))
-            onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
+        // —— 关于（renderAboutRows）——
     }
-    SetRow(FenverIcon.ClearCache, "清理缓存", divider = false, valSlot = {
-        SetValText(if (cacheBytes < 0) "计算中…" else fmtBytes(cacheBytes))
-    }) { confirmClearCache = true }
 
-    // —— 关于（renderAboutRows）——
     SetGroup("关于")
     SetNote(ABOUT_TAGLINE)
-    val shellVer = "v" + BuildConfig.VERSION_NAME
-    // 「版本」行：常驻只有一个号码——这台手机上真装的那一版（BuildConfig.VERSION_NAME，
-    // 由 android-native/app/build.gradle 烘进包）。通道号与服务端号都不进这一行：
-    // 服务端号装不到手机上，通道号回滚后可能比已装版更旧。判据见
-    // backend/tests/test_v0342_single_version_row_contract.py（那个锁现在切的是"新按钮挂载之前"）。
-    //
-    // 2026-11 用户改的口径（原话）：「当如果有新版本的时候，然后这个按钮才会弹出来，
-    // 如果没有新版本的话，就没有检查更新这个按钮，就只是显示版本号」——
-    // 所以这里不再有「检查更新」这颗常驻胶囊，也没有"检查中"这个中间态：
-    // 有新版本才多挂一颗「发现新版本 vX.Y」（版本号只出现在这一颗带标签的按钮里，
-    // 全页唯一一处报可安装的是哪一版），点它一步进下载（Updater.attemptDownload）。
-    // 没新版本：这一行就只有一个号，连「已是最新版本」的顶部提示都不弹（用户点名不要这噪音）。
-    // 检查在下面那条 LaunchedEffect 里静默发生，失败不显示——所以这里没有任何检查态。
-    SetRow(FenverIcon.Info, "版本", plain = true, trailing = null, valSlot = {
-        SetValText(shellVer)
-        // 没有新版本时这里连一颗灰胶囊都不许留：SetMini 本身总会画（只是置灰），
-        // 而用户要的是"没有新版就只有一个版本号"。所以挂载条件写在 if 上，不是 enabled 上。
-        if (Updater.available != null) {
-            SetMini("发现新版本 " + Updater.available.orEmpty(),
-                onClick = {
-                    if (accountCurrent()) Updater.attemptDownload(appCtx, accountIdentity) { err ->
-                        if (accountCurrent()) err?.let { onNote(it, true) }
-                    }
-                })
-        }
-    })
-    // 单主题：官网是墨绿一套配色，原生也不再提供「外观」切换入口。
-    // 关于组的下一行是「意见反馈」，紧邻关系由 test_v0342 的位置锁接着。
-    // 上面那颗「发现新版本」全程不跳外部，下面那行「开源仓库」却是要把人送到 GitHub
-    // 上去的——它问的是"这个项目本身在哪、能不能拿去看"，↗ 后缀（网页 .set-go
-    // 同一条）就是"点下去会离开本应用"的意思，别换成 ›。
-    // 「意见反馈」v0.27 起不再跳 GitHub：改成应用内一页（› 前缀），填完直达
-    // 管理员的「反馈」收集页，每条带回独立编号。
-    SetRow(FenverIcon.Mail, "意见反馈", valSlot = { SetValText("提交问题与建议") }) {
-        onOpenPage("feedback")
-    }
-    SetRow(FenverIcon.OpenExternal, "开源仓库", trailing = FenverIcon.OpenExternal, valSlot = { SetValText(ABOUT_REPO_HOST) }) {
-        onOpenUrl(ABOUT_REPO_URL)
-    }
-    SetRow(FenverIcon.License, "许可证", plain = true, trailing = null,
-        valSlot = { SetValText(ABOUT_LICENSE) })
-    SetRow(FenverIcon.ServiceAddress, "服务地址", plain = true, trailing = null, divider = false, valSlot = {
-        SetValText(hostOf(Prefs.baseUrl))
-    })
-
-    // —— 退出（.set-last + .set-danger）——
-    Spacer(Modifier.height(18.dp))
-    SetRow(FenverIcon.Logout, "退出登录", danger = true, trailing = null, divider = false) {
-        val (target, tok) = synchronized(Prefs) {
-            if (!accountCurrent()) return@SetRow
-            val hit = Prefs.readIdentities().find { it.userId == accountIdentity.owner } ?: return@SetRow
-            val ref = LocalAccountRef(hit.userId, hit.addedAt)
-            if (!accountActions.claimLogout(Prefs.requestIdentity(), ref)) return@SetRow
-            ref to Prefs.tokenFor(ref.userId)
-        }
-        fun stillCurrent() = synchronized(Prefs) {
-            accountCurrent() && accountActions.matches(Prefs.requestIdentity(), target,
-                Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = true)
-        }
-        scope.launch {
-            try {
-                revokeThenForgetAccount(::stillCurrent,
-                    revoke = { if (tok.isNotEmpty()) Api.logout(tok, accountIdentity) },
-                    forget = {
-                        synchronized(Prefs) {
-                            if (!stillCurrent()) false
-                            else {
-                                Prefs.dropIdentity(target.userId)
-                                reenterRequested = false
-                                onLoggedOut()
-                                true
-                            }
+    SetCard {
+        val shellVer = "v" + BuildConfig.VERSION_NAME
+        // 「版本」行：常驻只有一个号码——这台手机上真装的那一版（BuildConfig.VERSION_NAME，
+        // 由 android-native/app/build.gradle 烘进包）。通道号与服务端号都不进这一行：
+        // 服务端号装不到手机上，通道号回滚后可能比已装版更旧。判据见
+        // backend/tests/test_v0342_single_version_row_contract.py（那个锁现在切的是"新按钮挂载之前"）。
+        //
+        // 2026-11 用户改的口径（原话）：「当如果有新版本的时候，然后这个按钮才会弹出来，
+        // 如果没有新版本的话，就没有检查更新这个按钮，就只是显示版本号」——
+        // 所以这里不再有「检查更新」这颗常驻胶囊，也没有"检查中"这个中间态：
+        // 有新版本才多挂一颗「发现新版本 vX.Y」（版本号只出现在这一颗带标签的按钮里，
+        // 全页唯一一处报可安装的是哪一版），点它一步进下载（Updater.attemptDownload）。
+        // 没新版本：这一行就只有一个号，连「已是最新版本」的顶部提示都不弹（用户点名不要这噪音）。
+        // 检查在下面那条 LaunchedEffect 里静默发生，失败不显示——所以这里没有任何检查态。
+        SetRow(FenverIcon.Info, "版本", plain = true, trailing = null, valSlot = {
+            SetValText(shellVer)
+            // 没有新版本时这里连一颗灰胶囊都不许留：SetMini 本身总会画（只是置灰），
+            // 而用户要的是"没有新版就只有一个版本号"。所以挂载条件写在 if 上，不是 enabled 上。
+            if (Updater.available != null) {
+                SetMini("发现新版本 " + Updater.available.orEmpty(),
+                    onClick = {
+                        if (accountCurrent()) Updater.attemptDownload(appCtx, accountIdentity) { err ->
+                            if (accountCurrent()) err?.let { onNote(it, true) }
                         }
                     })
-            } finally {
-                accountActions.finishLogout()
+            }
+        })
+        // 单主题：官网是墨绿一套配色，原生也不再提供「外观」切换入口。
+        // 关于组的下一行是「意见反馈」，紧邻关系由 test_v0342 的位置锁接着。
+        // 上面那颗「发现新版本」全程不跳外部，下面那行「开源仓库」却是要把人送到 GitHub
+        // 上去的——它问的是"这个项目本身在哪、能不能拿去看"，↗ 后缀（网页 .set-go
+        // 同一条）就是"点下去会离开本应用"的意思，别换成 ›。
+        // 「意见反馈」v0.27 起不再跳 GitHub：改成应用内一页（› 前缀），填完直达
+        // 管理员的「反馈」收集页，每条带回独立编号。
+        SetRow(FenverIcon.Mail, "意见反馈", valSlot = { SetValText("提交问题与建议") }) {
+            onOpenPage("feedback")
+        }
+        SetRow(FenverIcon.OpenExternal, "开源仓库", trailing = FenverIcon.OpenExternal, valSlot = { SetValText(ABOUT_REPO_HOST) }) {
+            onOpenUrl(ABOUT_REPO_URL)
+        }
+        SetRow(FenverIcon.License, "许可证", plain = true, trailing = null,
+            valSlot = { SetValText(ABOUT_LICENSE) })
+        SetRow(FenverIcon.ServiceAddress, "服务地址", plain = true, trailing = null, divider = false, valSlot = {
+            SetValText(hostOf(Prefs.baseUrl))
+        })
+
+        // —— 退出（.set-last + .set-danger）——
+    }
+
+    Spacer(Modifier.height(24.dp))
+    SetCard {
+        SetRow(FenverIcon.Logout, "退出登录", danger = true, trailing = null, divider = false) {
+            val (target, tok) = synchronized(Prefs) {
+                if (!accountCurrent()) return@SetRow
+                val hit = Prefs.readIdentities().find { it.userId == accountIdentity.owner } ?: return@SetRow
+                val ref = LocalAccountRef(hit.userId, hit.addedAt)
+                if (!accountActions.claimLogout(Prefs.requestIdentity(), ref)) return@SetRow
+                ref to Prefs.tokenFor(ref.userId)
+            }
+            fun stillCurrent() = synchronized(Prefs) {
+                accountCurrent() && accountActions.matches(Prefs.requestIdentity(), target,
+                    Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) }, activeTarget = true)
+            }
+            scope.launch {
+                try {
+                    revokeThenForgetAccount(::stillCurrent,
+                        revoke = { if (tok.isNotEmpty()) Api.logout(tok, accountIdentity) },
+                        forget = {
+                            synchronized(Prefs) {
+                                if (!stillCurrent()) false
+                                else {
+                                    Prefs.dropIdentity(target.userId)
+                                    reenterRequested = false
+                                    onLoggedOut()
+                                    true
+                                }
+                            }
+                        })
+                } finally {
+                    accountActions.finishLogout()
+                }
             }
         }
     }

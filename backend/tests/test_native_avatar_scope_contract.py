@@ -26,9 +26,9 @@ def test_topbar_profile_same_mounted_scope_and_editor_back_keeps_profile():
     # editor receives dismissal/navigation until that editor is closed.
     profile_callbacks = CHAT.split("ProfileCenter(displayedIdentity,", 1)[1].split("avatar = avatarController,", 1)[0]
     close_callback, route_callback = profile_callbacks.split("onOpenRoute = {", 1)
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null)" in close_callback
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening)" in route_callback
-    assert "if (avatar.editor == null) Dialog(onDismissRequest = onClose," in PROFILE
+    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null)" in close_callback
+    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && drawerCurrent() && !voice.listening && settingsPage == null)" in route_callback
+    assert "Dialog(" not in PROFILE and "if (avatar.editor == null)" not in PROFILE
     assert "val profileScroll = rememberScrollState()" in PROFILE
     assert "verticalScroll(profileScroll)" in PROFILE
     assert "key(ticket) { AvatarEditor(avatar, ticket, onSaveAvatar) }" in PROFILE

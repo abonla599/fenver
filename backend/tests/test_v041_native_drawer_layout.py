@@ -168,7 +168,13 @@ def assert_edge_to_edge(activity, chat, drawer, auth, voice, manifest):
     assert "gesturesEnabled = !voice.listening" in drawer_part
     safe_box = "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).safeDrawingPadding())"
     assert safe_box in main and safe_box in auth
-    assert main.count("safeDrawingPadding()") == 1 and chat.count("safeDrawingPadding()") == 1
+    assert main.count("safeDrawingPadding()") == 1
+    # Separate opaque account-page window consumes its own safe insets, never the
+    # chat/drawer viewport's. The profile branch consumes insets in ProfileCenter.
+    account_host = chat.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
+    assert account_host.count("safeDrawingPadding()") == 1
+    assert "background(MaterialTheme.colorScheme.surface).safeDrawingPadding()" in account_host
+    assert chat.count("safeDrawingPadding()") == 2
     outer = drawer.split("val drawerShape =", 1)[1].split("Column(Modifier.fillMaxSize()", 1)[0]
     assert "fillMaxHeight()" in outer and "shape = drawerShape" in outer
     assert "safeDrawingPadding()" not in outer and "navigationBarsPadding()" not in outer
@@ -194,6 +200,7 @@ def test_edge_to_edge_keeps_activity_bars_visible_and_content_safe():
         (0, "SystemBarStyle.auto(", "SystemBarStyle.dark("),
         (0, "darkScrim = Color.TRANSPARENT", "darkScrim = Color.BLACK"),
         (1, "background(MaterialTheme.colorScheme.background).safeDrawingPadding()", "safeDrawingPadding().background(MaterialTheme.colorScheme.background)"),
+        (1, "background(MaterialTheme.colorScheme.surface).safeDrawingPadding()", "background(MaterialTheme.colorScheme.surface)"),
         (1, "ModalNavigationDrawer(", "ModalNavigationDrawer(modifier = Modifier.safeDrawingPadding(),"),
         (1, "imeKeyboardUp || frameKeyboardUp", "imeKeyboardUp"),
         (1, "derivedStateOf(structuralEqualityPolicy()) { imeInsets.getBottom(density) > 0 }", "mutableStateOf(true)"),

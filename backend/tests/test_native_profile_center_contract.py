@@ -19,14 +19,14 @@ def test_profile_open_does_not_mount_settings_or_modify_chat():
     for forbidden in ('settingsPage = "accounts"', "input =", "sessionId =", "messages =", "token", "homeRecommendationFocus ="):
         assert forbidden not in callback
     assert "val profileOpen = profileIdentity != null && settingsPage == null" in CHAT
-    assert "if (profileOpen && profileCurrent)" in CHAT
-    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null)" in CHAT
+    assert "if (displayedSettingsPage == null && displayedProfile != null && profileCurrent)" in CHAT
+    assert "if (profileIdentity === displayedIdentity && avatarController.editor == null && settingsPage == null)" in CHAT
     assert "profileIdentity = null; profileDirectPage = null" in CHAT
-    assert "Dialog(onDismissRequest = onClose," in PROFILE
-    assert "dismissOnClickOutside = false, dismissOnBackPress = true" in PROFILE
+    assert "Dialog(" not in PROFILE
+    assert "dismissOnClickOutside = false, dismissOnBackPress = false" in CHAT
     assert "FenverTopBarAction(onClose)" in PROFILE
     assert "Box(Modifier.align(Alignment.CenterEnd))" in PROFILE
-    assert "decorFitsSystemWindows = false" in PROFILE and ".safeDrawingPadding()" in PROFILE
+    assert "decorFitsSystemWindows = false" in CHAT and ".safeDrawingPadding()" in PROFILE
     assert "SettingsSheet(" not in PROFILE
 
 
@@ -65,3 +65,20 @@ def test_profile_blocks_late_home_keyboard_and_voice_actions():
     assert "!voiceMode && profileIdentity == null" in voice
     assert "voice.listening || profileIdentity != null) return@start" in voice
     assert "gesturesEnabled = !voice.listening && !profileOpen" in CHAT
+
+def test_profile_and_settings_share_opaque_window_for_rapid_route_switches():
+    host = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
+    assert host.count("Dialog(") == 1
+    assert "DisposableEffect(hostView)" in host and "setWindowAnimations(0)" in host
+    assert "window.statusBarColor = android.graphics.Color.TRANSPARENT" in host
+    assert "window.navigationBarColor = android.graphics.Color.TRANSPARENT" in host
+    assert "isAppearanceLightStatusBars = false" in host
+    assert "isAppearanceLightNavigationBars = false" in host
+    assert "isNavigationBarContrastEnforced = false" not in host
+    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))" in host
+    assert "Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).safeDrawingPadding())" in host
+    assert "scrim" not in host and "AnimatedContent" not in host
+    assert "if (settingsPage == displayedSettingsPage && profileIdentity === displayedProfile)" in host
+    assert "BackHandler(enabled = displayedSettingsPage != null || avatarController.editor == null)" in host
+    assert "if (p != null)" in host
+    assert "else if (profileIdentity === displayedProfile && avatarController.editor == null)" in host

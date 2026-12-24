@@ -147,13 +147,35 @@ def prepare_root(workspace, stage, inherited=None):
     return root
 
 
+def _can_prompt_for_token():
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    # Windows NUL (including subprocess.DEVNULL) is a character device and can
+    # claim to be a tty. getpass would wait on a console that stdin is not using.
+    # Only an actual console input handle is eligible for an interactive prompt.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    try:
+        mode = wintypes.DWORD()
+        get_console_mode = ctypes.windll.kernel32.GetConsoleMode
+        get_console_mode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        get_console_mode.restype = wintypes.BOOL
+        return bool(get_console_mode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(mode)))
+    except (OSError, ValueError):
+        return False
+
+
 def stage_token(stage, root, inherited):
     env_name = f"FENVER_{stage.upper()}_ACCESS_TOKEN"
     token = inherited.get(env_name, "")
-    if not token and sys.stdin.isatty():
+    if not token and _can_prompt_for_token():
         token = getpass.getpass(f"{stage} test token (hidden): ")
     if not TOKEN_RE.fullmatch(token or ""):
-        raise Refused("Provide a separate 32–128 character random test token.")
+        raise Refused("Provide a separate 32-128 character random test token.")
     if token == inherited.get("ACCESS_TOKEN"):
         raise Refused("Test token must not be the inherited production token.")
     other = "dev" if stage == "staging" else "staging"
@@ -284,7 +306,10 @@ def run(args):
     if not sys.flags.isolated:
         raise Refused("Use python -I deploy/run_nonproduction.py <stage>.")
     inherited = dict(os.environ)
-    root = prepare_root(args.workspace, args.stage, inherited)
+    workspace = args.workspace
+    if workspace is None:
+        workspace = str(Path.home() / ".fenver-nonproduction")
+    root = prepare_root(workspace, args.stage, inherited)
     if args.prepare:
         print(f"Prepared private {args.stage} root: {root}")
         return 0
@@ -331,7 +356,9 @@ def run(args):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("stage", choices=tuple(PORTS))
-    result.add_argument("--workspace", default=str(Path.home() / ".fenver-nonproduction"))
+    # Resolve the default only when no explicit workspace was supplied. In a
+    # scrubbed Windows environment, Path.home() may not be available.
+    result.add_argument("--workspace", help="Dedicated root (default: ~/.fenver-nonproduction).")
     result.add_argument("--prepare", action="store_true", help="Create isolated root without starting a server.")
     result.add_argument("--lan-host", help="Explicit RFC1918 private IPv4; requires test TLS.")
     result.add_argument("--tls-cert", help="Test certificate relative to stage/certs/")

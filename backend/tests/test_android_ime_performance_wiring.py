@@ -22,7 +22,10 @@ def test_keyboard_pixels_are_not_observed_by_parent_composition():
     assert "imeTarget.getBottom(density)" in CHAT
     assert "composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())" in CHAT
     assert "WindowInsets.ime.getBottom" not in CHAT
-    assert CHAT.count(".safeDrawingPadding()") == 1
+    # The independent account/settings window consumes its own insets;
+    # the actual chat viewport still consumes them exactly once.
+    chat_viewport = CHAT.split("    val displayedProfile = profileIdentity", 1)[0]
+    assert chat_viewport.count(".safeDrawingPadding()") == 1
     assert ".imePadding()" not in CHAT
 
 

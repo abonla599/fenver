@@ -744,9 +744,14 @@ def test_group_order_in_settings_is_the_same_on_both_ends():
                html.index('<p class="set-group">设备')]
     assert pos_web == sorted(pos_web), "网页的设置分组顺序变了"
     kt = _code(_native("nativeapp/ui/SettingsUi.kt"))
-    pos_native = [kt.index('SetGroup("记忆")'), kt.index('SetGroup("日程")'),
-                  kt.index('SetGroup("设备")')]
-    assert pos_native == sorted(pos_native), "原生的设置分组顺序变了"
+    # The Android settings redesign groups related rows; the capabilities
+    # retain the same ordering and destinations as the web layout.
+    pos_native = [kt.index('SetRow(FenverIcon.Memory, "长期记忆"'),
+                  kt.index('SetRow(FenverIcon.Schedule, "日程"'),
+                  kt.index('SetRow(FenverIcon.Reminder, "提醒"')]
+    assert pos_native == sorted(pos_native)
+    assert kt.index('SetGroup("对话与记忆")') < pos_native[0] < kt.index('SetGroup("任务与日程")')
+    assert kt.index('SetGroup("任务与日程")') < pos_native[1] < pos_native[2] < kt.index('SetGroup("应用偏好")')
 
 
 def test_second_level_page_key_and_title_match():
