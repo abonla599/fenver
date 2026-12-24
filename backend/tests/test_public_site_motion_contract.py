@@ -34,7 +34,7 @@ def test_motion_never_hides_content_and_is_compositor_only():
     assert ".motion-ready .motion-enter:focus-within" in CSS
     assert "prefers-reduced-motion: reduce" in CSS
     assert "animation: none !important; transition: none !important;" in CSS
-    for name in ("public-rise", "public-trace-arrive"):
+    for name in ("public-rise",):
         pattern = r"@keyframes " + name + r"\s*\{\s*(?:from|0%)\s*\{([^}]*)\}\s*(?:to|100%)\s*\{([^}]*)\}\s*\}"
         match = re.search(pattern, CSS)
         assert match

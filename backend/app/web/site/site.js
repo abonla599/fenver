@@ -44,10 +44,10 @@
   // Content stays fully visible by default, even if the observer fails.
   // Animate small independent groups, not an entire tall section or its layout.
   var motionTargets = [].slice.call(document.querySelectorAll(
-    ".landing main > section > .section-head, .landing .feature-grid > li, " +
+    ".landing .preview-stage, .landing main > section > .section-head, .landing .feature-grid > li, " +
     ".landing .diff-list > li, .landing .mobile-list > li, .landing .shot-grid > figure, " +
     ".landing .steps > li, .landing .boundary-list > li, .landing .source-grid, " +
-    ".landing .faq-list > details, .landing .footer-cta"
+    ".landing .faq-list > details, .landing .start-panel"
   ));
   var motionObserver = null;
   var motionCompleted = [];

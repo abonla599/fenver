@@ -39,13 +39,13 @@ def test_editorial_layout_has_accessible_first_party_navigation():
         assert any(a.get("href") == href for a in page.links)
     assert all("download" in a for a in page.links if a.get("href") == "/site/android.apk")
     assert all(path.startswith("/site/") for path in page.resources)
-    assert 'aria-label="产品架构示意"' in PAGE
+    assert '<figure class="preview-stage" aria-labelledby="previewCaption">' in PAGE
     assert 'class="skip" href="#can-do"' in PAGE
     assert len(re.findall(r'<h1\b', PAGE)) == 1
 
 
 def test_product_copy_is_concise_and_future_features_stay_explicit():
-    assert "产品架构示意" in PAGE
+    assert "0.42 预览 · 界面示意（尚未发布）" in PAGE
     limits = PAGE.split('<section id="not-now">', 1)[1].split("</section>", 1)[0]
     assert "后台任务接续与跨端恢复" in limits
     assert "正在开发和验收" in limits
@@ -103,12 +103,20 @@ def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
 
 def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
     assert '<h1 class="hero-title"><span>个人 AI</span><span class="hero-emphasis">智能助手</span>' in PAGE
-    assert '<div class="journal-trace" aria-hidden="true">' in PAGE
-    assert 'class="trace-illustration" viewBox="0 0 360 132"' in PAGE
-    assert 'grid-template-columns: repeat(12, minmax(0, 1fr))' in CSS
+    assert '<div class="preview-phone" aria-hidden="true">' in PAGE
+    assert "0.42 预览 · 界面示意（尚未发布）" in PAGE
+    assert "今天，想推进哪件事？" in PAGE and "问问 Fenver" in PAGE
+    assert PAGE.index('class="preview-stage"') < PAGE.index('id="shots"') < PAGE.index('id="can-do"')
+    assert '<a class="nav-action" href="https://ai.fenever.xyz/app/">' in PAGE
+    assert 'grid-template-columns: repeat(3, minmax(0,1fr))' in CSS
     assert '.landing .feature-grid { grid-template-columns: 1fr; }' in CSS
     assert '.landing .shot-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }' in CSS
     assert '.landing .shot-grid { grid-template-columns: 1fr; }' in CSS
+    assert PAGE.count('<li class="feature feature-pair">') == 3
+    assert PAGE.count('<div class="feature-pair-row">') == 6
+    for title in ("多模型切换", "联网搜索", "文件阅读", "计算工具", "长期记忆", "日程管理"):
+        assert f"<h4>{title}</h4>" in PAGE
+    assert '<dl class="deployment-stack">' in PAGE
     archive = (SITE / "changelog.html").read_text(encoding="utf-8")
     assert '<body class="archive">' in archive
     assert 'class="brand-symbol"' in archive
@@ -118,3 +126,20 @@ def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
     js = (SITE / "site.js").read_text(encoding="utf-8")
     assert 'if (ev.key === "Escape" && nav.classList.contains("is-open"))' in js
     assert 'menuBtn.focus();' in js
+
+
+
+def test_preview_and_historical_evidence_are_distinct_and_safe():
+    preview = PAGE.split('<figure class="preview-stage"', 1)[1].split("</figure>", 1)[0]
+    assert "尚未发布" in preview and "界面示意" in preview
+    assert "<img" not in preview and "<button" not in preview and "<input" not in preview
+    historical = PAGE.split('<section id="shots"', 1)[1].split("</section>", 1)[0]
+    assert "历史版本实拍" in historical
+    images = re.findall(r'<img[^>]*src="([^"]+)"', PAGE)
+    assert images == ["/site/img/chat.jpg", "/site/img/memory.jpg"]
+    for name in ("chat", "memory"):
+        assert historical.count(f'src="/site/img/{name}.jpg"') == 1
+        assert f'href="/site/img/{name}.jpg"' in historical
+    for name in ("register", "settings"):
+        assert f"/site/img/{name}.jpg" not in PAGE
+        assert (SITE / "img" / f"{name}.jpg").is_file()

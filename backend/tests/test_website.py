@@ -463,27 +463,24 @@ def test_landing_page_has_the_six_sections():
 
 # ---------- 4. 实拍图：存在、被引用、不许把页面压垮 ----------
 
-def test_four_real_screenshots_are_present_and_small():
-    """四张实拍都在，且合计仍守移动网络的预算。
-
-    这四张就是全部的视觉证据：一次全铺、没有额外的放大裁切。
-    总预算仍按 600 KB 守。
+def test_approved_real_screenshots_are_present_and_small():
+    """Keep all four historical assets; display only the two safe historical
+    pages. Registration/settings show outdated operator wording and are not
+    suitable marketing evidence. The current-preview illustration is native HTML.
     """
     import os
     from app.web.web_router import SITE_DIR
-    shots = (
-        "img/register.jpg", "img/chat.jpg", "img/memory.jpg", "img/settings.jpg",
-    )
-    total = 0
-    for name in shots:
-        path = os.path.join(SITE_DIR, name.replace("/", os.sep))
-        assert os.path.isfile(path), f"缺实拍图：{name}"
-        total += os.path.getsize(path)
+    historical = ("img/register.jpg", "img/chat.jpg", "img/memory.jpg", "img/settings.jpg")
+    for name in historical:
+        assert os.path.isfile(os.path.join(SITE_DIR, name.replace("/", os.sep)))
     page = _page()
-    for name in shots:
-        assert name in page, f"{name} 没被页面引用"
+    approved = ("img/chat.jpg", "img/memory.jpg")
+    total = sum(os.path.getsize(os.path.join(SITE_DIR, name.replace("/", os.sep))) for name in approved)
+    for name in approved:
+        assert page.count(f'src="/site/{name}') == 1, f"{name} 没被引用或重复渲染"
+    assert "img/register.jpg" not in page and "img/settings.jpg" not in page
     budget = 600 * 1024
-    assert total < budget, f"实拍合计 {total} 字节,超了 {budget}:朋友用移动网络也要能打开"
+    assert total < budget, f"实拍合计 {total} 字节，超了 {budget}"
 
 
 def test_the_site_uses_no_gradients():
@@ -492,13 +489,10 @@ def test_the_site_uses_no_gradients():
 
 
 def test_only_the_first_screenshot_loads_eagerly():
-    """四个视觉单元里只让首屏那张抢带宽。
-
-    第一张 `fetchpriority="high"`（它是这一页的 LCP），其余三张 `loading="lazy"`。
-    """
+    """Only the first of the two approved historical screenshots is eager."""
     import re
     imgs = re.findall(r"<img\b[^>]*>", _page())
-    assert len(imgs) == 4, f"截图 <img> 数量变了，这条的假设要一起改：{len(imgs)}"
+    assert len(imgs) == 2, f"仅允许两张已核验历史图：{len(imgs)}"
     assert 'fetchpriority="high"' in imgs[0], \
         f"首屏那张没有提到高优先：{imgs[0][:70]}"
     for tag in imgs[1:]:
@@ -570,26 +564,22 @@ def test_calculator_card_states_it_uses_a_tool():
 
 # ---------- 7. 轮播与主题切换：交互也得有红线 ----------
 
-def test_all_four_shots_are_visible_at_once():
-    """四张实拍一次全铺，且页面上没有任何东西在自己动。
-
-    2026-09-22 改判：原来是轮播（一次一张 + 前后键 + 指示点 + 自动播 + 横滑）。
-    他的问题是"怎么就只剩下一张图片了"——那不是 bug，是轮播的定义，但一个四张静态
-    截图的展示位需要访客去翻页、还需要"自动播必须能停"这条无障碍要求，本身就说明
-    这套机器是多余的。现在桌面四列、手机两列。
-    判据跟着换：四张都在这一节里、不许再有轮播挂载点，且 site.js 里不许出现
-    setInterval——没有自动播，才轮到不要求暂停键。
+def test_all_approved_shots_are_visible_at_once():
+    """Both approved historical shots remain on the page, not in a carousel.
+    They can open as same-origin full-resolution images; no automatic motion.
     """
     page = _page()
     cut = page.find('<section id="shots"')
-    assert cut != -1, "没有截图那一节"
+    assert cut != -1
     block = page[cut:page.find("</section>", cut)]
-    for name in ("register", "chat", "memory", "settings"):
-        assert f"/site/img/{name}.jpg" in block, f"{name}.jpg 没进这一节"
-    assert "data-carousel" not in block, "轮播又回来了：四张实拍不需要翻页"
-    assert 'aria-label="暂停轮播"' not in block, "没有自动播就不该有暂停键"
-    assert "setInterval" not in _js(), "site.js 里出现了定时器——页面在自己动"
-    assert "repeat(4" in _css(), "宽屏下没有排成四列，等于还是只看得见一两张"
+    for name in ("chat", "memory"):
+        assert f'src="/site/img/{name}.jpg' in block
+        assert f'href="/site/img/{name}.jpg' in block
+    assert "img/register.jpg" not in page and "img/settings.jpg" not in page
+    assert "历史版本实拍" in block
+    assert "data-carousel" not in block and 'aria-label="暂停轮播"' not in block
+    assert "setInterval" not in _js()
+    assert ".landing .shot-grid { grid-template-columns: repeat(2,minmax(0,1fr));" in _css()
 
 
 def test_the_site_ships_one_fixed_dark_palette_with_no_toggle():
