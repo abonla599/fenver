@@ -3,8 +3,8 @@
 No private signing key is used. A pinned artifact ID and archive digest, exact
 run/head, and independently signed seed are mandatory. Missing or expired
 artifacts fail; never rebuild as a fallback. This does not replace deployment
-or physical-device acceptance. The code81 pin and immutable run/head
-are populated only after actual artifact verification. Code77/78/79/80 pins and the
+or physical-device acceptance. The code82 pin and immutable run/head
+are populated only after actual artifact verification. Code77/78/79/80/81 pins and the
 old seed are historical records, never fallback candidates.
 """
 import hashlib
@@ -22,17 +22,17 @@ from verify_release_apk import verify_release_apk, verify_signature
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "abonla599/fenver"
 TAG = "v0.42.0"
-# Filled with the immutable code81 workflow_dispatch run and source commit
+# Filled with the immutable code82 workflow_dispatch run and source commit
 # only after independent artifact/APK verification. No old candidate fallback.
-RUN = 51514836285
-HEAD = "9a1932939019a05cfae4a8d2d8c198f0ad6d171d"
-BUILT_TREE = "a9208da1e9af789f4e32cd087a80e9b767805bdd"
-ANDROID_TREE = "98d0fef12ef7332ab2567d994f2017f3471ee104"
-BRANCH = "release-prep/v0420-final-code81-candidate"
-ARTIFACT = "fenver-0.42.0-code81-signed-candidate"
+RUN = 51518860861
+HEAD = "c1caecba70b87c61f22b9170b53d45f312a01ad4"
+BUILT_TREE = "220cdf8d1dd3f5e91b9587fc02b4f17b8e4aef28"
+ANDROID_TREE = "82a982fd471303079ac761043245e3090961a4d8"
+BRANCH = "release-prep/v0420-final-code82-candidate"
+ARTIFACT = "fenver-0.42.0-code82-signed-candidate"
 APK = "fenver-0.42.0.apk"
 CERT = "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002"
-PIN_PATH = Path("docs/v042-code81-candidate-artifact.json")
+PIN_PATH = Path("docs/v042-code82-candidate-artifact.json")
 SEED_PATH = Path("backend/app/web/site/version.json")
 OLD_APK_SHA256 = "d58329b9a50cd5d87c2a40285ee4a534745566418c82b8d158163eb639c2b4e0"
 OLD_ARCHIVE_SHA256 = "c1619b73731057d950c5f97c3315403ea688dc89a3dbe53aa01cb636d7d5352b"
@@ -58,15 +58,22 @@ CODE80_PIN = {
     "apk_sha256": "ff00c31c0af38ea4da41567a229b37ee255938c197345e0de72c74172dc53791",
     "apk_size": 8321879
 }
-# Observed first dispatch; verify_metadata still requires the exact raw API attempt.
-VERIFIED_PIN = {
+CODE81_PIN = {
     "artifact_id": 17739616163,
     "archive_sha256": "246399262b137d80f282c539434f9cab89ad6a5d7c5e7b0579c8f63691c0eb2f",
     "run_attempt": 1,
     "apk_sha256": "bbb086ccf9d7712985b95173eeec8471892682159308c15d51aa2ae1513d8c53",
     "apk_size": 8332815
 }
-VERIFIED_ARCHIVE_SIZE = 7971219
+# Observed first dispatch; verify_metadata still requires the exact raw API attempt.
+VERIFIED_PIN = {
+    "artifact_id": 17740534263,
+    "archive_sha256": "5031c9dbff12fc17558cc6515d60ef1ad1132ffa081204c7f12753fe40cedeff",
+    "run_attempt": 1,
+    "apk_sha256": "6da0418f2b7a8d69f33502e913c44e1941e3796e743df40012cb1867376c050b",
+    "apk_size": 8321227
+}
+VERIFIED_ARCHIVE_SIZE = 7958804
 MAX_ARCHIVE = 100 * 1024 * 1024
 
 
@@ -76,12 +83,13 @@ def require(condition, message):
 
 
 def validate_binding():
-    require(type(RUN) is int and RUN > 0, "code81 candidate run not verified")
-    require(isinstance(HEAD, str) and re.fullmatch(r"[0-9a-f]{40}", HEAD), "code81 candidate head not verified")
+    require(type(RUN) is int and RUN > 0, "code82 candidate run not verified")
+    require(isinstance(HEAD, str) and re.fullmatch(r"[0-9a-f]{40}", HEAD), "code82 candidate head not verified")
     require(RUN != 51378529908 and HEAD != "cabde5a1558d2dc8cf94d241df0603550acbd761", "retired code77 candidate binding")
     require(RUN != 51474335912 and HEAD != "0a2cb9e4d165bea03c56bb47197cd6041f681862", "retired code78 candidate binding")
     require(RUN != 51504348918 and HEAD != "29deb5fb78d68234ff9d1d3ea9b063a29026f926", "retired code79 candidate binding")
     require(RUN != 51511953420 and HEAD != "f91de76b1790d3edc3987f9bafe46aa8762282b4", "retired code80 candidate binding")
+    require(RUN != 51514836285 and HEAD != "9a1932939019a05cfae4a8d2d8c198f0ad6d171d", "retired code81 candidate binding")
 
 
 def validate_pin(pin):
@@ -96,7 +104,8 @@ def validate_pin(pin):
     require(all(pin[key] != CODE78_PIN[key] for key in ("artifact_id", "archive_sha256", "apk_sha256")), "retired code78 candidate pin")
     require(all(pin[key] != CODE79_PIN[key] for key in ("artifact_id", "archive_sha256", "apk_sha256")), "retired code79 candidate pin")
     require(all(pin[key] != CODE80_PIN[key] for key in ("artifact_id", "archive_sha256", "apk_sha256")), "retired code80 candidate pin")
-    require(pin == VERIFIED_PIN, "pin differs from independently verified code81 artifact")
+    require(all(pin[key] != CODE81_PIN[key] for key in ("artifact_id", "archive_sha256", "apk_sha256")), "retired code81 candidate pin")
+    require(pin == VERIFIED_PIN, "pin differs from independently verified code82 artifact")
 
 
 def require_seed_binding(pin, manifest):
@@ -104,7 +113,7 @@ def require_seed_binding(pin, manifest):
     require(isinstance(manifest, dict) and manifest.get("version") == TAG[1:]
             and manifest.get("apk_name") == APK, "wrong revised candidate seed identity")
     require(manifest.get("sha256") == pin["apk_sha256"] and type(manifest.get("size")) is int
-            and manifest["size"] == pin["apk_size"], "seed does not match verified code81 pin")
+            and manifest["size"] == pin["apk_size"], "seed does not match verified code82 pin")
 
 
 def load_candidate_materials(root=ROOT):
@@ -165,7 +174,7 @@ def verify_archive(archive, dest, pin, size, manifest):
 
 def verify_badging(badging, certs):
     packages = [line for line in badging.splitlines() if line.startswith("package:")]
-    require(len(packages) == 1 and re.match(r"^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='81' versionName='0[.]42[.]0'( |$)", packages[0]), "wrong candidate package metadata")
+    require(len(packages) == 1 and re.match(r"^package: name='xyz[.]fenever[.]assistant[.]native' versionCode='82' versionName='0[.]42[.]0'( |$)", packages[0]), "wrong candidate package metadata")
     require(not any(line.startswith("application-debuggable") for line in badging.splitlines()), "debuggable candidate")
     lines = certs.splitlines()
     require([line for line in lines if line.startswith("Verified using v2 scheme (APK Signature Scheme v2):")] ==
