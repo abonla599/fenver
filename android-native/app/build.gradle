@@ -4,6 +4,14 @@ plugins {
     id "org.jetbrains.kotlin.plugin.serialization"
 }
 
+// An explicitly configured staging install is a different application from both
+// the official release and the existing standalone debug preview. Only a plain
+// HTTPS origin string can enter generated Java source; runtime validates its host.
+def stagingInput = providers.gradleProperty("fenverStagingOrigin").orElse("").get()
+def stagingOrigin = stagingInput ==~ /https:\/\/[a-z0-9.]+(:[0-9]{1,5})?/ ? stagingInput : ""
+def stagingNamespace = java.security.MessageDigest.getInstance("SHA-256")
+    .digest(stagingOrigin.getBytes("UTF-8")).encodeHex().toString().substring(0, 24)
+
 android {
     namespace "xyz.fenever.assistant.nativeapp"
     compileSdk 34
@@ -24,6 +32,7 @@ android {
         // 从客户端数，后端侧由 backend/tests/test_apk_release_discipline.py 数。
         // 旧 WebView 壳那份"三个值同主机名"的同族约束随壳于 2026-10-08 退役。
         buildConfigField "String", "DEFAULT_BASE_URL", "\"https://ai.fenever.xyz\""
+        buildConfigField "boolean", "STAGING_ONLY", "false"
     }
 
     signingConfigs {
@@ -52,6 +61,15 @@ android {
             if (System.getenv("APK_KEYSTORE")) {
                 signingConfig signingConfigs.release
             }
+        }
+        staging {
+            initWith debug
+            applicationIdSuffix ".staging.p" + stagingNamespace
+            versionNameSuffix "-staging"
+            matchingFallbacks = ["debug"]
+            signingConfig signingConfigs.debug
+            buildConfigField "boolean", "STAGING_ONLY", "true"
+            buildConfigField "String", "DEFAULT_BASE_URL", "\"" + stagingOrigin + "\""
         }
     }
 

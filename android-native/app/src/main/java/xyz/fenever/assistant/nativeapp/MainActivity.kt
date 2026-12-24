@@ -46,7 +46,7 @@ class MainActivity : ComponentActivity() {
         thread(name = "apk-sweep") { sweepStaleApks(applicationContext) }
         // 单主题：色板只有官网墨绿一套，没有外观偏好要灌。
         setContent {
-            AiTheme { AppRoot() }
+            AiTheme { if (BuildConfig.STAGING_ONLY) StagingAppRoot { AppRoot() } else AppRoot() }
         }
     }
 }

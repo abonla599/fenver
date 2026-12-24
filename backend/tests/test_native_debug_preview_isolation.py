@@ -8,7 +8,10 @@ def test_preview_debug_only_and_official_release_not_renamed():
     debug = gradle.split("debug {", 1)[1].split("}", 1)[0]
     assert 'applicationIdSuffix ".v042avatar.mvvm.preview"' in debug
     assert 'versionNameSuffix "-v042-avatar-preview"' in debug
-    assert gradle.count("applicationIdSuffix") == 1
+    release = gradle.split("    buildTypes {", 1)[1].split("release {", 1)[1].split("    staging {", 1)[0]
+    assert "applicationIdSuffix" not in release
+    assert gradle.count("applicationIdSuffix") == 2
+    assert 'applicationIdSuffix ".staging.p" + stagingNamespace' in gradle
     manifest = ET.parse(APP / "src/debug/AndroidManifest.xml").getroot()
     p = manifest.find("uses-permission")
     assert p.attrib["{http://schemas.android.com/apk/res/android}name"] == "android.permission.REQUEST_INSTALL_PACKAGES"

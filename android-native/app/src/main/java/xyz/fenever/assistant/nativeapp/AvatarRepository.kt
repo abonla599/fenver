@@ -36,6 +36,7 @@ internal sealed interface AvatarChoice {
 internal object AvatarRepository {
     private val json = Json { ignoreUnknownKeys = true }
     private val transport = AvatarTransport(OkHttpClient.Builder()
+        .stagingBoundary()
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS).build())
 

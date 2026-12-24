@@ -61,3 +61,21 @@ jobs:
           name: ai-assistant-native-debug
           path: android-native/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      # Compile the isolated test-server variant using a reserved emulator address.
+      # JVM tests + assemble do not launch the app or contact any staging service.
+      # The output stays on the runner: never upload/publish as an official APK.
+      - name: Test and assemble staging-only APK (compile verification)
+        run: |
+          gradle -p android-native --no-daemon --stacktrace \
+            -PfenverStagingOrigin=https://10.0.2.2:18000 \
+            testStagingUnitTest assembleStaging 2>&1 | tee native-staging-build.log
+          exit "${PIPESTATUS[0]}"
+
+      - name: Publish staging build errors as annotations
+        if: failure()
+        run: |
+          if [ -f native-staging-build.log ]; then
+            grep -E "^e: |error:|FAILURE|> Task .* FAILED" native-staging-build.log | head -n 30 |
+              while IFS= read -r line; do echo "::error::${line}"; done
+          fi

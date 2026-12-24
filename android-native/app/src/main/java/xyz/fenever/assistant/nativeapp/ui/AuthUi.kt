@@ -53,6 +53,7 @@ import kotlinx.coroutines.withContext
 import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.ApiException
 import xyz.fenever.assistant.nativeapp.AuthResult
+import xyz.fenever.assistant.nativeapp.BuildConfig
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderStore
@@ -172,7 +173,8 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                 hint = if (e is ApiException)
                     "登录失败：" + e.message
                 else {
-                    serverFixOpen = true; "网络不可达，检查服务地址"
+                    if (BuildConfig.STAGING_ONLY) "测试环境不可达，请检查测试服务或重新打开应用"
+                    else { serverFixOpen = true; "网络不可达，检查服务地址" }
                 }
                 pass = ""
             } finally { finish(lease) }
@@ -308,7 +310,7 @@ fun AuthScreen(initialMode: String = "login", onBack: (() -> Unit)? = null,
                 Column(Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
 
-                    if (serverFixOpen) {
+                    if (!BuildConfig.STAGING_ONLY && serverFixOpen) {
                         Row(Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically) {

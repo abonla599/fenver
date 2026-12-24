@@ -224,6 +224,7 @@ object Api {
     private val JSON_MT = "application/json".toMediaType()
 
     private val client = OkHttpClient.Builder()
+        .stagingBoundary()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.MINUTES)   // 流式回答与工具循环都从这条线路上走
         .writeTimeout(2, TimeUnit.MINUTES)
@@ -235,6 +236,7 @@ object Api {
      * GET 单列一条快线：连接 10 秒、读 15 秒封顶；POST/PUT/DELETE、上传与票据字节
      * 照旧走大超时那条——付费的生成长答不许被 15 秒掐断。 */
     private val metaClient = OkHttpClient.Builder()
+        .stagingBoundary()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)

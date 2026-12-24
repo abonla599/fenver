@@ -66,7 +66,7 @@ private const val APK_MAX_BYTES = 16L * 1024 * 1024
 private const val REFRESH_MS = 30L * 60L * 1000L
 
 object Updater {
-    private val preview = BuildConfig.APPLICATION_ID.endsWith(".mvvm.preview")
+    private val preview = BuildConfig.STAGING_ONLY || BuildConfig.APPLICATION_ID.endsWith(".mvvm.preview")
     private val main = Handler(Looper.getMainLooper())
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 

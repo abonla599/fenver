@@ -586,7 +586,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
                 val fileName = ExportName.exportFileName(title)
                 var queued = false
                 check(intent.current(Prefs.requestIdentity())) { "导出所属账号或服务器已变化" }
-                val downloadId = try {
+                // DownloadManager can follow redirects outside our fixed-origin client.
+                // Staging uses the existing private one-shot ticket transport instead.
+                val downloadId = if (BuildConfig.STAGING_ONLY) null else try {
                     SessionDownloads.enqueue(ctx,
                         intent.identity.server.trimEnd('/') + ticket.path, fileName)
                 } catch (e: Exception) {

@@ -67,8 +67,11 @@ object Prefs {
     }
 
     var baseUrl: String
-        @Synchronized get() = sp.getString("base_url", null) ?: BuildConfig.DEFAULT_BASE_URL
+        @Synchronized get() = if (BuildConfig.STAGING_ONLY)
+            StagingNetwork.origin?.toString()?.removeSuffix("/").orEmpty()
+        else sp.getString("base_url", null) ?: BuildConfig.DEFAULT_BASE_URL
         @Synchronized set(value) {
+            check(!BuildConfig.STAGING_ONLY) { "测试版服务地址固定" }
             identityGeneration++
             sp.edit().putString("base_url", value.trim().trimEnd('/')).apply()
         }
@@ -494,6 +497,7 @@ object Prefs {
     /* 换服务器等于换一个身份世界：所有身份在新地址上都不作数，清凭据回登录页。 */
     @Synchronized
     fun setBaseUrlAndReauth(url: String) {
+        if (BuildConfig.STAGING_ONLY) return
         baseUrl = url
         clearAuth()
     }
