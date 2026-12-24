@@ -83,7 +83,7 @@ def test_only_exact_tag_skips_rebuild_and_promotes_before_standard_verification(
     workflow=yaml.safe_load((ROOT/'.github/workflows/release-apk.yml').read_text())
     steps=[step for step in workflow['jobs']['release']['steps'] if 'name' in step]
     named={s['name']:s for s in steps}; names=list(named)
-    guard="github.ref != 'refs/tags/v0.42.0'"
+    guard="github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'"
     for prefix in ('SIGNING KEY MISSING','SIGNING KEY CORRUPTED','SIGNING KEY UNREADABLE','Assemble release APK'):
         assert next(s for s in steps if s['name'].startswith(prefix))['if']==guard
     promotion='Retrieve exact tested v0.42.0 signed candidate'

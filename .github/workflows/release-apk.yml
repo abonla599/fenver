@@ -60,6 +60,10 @@ jobs:
           ref = os.environ["GITHUB_REF_NAME"]
           note = pathlib.Path("docs/releases") / (ref + ".md")
           server_only = False
+          if ref == "v0.43.0":
+              from release_marker import note_scope_value
+              if note_scope_value(".", ref) != ("installer", None):
+                  raise SystemExit("v0.43 must be a paired installer release")
           if note.is_file():
               found, value = scope_from_text(note.read_text(encoding="utf-8"))
               server_only = found and value == SCOPE_SERVER_ONLY
@@ -143,6 +147,10 @@ jobs:
           fi
           echo "release-notes=ok ${release_note}"
 
+      - name: Validate v0.43.0 candidate dispatch before signing
+        if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
+        run: python3 tools/promote_v043_candidate.py --pre-sign
+
       # 签名密钥从 Secrets 落盘。为什么这步必须先于构建、缺了就直接失败而不是退回去
       # 签一把新的：Android 覆盖安装判的是签名，不是版本号。之前这里跑 assembleDebug，
       # 而 runner 每次现造一把 debug keystore——实测 v0.15 与 v0.16 两个 Release 的
@@ -154,7 +162,7 @@ jobs:
       # 错误正文只有登录的人看得见。而这几步存在的意义恰恰是"红得让人看懂"——
       # 不用登录，看哪一步红了就知道该重贴哪个 secret。
       - name: "SIGNING KEY MISSING -> 没贴上来：secret APK_KEYSTORE_BASE64"
-        if: github.ref != 'refs/tags/v0.42.0'
+        if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'
         env:
           KEY_B64: ${{ secrets.APK_KEYSTORE_BASE64 }}
         run: |
@@ -170,7 +178,7 @@ jobs:
           echo "APK_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
       - name: "SIGNING KEY CORRUPTED -> 重贴 secret APK_KEYSTORE_BASE64（粘贴掉字了）"
-        if: github.ref != 'refs/tags/v0.42.0'
+        if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'
         env:
           # 这不是秘密：它是那把密钥**文件**的 SHA-256，知道摘要推不出内容。它存在的理由
           # 是把"粘贴时坏了一个字符"从一次猜谜变成一句明说——base64 掉一个字符通常照样
@@ -188,7 +196,7 @@ jobs:
           fi
 
       - name: "SIGNING KEY UNREADABLE -> 重贴 secret APK_KEYSTORE_PASSWORD / APK_KEY_ALIAS"
-        if: github.ref != 'refs/tags/v0.42.0'
+        if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'
         env:
           APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
           APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
@@ -211,7 +219,7 @@ jobs:
             | while IFS= read -r line; do echo "::notice::pinned signing key: $line"; done
 
       - name: Assemble release APK
-        if: github.ref != 'refs/tags/v0.42.0'
+        if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'
         env:
           APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
           APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
@@ -236,6 +244,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/promote_v042_candidate.py
+
+      - name: Retrieve exact tested v0.43.0 signed candidate
+        if: github.ref == 'refs/tags/v0.43.0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/promote_v043_candidate.py
 
       # 把签进包里的那把钥匙的指纹打进日志：以后再出"用户装不上"，第一件事就是
       # 比对两个 Release 的这行输出，而不是靠人回忆签名是哪把。
@@ -616,6 +630,21 @@ jobs:
 
       # 普通 tag lane 会重新构建；0.42 必须提升已验的候选原字节。同证书/版本并不证明字节相同。实际即将上传的
       # APK 必须与本版签名种子逐字节一致，否则禁止发布（不替代本地部署验收）。
+      - name: Verify and stage v0.43.0 code83 signed candidate
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0430-final-code83-candidate'
+        run: python3 tools/promote_v043_candidate.py --stage
+
+      - name: Upload v0.43.0 code83 signed candidate (not a Release)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/release-prep/v0430-final-code83-candidate'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-0.43.0-code83-signed-candidate
+          path: |
+            candidate-output/fenver-0.43.0.apk
+            candidate-output/fenver-0.43.0.apk.sha256
+          retention-days: 3
+          if-no-files-found: error
+
       - name: Verify publish APK against signed seed manifest
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -698,7 +727,9 @@ jobs:
           printf '\nAPK-SHA256: %s\n' "$1" >> notes.md
           grep -c '^APK-SHA256: [0-9a-f]\{64\}$' notes.md | grep -q '^1$' \
             || { echo "::error::校验值行没写进去或形状不对，壳会把这版判成不可安装"; exit 1; }
-          if gh release view "$tag" >/dev/null 2>&1; then
+          if [ "$tag" = "v0.43.0" ]; then
+            python3 tools/promote_v043_candidate.py --publish notes.md
+          elif gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$file" --clobber
             gh release edit "$tag" --notes-file notes.md
           else

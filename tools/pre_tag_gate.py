@@ -873,6 +873,25 @@ def check_v042_candidate_materials(root: str, runtime: bool):
         return False, str(exc)
 
 
+def check_v043_candidate_materials(root: str, runtime: bool):
+    """Require the independently recorded exact 0.43 candidate, without waivers."""
+    from pathlib import Path
+    try:
+        from promote_v043_candidate import (
+            load_candidate_materials, require_seed_binding, verify_candidate_source,
+        )
+        pin, _seed = load_candidate_materials(Path(root))
+        verify_candidate_source(pin, Path(root))
+        if runtime:
+            manifest, why, path = load_announcement(root)
+            if manifest is None:
+                return False, "runtime manifest unavailable: " + why
+            require_seed_binding(pin, manifest)
+        return True, "verified code83 candidate binding"
+    except (ImportError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="block tagging unless the LIVE build is the target version")
     ap.add_argument("--expect", required=True,
@@ -909,6 +928,16 @@ def main(argv=None) -> int:
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+    if tag == "v0.43.0":
+        if note_scope_value(root, tag) != ("installer", None):
+            return _fail("v043-requires-paired-installer-scope")
+        if args.allow_unreachable or args.backend_only or args.no_versionname_check:
+            return _fail("v043-paired-gate-does-not-allow-waivers")
+        if args.health_url != DEFAULT_HEALTH_URL or args.local_health_url != DEFAULT_LOCAL_HEALTH_URL:
+            return _fail("v043-requires-canonical-health-urls")
+        if not args.pre_build and not args.check_local:
+            return _fail("v043-requires-local-and-live-build-checks")
+
     # 0) 构建之前的产源预检（#113）：只跑这一格，且**没有任何降级旗**。把它与那几面旗
     #    一起带上不是"多跑一面判据"，而是操作者以为那面旗能在这里起作用——按本仓库的
     #    既有口径（一个不生效的开关不许看起来像一条判据），当场拒掉。
@@ -930,6 +959,11 @@ def main(argv=None) -> int:
                 if not revision_ok:
                     return _fail("v042-candidate-unverified: " + revision_detail)
                 print("PRETAG v042-candidate=ok " + revision_detail)
+            if tag == "v0.43.0":
+                revision_ok, revision_detail = check_v043_candidate_materials(root, runtime=False)
+                if not revision_ok:
+                    return _fail("v043-candidate-unverified: " + revision_detail)
+                print("PRETAG v043-candidate=ok " + revision_detail)
             print("PRETAG pre-build=ok %s" % detail)
             return 0
         print("PRETAG pre-build=REFUSED token=%s %s" % (token, detail))
@@ -1071,6 +1105,12 @@ def main(argv=None) -> int:
         if not revision_ok:
             return _fail("v042-candidate-unverified: " + revision_detail)
         print("PRETAG v042-candidate=ok " + revision_detail)
+
+    if tag == "v0.43.0":
+        revision_ok, revision_detail = check_v043_candidate_materials(root, runtime=True)
+        if not revision_ok:
+            return _fail("v043-candidate-unverified: " + revision_detail)
+        print("PRETAG v043-candidate=ok " + revision_detail)
 
     # 6) 泄露隔离闸：**任何一个还可能被推出去的 ref 能走到被隔离的提交，就不许封这一版**。
     #    放在 PASS 之前、五条判据都跑完之后：沿用第 5 条"挂最后"的手法，前面各条的红先按
