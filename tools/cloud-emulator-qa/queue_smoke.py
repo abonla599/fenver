@@ -54,6 +54,32 @@ def click(label):
     root,_,_=wait_label(label)
     tap(choose_clickable(root,label))
 
+def click_login_submit():
+    # AuthHeading and AuthGo both display 登录. The actual submit action
+    # is the lower primary control, immediately above the navigation links.
+    root,_=snapshot_for(["登录","忘记密码","立即注册"])
+    matches=[n for n in node_matches(root,"登录") if n.get("enabled")=="true"]
+    nav_y=min(bounds(single(root,"忘记密码"))[1],bounds(single(root,"立即注册"))[1])
+    button_matches=[n for n in matches if n.get("class")=="android.widget.Button"
+                    and bounds(n)[1]<nav_y]
+    if button_matches:
+        by_bounds={n.get("bounds"):n for n in button_matches}
+        if len(by_bounds)==1:
+            tap(next(iter(by_bounds.values())))
+            return
+    # Some Compose versions export the primary control's label without
+    # the Android Button class. The form layout still distinguishes it
+    # from the heading. Require an unambiguous lower location.
+    below_heading=[n for n in matches if bounds(n)[1]<nav_y]
+    by_bounds={n.get("bounds"):n for n in below_heading}
+    ranked=sorted(by_bounds.values(),key=lambda n:bounds(n)[1],reverse=True)
+    if len(ranked)>=2 and bounds(ranked[0])[1]>bounds(ranked[1])[1]:
+        tap(ranked[0])
+        return
+    diagnostics=[{k:n.get(k) for k in ("class","clickable","enabled","bounds")}
+                 for n in matches]
+    raise RuntimeError("Login submit control not unique: "+json.dumps(diagnostics))
+
 def type_text(value):
     # Restricted to synthetic alphanumeric credentials and test data.
     if not re.fullmatch(r"[A-Za-z0-9]+", value):
@@ -178,7 +204,7 @@ def main():
     click("请输入密码")
     type_text(config["password"])
     hide_ime()
-    click("登录")
+    click_login_submit()
     wait_label("问问 Fenver",60)
     wait_label("Fenver，切换模型：Synthetic fixture",60)
 
