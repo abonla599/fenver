@@ -2357,6 +2357,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Physical keyboard focus may keep the field mounted; it must never masquerade
     // as visible software IME (which would prevent a dismissed keyboard collapsing).
     val hardwareTyping = hardwareKeyboardConnected && hardwareInputLease
+    // AnimatedContent can retain a gesture callback captured before the IME opened.
+    // The shared current layer is a stable State read at both render and gesture-up,
+    // rather than re-evaluating a stale callback's captured Boolean values.
+    val currentBlankDismissTarget by rememberUpdatedState(
+        blankDismissTarget(attachOpen, keyboardUp || fieldPending || hardwareTyping))
     val voiceArmed = input.text.isEmpty() && !busy && !voice.listening &&
         !voice.finalizing && !preparingSend && !voiceMode && !keyboardUp && !fieldPending && !hardwareTyping
     LaunchedEffect(fieldPending, keyboardUp) {
@@ -2785,8 +2790,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { card ->
                     val dismissTicket = navigation.capture()
-                    val dismissTarget = blankDismissTarget(attachOpen,
-                        keyboardUp || fieldPending || hardwareTyping)
+                    val dismissTarget = currentBlankDismissTarget
                     fun dismissBlankFromCard(ticket: SessionReadTicket, target: BlankDismissTarget) {
                         // Respect the current layer and both the owner and session captured
                         // before the tap. Never dismiss a new route after a delayed up.
@@ -2797,8 +2801,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             drawerState.currentValue == DrawerValue.Closed &&
                             drawerState.targetValue == DrawerValue.Closed) {
                             // The layer must still be the one captured at down.
-                            if (target == blankDismissTarget(attachOpen,
-                                    keyboardUp || fieldPending || hardwareTyping)) {
+                            if (target == currentBlankDismissTarget) {
                                 when (target) {
                                     BlankDismissTarget.Attachments -> attachOpen = false
                                     BlankDismissTarget.Keyboard -> stashIme()

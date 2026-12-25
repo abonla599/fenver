@@ -61,7 +61,12 @@ def test_blank_tap_observes_final_pass_without_consuming_or_route_leakage():
     assert "target = if (live && !voice.listening) dismissTarget else null" in placement
     assert "drawerCurrent() && navigation.current(ticket, ::identityCurrent)" in placement
     assert "!modelMenuOpen && settingsRoute == null && fileMetadataRoute == null" in placement
-    assert "target == blankDismissTarget(attachOpen," in placement
+    # The live layer holder must be read at render AND pointer-up; a callback
+    # captured before an IME transition must not compare stale booleans.
+    assert "val currentBlankDismissTarget by rememberUpdatedState(" in CHAT
+    assert "blankDismissTarget(attachOpen, keyboardUp || fieldPending || hardwareTyping)" in CHAT
+    assert "val dismissTarget = currentBlankDismissTarget" in placement
+    assert "target == currentBlankDismissTarget" in placement
     assert "BlankDismissTarget.Attachments -> attachOpen = false" in placement
     assert "BlankDismissTarget.Keyboard -> stashIme()" in placement
     # The callback dismisses only the requested layer; no edit, send or OS grant.
