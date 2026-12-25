@@ -3047,16 +3047,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         namedSession = sessionId.isNotEmpty(),
                         sameActiveScope = outgoingPreflight.activeTicket?.scope == turnScope(),
                     )
+                    val editorLeaseAtRender = bucketAtRender.state.editorLease
                     InputCard(
-                        input = input, onInput = { edited ->
-                            if (composer.isActive(bucketAtRender) && quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()) {
+                        input = input, editorLease = editorLeaseAtRender, onInput = { edited ->
+                            if (bucketAtRender.state.ownsEditor(editorLeaseAtRender) &&
+                                composer.isActive(bucketAtRender) && quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()) {
                                 homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)
                                 input = edited
                             }
                         },
                         focusRequester = inputFocus,
                         bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY,
-                        onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
+                        onSendKey = {
+                            if (bucketAtRender.state.ownsEditor(editorLeaseAtRender))
+                                sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)
+                        },
                         attachOpen = attachOpen,
                         onToggleAttach = {
                             if (composerRenderCurrent()) { attachOpen = !attachOpen; modelMenuOpen = false }
@@ -3917,7 +3922,7 @@ private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
+private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFieldValue) -> Unit,
                       focusRequester: FocusRequester,
                       bodyRecommendationFocus: Boolean,
                       onSendKey: () -> Unit,
@@ -4021,6 +4026,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                         } else {
                             CompositionLocalProvider(
                                 LocalTextToolbar provides nativeToolbar) {
+                            key(editorLease) {
                             BasicTextField(
                                 value = input, onValueChange = onInput,
                                 textStyle = composerTextStyle,
@@ -4047,6 +4053,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                     }
                                 },
                             )
+                            }
                             }
                         }
                     }

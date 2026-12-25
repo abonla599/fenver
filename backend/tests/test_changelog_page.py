@@ -389,6 +389,108 @@ def test_code84_pre_sign_exception_is_strictly_limited_to_candidate_ci():
         assert not _pending_code84_candidate(**(args | difference)), difference
 
 
+_CODE84_PREVIEW_REF = "refs/heads/test/natural-chat-compact-stage1"
+_CODE84_PREVIEW_BASE = "354975e9134d8f562f2f2ae9269ea6f9fcd8edf3"
+
+
+def _pending_code84_preview(releases, manifest, declared, code, ref,
+                            repository, event, github_actions, pin_present,
+                            verified_previous_seed, verified_preview_source):
+    """An isolated preview may describe a candidate, never a current download."""
+    android = [r for r in releases if not r.get("server_only")]
+    versions = [r["version"] for r in android]
+    return (
+        github_actions == "true"
+        and repository == "abonla599/fenver"
+        and event == "push"
+        and ref == _CODE84_PREVIEW_REF
+        and declared == "0.44.0" and code == "84"
+        and manifest == "0.43.0"
+        and versions[:2] == ["0.44.0", "0.43.0"]
+        and versions.count("0.44.0") == 1
+        and str(android[0].get("intro", "")).startswith("候选说明（尚未发布）：")
+        and not pin_present
+        and verified_previous_seed
+        and verified_preview_source
+    )
+
+
+def _real_pending_code84_preview(releases, manifest):
+    ref = os.environ.get("GITHUB_REF")
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_REPOSITORY") != "abonla599/fenver"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or ref != _CODE84_PREVIEW_REF):
+        return False
+    gradle = (REPO_ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
+    codes = re.findall(r'^\s*versionCode\s+(\d+)\s*$', gradle, re.M)
+    if len(codes) != 1:
+        return False
+    try:
+        head = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"], timeout=30,
+        ).decode("ascii").strip()
+        subprocess.check_call(
+            ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor",
+             _CODE84_PREVIEW_BASE, head],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+        tag = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "refs/tags/v0.43.0^{commit}"],
+            timeout=30,
+        ).decode("ascii").strip()
+        seed = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "show",
+             "refs/tags/v0.43.0:backend/app/web/site/version.json"],
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    verified_previous_seed = (
+        tag == "8ba03053d55176348e61c8a7b1979f7fbc5c3d53"
+        and seed == MANIFEST.read_bytes()
+    )
+    return _pending_code84_preview(
+        releases, manifest, _gradle_version_name(), codes[0], ref,
+        os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_EVENT_NAME"),
+        os.environ.get("GITHUB_ACTIONS"),
+        (REPO_ROOT / "tools/v044-code84-candidate-artifact.json").exists(),
+        verified_previous_seed,
+        head == os.environ.get("GITHUB_SHA"),
+    )
+
+
+def test_code84_preview_exception_is_nonrelease_and_requires_an_honest_note():
+    releases = [
+        {"version": "0.44.0", "server_only": False,
+         "intro": "候选说明（尚未发布）：交互测试。"},
+        {"version": "0.43.0", "server_only": False, "intro": "已发布。"},
+    ]
+    args = dict(releases=releases, manifest="0.43.0", declared="0.44.0",
+                code="84", ref=_CODE84_PREVIEW_REF, repository="abonla599/fenver",
+                event="push", github_actions="true", pin_present=False,
+                verified_previous_seed=True, verified_preview_source=True)
+    assert _pending_code84_preview(**args)
+    # The existing formal-candidate exception remains limited to its own ref.
+    assert not _pending_code84_candidate(
+        **{k: v for k, v in args.items() if k != "verified_preview_source"})
+    for difference in (
+        {"ref": "refs/heads/main"}, {"ref": "refs/tags/v0.44.0"},
+        {"ref": "refs/heads/develop"},
+        {"ref": "refs/heads/release-prep/v0440-final-code84-candidate"},
+        {"ref": "refs/heads/test/some-other-preview"},
+        {"repository": "other/fenver"}, {"event": "pull_request"},
+        {"github_actions": "false"}, {"declared": "0.45.0"},
+        {"code": "85"}, {"manifest": "0.41.0"}, {"pin_present": True},
+        {"verified_previous_seed": False}, {"verified_preview_source": False},
+        {"releases": []}, {"releases": releases[:1]},
+        {"releases": releases[1:]},
+        {"releases": [releases[0], releases[0], releases[1]]},
+        {"releases": [releases[0] | {"intro": "已发布。"}, releases[1]]},
+        {"releases": [releases[0] | {"server_only": True}, releases[1]]},
+    ):
+        assert not _pending_code84_preview(**(args | difference)), difference
+
+
 def test_the_headline_version_is_one_people_can_actually_install():
     """Regression contract: the headline version is one people can actually install."""
 
@@ -397,7 +499,8 @@ def test_the_headline_version_is_one_people_can_actually_install():
     manifest = _manifest_installable()
     assert head, "更新日志里一条可安装的条目都没有：页面那句「最新版本」将无处可取"
     assert (head == manifest or _real_pending_code83_candidate(_artifact_releases(), manifest)
-            or _real_pending_code84_candidate(_artifact_releases(), manifest)), (
+            or _real_pending_code84_candidate(_artifact_releases(), manifest)
+            or _real_pending_code84_preview(_artifact_releases(), manifest)), (
         f"更新日志播的最新可安装版本是 v{head}，而清单里能下载的包是 v{manifest}——"
         "要么有一版服务端单独发版的说明漏了 scope 标记（它被当成可安装的那一版播出去了），"
         "要么最新那条可安装的说明/清单被删改过。用户点「下载安卓版」拿到的一定要是"
@@ -763,7 +866,8 @@ def test_the_headline_lock_bites_when_the_newest_installable_note_disappears(tmp
     real_manifest = _manifest_installable()
     assert (_installable_head(real_releases) == real_manifest
             or _real_pending_code83_candidate(real_releases, real_manifest)
-            or _real_pending_code84_candidate(real_releases, real_manifest))
+            or _real_pending_code84_candidate(real_releases, real_manifest)
+            or _real_pending_code84_preview(real_releases, real_manifest))
 
 
 def test_the_not_behind_lock_bites_when_the_android_line_falls_behind(tmp_path):
@@ -925,6 +1029,21 @@ def test_the_generated_artifact_is_a_project_file_not_a_runtime_asset():
                           "backend/app/web/site/changelog.json"],
                          capture_output=True, timeout=60)
     assert res.returncode != 0, "changelog.json 被 .gitignore 挡住了：CI 那次 checkout 里不会有它"
+
+
+def test_code84_preview_renders_the_pending_record_distinct_from_current_download():
+    releases = _artifact_releases()
+    manifest = _manifest_installable()
+    if os.environ.get("GITHUB_REF") != _CODE84_PREVIEW_REF:
+        # Formal release contexts use the existing installer/headline contracts.
+        return
+    assert _real_pending_code84_preview(releases, manifest)
+    out = _render_page(PAGE.read_text(encoding="utf-8"), releases)
+    assert manifest == "0.43.0"
+    assert "v0.44.0（候选说明，尚未发布）" in out["headline"]
+    assert "实际下载以当前发布通道为准" in out["headline"]
+    item = next(row for row in out["listKids"] if row.startswith("article|v0.44.0|"))
+    assert "候选说明 · 尚未发布" in item
 
 
 def test_candidate_log_is_not_a_claim_about_current_download():

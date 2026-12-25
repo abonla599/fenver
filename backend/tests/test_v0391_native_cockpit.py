@@ -219,7 +219,15 @@ def test_native_relay_relay_and_force_next():
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
-    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send and "current(capture) && sentText == text(capture.value).trim()" in _c("ui/ComposerDraftState.kt"), "没判正文是否就是输入框内容"
+    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send
+    draft = _c("ui/ComposerDraftState.kt")
+    assert "capture.contentRevision == contentRevision" in draft
+    assert "text(readDraft()) == text(capture.value)" in draft
+    assert "sentText == text(capture.value).trim()" in draft
+    assert "if (text(readDraft()) != text(value)) contentRevision++" in draft
+    assert "capture.revision == revision && readDraft() == capture.value" in draft
+    assert draft.index("editorLease = Any()", draft.index("fun accepted(")) < draft.index("setDraft(empty())")
+    assert "bucketAtRender.state.ownsEditor(editorLeaseAtRender)" in c and "key(editorLease)" in c
     assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
         "无条件清空输入框：接力发送会抹掉用户新写的草稿"
     assert "Web" not in _block(c, "private fun QueueStrip("), \

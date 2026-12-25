@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 UI = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
@@ -19,7 +20,12 @@ def test_quote_state_has_one_lease_and_rendered_send_cannot_downgrade():
     assert "replyScope?.current() == true" in chat
     assert "origin != currentQuoteOrigin() || !hostCurrent()" in chat
     assert "!composerVm.reply.matches(rendered, origin)" in chat
-    assert "onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
+    keyboard_send = chat.split("onSendKey = {", 1)[1].split("attachOpen = attachOpen", 1)[0]
+    assert "if (bucketAtRender.state.ownsEditor(editorLeaseAtRender))" in keyboard_send
+    assert "sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)" in keyboard_send
+    assert re.search(r"if \(bucketAtRender\.state\.ownsEditor\(editorLeaseAtRender\)\)\s*"
+                     r"sendFromComposer\(input\.text, renderedReply, quoteOriginAtRender, composerFocusAtRender\)", keyboard_send)
+    assert keyboard_send.count("sendFromComposer(") == 1
     assert "onSend = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
 
