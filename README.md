@@ -66,6 +66,8 @@ venv\Scripts\python.exe run_backend.py
 
 正式安装包及已发布功能以 [Releases](https://github.com/abonla599/fenver/releases) 为准。独立测试包不作正式升级使用。
 
+自主定时唤醒和服务端推送提醒尚未实现，已有任务记录持久化不是定时调度。
+
 - [0.43 更新说明](docs/releases/v0.43.0.md)
 - [历史更新说明](docs/releases/)
 
