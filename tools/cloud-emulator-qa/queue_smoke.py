@@ -124,24 +124,44 @@ def composer_diagnostics(root):
             "send":bool(node_matches(root,"发送消息")),
             "queue":bool(node_matches(root,QUEUE))}
 
+def placeholder_intersection(root):
+    # A Compose text label and its merged semantics node may both match the
+    # same placeholder during the collapse transition. Click only a shared
+    # physical area; disjoint/transitioning nodes must settle first.
+    rectangles=[]
+    for node in node_matches(root,"问问 Fenver"):
+        m=re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]",node.get("bounds",""))
+        if m:
+            rect=tuple(map(int,m.groups()))
+            if rect[2]>rect[0] and rect[3]>rect[1]:
+                rectangles.append(rect)
+    if not rectangles:
+        return None
+    x1=max(r[0] for r in rectangles); y1=max(r[1] for r in rectangles)
+    x2=min(r[2] for r in rectangles); y2=min(r[3] for r in rectangles)
+    return ((x1+x2)//2,(y1+y2)//2) if x2>x1 and y2>y1 else None
+
 def focused_composer():
-    # The collapsed composer intentionally mounts its editable field after
-    # a tap. Wait for that real focus transition rather than sending keys
-    # into the previous window or keyboard animation.
-    root,_=ui()
-    if any(n.get("focused")=="true" for n in composer_editors(root)):
-        return
-    tap(choose_clickable(root,"问问 Fenver"))
-    deadline=time.monotonic()+22
-    tapped_editor=False
+    # Prefer the actual editable field when already mounted; otherwise tap
+    # the stable collapsed placeholder and wait for real focus.
+    deadline=time.monotonic()+25
+    tapped_placeholder=False
+    editor_attempts=0
+    last_editor_tap=0
     while time.monotonic()<deadline:
-        time.sleep(.6)
         root,_=ui()
         editors=composer_editors(root)
         if any(n.get("focused")=="true" for n in editors):
             return
-        if len(editors)==1 and not tapped_editor:
-            tap(editors[0]); tapped_editor=True
+        if len(editors)==1 and editor_attempts<2 and time.monotonic()-last_editor_tap>2:
+            tap(editors[0])
+            editor_attempts+=1; last_editor_tap=time.monotonic()
+        elif not editors and not tapped_placeholder:
+            point=placeholder_intersection(root)
+            if point:
+                adb("shell","input","tap",str(point[0]),str(point[1]))
+                tapped_placeholder=True
+        time.sleep(.6)
     raise RuntimeError("Composer did not focus: "+json.dumps(composer_diagnostics(root),ensure_ascii=False))
 
 def add_message(text, send_label):
