@@ -59,11 +59,42 @@ jobs:
             echo "Unexpected service on staging port; refusing test" >&2
             exit 1
           fi
-          "$ANDROID_HOME/emulator/emulator" -avd fenver-smoke -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -writable-system -gpu swiftshader_indirect -accel on > "$QA_ARTIFACTS/emulator.log" 2>&1 &
+          # These diagnostics run before any app, credentials or fixture are created.
+          df -h "$ANDROID_HOME" "$HOME"
+          free -h
+          adb start-server
+          emulator="$ANDROID_HOME/emulator/emulator"
+          "$emulator" -version
+          "$emulator" -avd fenver-smoke -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -writable-system -gpu swiftshader -memory 2048 -cores 2 -accel on > "$QA_ARTIFACTS/emulator.log" 2>&1 &
           ep=$!
           trap 'adb emu kill >/dev/null 2>&1 || true; kill "$ep" >/dev/null 2>&1 || true; wait "$ep" || true' EXIT
-          timeout 150 adb wait-for-device
-          timeout 240 bash -c 'until [[ $(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") = 1 ]]; do sleep 3; done'
+          boot_diagnostics() {
+            adb devices -l || true
+            grep -Ei 'FATAL|ERROR|WARNING|PANIC|disk space|failed|AVD|renderer' "$QA_ARTIFACTS/emulator.log" | tail -n 45 || true
+          }
+          connected=false
+          for _ in $(seq 1 120); do
+            if ! kill -0 "$ep" 2>/dev/null; then
+              echo 'Emulator exited before ADB connected' >&2
+              boot_diagnostics
+              exit 1
+            fi
+            if [[ $(timeout 5 adb get-state 2>/dev/null || true) == device ]]; then
+              connected=true
+              break
+            fi
+            sleep 3
+          done
+          if [[ "$connected" != true ]]; then
+            echo 'Timed out waiting for emulator ADB' >&2
+            boot_diagnostics
+            exit 1
+          fi
+          if ! timeout 360 bash -c 'until [[ $(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r") = 1 ]]; do sleep 3; done'; then
+            echo 'Emulator Android boot did not complete' >&2
+            boot_diagnostics
+            exit 1
+          fi
           adb shell input keyevent KEYCODE_WAKEUP
           adb shell wm dismiss-keyguard || true
           adb shell settings put global window_animation_scale 0
