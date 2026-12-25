@@ -438,6 +438,22 @@ private fun TracePanel(items: List<TraceItem>, expanded: Boolean, liveLabel: Str
                        onToggle: () -> Unit, onOpenUrl: (String) -> Unit) {
     val pages = items.filter { it.kind == "search" }.sumOf { it.results.size }
     val steps = items.count { it.kind != "omitted" }
+    // A settled chat-only trace is an optional inline disclosure, not a big
+    // task panel. Never compact a tool/search/unknown/omitted or pending trace,
+    // live response, or expanded detail; these keep the original progress UI.
+    if (!expanded && liveLabel == null && items.isNotEmpty() &&
+        items.all { it.kind == "thinking" && !it.pending }) {
+        Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+            .clickable(onClickLabel = "查看步骤", onClick = onToggle)
+            .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FenverIcon(FenverIcon.TraceEye, text3Color(), Modifier.size(14.dp))
+            Text("查看 $steps 个步骤", fontSize = 12.sp, color = text3Color())
+            FenverIcon(FenverIcon.ChevronDown, text3Color(), Modifier.size(14.dp))
+        }
+        return
+    }
     // 当前在跑的那一步：工具发出去了还没等到结果 → 报这一步的名字；否则报调用方给的态。
     val running = items.lastOrNull { it.kind == "tool" && it.pending }
     val status = if (running != null)

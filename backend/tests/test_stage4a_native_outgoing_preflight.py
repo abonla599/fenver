@@ -19,7 +19,7 @@ def assert_preflight_contract(chat, state):
     assert "loadModelsNow(::stillPreparing)" in send and "if (!stillPreparing()) return@launch" in send
     assert "outgoingPreflight.bindCreatedSession(previous, turnScope(), created)" in send
     assert "messages != historyAtClick || currentProvider()?.id != provider.id" in send
-    assert "if (queuedItem == null && !intent.attachments.all { it in pending })" in send
+    assert "if (queuedItem == null && (composer.hasUnready || !intent.attachments.all { it in pending }))" in send
     accepted = send.split("onAccepted = {", 1)[1].split("finally {", 1)[0]
     assert "UiMsg(\"user\", intent.text, attachments = intent.attachments)" in accepted
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in accepted

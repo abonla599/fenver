@@ -54,3 +54,17 @@ def test_late_voice_result_never_enters_busy_relay_or_consumes_another_draft_att
     retained = send.split("fun keepVoiceDraft()", 1)[1].split("// Queued dispatch", 1)[0]
     assert "!voiceSource.current(Prefs.requestIdentity())" in retained
     assert "retainVoiceTranscript(input.text, text)" in retained and "pending" not in retained
+
+def test_recovered_final_only_text_is_a_current_origin_draft_not_a_send():
+    chat = (UI / "ChatUi.kt").read_text()
+    deferred = chat.split("voice.onDeferredFinal = ", 1)[1].split("voice.onError = ", 1)[0]
+    assert deferred.index("if (takePress() != null)") < deferred.index("retainVoiceTranscript(input.text, t)")
+    assert "TextFieldValue(retained, selection = TextRange(retained.length))" in deferred
+    assert "voiceMode = false" in deferred
+    assert "sendNow(" not in deferred and "relayQueue" not in deferred
+    assert "pending =" not in deferred and "replyDraft =" not in deferred
+    voice_hold = chat.split("val voiceHoldMod = Modifier.voiceHold(", 1)[1].split("fun setVoiceMode(", 1)[0]
+    assert "!voice.finalizing" in voice_hold and "|| voice.finalizing" in voice_hold
+    # With the recording overlay gone, a new tap must still be able to edit the draft.
+    armed = chat.split("val voiceArmed = ", 1)[1].split("LaunchedEffect(fieldPending", 1)[0]
+    assert "!voice.finalizing" in armed

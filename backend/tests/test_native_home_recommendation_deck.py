@@ -11,7 +11,7 @@ STATE = (DIR / "HomeDeckState.kt").read_text()
 def test_home_requires_current_empty_and_unobstructed_chat():
     gate = UI.split("val homeContentReady =", 1)[1].split("fun chooseHomeSuggestion", 1)[0]
     for check in ("messages.isEmpty()", "!sessionLoading", "!busy", "!streamVisible",
-                  "!keyboardUp", "input.text.isEmpty()", "pending.isEmpty()", "replyDraft == null",
+                  "!keyboardUp", "input.text.isEmpty()", "!hasDraftAttachments()", "replyDraft == null",
                   "!voice.listening", "!historyWritesBlocked()", "taskView?.visible != true"):
         assert check in gate
     assert "key(deckScope)" in DECK
@@ -360,18 +360,18 @@ def assert_home_focus_contract(chat, source, lease):
     gate = chat.split("val homeContentReady =", 1)[1].split("val finalAssistant", 1)[0]
     assert "val focusScope = HomeDeckScope(identityId, homeServer, sessionId, homeEpoch)" in gate
     assert "remember(focusScope) { mutableStateOf<HomeRecommendationFocus?>(null) }" in gate
-    assert "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))" in gate
+    assert "val renderHome = homeContentReady && (voice.listening || (!hasDraftAttachments() && replyDraft == null))" in gate
     assert "val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())" in gate
     assert "val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&" in gate
     assert "selectedHomeRecommendation == null &&" in gate
     focusgate = gate.split("val homeFocusInteractive =", 1)[1].split("val currentHomeFocusAllowed", 1)[0]
-    for predicate in ("homeContentReady && !preparingSend && selectedHomeRecommendation != null", "pending.isEmpty()",
+    for predicate in ("homeContentReady && !preparingSend && selectedHomeRecommendation != null", "!hasDraftAttachments()",
                       "replyDraft == null", "!voice.listening", "!modelMenuOpen", "!attachOpen",
                       "settingsPage == null", "drawerState.currentValue == DrawerValue.Closed",
                       "drawerState.targetValue == DrawerValue.Closed"):
         assert predicate in focusgate
     invalidate = gate.split("LaunchedEffect(homeContentReady", 1)[1]
-    assert "if (!homeContentReady || pending.isNotEmpty() || replyDraft != null || voice.listening)" in invalidate
+    assert "if (!homeContentReady || hasDraftAttachments() || replyDraft != null || voice.listening)" in invalidate
     assert "homeRecommendationFocus = null" in invalidate
     assert "input =" not in invalidate
 
@@ -386,7 +386,7 @@ def assert_home_focus_contract(chat, source, lease):
     assert "!currentHomeFocusAllowed || !hostCurrent()" in dismiss
     assert "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)" in dismiss
     assert "homeRecommendationFocus != expected) return" in dismiss
-    assert "if (expected.canClearDraft(focusScope, input.text) && pending.isEmpty() && currentReply() == null)" in dismiss
+    assert "if (expected.canClearDraft(focusScope, input.text) && !hasDraftAttachments() && currentReply() == null)" in dismiss
     assert 'input = TextFieldValue("")' in dismiss
     assert "homeRecommendationFocus = null" in dismiss
     assert "stashIme()" in dismiss
@@ -477,7 +477,7 @@ def assert_body_action_contract(chat, deck, lease):
     assert "currentFocus == null || currentFocus.mode != HomeRecommendationMode.BODY" in wrapper
     for predicate in ("origin != currentQuoteOrigin()", "!hostCurrent()", "!composerVm.reply.matches(rendered, origin)",
                       "!currentHomeFocusAllowed", "preparingSend", "historyWritesBlocked()", "messages.isNotEmpty()",
-                      "voiceMode", "voice.listening", "attachOpen", "pending.isNotEmpty()", "currentReply() != null",
+                      "voiceMode", "voice.listening", "attachOpen", "hasDraftAttachments()", "currentReply() != null",
                       "rendered != null", "text != input.text",
                       "focusScope != HomeDeckScope(identityId, Prefs.baseUrl, sessionId, sessionEpoch)"):
         assert predicate in wrapper

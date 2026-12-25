@@ -721,3 +721,55 @@ def test_write_failure_after_tool_keeps_safe_durable_recovery_boundary(
         task_center.pool.shutdown()
         assert read(client, owner, tid)["status"] == "completed"
         assert calls == ["tool", "summary", "summary"]
+
+
+def test_running_background_task_does_not_occupy_ordinary_chat_lane(
+        client, owner, enforced, monkeypatch):
+    """A real 202 worker may be held at a deterministic barrier while a user
+    sends an ordinary message in a separate session. This is not a claim that
+    two foreground SSE streams can share the native client's reconciliation slot.
+    """
+    entered, unblock = threading.Event(), threading.Event()
+
+    def held_plan(*args, **kwargs):
+        entered.set()
+        assert unblock.wait(20)
+        return ["整理资料"]
+
+    monkeypatch.setattr(main.orchestrator.planner, "plan", held_plan)
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task",
+                        lambda step, **kw: step + "已完成")
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response",
+                        lambda **kw: "独立任务结果")
+    other = enforced("后台任务乙")
+    try:
+        tid = create(client, owner)
+        assert entered.wait(5), "the actual background worker never entered"
+        assert read(client, owner, tid)["status"] == "running"
+        assert client.get(f"/v1/tasks/{tid}", headers=other).status_code == 404
+        created = client.post("/v1/sessions?model=fake-model", headers=owner)
+        assert created.status_code == 200, created.text
+        sid = created.json()["session_id"]
+        payload = {"session_id": sid, "messages": [{"role": "user", "content": "普通聊天"}]}
+        # No sleep to fake overlap: POST must return before the task's barrier
+        # opens. The fixture's fake model owns no actual network or user data.
+        chat = client.post("/v1/chat", headers=owner, json=payload)
+        assert chat.status_code == 200, chat.text
+        assert chat.json()["reply"] == "（测试回复）"
+        assert not unblock.is_set()
+        assert read(client, owner, tid)["status"] == "running"
+        assert client.post(f"/v1/tasks/{tid}/cancel", headers=other).status_code == 404
+        assert read(client, owner, tid)["status"] == "running"
+        history = client.get(f"/v1/sessions/{sid}", headers=owner)
+        assert history.status_code == 200
+        assert any(m["content"] == "普通聊天" for m in history.json()["messages"])
+        assert not any(m["content"] == "独立任务结果" for m in history.json()["messages"])
+    finally:
+        unblock.set()
+        task_center.pool.shutdown()
+
+    task = read(client, owner, tid)
+    assert task["final_answer"] == "独立任务结果"
+    assert client.get(f"/v1/tasks/{tid}", headers=other).status_code == 404
+    history = client.get(f"/v1/sessions/{sid}", headers=owner).json()["messages"]
+    assert not any(m["content"] == "独立任务结果" for m in history)

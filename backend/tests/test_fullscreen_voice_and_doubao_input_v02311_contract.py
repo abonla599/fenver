@@ -61,11 +61,11 @@ def test_voice_takeover_is_bottom_card():
 
 
 def test_doubao_three_state_input_card():
-    assert "val expanded = composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty(), busy)" in CHAT
+    assert "val expanded = composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty() || canSend)" in CHAT
     assert "openingIme = fieldPending" in CHAT
     policy = _read(UI / "ui" / "ImePresentationPolicy.kt")
-    assert "Boolean = imeVisible || openingIme || hasText || busy" in policy, \
-        "新增明确打字意图，旧条件全部保留：键盘/打字意图/有字/生成中展开为两行"
+    assert "Boolean = imeVisible || openingIme || hasDraft" in policy, \
+        "键盘/打字意图/草稿展开为两行；仅生成中不撑高输入框"
     assert assert_brand_input_placeholder(CHAT), \
         "收起和展开文字输入都使用简短品牌占位"
     # 最新真机反馈：将原声纹入口替换为更直观的麦克风；模式切换路径不变。

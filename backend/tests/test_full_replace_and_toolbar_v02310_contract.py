@@ -45,7 +45,6 @@ def _recording_takeover_is_anchored(src: str) -> bool:
     header = re.search(
         r"Column\(Modifier\.fillMaxWidth\(\)\s*"
         r"\.graphicsLayer\s*\{\s*alpha\s*=\s*if\s*\(voice\.listening\)\s*0f\s+else\s+1f\s*\}\s*"
-        r"\.onSizeChanged\s*\{\s*composerPx\.intValue\s*=\s*it\.height\s*\}\s*"
         r"\.padding\(horizontal = 12\.dp\)\s*\.padding\(top = 4\.dp, bottom = 12\.dp\)\)\s*\{",
         screen)
     if not header:

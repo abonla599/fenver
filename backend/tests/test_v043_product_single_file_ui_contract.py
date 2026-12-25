@@ -9,11 +9,11 @@ CHAT = UI / "ChatUi.kt"
 def test_explicit_product_chat_tool_is_not_attachment_upload():
     source = CHAT.read_text(encoding="utf8")
     page = PAGE.read_text(encoding="utf8")
-    assert 'FenverRow(title = "查找已选文件"' in source
-    assert 'subtitle = "在本机核对文件名，不发送附件"' in source
+    assert 'FenverRow(title = "核对文件信息"' in source
+    assert 'subtitle = "本机核对名称、类型和大小，不发送附件"' in source
     for marker in ('picker.launch("*/*")', 'picker.launch("image/*")', 'camera.launch(null)'):
         assert marker in source
-    entry = source.split('FenverRow(title = "查找已选文件"', 1)[1].split("ContextPage", 1)[0].split("})", 1)[0]
+    entry = source.split('FenverRow(title = "核对文件信息"', 1)[1].split("ContextPage", 1)[0].split("})", 1)[0]
     assert "fileMetadataRoute = SingleFileMetadataRoute(catalogIdentity, navigation.capture())" in entry
     assert "beginAttachment(" not in entry and "sendNow(" not in entry
     assert "SingleFileMetadataDialog(" in source
@@ -45,11 +45,17 @@ def test_non_saveable_route_and_one_shot_explicit_consent():
     assert page.index("gate.approveMetadata(") < page.index("handoff.complete(")
     assert "mount::approve" in page
     assert "routeToken.retire()" in page
-    for line in chat.splitlines():
+    lines = chat.splitlines()
+    for idx, line in enumerate(lines):
         if "sessionId =" in line and "==" not in line and "sessionId = it" not in line:
-            # Every actual session selection write is adjacent to synchronous invalidation.
-            assert ("retireFileMetadataRoute()\n" + line in chat or "\n".join(chat.splitlines()[chat.splitlines().index(line)-2:chat.splitlines().index(line)]).strip().startswith("retireFileMetadataRoute()"))
-    assert "retireFileMetadataRoute()\n        val ticket = navigation.beginRead(id)" in chat
+            # Retire first. Only the synchronous navigation epoch and draft
+            # bookkeeping may intervene before committing a new session.
+            prefix = [s.strip().split("//", 1)[0].rstrip() for s in lines[max(0, idx - 4):idx]]
+            assert "retireFileMetadataRoute()" in prefix
+            between = prefix[prefix.index("retireFileMetadataRoute()") + 1:]
+            assert all(s in {"sessionEpoch++", "composer.drop(sessionId)", "composer.freshLocal()",
+                             "composer.adoptLocal(created.session_id)"} for s in between)
+    assert "retireFileMetadataRoute()\n        composer.select(id)\n        val ticket = navigation.beginRead(id)" in chat
 
 
 def test_query_metadata_only_bounded_and_stale_results_refused():

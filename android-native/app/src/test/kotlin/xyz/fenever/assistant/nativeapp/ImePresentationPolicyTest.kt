@@ -5,24 +5,24 @@ import org.junit.Test
 
 class ImePresentationPolicyTest {
     @Test fun openingIntentHandsOffToVisibleImeWithoutACollapse() {
-        assertFalse(composerExpanded(false, false, false, false))
-        assertTrue(composerExpanded(false, true, false, false))
-        assertTrue(composerExpanded(true, true, false, false))
-        assertTrue(composerExpanded(true, false, false, false))
-        assertFalse(composerExpanded(false, false, false, false))
+        assertFalse(composerExpanded(false, false, false))
+        assertTrue(composerExpanded(false, true, false))
+        assertTrue(composerExpanded(true, true, false))
+        assertTrue(composerExpanded(true, false, false))
+        assertFalse(composerExpanded(false, false, false))
     }
 
     @Test fun expiredRequestCollapsesAndLateVisibilityStillWins() {
         assertTrue(IME_OPEN_REQUEST_TIMEOUT_MS in 1_000L..2_000L)
-        assertTrue(composerExpanded(false, true, false, false))
-        assertFalse(composerExpanded(false, false, false, false))
-        assertTrue(composerExpanded(true, false, false, false))
+        assertTrue(composerExpanded(false, true, false))
+        assertFalse(composerExpanded(false, false, false))
+        assertTrue(composerExpanded(true, false, false))
     }
 
-    @Test fun closingImeKeepsDraftAndSendingControlsExpanded() {
-        assertTrue(composerExpanded(false, false, true, false))
-        assertTrue(composerExpanded(false, false, false, true))
-        assertFalse(composerExpanded(false, false, false, false))
+    @Test fun closingImeKeepsDraftExpandedButAnEmptyComposerCompacts() {
+        assertTrue(composerExpanded(false, false, true))
+        assertFalse(composerExpanded(false, false, false))
+        assertFalse(composerExpanded(false, false, false))
     }
 
     @Test fun homeGeometryRemainsStableAcrossKeyboardFrames() {
@@ -75,11 +75,11 @@ class ImePresentationPolicyTest {
         assertEquals(0f, progress.resolve(0, 320, 0, 160, true, true), 0f)
     }
 
-    @Test fun pendingFocusDoesNotGrowComposerButDraftAndBusyStayExpanded() {
-        assertEquals(0f, composerVisualProgress(false, false, 0f), 0f)
-        assertEquals(0.5f, composerVisualProgress(false, false, 0.5f), 0f)
-        assertEquals(1f, composerVisualProgress(true, false, 0f), 0f)
-        assertEquals(1f, composerVisualProgress(false, true, 0f), 0f)
+    @Test fun pendingFocusDoesNotGrowComposerButDraftStaysExpanded() {
+        assertEquals(0f, composerVisualProgress(false, 0f), 0f)
+        assertEquals(0.5f, composerVisualProgress(false, 0.5f), 0f)
+        assertEquals(1f, composerVisualProgress(true, 0f), 0f)
+        assertEquals(0f, composerVisualProgress(false, 0f), 0f)
         val heights = (0..10).map { interpolateImePixel(48, 92, it / 10f) }
         assertEquals(48, heights.first())
         assertEquals(92, heights.last())
@@ -122,7 +122,7 @@ class ImePresentationPolicyTest {
         fun positions(insets: List<Int>, source: Int, target: Int): List<Pair<Int, Float>> =
             insets.map { inset ->
                 val p = progress.resolve(inset, source, target, 160, true, false)
-                val composerHeight = interpolateImePixel(48, 92, composerVisualProgress(false, false, p))
+                val composerHeight = interpolateImePixel(48, 92, composerVisualProgress(false, p))
                 val currentHeight = (700 - inset - (composerHeight - 48)).toFloat()
                 val headingY = 14f + homeHeadingTranslation(200f, 14f, 0f, 60f,
                     currentHeight, 700f, 1f - p, true, true, false)

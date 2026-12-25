@@ -69,7 +69,7 @@ def test_followups_only_for_canonical_completed_turn():
     gate = UI.split("val showTurnFollowUps =", 1)[1].split("val currentTurnAllowed", 1)[0]
     for predicate in ("!sessionLoading", "!busy", "!streamVisible", "!awaitingReplySync",
                       "!historyWritesBlocked()", "!keyboardUp", "input.text.isEmpty()",
-                      "pending.isEmpty()", "replyDraft == null", "!voice.listening",
+                      "!hasDraftAttachments()", "replyDraft == null", "!voice.listening",
                       "taskView?.visible != true", "relayQueue.items(queueKeyOf(sessionId)).isEmpty()"):
         assert predicate in gate
 
@@ -96,7 +96,9 @@ def test_local_suggestions_are_contextual_and_compact_taps_only_fill():
     assert "input = TextFieldValue(text, selection = TextRange(text.length))" in choose
     assert "sendNow(" not in choose and "Api." not in choose
     component = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
-    assert 'if (fromModel) "智能建议" else "本地建议"' in component
+    assert 'Text(if (fromModel)' not in component
+    # Preserve a nonvisual distinction without showing an intrusive heading.
+    assert 'stateDescription = if (fromModel)' in component
     assert "prompts.take(3).forEach" in component
     assert "horizontalScroll(rememberScrollState(), enabled = enabled)" in component
     assert 'Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }' in component

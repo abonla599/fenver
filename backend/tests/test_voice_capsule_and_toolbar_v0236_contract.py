@@ -41,19 +41,18 @@ def test_paste_toolbar_restored_and_voice_gate_kept():
 
 
 def test_release_exits_without_stuck_overlay():
-    # 第 7 轮真机图「浮层卡死」的痛点依然成立，但形态第 15 轮整改：松手当场
-    # 收尾（等包闹钟整个退役——用户点名「松开手指要立刻响应」），防挂死只剩
-    # 60 秒会话硬顶一道闹钟守着事件彻底丢光的未知路。
-    assert "SETTLE_MS" not in VOICE and "clearSettle" not in VOICE, \
-        "等包闹钟不许复活：它就是『松手后卡 1.6 秒才动』的本体"
-    assert "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE, \
-        "硬顶闹钟在位：抬手事件整个丢了，会话也得最迟一分钟自己收场"
-    assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,400}closePress\(\)", VOICE), \
-        "finish 的收尾一步做完，不留第二阶段"
-    assert re.search(r"if \(t\.isNotBlank\(\)\) onFinal\?\.invoke\(t\)\n\s*else onError\?\.invoke", VOICE), \
-        "松手那一刻手里有什么就发什么（半截字也算），别把用户说过的话吞了"
-    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening \|\| !attempts\.terminal\(ticket\)\) return", VOICE), \
-        "迟到的终包必须被守卫作废：收尾之后引擎再回不许二次发送"
+    # 保留第15轮「松手界面立即退出」的体验，0.44 只允许空文字的当前
+    # binder 在 UI 已退场后收尾，不会自动发送迟到结果。
+    assert "SETTLE_MS" not in VOICE and "clearSettle" not in VOICE
+    assert "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE
+    assert "const val FINAL_RESULT_WAIT_MS = 1_200L" in VOICE
+    finish = VOICE.split("fun finish(send: Boolean)", 1)[1].split("private fun awaitFinalResult", 1)[0]
+    assert re.search(r"if \(t\.isNotBlank\(\)\) \{\s*closePress\(\)\s*onFinal\?\.invoke\(t\)", finish)
+    await_final = VOICE.split("private fun awaitFinalResult(", 1)[1].split("private fun expireFinalWait", 1)[0]
+    assert await_final.index("listening = false; holding = false; finalizing = true") < await_final.index("active.stopListening()")
+    complete = VOICE.split("private fun completeFinalWait(", 1)[1].split("fun destroy()", 1)[0]
+    assert complete.index("closePress()") < complete.index("onDeferredFinal?.invoke(t, error)")
+    assert "onFinal?.invoke(" not in complete
 
 
 def test_dome_replaced_by_original_capsule():

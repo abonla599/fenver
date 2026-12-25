@@ -20,7 +20,7 @@ def test_keyboard_pixels_are_not_observed_by_parent_composition():
     assert CHAT.count("imeProgress = imeProgress") == 2
     assert "imeProgressState.resolve(imeInsets.getBottom(density), imeSource.getBottom(density)," in CHAT
     assert "imeTarget.getBottom(density)" in CHAT
-    assert "composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())" in CHAT
+    assert "composerVisualProgress(input.text.isNotEmpty() || canSend, imeProgress())" in CHAT
     assert "WindowInsets.ime.getBottom" not in CHAT
     # The independent account/settings window consumes its own insets;
     # the actual chat viewport still consumes them exactly once.
@@ -33,7 +33,7 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
     assert "var fieldPending by remember(navigationStore, sessionEpoch)" in CHAT
     assert "val typingSurface = keyboardUp || fieldPending" in CHAT
     assert "openingIme = fieldPending" in CHAT
-    assert "composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty(), busy)" in CHAT
+    assert "composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty() || canSend)" in CHAT
     intent = CHAT.split("LaunchedEffect(fieldPending, keyboardUp)", 1)[1].split("val voiceHoldMod", 1)[0]
     assert intent.index("imeStash.removeCallbacksAndMessages(null)") < intent.index("keyboardController?.show()")
     assert "if (keyboardUp) fieldPending = false" in intent
@@ -54,7 +54,7 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
 
 
 def assert_home_ime_geometry(chat, viewport, deck):
-    assert "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))" in chat
+    assert "val renderHome = homeContentReady && (voice.listening || (!hasDraftAttachments() && replyDraft == null))" in chat
     assert "val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())" in chat
     assert "val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty" in chat
     assert "if (live && renderHome && !card.loading)" in chat
@@ -98,8 +98,8 @@ def test_home_is_measured_at_stable_height_and_only_cards_fade_with_ime():
          "val viewportHeight = constraints.maxHeight - imeProgress().toInt()"),
         ("chat", "focusMode = selectedHomeRecommendation != null && !voice.listening",
          "focusMode = true"),
-        ("chat", "val renderHome = homeContentReady && (voice.listening || (pending.isEmpty() && replyDraft == null))",
-         "val renderHome = homeContentReady && (voice.listening || pending.isEmpty())"),
+        ("chat", "val renderHome = homeContentReady && (voice.listening || (!hasDraftAttachments() && replyDraft == null))",
+         "val renderHome = homeContentReady && (voice.listening || !hasDraftAttachments())"),
         ("deck", "translationY = imeLayers.headingTranslation(normalPx, 14.dp.toPx(),",
          "translationY = fixedHeadingPosition(normalPx, 14.dp.toPx(),"),
         ("deck", "alpha = imeLayers.recommendationOpacity()", "alpha = 1f"),
@@ -116,9 +116,12 @@ def test_home_is_measured_at_stable_height_and_only_cards_fade_with_ime():
 def test_keyboard_geometry_does_not_recompose_chat_for_popup_or_arrow():
     assert "val fieldRect = remember { arrayOfNulls<Rect>(1) }" in CHAT
     assert ".onGloballyPositioned { fieldRect[0] = it.boundsInRoot() }" in CHAT
-    assert "val composerPx = remember { mutableIntStateOf(0) }" in CHAT
-    assert ".onSizeChanged { composerPx.intValue = it.height }" in CHAT
-    assert ".offset { IntOffset(0, -composerPx.intValue - 14.dp.roundToPx()) }" in CHAT
+    # The arrow now has its own in-flow rail; no reactive composer geometry or
+    # overlay offset is needed, and the reply viewport cannot be obscured.
+    assert "composerPx" not in CHAT
+    rail = CHAT.split("val bottomTicket = navigation.capture()", 1)[1].split("// ---------- .composer", 1)[0]
+    assert "AnimatedVisibility(" in rail and "FenverIcon.ArrowDown" in rail
+    assert ".offset" not in rail and ".align(Alignment.Bottom" not in rail
     assert "val frame = Rect()" in VOICE
     assert "if (now - lastMeasureAt >= 64L)" in VOICE
     assert "delay(250)" in VOICE and "polled[0]?.invoke()" in VOICE
@@ -131,10 +134,10 @@ def test_composer_measures_one_anchor_and_moves_existing_controls():
     assert card.count("GhostCircleButton(onClick = onToggleVoice") == 1
     assert card.count("GhostCircleButton(onClick = onToggleAttach") == 1
     assert "if (!expanded)" not in card
-    assert "val fraction = composerVisualProgress(input.text.isNotEmpty(), busy, imeProgress())" in card
+    assert "val fraction = composerVisualProgress(input.text.isNotEmpty() || canSend, imeProgress())" in card
     assert "val height = interpolateImePixel(compactHeight, expandedHeight, fraction)" in card
     assert "field.placeRelative(left," in card
     assert "voiceButton.placeRelative(0, controlY(voiceButton.height))" in card
     assert "actions.placeRelative(width - actions.width, controlY(actions.height))" in card
-    assert "if (canSend && expanded)" in card
+    assert "if (canSend && expanded && sendLane != ComposerSendLane.BLOCKED)" in card
     assert "animateContentSize()" not in card

@@ -20,7 +20,8 @@ def assert_composer_controls(source):
     assert "val controlGap = controlMetrics.gapDp.dp" in card
     assert "BoxWithConstraints(" not in card
     assert "GhostCircleButton(onClick = onSend, size = controlSize," in card
-    assert 'fill = scheme.primary, label = "发送消息"' in card
+    assert 'fill = scheme.primary, label = if (sendLane == ComposerSendLane.DIRECT)' in card
+    assert '"发送消息" else "加入接力队列"' in card
     assert card.count("GhostCircleButton(onClick = onToggleVoice, size = controlSize,") == 1
     assert card.count("GhostCircleButton(onClick = onToggleAttach, size = controlSize,") == 1
     assert card.count("FenverIcon(FenverIcon.Keyboard, scheme.primary, Modifier.size(controlIconSize))") == 1
@@ -28,8 +29,11 @@ def assert_composer_controls(source):
     assert "FenverIcon.VoiceWave" not in card
     assert "Modifier.size(19.dp)" not in card
     assert "FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))" in card
-    assert '.clickable(role = Role.Button, onClickLabel = "停止生成", onClick = onStop)' in card
-    assert "Row(Modifier.heightIn(min = controlSize)" in card
+    assert 'GhostCircleButton(onClick = onStop, size = controlSize,' in card
+    assert 'label = "停止生成"' in card
+    assert 'Text("停止"' not in card
+    assert 'if (showStop)' in card
+    assert 'if (canSend && expanded && sendLane != ComposerSendLane.BLOCKED)' in card
     assert "FenverIcon(FenverIcon.Stop, scheme.onSurface, Modifier.size(controlIconSize))" in card
 
 
@@ -74,7 +78,11 @@ def test_composer_surface_has_one_weak_outline_and_keeps_input_anchor_contract()
 
 def test_quick_suggestions_and_attachment_tiles_use_subordinate_surfaces():
     suggestions = UI.split("internal fun FollowUpSuggestions(", 1)[1].split("/* ---------------- 待发送附件行", 1)[0]
-    assert ".background(scheme.surface, RoundedCornerShape(12.dp))" in suggestions
+    # Only the individual chip is painted/clipped; the scrolling row has no
+    # label or rectangular surface. Touch and visible pill share its bounds.
+    assert '.clip(RoundedCornerShape(16.dp))' in suggestions
+    assert suggestions.count(".background(scheme.surface)") == 1
+    assert suggestions.index("prompts.take(3).forEach") < suggestions.index(".background(scheme.surface)")
     assert ".border(" not in suggestions
     assert 'if (enabled) Modifier.clickable(onClickLabel = "填入输入框")' in suggestions
     assert ".heightIn(min = 48.dp)" in suggestions

@@ -342,7 +342,7 @@ internal fun SingleFileMetadataDialog(
         BackHandler { close() }
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
             .safeDrawingPadding().imePadding()) {
-            FenverTopBar("查找已选文件", onBack = { close() })
+            FenverTopBar("核对文件信息", onBack = { close() })
             Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("只核对本次所选文件的名称、类型和大小，不扫描设备或其他应用，不读取内容、不发送附件，也不保存授权。",

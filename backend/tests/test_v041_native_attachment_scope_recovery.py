@@ -10,19 +10,34 @@ def test_attachment_transport_and_picker_bind_original_scope():
     transport = (NATIVE / "AttachmentTransport.kt").read_text()
     assert "ExternalInputSlot<AttachmentLaunch>()" in chat
     assert "ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()" in chat
-    assert "AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer))" in chat
+    assert "AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer), imageHint)" in chat
     assert "val ticket = pickerSlot.consume()" in chat and "val ticket = cameraSlot.consume()" in chat
-    assert "if (uri != null && ticket != null) uploadPicked(ticket," in chat
+    assert "ActivityResultContracts.GetMultipleContents()" in chat
+    assert "if (ticket != null && attachmentCurrent(ticket) && uris.isNotEmpty())" in chat
+    assert "val selected = uris.distinct()" in chat
     assert "if (bmp != null && ticket != null) uploadPicked(ticket," in chat
     assert 'beginAttachment(cameraSlot) { camera.launch(null) }' in chat
-    assert 'beginAttachment(pickerSlot) { picker.launch("image/*") }' in chat
+    assert 'beginAttachment(pickerSlot, imageHint = true) { picker.launch("image/*") }' in chat
     assert 'beginAttachment(pickerSlot) { picker.launch("*/*") }' in chat
     assert 'AttachmentPayload(out.toByteArray(), "camera.jpg", "image/jpeg")' in chat
-    assert 'AttachmentPayload(bytes, name, ctx.contentResolver.getType(uri) ?: "application/octet-stream")' in chat
+    assert 'AttachmentPayload(bytes, name, mime)' in chat
     body = chat.split("fun uploadPicked(", 1)[1].split("val picker = key", 1)[0]
-    assert "completeAttachmentUpload(ticket, ::attachmentCurrent, read," in body
-    assert "onAccepted = { pending = pending + it }" in body
-    assert "onFailure = { setStatus(failure + it.message, true) }" in body
+    assert body.index("if (!attachmentCurrent(ticket)") < body.index("composer.reserve(bucket,") < body.index("scope.launch {")
+    assert "completeAttachmentUpload(ticket, ::rowCurrent," in body
+    assert "t === ticket && bucket.owns(token)" in body
+    assert "ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()" in body
+    assert "onAccepted = { bucket.complete(token, it) }" in body
+    assert "onFailure = { error ->" in body and "bucket.fail(token, when (error)" in body
+    assert "fun ioCurrent() = token.alive() && ticket.scope.current()" in body
+    assert "if (bucket.owns(token)) bucket.fail(token)" in body
+    assert "Api.upload(payload.bytes, payload.name, payload.mime, originalScope, ::transportCurrent)" in body
+    assert "fun transportCurrent() = ioCurrent() && picked.grantCurrent()" in body
+    assert "if (!picked.grantCurrent()) throw SecurityException" in body
+    assert "attachmentSerial.withLock" in body
+    assert 'uri.scheme == "content"' in chat and "ctx.checkUriPermission(uri," in chat
+    assert "Intent.FLAG_GRANT_READ_URI_PERMISSION" in chat
+    assert "readBoundedAttachment(it) { current() && hasGrant() }" in chat
+    assert "BoundedAttachmentBuffer(current = current)" in chat
     assert "launchAttachmentPicker(slot, ticket, ::attachmentCurrent, launch)" in chat
     assert "if (!attachmentCurrent(ticket) || !slot.begin(ticket)) return" in intake
     assert "slot.cancel(ticket)" in intake
@@ -41,3 +56,28 @@ def test_attachment_transport_and_picker_bind_original_scope():
     assert "override fun isOneShot() = true" in transport
     assert '.header("Authorization", "Bearer " + token)' in transport
     assert "Request.Builder().url(server.trimEnd('/') + path)" in transport
+
+def test_attachment_draft_owner_and_transport_cap_match_server_contract():
+    chat = (NATIVE / "ui/ChatUi.kt").read_text()
+    book = (NATIVE / "ui/ConversationDraftBook.kt").read_text()
+    vm = (NATIVE / "ui/ComposerViewModel.kt").read_text()
+    backend = (Path(__file__).resolve().parents[1] / "app/main.py").read_text()
+    assert "MAX_CHAT_ATTACHMENTS = 5" in backend
+    assert "MAX_DRAFT_ATTACHMENTS = 5" in book
+    assert "MAX_HOST_STAGED_ATTACHMENTS = 20" in book
+    assert "fun hasDraftAttachments() = composer.rows.isNotEmpty()" in chat
+    assert "if (queuedItem == null && composer.hasUnready)" in chat
+    assert "if (queuedItem == null && pending.size > MAX_DRAFT_ATTACHMENTS)" in chat
+    assert "if (queuedItem == null && (composer.hasUnready || !intent.attachments.all { it in pending }))" in chat
+    assert "val ready: List<A> get() = rows.mapNotNull { it.ready }" in book
+    assert "composer.select(id)" in chat
+    assert chat.index("composer.select(id)") < chat.index("val ticket = navigation.beginRead(id)")
+    assert "composer.freshLocal()" in chat
+    assert chat.index("composer.adoptLocal(created.session_id)") < chat.index("sessionId = created.session_id")
+    assert "composer.drop(ticket.sessionId)" in chat
+    assert "composer.drop(sessionId)" in chat
+    assert "Prefs.requestIdentity() == identity" in vm
+    assert "token.retire()" in book
+    assert "private val alive = AtomicBoolean(true)" in book
+    assert "named.clear()" in book and "composer.dispose()" in vm
+    assert "quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()" in chat

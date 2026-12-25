@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import xyz.fenever.assistant.nativeapp.AvatarChoice
 import xyz.fenever.assistant.nativeapp.AvatarRepository
+import xyz.fenever.assistant.nativeapp.AvatarRevisionImage
 import xyz.fenever.assistant.nativeapp.LoadedAvatar
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
@@ -19,8 +20,10 @@ internal class AvatarDisplay(val preset: AvatarPreset?, val photo: Bitmap? = nul
 internal class AvatarController(private val identity: RenewalIdentity) {
     private val authority = AvatarAuthority(identity)
     private val cached = Prefs.cachedAvatar(identity)
-    var display by mutableStateOf(AvatarDisplay(
+    private val presentation = AvatarPresentation(AvatarDisplay(
         if (cached != null) AvatarPreset.fromId(cached.preset_id) else stableAvatarFallback(identity.owner)))
+    private var confirmedImage: AvatarRevisionImage<Bitmap>? = null
+    var display by mutableStateOf(presentation.display)
         private set
     var editable by mutableStateOf(false)
         private set
@@ -38,20 +41,26 @@ internal class AvatarController(private val identity: RenewalIdentity) {
     private fun active() = Prefs.requestIdentity()
     fun selectionCurrent(ticket: AvatarEditorTicket) = authority.selectionCurrent(ticket, active())
 
-    private fun publish(result: LoadedAvatar) {
+    private fun publish(result: LoadedAvatar, operation: AvatarRequestTicket? = null): Boolean {
         val descriptor = result.descriptor
+        val confirmed = if (descriptor == null) AvatarDisplay(stableAvatarFallback(identity.owner))
+            else AvatarDisplay(AvatarPreset.fromId(descriptor.preset_id), result.image)
+        val accepted = if (operation == null) presentation.publishRead(confirmed)
+            else presentation.confirm(operation, confirmed)
+        if (!accepted) return false
+        display = presentation.display
+        confirmedImage = if (descriptor?.custom == true && result.image != null && !result.imageUnavailable)
+            AvatarRevisionImage(identity, descriptor.revision, result.image) else null
         if (descriptor == null) {
             // Old backend: stable display-only default. Never pretend a local
             // photo/preset selection has been synchronized.
-            display = AvatarDisplay(stableAvatarFallback(identity.owner))
             editable = false
             refreshNeeded = false
             note = "当前服务端版本暂不支持修改头像，请更新后再试。"
-            return
+            return true
         }
         // Caller proved mounted read/save ownership immediately before publishing.
         runCatching { Prefs.rememberAvatar(identity, descriptor) }
-        display = AvatarDisplay(AvatarPreset.fromId(descriptor.preset_id), result.image)
         editable = descriptor.editable
         refreshNeeded = result.imageUnavailable
         note = when {
@@ -59,6 +68,7 @@ internal class AvatarController(private val identity: RenewalIdentity) {
             !descriptor.editable -> "当前账号暂不支持修改头像。"
             else -> null
         }
+        return true
     }
 
     suspend fun load() {
@@ -68,7 +78,7 @@ internal class AvatarController(private val identity: RenewalIdentity) {
         editable = false
         note = null
         try {
-            val result = AvatarRepository.load(identity)
+            val result = AvatarRepository.load(identity, confirmedImage)
             if (authority.readCurrent(ticket, active())) publish(result)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
@@ -95,31 +105,47 @@ internal class AvatarController(private val identity: RenewalIdentity) {
 
     suspend fun save(ticket: AvatarEditorTicket, choice: AvatarChoice) {
         val operation = authority.beginSave(ticket, active(), editable) ?: return
+        val preview = when (choice) {
+            is AvatarChoice.Preset -> AvatarDisplay(choice.value)
+            is AvatarChoice.Photo -> AvatarDisplay(null, choice.preview)
+        }
+        if (!presentation.begin(operation, preview)) {
+            authority.finishSave(operation, success = false)
+            return
+        }
         saving = true
-        note = null
+        display = presentation.display
+        note = "头像保存中（预览）…"
+        // The mounted authority still owns the single write until settlement.
+        // The parent chat's scope survives the editor dialog, so the user can
+        // return to account details immediately instead of waiting on IO.
+        if (editor === ticket) editor = null
         var success = false
         try {
             val result = AvatarRepository.save(identity, choice)
             if (authority.saveCurrent(operation, active())) {
-                publish(result)
-                success = true
-                if (!result.imageUnavailable) note = "头像已保存。"
+                success = publish(result, operation)
+                if (success && !result.imageUnavailable) note = "头像已保存。"
             }
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
-            if (authority.saveCurrent(operation, active())) {
-                // An uncertain PUT is never replayed. Close the editor and
-                // explicitly refresh before making another edit.
-                editable = false
-                refreshNeeded = true
-                note = "头像保存结果未确认，请返回并刷新后再试。"
-            }
+            // Handled together with cancellation below: a PUT whose reply did
+            // not arrive is uncertain, not permission to send it again.
         } finally {
             if (authority.saveCurrent(operation, active())) {
+                if (!success) {
+                    presentation.rollback(operation)
+                    display = presentation.display
+                    editable = false
+                    refreshNeeded = true
+                    note = "头像保存结果未确认，请刷新后再试。"
+                }
                 saving = false
-                if (success && editor === ticket) editor = null
             }
-            authority.finishSave(operation, success)
+            // The visible editor has already closed. Release its exact
+            // authority ticket on failure too, so the user can refresh.
+            if (authority.finishSave(operation, success) && !success)
+                authority.closeEditor(ticket)
         }
     }
 
@@ -129,6 +155,8 @@ internal class AvatarController(private val identity: RenewalIdentity) {
         loading = false
         saving = false
         editor = null
+        confirmedImage = null
+        presentation.clear(AvatarDisplay(null))
         display = AvatarDisplay(null)
     }
 }

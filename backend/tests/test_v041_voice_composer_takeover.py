@@ -16,7 +16,7 @@ def test_recording_hides_entire_composer_without_removing_its_pointer_owner():
     composer = re.sub(r"//[^\n]*", "", composer)
     assert re.search(r"Column\(Modifier\.fillMaxWidth\(\)"
                      r"\s*\.graphicsLayer \{ alpha = if \(voice\.listening\) 0f else 1f \}"
-                     r"\s*\.onSizeChanged \{ composerPx.intValue = it.height \}", composer)
+                     r"\s*\.padding\(horizontal = 12\.dp\)", composer)
     assert composer.count("InputCard(") == 1
     assert "voiceMod = voiceHoldMod" in composer
     assert "if (!voice.listening)" not in composer

@@ -35,10 +35,15 @@ internal sealed interface AvatarChoice {
 /** No calls to chat attachments, model APIs or generic auth-retrying requests. */
 internal object AvatarRepository {
     private val json = Json { ignoreUnknownKeys = true }
+    // Unlike the editor's mount-local authority, this lane survives account
+    // remounts. A second edit cannot overtake a previous in-flight PUT just
+    // because the old dialog has already closed. Revalidate the scope only
+    // after admission; cancellation while waiting cannot send a stale write.
+    private val writes = AvatarWriteLane()
     private val transport = AvatarTransport(OkHttpClient.Builder()
         .stagingBoundary()
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS).build())
+        .writeTimeout(15, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build())
 
     private fun scope(identity: RenewalIdentity): MessageScope {
         val captured = Prefs.latestRenewalScope(identity) ?: throw AvatarRequestFailed()
@@ -67,8 +72,13 @@ internal object AvatarRepository {
             ?: throw AvatarRequestFailed()
     }
 
-    private fun loadImage(value: AvatarDescriptor, scope: MessageScope): LoadedAvatar {
+    private fun loadImage(value: AvatarDescriptor, scope: MessageScope,
+                          verifiedImage: Bitmap? = null): LoadedAvatar {
         if (!value.custom) return LoadedAvatar(value)
+        if (verifiedImage != null) {
+            if (!scope.current()) throw AvatarRequestFailed()
+            return LoadedAvatar(value, verifiedImage)
+        }
         val image = try { canonicalImage(value, scope) }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) {
@@ -78,14 +88,19 @@ internal object AvatarRepository {
         return LoadedAvatar(value, image)
     }
 
-    suspend fun load(identity: RenewalIdentity): LoadedAvatar = withContext(Dispatchers.IO) {
-        val captured = scope(identity)
-        val response = get(AVATAR_PATH, captured)
-        if (response.status == 404) return@withContext LoadedAvatar(null)
-        loadImage(descriptor(response), captured)
-    }
+    suspend fun load(identity: RenewalIdentity, previous: AvatarRevisionImage<Bitmap>? = null): LoadedAvatar =
+        withContext(Dispatchers.IO) {
+            val captured = scope(identity)
+            val response = get(AVATAR_PATH, captured)
+            if (response.status == 404) return@withContext LoadedAvatar(null)
+            val value = descriptor(response)
+            // Still fetch the owner's metadata each time. A changed or
+            // unconfirmed revision always requires the canonical image GET.
+            val verifiedImage = previous?.reuse(identity, value.revision, value.custom)
+            loadImage(value, captured, verifiedImage)
+        }
 
-    suspend fun save(identity: RenewalIdentity, choice: AvatarChoice): LoadedAvatar =
+    suspend fun save(identity: RenewalIdentity, choice: AvatarChoice): LoadedAvatar = writes.run {
         withContext(Dispatchers.IO) {
             val captured = scope(identity)
             val response = when (choice) {
@@ -102,4 +117,5 @@ internal object AvatarRepository {
             // photo is the currently server-confirmed avatar without fetching it.
             loadImage(saved, captured)
         }
+    }
 }

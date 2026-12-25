@@ -719,16 +719,21 @@ object Api {
     // ---------- 附件 ----------
     private val attachmentTransport = AttachmentTransport(client)
 
-    private suspend fun attachmentRequest(path: String, body: okhttp3.RequestBody?, scope: MessageScope): ByteArray {
-        if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
+    private suspend fun attachmentRequest(path: String, body: okhttp3.RequestBody?, scope: MessageScope,
+                                         selectionCurrent: (() -> Boolean)? = null): ByteArray {
+        if (!scope.current() || selectionCurrent?.invoke() == false) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
         val response = try {
             withContext(Dispatchers.IO) {
-                attachmentTransport.exchange(path, body, scope.server, scope.token, scope::current)
+                if (selectionCurrent == null)
+                    attachmentTransport.exchange(path, body, scope.server, scope.token, scope::current)
+                else attachmentTransport.exchange(path, body, scope.server, scope.token) {
+                    scope.current() && selectionCurrent()
+                }
             }
         } catch (_: AttachmentScopeChanged) {
             throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
         }
-        if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
+        if (!scope.current() || selectionCurrent?.invoke() == false) throw ApiException(409, "账号或服务器已变化，请重新选择附件。")
         if (response.code !in 200..299)
             throw ApiException(response.code, failDetail(response.bytes.decodeToString(), response.code))
         return response.bytes
@@ -737,11 +742,12 @@ object Api {
     suspend fun upload(bytes: ByteArray, filename: String, mime: String): UploadInfo =
         upload(bytes, filename, mime, messageScope(Prefs.currentEntry()?.userId.orEmpty(), Prefs.baseUrl))
 
-    internal suspend fun upload(bytes: ByteArray, filename: String, mime: String, scope: MessageScope): UploadInfo {
+    internal suspend fun upload(bytes: ByteArray, filename: String, mime: String, scope: MessageScope,
+                                selectionCurrent: (() -> Boolean)? = null): UploadInfo {
         val part = MultipartBody.Part.createFormData("file", filename,
             bytes.toRequestBody(mime.ifBlank { "application/octet-stream" }.toMediaType()))
         val body = MultipartBody.Builder().setType(MultipartBody.FORM).addPart(part).build()
-        return json.decodeFromString(attachmentRequest("/v1/uploads", body, scope).decodeToString())
+        return json.decodeFromString(attachmentRequest("/v1/uploads", body, scope, selectionCurrent).decodeToString())
     }
 
     suspend fun uploadBytes(id: String): ByteArray =

@@ -142,6 +142,41 @@ class AttachmentIntakeTest {
         }
     }
 
+    @Test fun acceptedBatchPublishesToOriginalBucketAfterNavigationAndDiscardsRetiredResult() = runBlocking {
+        val f = Fixture()
+        var input = ""
+        var rows = emptyList<DraftAttachmentRow<AttItem>>()
+        val original = ConversationDraftBucket({ input }, { input = it }, { rows }, { rows = it },
+            { "" }, { it }, AttItem::id, AttItem::name, { it.kind == "image" }, { f.identityCurrent })
+        val (one, two) = original.reserve(listOf("x" to false, "y" to false))!!
+        // First explicit picker result has already passed navigation scope;
+        // only that accepted origin bucket may receive the asynchronous result.
+        f.navigation.beginRead("session-b")
+        val next = SessionNavigationSnapshot<UiMsg>("session-b")
+        suspend fun complete(t: DraftAttachmentToken, removeDuringRead: Boolean) {
+            completeAttachmentUpload(f.ticket, { it === f.ticket && original.owns(t) && f.tokenCurrent },
+                read = {
+                    f.reads++
+                    if (removeDuringRead) original.remove(t)
+                    AttachmentPayload(byteArrayOf(7), "x.txt", "text/plain")
+                },
+                onAccepted = { original.complete(t, it) },
+                onFailure = { original.fail(t) },
+                scopeCurrent = { it === f.scope && t.alive() && f.tokenCurrent },
+                transport = { payload, _ ->
+                    f.uploads++
+                    UploadInfo(id = "id", name = payload.name, kind = "file", mime = payload.mime, size = 1)
+                }, ioDispatcher = Dispatchers.Unconfined)
+        }
+        complete(one, false)
+        complete(two, true)
+        assertEquals(2, f.reads)
+        assertEquals(1, f.uploads)
+        assertEquals(listOf(AttItem("id", "x.txt", "file", 1)), original.ready)
+        assertFalse(two.alive())
+        assertTrue(next.messages.isEmpty())
+    }
+
     @Test fun launcherSlotKeepsOriginalTicketAndFailureOnlyClearsItsOwnSlot() {
         val f = Fixture()
         val slot = ExternalInputSlot<AttachmentLaunch>()

@@ -94,9 +94,13 @@ class VoiceRecorder(context: Context) {
     val available: Boolean = SpeechRecognizer.isRecognitionAvailable(appCtx)
 
     var listening by mutableStateOf(false); private set
+    /** Draining a final-only recognizer is not a recording UI state. */
+    var finalizing by mutableStateOf(false); private set
     var heard by mutableStateOf(""); private set
     var level by mutableFloatStateOf(0.15f); private set
     var onFinal: ((String) -> Unit)? = null
+    // A late text-only result is NEVER a new send; the host retains it as an editable draft.
+    var onDeferredFinal: ((String, String?) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     // 权限明明给了、识别服务还是回"权限不足"（部分 ROM 的识别服务查的是它自己的
     // 录音授权）：这时候喊用户"去系统设置"是误导。交给接线方说人话兜底——
@@ -123,13 +127,20 @@ class VoiceRecorder(context: Context) {
     // 提前报错——绝不当场发送、绝不当场退场，把结果暂存这里，UI 原地留住，
     // 等松手的 finish() 一次性收尾。松手发送是铁律。
     private var pending: String? = null
+    private var pendingError: Int? = null
     private var rec: SpeechRecognizer? = null
     private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
     // 第 13 轮第二道保险：万一抬手事件整个没送进手势循环（ROM 抽风吞事件），
     // finally 兜底也够不着——会话硬顶闹钟到点无条件收尾，UI 绝不挂死过夜。
-    // 第 15 轮起这是唯一还挂在录音器上的闹钟：松手收尾改成当场完成，
-    // 「等迟到包」的 settle 闹钟整个退役（用户点名要松手立刻响应）。
+    // 松手时有字仍立即发送、UI 立即退出。只有当前 binder 从未给出文字时，
+    // 才允许极短的无 UI 尾包读取，避免只在 stopListening 后提供终包的服务被直接取消。
     private var watchdog: Runnable? = null
+    private var finalTimeout: Runnable? = null
+
+    private fun clearFinalTimeout() {
+        finalTimeout?.let { mainHandler.removeCallbacks(it) }
+        finalTimeout = null
+    }
 
     private fun clearWatchdog() {
         watchdog?.let { mainHandler.removeCallbacks(it) }
@@ -138,10 +149,10 @@ class VoiceRecorder(context: Context) {
 
     @Suppress("DEPRECATION")
     fun start() {
-        if (listening || !available) return
+        if (listening || finalizing || !available) return
         val ticket = attempts.begin() ?: return
         listening = true; holding = true; heard = ""; level = 0.15f; keepSend = true
-        pending = null
+        pending = null; pendingError = null
         startAttempt(ticket)
     }
 
@@ -193,10 +204,9 @@ class VoiceRecorder(context: Context) {
         val wd = Runnable {
             if (!attempts.isCurrent(ticket) || !listening) return@Runnable
             watchdog = null
-            val t = pending?.takeIf { it.isNotBlank() } ?: heard
+            // No physical release was observed. Never turn a timeout into a send.
             closePress()
-            if (t.isNotBlank()) onFinal?.invoke(t)
-            else onError?.invoke("这轮语音自己收场了，再按住试一次")
+            onError?.invoke("这轮语音到时自动结束了，没有发送，再按住试一次")
         }
         watchdog = wd
         mainHandler.postDelayed(wd, MAX_SESSION_MS)
@@ -213,26 +223,91 @@ class VoiceRecorder(context: Context) {
     private fun closePress() {
         attempts.close()
         clearWatchdog()
-        pending = null
+        clearFinalTimeout()
+        pending = null; pendingError = null
         listening = false; holding = false; heard = ""; level = 0.15f
+        finalizing = false
         releaseRecognizer()
     }
 
-    /** Release consumes the available final/partial immediately, never waits for late callbacks. */
+    /** Immediate send for already-known text; an empty live attempt can recover
+     * a final-only transcript without delaying UI exit or automatically sending it. */
     fun finish(send: Boolean) {
-        if (!listening) return
+        if (!listening) {
+            if (!send && finalizing) {
+                keepSend = false
+                closePress()
+            }
+            return
+        }
         holding = false
         clearWatchdog()
         if (send) {
             keepSend = true
             val t = (pending?.takeIf { it.isNotBlank() } ?: heard).orEmpty()
+            if (t.isNotBlank()) {
+                closePress()
+                onFinal?.invoke(t)
+                return
+            }
+            val error = pendingError
+            if (error == null && rec != null) {
+                val ticket = attempts.beginFinalWait(SystemClock.uptimeMillis(), FINAL_RESULT_WAIT_MS)
+                if (ticket != null) {
+                    awaitFinalResult(ticket)
+                    return
+                }
+            }
             closePress()
-            if (t.isNotBlank()) onFinal?.invoke(t)
-            else onError?.invoke("没听到说话，这次先不收")
+            onError?.invoke(error?.let(::errText) ?: "没听到说话，这次先不收")
         } else {
             keepSend = false
             closePress()
         }
+    }
+
+    private fun awaitFinalResult(ticket: VoiceAttemptGate.Ticket) {
+        // Close the recording UI *before* stopListening (which may callback reentrantly).
+        listening = false; holding = false; finalizing = true
+        level = 0.15f
+        val timeout = Runnable {
+            if (!attempts.accepts(ticket) || !attempts.isFinalWait(ticket)) return@Runnable
+            completeFinalWait(ticket)
+        }
+        finalTimeout = timeout
+        if (!mainHandler.postDelayed(timeout, FINAL_RESULT_WAIT_MS)) {
+            completeFinalWait(ticket)
+            return
+        }
+        val active = rec
+        if (active == null) {
+            completeFinalWait(ticket)
+            return
+        }
+        try {
+            active.stopListening()
+        } catch (_: Exception) {
+            // stopListening may already have delivered a terminal result. Do not close
+            // a replacement press or issue a second completion.
+            if (attempts.accepts(ticket) && attempts.isFinalWait(ticket))
+                completeFinalWait(ticket, "语音识别没有正常结束，再按住试一次")
+        }
+    }
+
+    /** Expiration is checked by callbacks too, so a busy main thread cannot extend authority. */
+    private fun expireFinalWait(ticket: VoiceAttemptGate.Ticket): Boolean {
+        if (!attempts.finalWaitExpired(ticket, SystemClock.uptimeMillis())) return false
+        completeFinalWait(ticket)
+        return true
+    }
+
+    private fun completeFinalWait(ticket: VoiceAttemptGate.Ticket, error: String? = null) {
+        if (!attempts.isFinalWait(ticket)) return
+        val t = heard.takeIf { it.isNotBlank() }.orEmpty()
+        closePress() // Invalidates before any recognizer/binder cancellation callback.
+        if (!keepSend) return
+        if (t.isNotBlank()) onDeferredFinal?.invoke(t, error)
+        else onError?.invoke(error ?: "没听到说话，这次先不收")
     }
 
     fun destroy() {
@@ -246,35 +321,55 @@ class VoiceRecorder(context: Context) {
         override fun onEndOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) {
             if (!attempts.accepts(ticket)) return
+            if (!listening) return
             level = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
         }
         override fun onBufferReceived(buffer: ByteArray?) = Unit
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
         override fun onPartialResults(partialResults: Bundle?) {
             if (!attempts.accepts(ticket)) return
-            firstText(partialResults)?.let { heard = it }
+            if (expireFinalWait(ticket)) return
+            heard = VoiceTextResult.latest(heard, firstText(partialResults))
         }
         override fun onResults(results: Bundle?) {
-            if (!listening || !attempts.terminal(ticket)) return
-            val t = firstText(results).orEmpty()
+            if (!attempts.accepts(ticket) || expireFinalWait(ticket)) return
+            if (!attempts.terminal(ticket)) return
+            val t = VoiceTextResult.latest(heard, firstText(results))
             heard = t
+            if (attempts.isFinalWait(ticket)) {
+                completeFinalWait(ticket)
+                return
+            }
             if (holding) {
                 pending = t
                 releaseRecognizer()
                 return
             }
+            // Only finish() can authorize sending. A callback is never a release.
             closePress()
-            if (keepSend && t.isNotBlank()) onFinal?.invoke(t)
         }
         override fun onError(error: Int) {
-            if (!listening || !attempts.accepts(ticket)) return
+            if (!attempts.accepts(ticket) || expireFinalWait(ticket)) return
             lastErrorCode = error
+            pendingError = error
+            if (attempts.isFinalWait(ticket)) {
+                if (!attempts.terminal(ticket)) return
+                // Never retry after release. If the service has yielded any text, retain
+                // it in the original draft and report the actual error instead of sending.
+                if (heard.isNotBlank()) {
+                    completeFinalWait(ticket, errText(error))
+                    return
+                }
+                closePress()
+                reportError(error)
+                return
+            }
             if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && keepSend && holding) {
                 val retry = attempts.retry(ticket)
                 if (retry != null) {
                     releaseRecognizer()
                     clearWatchdog()
-                    pending = null; heard = ""; level = 0.15f
+                    pending = null; pendingError = null; heard = ""; level = 0.15f
                     startAttempt(retry)
                     return
                 }
@@ -287,17 +382,21 @@ class VoiceRecorder(context: Context) {
                 return
             }
             closePress()
-            if (!keepSend) return
-            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && micGranted()) {
-                onMicServiceDenied?.invoke()
-                return
-            }
-            if (error in ENGINE_DEAD_CODES) {
-                onEngineDead?.invoke(error)
-                return
-            }
-            onError?.invoke(errText(error))
+            reportError(error)
         }
+    }
+
+    private fun reportError(error: Int) {
+        if (!keepSend) return
+        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && micGranted()) {
+            onMicServiceDenied?.invoke()
+            return
+        }
+        if (error in ENGINE_DEAD_CODES) {
+            onEngineDead?.invoke(error)
+            return
+        }
+        onError?.invoke(errText(error))
     }
 
     /** 语音自检（第 19 轮）：四件事各取一次真实值——设备有没有识别服务、现在绑的
@@ -356,9 +455,9 @@ class VoiceRecorder(context: Context) {
             10,  // ERROR_LANGUAGE_UNAVAILABLE
             11)  // ERROR_SERVER_TERMINATED
 
-        /** 一次录音会话的硬顶时长（第 13 轮）：抬手链路整个失联（事件被 ROM
-         * 吞掉、循环挂死）时，到点无条件收尾——语音 UI 宁可误收也不能挂死。 */
+        /** 抬手丢失时关闭录音，不发送未经明确松手确认的内容。 */
         const val MAX_SESSION_MS = 60_000L
+        const val FINAL_RESULT_WAIT_MS = 1_200L
     }
 }
 

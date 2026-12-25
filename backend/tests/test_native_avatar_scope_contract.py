@@ -69,7 +69,7 @@ def test_confirmation_generations_cache_and_old_server_readonly():
     assert "var editable by mutableStateOf(false)" in CONTROLLER
     assert "if (descriptor == null)" in CONTROLLER
     assert "当前服务端版本暂不支持修改头像" in CONTROLLER
-    assert "头像保存结果未确认，请返回并刷新后再试" in CONTROLLER
+    assert "头像保存结果未确认，请刷新后再试" in CONTROLLER
     assert "if (authority.readCurrent(ticket, active())) publish(result)" in CONTROLLER
     assert "if (authority.saveCurrent(operation, active()))" in CONTROLLER
     assert "Prefs.rememberAvatar(identity, descriptor)" in CONTROLLER
@@ -96,3 +96,50 @@ def test_transport_never_replays_and_image_revision_must_match():
     assert "response.status == 404" in WIRE
     assert 'choice.bytes,\n                    "image/png"' in WIRE
     assert "loadImage(saved, captured)" in WIRE
+
+
+
+def test_avatar_save_returns_to_details_with_unconfirmed_preview_and_private_write_lane():
+    # A visible preview is not proof of server success. It is published prior
+    # to the asynchronous operation, never written into pref metadata.
+    save = CONTROLLER.split("suspend fun save(", 1)[1].split("fun dispose()", 1)[0]
+    begin = save.index("authority.beginSave(")
+    preview = save.index("presentation.begin(operation, preview)")
+    shown = save.index("display = presentation.display")
+    closed = save.index("if (editor === ticket) editor = null")
+    network = save.index("AvatarRepository.save(identity, choice)")
+    assert begin < preview < shown < closed < network
+    assert "头像保存中（预览）" in save
+    assert "authority.saveCurrent(operation, active())" in save
+    assert "publish(result, operation)" in save
+    assert "presentation.rollback(operation)" in save and "refreshNeeded = true" in save
+    assert "authority.finishSave(operation, success)" in save
+    assert "authority.closeEditor(ticket)" in save
+    assert "Prefs.rememberAvatar(" not in save
+    publish = CONTROLLER.split("private fun publish(", 1)[1].split("suspend fun load()", 1)[0]
+    assert publish.index("if (!accepted) return false") < publish.index("Prefs.rememberAvatar(identity, descriptor)")
+    # The parent launches the write in its still-mounted scope, not in the
+    # editor's disposed coroutine when the dialog closes.
+    assert "scope.launch(start = CoroutineStart.UNDISPATCHED)" in CHAT.split("AvatarEditor(avatarController, ticket)", 1)[1]
+    # Serialize the wire operation across mounts and recheck the owner's
+    # current renewal scope after admission. Never bypass transport auth.
+    assert "private val writes = AvatarWriteLane()" in WIRE
+    wire_save = WIRE.split("suspend fun save(", 1)[1]
+    assert wire_save.index("writes.run") < wire_save.index("val captured = scope(identity)")
+    assert "loadImage(saved, captured)" in wire_save
+    assert ".callTimeout(30, TimeUnit.SECONDS)" in WIRE
+
+
+def test_avatar_image_reuse_still_checks_fresh_owner_descriptor_and_never_uses_preview():
+    assert "private var confirmedImage: AvatarRevisionImage<Bitmap>? = null" in CONTROLLER
+    assert "AvatarRevisionImage(identity, descriptor.revision, result.image)" in CONTROLLER
+    assert "descriptor?.custom == true && result.image != null && !result.imageUnavailable" in CONTROLLER
+    assert "AvatarRepository.load(identity, confirmedImage)" in CONTROLLER
+    assert "confirmedImage = null" in CONTROLLER.split("fun dispose()", 1)[1]
+    load = WIRE.split("suspend fun load(", 1)[1].split("suspend fun save(", 1)[0]
+    assert load.index("val response = get(AVATAR_PATH, captured)") < load.index("previous?.reuse(identity, value.revision, value.custom)")
+    assert "loadImage(value, captured, verifiedImage)" in load
+    image = WIRE.split("private fun loadImage(", 1)[1].split("suspend fun load(", 1)[0]
+    assert "if (!scope.current()) throw AvatarRequestFailed()" in image
+    assert "canonicalImage(value, scope)" in image
+    assert "choice.preview" not in WIRE

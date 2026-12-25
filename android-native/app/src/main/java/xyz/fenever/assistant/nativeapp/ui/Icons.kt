@@ -244,9 +244,16 @@ private fun DrawScope.drawArrowDown(tint: Color, k: Float, sw: Float) {
     poly(tint, sw, k, foldPoint(apex, l, -1f), l, apex, r, foldPoint(apex, r, 1f))
 }
 
-/** 停止：一枚右上切角的小方牌（语言的框族缩到 9.6 格）。 */
+/** Stop is the recognizable playback-control square, deliberately exempt
+ * from the brand's bevel treatment. Equal sides and radii at all four corners. */
 private fun DrawScope.drawStop(tint: Color, k: Float, sw: Float) =
-    bevelFrame(tint, sw, k, 7.2f, 7.2f, 16.8f, 16.8f, corner = 2.2f)
+    drawRoundRect(
+        color = tint,
+        topLeft = Offset(6f * k, 6f * k),
+        size = Size(12f * k, 12f * k),
+        cornerRadius = CornerRadius(1.8f * k, 1.8f * k),
+        style = Stroke(width = sw),
+    )
 
 /** 图片：切角相框 + 空心太阳 + 远山折线。 */
 private fun DrawScope.drawImage(tint: Color, k: Float, sw: Float) {

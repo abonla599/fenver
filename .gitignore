@@ -73,6 +73,18 @@ docs-internal/
 !/tools/v043-private-context-loopback/fixture_server.py
 !/tools/v043-private-context-loopback/run_all.py
 !/tools/v043-private-context-loopback/run_kotlin.py
+# Deterministic voice callback regression fixtures; no generated output.
+!/tools/v044-voice-fake-recognizer/
+/tools/v044-voice-fake-recognizer/*
+!/tools/v044-voice-fake-recognizer/FakeAndroid.kt
+!/tools/v044-voice-fake-recognizer/FakeCompose.kt
+!/tools/v044-voice-fake-recognizer/FakeContext.kt
+!/tools/v044-voice-fake-recognizer/FakeMainLooper.kt
+!/tools/v044-voice-fake-recognizer/FakePackageManager.kt
+!/tools/v044-voice-fake-recognizer/FakeRecognition.kt
+!/tools/v044-voice-fake-recognizer/FakeSpeechLookup.kt
+!/tools/v044-voice-fake-recognizer/VoiceRecorderFakeTest.kt
+!/tools/v044-voice-fake-recognizer/run.py
 !/tools/start-ai-stack.bat
 # 发版/运维脚本也是源码：签名工具与离线建 admin 的工具必须进仓库，否则换一台
 # 机器就不知道更新清单该怎么签、真实管理员该怎么建。

@@ -7,9 +7,8 @@ internal const val IME_OPEN_REQUEST_TIMEOUT_MS = 1_500L
 internal fun composerExpanded(
     imeVisible: Boolean,
     openingIme: Boolean,
-    hasText: Boolean,
-    busy: Boolean,
-): Boolean = imeVisible || openingIme || hasText || busy
+    hasDraft: Boolean,
+): Boolean = imeVisible || openingIme || hasDraft
 
 /** Do not feed every shrinking keyboard viewport to the expensive home deck.
  * Layout owns this plain cache; it is not a Compose state or an animation clock. */
@@ -91,8 +90,8 @@ internal class ImeVisualProgress {
     }
 }
 
-internal fun composerVisualProgress(hasText: Boolean, busy: Boolean, imeProgress: Float): Float =
-    if (hasText || busy) 1f else imeProgress.coerceIn(0f, 1f)
+internal fun composerVisualProgress(hasDraft: Boolean, imeProgress: Float): Float =
+    if (hasDraft) 1f else imeProgress.coerceIn(0f, 1f)
 
 internal fun interpolateImePixel(from: Int, to: Int, fraction: Float): Int =
     kotlin.math.round(from + (to - from) * fraction.coerceIn(0f, 1f)).toInt()

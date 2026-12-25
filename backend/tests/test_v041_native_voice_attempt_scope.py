@@ -12,8 +12,9 @@ def test_voice_recognizer_has_ticket_per_binding_and_rejects_old_callback():
     for name in ("onPartialResults", "onRmsChanged"):
         block = voice[voice.index("override fun "+name):]
         assert block.index("if (!attempts.accepts(ticket)) return") < 180
-    assert "if (!listening || !attempts.terminal(ticket)) return" in voice
-    assert "if (!listening || !attempts.accepts(ticket)) return" in voice
+    assert "if (!attempts.accepts(ticket) || expireFinalWait(ticket)) return" in voice
+    assert "if (!attempts.terminal(ticket)) return" in voice
+    assert "attempts.finalWaitExpired(ticket, SystemClock.uptimeMillis())" in voice
     assert "if (!attempts.isCurrent(ticket) || !listening) return@Runnable" in voice
 
 def test_voice_invalidation_precedes_release_and_retry_rebinds_listener():
@@ -26,7 +27,9 @@ def test_voice_invalidation_precedes_release_and_retry_rebinds_listener():
     retry = voice[voice.index("val retry = attempts.retry(ticket)"):voice.index("if (!attempts.terminal(ticket)) return", voice.index("val retry = attempts.retry(ticket)"))]
     assert retry.index("releaseRecognizer()") < retry.index("startAttempt(retry)")
     finish = voice[voice.index("fun finish(send: Boolean)"):voice.index("fun destroy()")]
-    assert finish.index("val t = (pending?.takeIf") < finish.index("closePress()") < finish.index("onFinal?.invoke(t)")
+    immediate = finish[finish.index("val t = (pending?.takeIf"):]
+    assert immediate.index("if (t.isNotBlank())") < immediate.index("closePress()") < immediate.index("onFinal?.invoke(t)")
+    assert immediate.index("onFinal?.invoke(t)") < immediate.index("attempts.beginFinalWait(")
 
 def test_old_reentrant_start_exception_cannot_close_new_retry():
     voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
@@ -38,3 +41,23 @@ def test_old_reentrant_start_exception_cannot_close_new_retry():
     failure = start[start.index("} catch (_: Exception) {", start.index("r.startListening")):]
     assert failure.index("if (!attempts.isCurrent(ticket)) return") < failure.index("closePress()")
     assert failure.index("if (!attempts.accepts(ticket))") < failure.index("closePress()")
+
+def test_final_only_wait_is_hidden_bounded_and_draft_only():
+    voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
+    await_final = voice.split("private fun awaitFinalResult(", 1)[1].split("private fun expireFinalWait", 1)[0]
+    assert await_final.index("listening = false; holding = false; finalizing = true") < await_final.index("active.stopListening()")
+    assert await_final.index("mainHandler.postDelayed(timeout, FINAL_RESULT_WAIT_MS)") < await_final.index("active.stopListening()")
+    assert "const val FINAL_RESULT_WAIT_MS = 1_200L" in voice
+    complete = voice.split("private fun completeFinalWait(", 1)[1].split("fun destroy()", 1)[0]
+    assert "if (!attempts.isFinalWait(ticket)) return" in complete
+    assert complete.index("closePress()") < complete.index("onDeferredFinal?.invoke(t, error)")
+    assert "onFinal?.invoke(" not in complete
+    listener = voice.split("private fun listener(", 1)[1].split("fun checkup()", 1)[0]
+    assert "onFinal?.invoke(" not in listener
+    assert "VoiceTextResult.latest(heard, firstText(results))" in listener
+    finish = voice.split("fun finish(send: Boolean)", 1)[1].split("private fun awaitFinalResult(", 1)[0]
+    assert "error?.let(::errText)" in finish
+    assert "error == null && rec != null" in finish
+    watchdog = voice.split("private fun armWatchdog(", 1)[1].split("private fun releaseRecognizer(", 1)[0]
+    assert "onFinal?.invoke(" not in watchdog
+    assert "closePress()" in watchdog

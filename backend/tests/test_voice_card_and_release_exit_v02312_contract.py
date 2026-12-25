@@ -43,17 +43,17 @@ def test_release_send_waits_for_finger_up():
     # 引擎提前判停（说话中自己断了回 onResults）而手指还按着：只许暂存，不许发
     assert re.search(r"private var pending: String\? = null", VOICE), \
         "pending 暂存位：按住期间引擎提前回的终包先攒着"
-    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return\s*\n\s*\}"
-                     r"[\s\S]{0,80}closePress\(\)", VOICE), \
-        "onResults 里 holding 优先：回 pending 后直接 return，onFinal 绝不提前触发"
+    listener = VOICE.split("private fun listener(", 1)[1].split("fun checkup()", 1)[0]
+    assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return", listener)
+    assert "onFinal?.invoke(" not in listener, "回调永远不是松手发送授权"
     # 提前报错（没听清/静音超时）同样暂存半截字等松手；死亡码/权限错照常立刻退
     assert re.search(r"if \(holding && keepSend && error !in ENGINE_DEAD_CODES &&[\s\S]{0,160}pending = heard\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "onError 的 holding 分支：引擎没松手先报错也不提前退场"
-    # finish(send=true) 当场消费手里结果：第 15 轮改判「松手要立刻响应」，
-    # 等迟到包的闹钟整个退役——pending（按住期间已回的终包）优先，其次最后半截
+    # finish(send=true) 当场消费已有文本：第15轮改判「松手要立刻响应」；
+    # 0.44 只允许从未给出文字的活 binder 退场后短暂恢复尾包为可编辑草稿。
     assert re.search(r"val t = \(pending\?\.takeIf \{ it\.isNotBlank\(\) \} \?: heard\)\.orEmpty\(\)\n"
-                     r"\s*closePress\(\)", VOICE), \
-        "松手收尾先看手里有什么：有字发送、没字提示，当场关闭不等引擎第二次回包"
+                     r"\s*if \(t\.isNotBlank\(\)\) \{\s*closePress\(\)", VOICE), \
+        "有字松手立即发送、无字的活 binder 才能在 UI 关闭后等极短尾包"
     # 取消路径必须清掉暂存，不留脏字到下一次的按下
     assert re.search(r"keepSend = false\n\s*closePress\(\)", VOICE), \
         "finish(send=false)：pending 一起清，取消不留残包"
@@ -74,8 +74,8 @@ def test_silent_release_always_exits():
     assert re.search(r"mainHandler\.postDelayed\(wd, MAX_SESSION_MS\)", VOICE) \
         and re.search(r"Runnable \{[\s\S]{0,260}closePress\(\)", VOICE), \
         "start 挂 watchdog 闹钟，到点强制退场"
-    assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,140}clearWatchdog\(\)", VOICE), \
-        "松手即撤硬顶闹钟：收尾交回 pending/settle 常规路径"
+    assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,340}clearWatchdog\(\)", VOICE), \
+        "松手即撤硬顶闹钟：即时收尾或关闭 UI 后短暂取回尾包"
 
 
 def test_voice_screen_is_compact_bottom_card():
@@ -126,7 +126,9 @@ def test_model_chip_next_to_plus_when_collapsed():
 def test_earlier_rounds_do_not_regress():
     assert "SETTLE_MS" not in VOICE and "clearSettle" not in VOICE and \
         "const val MAX_SESSION_MS = 60_000L" in VOICE, \
-        "第 15 轮改判：等包闹钟整个退役、松手即收尾，防挂死只剩 60s 硬顶一道——不许复活"
+        "禁止复活第15轮旧的可见延迟退场；0.44 无文字尾包仅能在 UI 已关闭后短暂恢复成草稿"
+    assert "listening = false; holding = false; finalizing = true" in VOICE
+    assert "const val FINAL_RESULT_WAIT_MS = 1_200L" in VOICE
     assert re.search(r"val voiceArmed = input\.text\.isEmpty\(\) && !busy", CHAT) and \
         "!fieldPending" in CHAT, "第 10 轮闸门在位不挂框（零键盘闪）"
     # 第 19 轮改判：空文本框长按归语音（小米真机症状的正面解法）；有字时仍归系统

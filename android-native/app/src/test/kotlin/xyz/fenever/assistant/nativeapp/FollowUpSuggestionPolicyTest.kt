@@ -15,6 +15,19 @@ class FollowUpSuggestionPolicyTest {
         assertNotEquals(choices, localTurnFollowUps("帮我看代码", "函数报错", 2))
     }
 
+    @Test fun mealPlanningSuggestionsAreSpecificAndRotateWithoutEchoingText() {
+        val question = "今天晚饭吃什么？帮我想个菜单"
+        val answer = "搭配两道家常菜和一份汤，先准备食材，再做饭。"
+        assertEquals(FollowUpIntent.FOOD, followUpIntent(question, answer))
+        val rotated = (-3L..3L).flatMap { localTurnFollowUps(question, answer, it) }.toSet()
+        assertEquals(5, rotated.size)
+        assertTrue(rotated.any { it.contains("购物清单") })
+        assertTrue(rotated.any { it.contains("烹饪顺序") })
+        assertFalse(rotated.any { it == "能具体一点吗？" || it == "这样做要准备什么？" })
+        assertEquals(FollowUpIntent.CODE, followUpIntent("帮我 debug 代码菜单", "检查函数接口"))
+        assertEquals(FollowUpIntent.LIFE, followUpIntent("周末如何休息", "保证睡眠"))
+    }
+
     @Test fun doNotSuggestForCancelledOrTransientOrIncompleteTurns() {
         assertTrue(completedAssistantForFollowUp("assistant", "正常回答", false))
         assertFalse(completedAssistantForFollowUp("assistant", "部分回答\n（已停止生成）", false))
