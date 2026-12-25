@@ -99,8 +99,18 @@ def test_release_closes_the_session_on_the_spot():
         "手到擒来：pending（按住期间已回终包）优先，其次最后半截识别字"
     assert re.search(r"closePress\(\)[\s\S]*?onFinal\?\.invoke\(t\)", s), \
         "先关状态、掐引擎，再把话发出去——全在松手这一刻，不挂任何闹钟"
-    assert re.search(r"override fun onResults\(results: Bundle\?\) \{[\s\S]{0,200}if \(!listening \|\| !attempts\.terminal\(ticket\)\) return", VOICE), \
-        "迟到终包作废守卫：收尾后引擎再回不许二次发送"
+    # Only a bounded current recognizer may yield a deferred editable draft;
+    # any callback after retirement or deadline is rejected before terminal claim.
+    results = VOICE.split("override fun onResults(results: Bundle?)", 1)[1].split("override fun onError", 1)[0]
+    assert results.index("if (!attempts.accepts(ticket) || expireFinalWait(ticket)) return") < results.index("if (!attempts.terminal(ticket)) return")
+    assert "attempts.isFinalWait(ticket)" in results and "completeFinalWait(ticket)" in results
+    assert "onFinal?.invoke" not in results
+    wait = VOICE.split("private fun awaitFinalResult(", 1)[1].split("private fun expireFinalWait", 1)[0]
+    assert wait.index("listening = false; holding = false; finalizing = true") < wait.index("active.stopListening()")
+    assert "mainHandler.postDelayed(timeout, FINAL_RESULT_WAIT_MS)" in wait
+    deferred = VOICE.split("private fun completeFinalWait(", 1)[1].split("fun destroy()", 1)[0]
+    assert deferred.index("closePress()") < deferred.index("onDeferredFinal?.invoke")
+    assert "onFinal?.invoke" not in deferred
     close = VOICE.split("private fun closePress()", 1)[1].split("fun finish(", 1)[0]
     assert close.index("attempts.close()") < close.index("listening = false") < close.index("releaseRecognizer()")
     release = VOICE.split("private fun releaseRecognizer()", 1)[1].split("private fun closePress()", 1)[0]
@@ -108,10 +118,11 @@ def test_release_closes_the_session_on_the_spot():
     # 第 13 轮铁律不回退：按住期间提前回包仍只进 pending；硬顶 watchdog 仍值守未知
     assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "还没松手就来的终包照旧暂存——松手发送是铁律"
-    assert "const val MAX_SESSION_MS = 60_000L" in VOICE and \
-        "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE and \
-        re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,200}clearWatchdog\(\)", VOICE), \
-        "松手撤硬顶、事件全丢硬顶收场——双保险只剩这一对，都在位"
+    assert "const val MAX_SESSION_MS = 60_000L" in VOICE and "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE
+    finish = VOICE.split("fun finish(send: Boolean)", 1)[1].split("private fun awaitFinalResult", 1)[0]
+    assert finish.index("clearWatchdog()") < finish.index("if (send)") < finish.index("attempts.beginFinalWait(")
+    watchdog = VOICE.split("private fun armWatchdog(", 1)[1].split("private fun releaseRecognizer()", 1)[0]
+    assert "closePress()" in watchdog and "onFinal?.invoke" not in watchdog
 
 
 def test_update_download_timeout_and_redirect_traps_fixed():

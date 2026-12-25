@@ -1293,7 +1293,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val created = Api.createSession(currentProvider()?.id, creation.identity)
             if (!requestCurrent() || !navigation.current(ticket, ::identityCurrent)) return false
             if (!currentCreation()) return false
-            if (!composer.canAdoptLocal(created.session_id) || sessions.any { it.session_id == created.session_id }) {
+            if (created.session_id.isBlank() || !composer.canAdoptLocal(created.session_id) ||
+                sessions.any { it.session_id == created.session_id }) {
                 setStatus("会话创建结果未确认，请刷新会话列表", true)
                 return false
             }

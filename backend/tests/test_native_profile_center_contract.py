@@ -47,7 +47,7 @@ def test_settings_blocks_late_home_keyboard_and_voice_actions():
     voice = CHAT.split("val voiceHoldMod = Modifier.voiceHold(", 1)[1].split("onFinish = {", 1)[0]
     assert "voiceCurrent(voiceOrigin) && settingsPage == null" in voice
     assert "!voiceMode && settingsPage == null" in voice
-    assert "voice.listening || settingsPage != null) return@start" in voice
+    assert "voice.listening || voice.finalizing || settingsPage != null) return@start" in voice
     assert "gesturesEnabled = !voice.listening && settingsPage == null" in CHAT
 
 
