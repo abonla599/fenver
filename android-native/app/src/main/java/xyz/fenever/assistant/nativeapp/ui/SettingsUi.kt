@@ -57,6 +57,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -1015,18 +1018,25 @@ private fun AccountDetailsPage(identity: RenewalIdentity, hostCurrent: () -> Boo
     Column(Modifier.fillMaxWidth().padding(top = 20.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(Modifier.size(112.dp), contentAlignment = Alignment.Center) {
-            if (avatar.display.hasGraphic) AvatarArt(avatar.display, Modifier.size(100.dp), "当前头像")
+        Box(Modifier.size(112.dp).clip(CircleShape)
+            .semantics { contentDescription = if (canEdit) "编辑头像" else "当前头像" }
+            .clickable(enabled = canEdit, role = Role.Button, onClickLabel = "编辑头像") {
+                // Recheck both the account authority and the live edit state at tap.
+                if (!avatar.editable || avatar.loading || avatar.saving) return@clickable
+                if (current()) onEditAvatar()
+            }, contentAlignment = Alignment.Center) {
+            if (avatar.display.hasGraphic) AvatarArt(avatar.display, Modifier.size(100.dp))
             else Box(Modifier.size(100.dp).background(scheme.primaryContainer, CircleShape),
                 contentAlignment = Alignment.Center) {
                 FenverIcon(FenverIcon.Profile, scheme.primary, Modifier.size(52.dp))
             }
-        }
-        if (canEdit) TextButton(onClick = { if (current()) onEditAvatar() },
-            modifier = Modifier.heightIn(min = 48.dp)) {
-            FenverIcon(FenverIcon.Edit, scheme.primary, Modifier.size(18.dp))
-            Spacer(Modifier.width(6.dp))
-            Text("编辑头像", color = scheme.primary)
+            if (canEdit) Box(Modifier.align(Alignment.BottomEnd)
+                .padding(end = 13.dp, bottom = 13.dp).size(26.dp)
+                .background(scheme.surface, CircleShape)
+                .border(1.dp, scheme.outlineVariant, CircleShape),
+                contentAlignment = Alignment.Center) {
+                FenverIcon(FenverIcon.Edit, scheme.primary, Modifier.size(15.dp))
+            }
         }
         Text(name, style = MaterialTheme.typography.headlineSmall, color = scheme.onSurface,
             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
