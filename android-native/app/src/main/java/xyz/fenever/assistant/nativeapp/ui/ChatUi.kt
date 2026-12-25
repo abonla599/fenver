@@ -842,6 +842,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun openSession(id: String) {
         if (!drawerCurrent()) return
         val mayResolveMutationLock = !busy && !preparingSend
+        attachOpen = false
         retireFileMetadataRoute()
         composer.select(id)
         val ticket = navigation.beginRead(id)
@@ -1161,6 +1162,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 回空态重开，绝不让用户对着一条不存在的会话继续编辑重试。
                 e is ApiException && e.status == 404 -> {
                     setStatus("这个会话已在其他端被删除，已为你刷新", true)
+                    attachOpen = false
                     retireFileMetadataRoute()
                     sessionEpoch++   // v0.36.1：这条会话已经没了，在途的读取/落地一并作废
                     composer.drop(sessionId)
@@ -2663,6 +2665,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 网页 newChat：先清空再 ensureSession —— 新对话立刻建出来
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         if (!drawerCurrent() || sessionCatalog.creationBusy()) return@launch
+                        attachOpen = false
                         retireFileMetadataRoute()
                         composer.freshLocal()
                         sessionId = ""; Prefs.lastSessionId = ""
@@ -3125,6 +3128,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         }
                     }
                     val bucketAtRender = composer.active
+                    fun composerRenderCurrent() = composer.isActive(bucketAtRender) &&
+                        quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()
                     val rowsAtRender = composer.rows
                     if (rowsAtRender.isNotEmpty())
                         AttRow(rowsAtRender) { row ->
@@ -3206,7 +3211,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY,
                         onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
                         attachOpen = attachOpen,
-                        onToggleAttach = { attachOpen = !attachOpen; modelMenuOpen = false },
+                        onToggleAttach = {
+                            if (composerRenderCurrent()) { attachOpen = !attachOpen; modelMenuOpen = false }
+                        },
                         status = status, statusErr = statusErr,
                         chipModel = currentProvider()?.name ?: "选择模型",
                         chipVisible = providers.any { it.usable },
@@ -3380,9 +3387,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 Row(Modifier.fillMaxWidth().padding(10.dp),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                                     val tileInk = MaterialTheme.colorScheme.onSurfaceVariant
-                                    AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") { attachOpen = false; beginAttachment(cameraSlot) { camera.launch(null) } }
-                                    AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") { attachOpen = false; beginAttachment(pickerSlot, imageHint = true) { picker.launch("image/*") } }
-                                    AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("*/*") } }
+                                    AttachTile({ FenverIcon(FenverIcon.Camera, tileInk, Modifier.size(17.dp)) }, "相机") {
+                                        if (composerRenderCurrent()) { attachOpen = false; beginAttachment(cameraSlot) { camera.launch(null) } }
+                                    }
+                                    AttachTile({ FenverIcon(FenverIcon.Image, tileInk, Modifier.size(17.dp)) }, "图片") {
+                                        if (composerRenderCurrent()) { attachOpen = false; beginAttachment(pickerSlot, imageHint = true) { picker.launch("image/*") } }
+                                    }
+                                    AttachTile({ FenverIcon(FenverIcon.File, tileInk, Modifier.size(17.dp)) }, "文件") {
+                                        if (composerRenderCurrent()) { attachOpen = false; beginAttachment(pickerSlot) { picker.launch("*/*") } }
+                                    }
                                 }
                                 // Secondary file utility, deliberately separate from
                                 // adding or sending an attachment.
@@ -3390,7 +3403,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     subtitle = "本机核对名称、类型和大小，不发送附件",
                                     leading = { FenverIcon(FenverIcon.File, MaterialTheme.colorScheme.onSurfaceVariant, Modifier.size(20.dp)) },
                                     onClick = {
-                                        if (drawerCurrent() && fileMetadataRoute == null && settingsRoute == null &&
+                                        if (composerRenderCurrent() && drawerCurrent() && fileMetadataRoute == null && settingsRoute == null &&
                                             !voice.listening && !modelMenuOpen) {
                                             attachOpen = false
                                             stashIme()

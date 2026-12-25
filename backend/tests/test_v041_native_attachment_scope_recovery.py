@@ -81,3 +81,15 @@ def test_attachment_draft_owner_and_transport_cap_match_server_contract():
     assert "private val alive = AtomicBoolean(true)" in book
     assert "named.clear()" in book and "composer.dispose()" in vm
     assert "quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()" in chat
+
+
+def test_attachment_entry_clicks_require_rendered_conversation_before_picker_launch():
+    chat = (NATIVE / "ui/ChatUi.kt").read_text()
+    assert "fun composerRenderCurrent() = composer.isActive(bucketAtRender) &&\n                        quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()" in chat
+    assert "if (composerRenderCurrent()) { attachOpen = !attachOpen; modelMenuOpen = false }" in chat
+    for launch in ('beginAttachment(cameraSlot) { camera.launch(null) }',
+                   'beginAttachment(pickerSlot, imageHint = true) { picker.launch("image/*") }',
+                   'beginAttachment(pickerSlot) { picker.launch("*/*") }'):
+        assert "if (composerRenderCurrent()) { attachOpen = false; " + launch + " }" in chat
+    assert "if (composerRenderCurrent() && drawerCurrent() && fileMetadataRoute == null" in chat
+    assert "attachOpen = false\n        retireFileMetadataRoute()\n        composer.select(id)" in chat
