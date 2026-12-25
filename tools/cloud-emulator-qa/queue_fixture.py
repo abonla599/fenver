@@ -82,7 +82,7 @@ def main_fixture():
             os.environ[env]=str(root/env.lower())
         Path(os.environ["PROVIDERS_DB_PATH"]).write_text(json.dumps([{
             "id":PROVIDER,"label":"Synthetic fixture","model":MODEL,
-            "base_url":"https://example.invalid/v1","api_key":"fixture-not-a-credential",
+            "base_url":"https://example.invalid/v1","api_key":"fixture-"+secrets.token_hex(16),
             "supports_vision":False,"is_default":True,
         }]))
         from app import main

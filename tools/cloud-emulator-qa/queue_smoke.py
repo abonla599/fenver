@@ -10,6 +10,7 @@ import ssl
 import subprocess
 import time
 from urllib.request import Request, urlopen
+from xml.etree.ElementTree import ParseError
 from staging_gate_smoke import adb, ui, node_matches, wait_label, evidence, EXPECTED, SERIAL, run
 
 FIRST="qafirst"
@@ -68,7 +69,7 @@ def snapshot_for(labels,seconds=35):
     while time.monotonic()<deadline:
         try:
             root,xml=ui()
-        except (subprocess.SubprocessError,ValueError):
+        except (subprocess.SubprocessError,ValueError,ParseError):
             time.sleep(1);continue
         if all(node_matches(root,label) for label in labels):
             return root,xml
@@ -179,6 +180,7 @@ def main():
     hide_ime()
     click("登录")
     wait_label("问问 Fenver",60)
+    wait_label("Fenver，切换模型：Synthetic fixture",60)
 
     add_message(FIRST,"发送消息")
     deadline=time.monotonic()+30

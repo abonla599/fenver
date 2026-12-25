@@ -34,9 +34,18 @@ jobs:
           set -euo pipefail
           sudo test -c /dev/kvm
           sudo chmod a+rw /dev/kvm
+          sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)
+          fi
+          test -x "$sdkmanager"
+          # Hosted runner has KVM but may not preinstall emulator binaries.
+          # Accept standard SDK package licenses and explicitly install tools/image first.
+          (set +o pipefail; yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null)
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" --install emulator platform-tools 'system-images;android-33;default;x86_64'
+          test -x "$ANDROID_HOME/emulator/emulator"
           "$ANDROID_HOME/emulator/emulator" -accel-check
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'system-images;android-33;default;x86_64'
-          printf 'no\n' | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd --force --name fenver-smoke --package 'system-images;android-33;default;x86_64'
+          printf 'no\n' | "$(dirname "$sdkmanager")/avdmanager" create avd --force --name fenver-smoke --package 'system-images;android-33;default;x86_64'
       - name: Install and verify actual staging UI in emulator
         shell: bash
         run: |
