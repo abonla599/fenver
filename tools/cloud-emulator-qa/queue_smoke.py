@@ -112,7 +112,26 @@ def hide_ime():
 def add_message(text, send_label):
     click("问问 Fenver")
     type_text(text)
-    click(send_label)
+    # Check that actual composer input and the corresponding action are
+    # visible before tapping; do not mistake a silent keyboard no-op for a send.
+    root,_=snapshot_for([text,send_label])
+    button=choose_clickable(root,send_label)
+    if button.get("enabled")!="true":
+        raise RuntimeError("Synthetic send action is disabled")
+    tap(button)
+
+def admission_diagnostics(state):
+    # Only fixture-safe route/status, synthetic identifiers and boolean shape;
+    # never output credentials, headers, authorization or arbitrary UI text.
+    rows=state.get("sessions",[])
+    return {"calls":state.get("calls",[]),"session_count":len(rows),
+            "session_shapes":[[{"role":m.get("role"),"content_length":len(m.get("content","")),
+                               "expected_prompt":m.get("content") in (FIRST,SECOND,THIRD,EDITED)}
+                               for m in session] for session in rows],
+            "http_events":state.get("http_events",[]),
+            "model_checks":state.get("model_checks",[]),
+            "forbidden_calls":state.get("forbidden_calls"),
+            "egress_blocks":state.get("egress_blocks")}
 
 def row_control(root, label, row_text):
     row_y=bounds(single(root,row_text))[1]
@@ -216,6 +235,12 @@ def main():
             break
         time.sleep(.5)
     else:
+        print("Synthetic first-turn admission: "+json.dumps(admission_diagnostics(first),ensure_ascii=False),flush=True)
+        # Capture UI only after login has completed, on the synthetic home/chat.
+        # No raw auth-screen XML or credentials are uploaded.
+        root,xml=ui()
+        if node_matches(root,"问问 Fenver") or node_matches(root,"发送消息"):
+            evidence(a.evidence,"03_first_turn_not_admitted",xml)
         raise RuntimeError("First stream not admitted")
     add_message(SECOND,QUEUE)
     add_message(THIRD,QUEUE)

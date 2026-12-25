@@ -104,6 +104,8 @@ def main_fixture():
         release_first = threading.Event()
         calls = []
         blocked = []
+        http_events = []
+        model_checks = []
         lock = threading.Lock()
         def forbid(*_a, **_kw):
             with lock:
@@ -121,9 +123,15 @@ def main_fixture():
                         tools=None,max_tool_turns=5,user_id=None,cancel_event=None,
                         on_upstream_start=None,before_round=None,usage_out=None,thinking_index=None):
             text = messages[-1].get("content")
-            if model!=MODEL or provider_id!=PROVIDER or user_id!=owner or text not in EXPECTED:
+            checks={"model":model==MODEL,"provider":provider_id==PROVIDER,
+                    "owner":user_id==owner,"expected_prompt":text in EXPECTED}
+            with lock:
+                model_checks.append(checks)
+            if not all(checks.values()):
                 raise RuntimeError("Unexpected synthetic route or chat payload")
             if before_round is not None and not before_round():
+                with lock:
+                    model_checks.append({"admitted":False})
                 raise streaming.StreamCancelled()
             with lock:
                 calls.append(text)
@@ -149,7 +157,18 @@ def main_fixture():
 
         @main.app.middleware("http")
         async def marker(request,call_next):
-            response=await call_next(request)
+            path=request.url.path
+            tracked=path in {"/v1/chat/stream","/v1/chat","/v1/sessions","/v1/models"}
+            try:
+                response=await call_next(request)
+            except Exception:
+                if tracked:
+                    with lock:
+                        http_events.append({"route":path,"method":request.method,"status":500})
+                raise
+            if tracked:
+                with lock:
+                    http_events.append({"route":path,"method":request.method,"status":response.status_code})
             response.headers["X-Fenver-Environment"]="staging"
             return response
 
@@ -177,7 +196,8 @@ def main_fixture():
                 result={"source_commit":commit,"source_tree":tree,
                         "synthetic_only":True,"calls":list(calls),"sessions":sessions,
                         "forbidden_calls":len(blocked),"egress_blocks":len(_egress_gate.BLOCKS),
-                        "first_released":release_first.is_set()}
+                        "first_released":release_first.is_set(),
+                        "http_events":list(http_events[-32:]),"model_checks":list(model_checks[-12:])}
             return JSONResponse(result,headers={"Cache-Control":"no-store"})
 
         # Exact prebound loopback port, no proxy trust or public bind.
