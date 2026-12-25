@@ -40,6 +40,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -52,7 +53,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -119,6 +119,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -2270,7 +2271,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         voiceHintOn = true
         val who = if (voiceServiceLabel != null) "「$voiceServiceLabel」" else "语音服务"
         setStatus("不肯录音的是" + who + "那个App自己（不是本助手），先打字聊；" +
-            "点下面的按钮去给它开麦克风，或试系统语音输入")
+            "打开「语音帮助」检查权限，或试系统语音输入")
     }
     // 第 6 轮真机反馈：默认「系统语音引擎」连不上**它自己的**服务器——长按闪一下
     // 蓝穹顶就回 11（SERVER_TERMINATED），开麦克风怎么给都没用。装回上次选的引擎，
@@ -2305,7 +2306,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             applyEngine(nxt)
             setStatus(who + "连不上它自己的服务器（$code），已自动切到「${nxt.label}」，再按住说一句试试")
         } else {
-            setStatus(who + "连不上它自己的服务器（$code），开麦克风没用——点「换个语音引擎」挑一个能用的")
+            setStatus(who + "连不上它自己的服务器（$code），请重试，或打开「语音帮助」")
         }
     }
     val launchSystemVoice = key(navigationStore) {
@@ -3099,33 +3100,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     onDismiss = { dismissHomeRecommendation(focusAtRender) })
                             }
                         }
-                    }
-                }
-
-                // The back-to-bottom affordance occupies its own quiet rail, never
-                // floats over a reply or its selection. Do not reserve space when absent.
-                val bottomTicket = navigation.capture()
-                AnimatedVisibility(
-                    visible = !atBottom && !voice.listening && !modelMenuOpen &&
-                        !attachOpen && !typingSurface && settingsRoute == null,
-                    enter = fadeIn(tween(160)),
-                    exit = fadeOut(tween(120)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.End) {
-                        GhostCircleButton(size = 36.dp, label = "回到底部", onClick = {
-                            if (drawerCurrent() && navigation.current(bottomTicket, ::identityCurrent)) {
-                                scope.launch {
-                                    if (!drawerCurrent() || !navigation.current(bottomTicket, ::identityCurrent))
-                                        return@launch
-                                    val t = listState.layoutInfo.totalItemsCount
-                                    if (t > 0) listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET)
+                        // Overlay only the arrow's 48dp touch target on the live history;
+                        // no full-width rail, no additional composer/list height.
+                        val bottomTicket = navigation.capture()
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = live && !renderHome && !atBottom && !voice.listening &&
+                                !modelMenuOpen && !attachOpen && !typingSurface && settingsRoute == null,
+                            enter = fadeIn(tween(160)),
+                            exit = fadeOut(tween(120)),
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 4.dp)
+                                .zIndex(2f),
+                        ) {
+                            GhostCircleButton(size = 36.dp, label = "回到底部", onClick = {
+                                if (drawerCurrent() && navigation.current(bottomTicket, ::identityCurrent)) {
+                                    scope.launch {
+                                        if (!drawerCurrent() || !navigation.current(bottomTicket, ::identityCurrent))
+                                            return@launch
+                                        val t = listState.layoutInfo.totalItemsCount
+                                        if (t > 0) listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET)
+                                    }
                                 }
+                            }) {
+                                FenverIcon(FenverIcon.ArrowDown, MaterialTheme.colorScheme.onSurface,
+                                    Modifier.size(20.dp))
                             }
-                        }) {
-                            FenverIcon(FenverIcon.ArrowDown, MaterialTheme.colorScheme.onSurface,
-                                Modifier.size(20.dp))
                         }
                     }
                 }
@@ -3288,30 +3286,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         voiceArmed = voiceArmed,
                         voiceLive = voice.listening,
                         voiceHintOn = voiceHintOn,
-                        voiceHintLabel = voiceServiceLabel,
-                        onOpenVoiceService = {
-                            val pkg = voiceServicePkg
-                            if (pkg == null) {
-                                setStatus("没找到语音服务App，去系统设置的「应用管理」里找手机自带的语音助手给它开麦克风")
-                                return@InputCard
-                            }
-                            runCatching {
-                                ctx.startActivity(
-                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                                        .setData(Uri.fromParts("package", pkg, null))
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                            }.onFailure { setStatus("跳不过去，请在系统设置里找到语音服务开麦克风") }
-                        },
-                        onTrySystemVoice = {
-                            homeRecommendationFocus = null
-                            trySystemVoice()
-                        },
-                        onPickEngine = { enginePickerOpen = true },
+                        onPickEngine = { if (voiceCurrent(voiceOrigin)) enginePickerOpen = true },
                         voiceTick = voiceGestureTick,
-                        onOpenVoiceCheck = {
-                            voiceCheck = null
-                            voiceCheckOpen = true
-                        },
                     )
                     // 引擎选择弹窗（第 6 轮）：默认引擎连不上自家服务器时，换引擎
                     // 才是正解。列全部候选 + 跟随系统默认 + 系统语音设置直达。
@@ -3326,14 +3302,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
                                 Column(Modifier.padding(vertical = 14.dp)) {
-                                    Text("选一个语音识别引擎", fontSize = 16.sp,
+                                    Text("语音帮助", fontSize = 16.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-                                    Text("现在的引擎连不上它自己的服务器，换一个通常就能按住说话了",
+                                    Text("选一个语音识别引擎，或尝试系统语音输入。",
                                         fontSize = 12.sp, color = text3Color(),
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp))
                                     Column(Modifier.heightIn(max = 320.dp)
                                         .verticalScroll(rememberScrollState())) {
+                                        Text("换个语音引擎", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
                                         EngineRow("跟随系统默认", !manualOn) {
                                             applyEngine(null); enginePickerOpen = false
                                             setStatus("已切回系统默认引擎，按住说一句试试")
@@ -3353,6 +3332,34 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             Text("这台手机没枚举到第二个引擎：去「设置 → 应用管理」确认语音服务有没有被停用",
                                                 fontSize = 12.sp, color = text3Color(),
                                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                        EngineRow("用系统语音输入") {
+                                            if (voiceCurrent(voiceOrigin)) {
+                                                enginePickerOpen = false
+                                                homeRecommendationFocus = null
+                                                trySystemVoice()
+                                            }
+                                        }
+                                        EngineRow(if (voiceServiceLabel != null)
+                                            "检查「$voiceServiceLabel」麦克风权限" else "检查语音服务权限") {
+                                            if (voiceCurrent(voiceOrigin)) {
+                                                enginePickerOpen = false
+                                                val pkg = voiceServicePkg
+                                                if (pkg == null) {
+                                                    setStatus("请在系统应用管理中检查语音服务权限。")
+                                                } else runCatching {
+                                                    ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                                        .setData(Uri.fromParts("package", pkg, null))
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                                }.onFailure { setStatus("无法打开权限设置，请在系统设置中检查。") }
+                                            }
+                                        }
+                                        EngineRow("语音与麦克风检测") {
+                                            if (voiceCurrent(voiceOrigin)) {
+                                                enginePickerOpen = false
+                                                voiceCheck = null
+                                                voiceCheckOpen = true
+                                            }
+                                        }
                                         EngineRow("打开系统语音设置") {
                                             enginePickerOpen = false
                                             runCatching {
@@ -3960,6 +3967,7 @@ private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
         }
     }
     val scheme = MaterialTheme.colorScheme
+    val latestShowNow by rememberUpdatedState(onShowNow)
     FenverSurface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         color = scheme.surface,
@@ -4006,21 +4014,32 @@ private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
                     } else {
                         Row(Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically) {
-                            Text(item.text, fontSize = 13.sp, color = scheme.onSurface,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f))
-                            Text("+${item.k}K", fontSize = 11.sp, color = text3Color(),
-                                modifier = Modifier.padding(start = 6.dp))
-                        }
-                        if (item.attachments.isNotEmpty())
-                            Text("带 ${item.attachments.size} 个附件", fontSize = 11.sp,
-                                color = text3Color())
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            ActionPill("编辑", onClick = {
+                            val latestItem by rememberUpdatedState(item)
+                            Column(Modifier.weight(1f)
+                                .pointerInput(item.id) {
+                                    detectTapGestures(onLongPress = { latestShowNow(latestItem) })
+                                }
+                                .semantics {
+                                    onLongClick(label = "立即插话") {
+                                        latestShowNow(latestItem); true
+                                    }
+                                }) {
+                                Text(item.text, fontSize = 13.sp, color = scheme.onSurface,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                Text("+${item.k}K" + if (item.attachments.isNotEmpty())
+                                    " · ${item.attachments.size} 个附件" else "",
+                                    fontSize = 11.sp, color = text3Color())
+                            }
+                            GhostCircleButton(size = 28.dp, label = "编辑排队消息", onClick = {
                                 editingId = item.id; draft = item.text
-                            }, filled = false)
-                            ActionPill("删除", onClick = { onDelete(item.id) }, filled = false)
-                            ActionPill("立即插话", onClick = { onShowNow(item) })
+                            }) {
+                                FenverIcon(FenverIcon.Edit, scheme.onSurfaceVariant, Modifier.size(17.dp))
+                            }
+                            GhostCircleButton(size = 28.dp, label = "删除排队消息", onClick = {
+                                onDelete(item.id)
+                            }) {
+                                FenverIcon(FenverIcon.Trash, scheme.onSurfaceVariant, Modifier.size(17.dp))
+                            }
                         }
                     }
                 }
@@ -4048,9 +4067,8 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                       imeProgress: () -> Float,
                       onComposerFocus: (Boolean) -> Unit,
                       voiceArmed: Boolean, voiceLive: Boolean,
-                      voiceHintOn: Boolean, voiceHintLabel: String?,
-                      onOpenVoiceService: () -> Unit, onTrySystemVoice: () -> Unit,
-                      onPickEngine: () -> Unit, onOpenVoiceCheck: () -> Unit,
+                      voiceHintOn: Boolean,
+                      onPickEngine: () -> Unit,
                       voiceTick: Int) {
     val scheme = MaterialTheme.colorScheme
     // InputCard fills the viewport minus the composer's two 12dp outside margins.
@@ -4237,19 +4255,9 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
             // 病根是引擎连不上自家服务器，不是麦克风——「换个语音引擎」排第一位，
             // 开麦入口降级为辅助。三枚胶囊用 FlowRow 摊开，窄屏换行不挤没。
             if (voiceHintOn) {
-                FlowRow(Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ActionPill(onClick = onPickEngine, text = "换个语音引擎")
-                    ActionPill(onClick = onOpenVoiceService, filled = false,
-                        text = if (voiceHintLabel != null) "去给「$voiceHintLabel」开麦克风"
-                               else "去开语音服务权限")
-                    ActionPill(onClick = onTrySystemVoice, text = "用系统语音输入试试",
-                        filled = false)
-                    // 第 19 轮：出问题的时候给一条「看看到底卡在哪」——四层逐条摊开，
-                    // 用户照着念就能说清是哪一层。
-                    ActionPill(onClick = onOpenVoiceCheck, text = "看看语音卡在哪",
-                        filled = false)
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.End) {
+                    ActionPill(onClick = onPickEngine, text = "语音帮助", filled = false)
                 }
             }
             // 状态条：6 秒自收（见 ChatScreen 的 LaunchedEffect），不再常驻挡视线

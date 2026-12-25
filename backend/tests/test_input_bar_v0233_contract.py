@@ -7,7 +7,7 @@
    一起枪掉了，用户钦定恢复系统默认工具条（见 test_voice_capsule_and_toolbar_v0236_contract.py）；
 ③ 状态条提示 6 秒自收，不许常驻；语音服务拒录音的提示是中性色不是红色；
 ④ 语音模式是显式按钮（🎙 ↔ ⌨），输入区变「按住说话」，不依赖碰运气的手势判定；
-   语音服务自己拒录音时给「去开语音服务权限」直达入口，且失败后重绑识别器；
+   语音服务自己拒录音时给「检查语音服务权限」直达入口，且失败后重绑识别器；
 ⑤ 输入栏对齐参考图：占位符随键盘切换（发消息或按住说话… / 发消息…）。
 """
 import re
@@ -65,7 +65,7 @@ def test_voice_mode_is_explicit_and_service_hint_reachable():
         "语音模式下无条件接管长按；文本模式下只在框里没字时接管（第 19 轮改判）"
     assert "speechServicePackage(ctx)" in CHAT and "ACTION_APPLICATION_DETAILS_SETTINGS" in CHAT, \
         "拒录音时给直达入口：跳语音服务 App 的系统详情页开麦克风"
-    assert "去开语音服务权限" in CHAT
+    assert "检查语音服务权限" in CHAT
     error = VOICE.split("override fun onError(error: Int)", 1)[1].split("override fun", 1)[0]
     assert error.index("closePress()") < error.index("onMicServiceDenied?.invoke()"), \
         "拒权后必须拆掉旧识别器：授权态可能被旧 binder 缓存，下次长按要重绑新实例"

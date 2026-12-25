@@ -492,7 +492,9 @@ def assert_body_action_contract(chat, deck, lease):
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in chat
     assert chat.count("sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)") == 2
     assert "if (!voiceMode) homeRecommendationFocus = null" in chat
-    assert "homeRecommendationFocus = null\n                            trySystemVoice()" in chat
+    help_action = chat.split('EngineRow("用系统语音输入")', 1)[1].split("EngineRow(", 1)[0]
+    assert "voiceCurrent(voiceOrigin)" in help_action and "homeRecommendationFocus = null" in help_action
+    assert help_action.index("homeRecommendationFocus = null") < help_action.index("trySystemVoice()")
     assert "voiceHintOn = false; sendRecognized(t, lease)" in chat  # external voice still uses the original recognized-text lease
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
     assert "other != null && scope == other.scope && token === other.token" in lease

@@ -116,12 +116,11 @@ def test_home_is_measured_at_stable_height_and_only_cards_fade_with_ime():
 def test_keyboard_geometry_does_not_recompose_chat_for_popup_or_arrow():
     assert "val fieldRect = remember { arrayOfNulls<Rect>(1) }" in CHAT
     assert ".onGloballyPositioned { fieldRect[0] = it.boundsInRoot() }" in CHAT
-    # The arrow now has its own in-flow rail; no reactive composer geometry or
-    # overlay offset is needed, and the reply viewport cannot be obscured.
+    # Only the small arrow overlays the bottom-right history corner; no in-flow rail or geometry tracking.
     assert "composerPx" not in CHAT
     rail = CHAT.split("val bottomTicket = navigation.capture()", 1)[1].split("// ---------- .composer", 1)[0]
     assert "AnimatedVisibility(" in rail and "FenverIcon.ArrowDown" in rail
-    assert ".offset" not in rail and ".align(Alignment.Bottom" not in rail
+    assert ".offset" not in rail and ".align(Alignment.BottomEnd)" in rail and "Modifier.fillMaxWidth()" not in rail
     assert "val frame = Rect()" in VOICE
     assert "if (now - lastMeasureAt >= 64L)" in VOICE
     assert "delay(250)" in VOICE and "polled[0]?.invoke()" in VOICE

@@ -82,3 +82,13 @@ def test_rejected_queue_edit_keeps_draft_and_cannot_trigger_dispatch():
     # Both IME Done and the visible Save button leave the editor open on failure.
     assert strip.count("if (onEdit(item.id, draft.trim())) editingId = null") == 2
     assert "onEdit: (String, String) -> Boolean" in strip
+
+def test_queue_item_actions_are_compact_right_aligned_and_accessible():
+    strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
+    assert 'ActionPill("编辑"' not in strip and 'ActionPill("删除"' not in strip
+    assert "Column(Modifier.weight(1f)" in strip
+    assert 'label = "编辑排队消息"' in strip and 'label = "删除排队消息"' in strip
+    assert "FenverIcon.Edit" in strip and "FenverIcon.Trash" in strip
+    assert strip.index("Column(Modifier.weight(1f)") < strip.index('label = "编辑排队消息"') < strip.index('label = "删除排队消息"')
+    assert "onDelete(item.id)" in strip and "latestShowNow(latestItem)" in strip
+    assert 'Text("立即插话"' not in strip and 'onLongClick(label = "立即插话")' in strip

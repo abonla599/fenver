@@ -73,9 +73,10 @@ def test_blank_tap_observes_final_pass_without_consuming_or_route_leakage():
     assert "sendNow(" not in placement and "input =" not in placement and "pending =" not in placement
 
 
-def test_return_control_is_in_flow_and_only_settled_thinking_steps_compact():
+def test_return_control_overlay_only_and_only_settled_thinking_steps_compact():
     rail = CHAT.split("val bottomTicket = navigation.capture()", 1)[1].split("// ---------- .composer", 1)[0]
-    assert "Modifier.fillMaxWidth()" in rail and "Arrangement.End" in rail
+    assert ".align(Alignment.BottomEnd)" in rail and "Modifier.fillMaxWidth()" not in rail
+    assert "visible = live && !renderHome && !atBottom" in rail
     assert ".offset" not in rail and "composerPx" not in CHAT
     assert 'label = "回到底部"' in rail
     assert "navigation.current(bottomTicket, ::identityCurrent)" in rail

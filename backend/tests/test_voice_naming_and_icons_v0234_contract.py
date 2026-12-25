@@ -5,7 +5,7 @@
    📷/🎙/⌨/＋/↑/⌄/ 这些字形，全部换成 Icons.kt 的自绘线性图标；
 ② 语音服务拒录音时，入口必须点名是哪个 App（用户拿本 App「AI 助手」的麦克风页
    对答案，不说名字分不清开的是谁的权限），且识别服务查不到时要有枚举兜底；
-③ 「用系统语音输入试试」是手动备用通路：只在 VoiceUi 里经 Activity Result 发起，
+③ 「用系统语音输入」是手动备用通路：只在 VoiceUi 里经 Activity Result 发起，
    ChatUi 依旧不得出现 ACTION_RECOGNIZE_SPEECH（第 3 轮「不自动弹」判据不变）；
 ④ 旧版四轮的判据（键盘实测门控、提示 6 秒自收、占位符随键盘）不许回退；
    「粘贴气泡空壳」一条判据史：第 4 轮整屏装→第 7 轮用户要长按出粘贴、退役→
@@ -44,10 +44,10 @@ def test_composer_buttons_no_longer_use_emoji_glyphs():
 
 
 def test_voice_permission_entry_names_the_target_app():
-    assert "去给「$voiceHintLabel」开麦克风" in CHAT, \
+    assert "检查「$voiceServiceLabel」麦克风权限" in CHAT, \
         "入口按钮必须点名要开麦克风的是哪个 App——用户会拿本 App 的设置页对答案（第 5 轮）"
     assert "不是本助手" in CHAT, "提示语要说清楚：拒录音的不是 AI 助手自己"
-    assert "去开语音服务权限" in CHAT, "查不到应用名时的兜底文案还在（第 4 轮判据）"
+    assert "检查语音服务权限" in CHAT, "查不到应用名时的兜底文案还在（第 4 轮判据）"
     assert "fun speechServiceCandidates(" in VOICE and "queryIntentServices" in VOICE, \
         "默认识别服务查不到时要枚举全部候选语音服务兜底"
     assert "?: speechServiceCandidates(context).firstOrNull()?.pkg" in VOICE, \
@@ -58,7 +58,7 @@ def test_system_voice_fallback_is_manual_and_lives_in_voiceui():
     assert "rememberSystemVoiceFallback" in VOICE and "StartActivityForResult" in VOICE, \
         "系统语音输入备用通路：走 Activity Result 手动拉起"
     assert "EXTRA_RESULTS" in VOICE, "识别结果要从 RecognizerIntent 标准回包取"
-    assert "rememberSystemVoiceFallback(" in CHAT and "用系统语音输入试试" in CHAT, \
+    assert "rememberSystemVoiceFallback(" in CHAT and "用系统语音输入" in CHAT, \
         "输入卡上要挂这枚手动按钮"
     assert "ACTION_RECOGNIZE_SPEECH" not in CHAT, \
         "第 3 轮判据不回退：ChatUi 里不得出现自动拉起系统语音界面的动作"

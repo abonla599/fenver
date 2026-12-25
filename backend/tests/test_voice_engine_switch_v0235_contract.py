@@ -51,7 +51,7 @@ def test_auto_rotation_and_manual_picker():
         "连续两次引擎死且不止一个候选：自动轮换到下一个，别让用户干按"
     assert "Prefs.voiceEngineCls.isNotEmpty()" in CHAT, \
         "用户手动锁过引擎就不许再自作主张自动换"
-    assert '"换个语音引擎"' in CHAT, "修复行第一枚必须是换引擎（病根是引擎不是麦克风）"
+    assert '"换个语音引擎"' in CHAT  # Existing engine chooser remains inside explicit help.
     assert "选一个语音识别引擎" in CHAT and "跟随系统默认" in CHAT, \
         "手动弹窗：列候选 + 可切回系统默认"
     assert "android.settings.VOICE_INPUT_SETTINGS" in CHAT, \
@@ -68,9 +68,11 @@ def test_fallback_words_no_longer_blame_microphone():
 
 def test_round45_gates_do_not_regress():
     assert "先打字聊" in CHAT and "不是本助手" in CHAT
-    assert '去给「$voiceHintLabel」开麦克风' in CHAT and "去开语音服务权限" in CHAT
+    assert '检查「$voiceServiceLabel」麦克风权限' in CHAT and "检查语音服务权限" in CHAT
     assert "PopupTextToolbar" in CHAT and "NoopTextToolbar" not in CHAT, \
         "长按必出菜单（第 11 轮口径）：第 15 轮起是系统 PopupMenu 壳，空壳不许复活"
     assert re.search(r"enabled = \{[^}]*voiceMode \|\| \(input\.text\.isEmpty\(\) && !keyboardUp\)", CHAT)
-    assert "voiceHintOn" in CHAT and "FlowRow" in CHAT, \
-        "修复行三枚胶囊用 FlowRow，窄屏换行不挤没"
+    assert "voiceHintOn" in CHAT
+    hint = CHAT.split("if (voiceHintOn) {", 1)[1].split("//", 1)[0]
+    assert hint.count("ActionPill(") == 1 and 'text = "语音帮助"' in hint
+    assert 'EngineRow("用系统语音输入")' in CHAT and 'EngineRow("语音与麦克风检测")' in CHAT

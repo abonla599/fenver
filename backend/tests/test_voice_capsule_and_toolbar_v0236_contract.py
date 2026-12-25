@@ -68,7 +68,7 @@ def test_dome_replaced_by_original_capsule():
 
 def test_earlier_rounds_do_not_regress():
     # 第 5 轮：点名 + 枚举兜底 + 手动备用通路
-    assert "去给「$voiceHintLabel」开麦克风" in CHAT and "不是本助手" in CHAT
+    assert "检查「$voiceServiceLabel」麦克风权限" in CHAT and "不是本助手" in CHAT
     assert "fun speechServiceCandidates(" in VOICE and "queryIntentServices" in VOICE
     assert "rememberSystemVoiceFallback" in VOICE
     assert "ACTION_RECOGNIZE_SPEECH" not in CHAT, "第 3 轮判据：不自动弹系统语音界面"
