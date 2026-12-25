@@ -211,6 +211,26 @@ def call_fixture(token, ca, path, method="GET"):
             raise RuntimeError("Fixture marker missing")
         return json.load(response)
 
+def final_reply_ui(out: Path, expected: str):
+    deadline=time.monotonic()+35
+    moved=False
+    root,xml=ui()
+    normalize=lambda value: " ".join((value or "").split())
+    while time.monotonic()<deadline:
+        root,xml=ui()
+        # Compose/Markdown can combine a wrapped reply into a longer semantic
+        # label. Require the actual reply in one visible semantic node.
+        visible=[normalize(n.get("text") or n.get("content-desc")) for n in root.iter("node")]
+        if any(expected in item for item in visible):
+            return root,xml
+        arrows=node_matches(root,"回到底部")
+        if arrows and not moved:
+            tap(choose_clickable(root,"回到底部"))
+            moved=True
+        time.sleep(1)
+    evidence(out,"07_final_reply_visibility_failure",xml)
+    raise RuntimeError("Persisted final reply is not visible after bottom navigation")
+
 def persisted_ok(state):
     expected=[FIRST,THIRD,EDITED]
     if state.get("calls")!=expected or state.get("forbidden_calls")!=0 or state.get("first_released") is not True:
@@ -333,7 +353,10 @@ def main():
         while time.monotonic()<deadline:
             state=call_fixture(token,a.ca,"evidence")
             if persisted_ok(state):
-                root,xml, _=wait_label("Synthetic reply "+EDITED,20)
+                # Canonical persistence proves dispatch and response ordering.
+                # The user may be viewing an older message: navigate to the
+                # bottom only, never send/resume, before checking the final UI.
+                root,xml=final_reply_ui(a.evidence,"Synthetic reply "+EDITED)
                 if node_matches(root,HANDLE) or node_matches(root,"继续发送"):
                     raise RuntimeError("Queue remained pending after successful history")
                 evidence(a.evidence,"07_auto_relay_complete",xml)
