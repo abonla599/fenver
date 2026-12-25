@@ -60,17 +60,14 @@ venv\Scripts\python.exe run_backend.py
 | 记忆 | 向量检索、ChromaDB | [backend/app/](backend/app/) |
 | 部署与验证 | Docker、自动化测试及发布校验 | [deploy/](deploy/) |
 
-## 开发进度
+## 产品更新
 
-**0.42.0 产品更新**
+**0.43.0** 新增用户主动选取并确认的单文件查找，可核对所选文件的名称、声明类型和大小；不扫描其他文件、不读取正文。登录、注册和找回账号页面的布局与键盘适配也已调整。
 
-本版本主要推进 Android MVVM 重构、会话与输入状态管理、服务端模块化、任务执行的可靠性，以及独立开发和测试环境。正式安装包以 [Releases](https://github.com/abonla599/fenver/releases) 为准；独立测试包不作正式升级使用。
+正式安装包及已发布功能以 [Releases](https://github.com/abonla599/fenver/releases) 为准。独立测试包不作正式升级使用。
 
-自主定时唤醒和服务端推送提醒尚未实现，已有任务记录持久化不是定时调度。
-
-- [0.42 更新说明](docs/releases/v0.42.0.md)
-- [开发路线图](docs/开发路线图-v0.41-v1.0.md)
-- [测试与发布流程](docs/0.42-test-and-release-workflow.md)
+- [0.43 更新说明](docs/releases/v0.43.0.md)
+- [历史更新说明](docs/releases/)
 
 ## 数据与隐私
 
