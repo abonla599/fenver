@@ -150,7 +150,7 @@ def test_badging_cert_and_non_debuggable_required():
 
 def test_workflow_explicit_version_and_manual_candidate_only():
     text = (ROOT / ".github/workflows/release-apk.yml").read_text()
-    assert text.count("if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0'")==4
+    assert text.count("if: github.ref != 'refs/tags/v0.42.0' && github.ref != 'refs/tags/v0.43.0' && github.ref != 'refs/tags/v0.44.0'")==4
     assert text.index("Validate v0.43.0 candidate dispatch before signing") < text.index("SIGNING KEY MISSING")
     assert text.index("Retrieve exact tested v0.43.0 signed candidate") < text.index("Show which key signed this APK")
     assert text.index("Verify publish APK against signed seed manifest") < text.index("Publish GitHub Release")
@@ -425,7 +425,7 @@ def test_unwired_installer_tag_guard_is_fail_closed_before_release_secrets():
     guard_name = "Reject installer tag without a verified promotion path"
     guard_pos = next(i for i, step in enumerate(steps) if step.get("name") == guard_name)
     guard = steps[guard_pos]
-    assert guard["if"] == "startsWith(github.ref, 'refs/tags/')"
+    assert guard["if"] == "startsWith(github.ref, 'refs/tags/') && github.ref != 'refs/tags/v0.44.0'"
     assert guard["run"] == "python3 tools/promote_v043_candidate.py --pre-tag"
     assert "continue-on-error" not in guard
     assert all("secrets." not in str(step.get("env", "")) for step in steps[:guard_pos])

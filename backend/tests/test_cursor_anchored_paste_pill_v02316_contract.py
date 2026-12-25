@@ -1,24 +1,4 @@
-"""第 17 轮验收改判的粘贴菜单契约（v0.23.16）：大列表退场，光标锚定小胶囊上位。
-
-用户原话：「这次改的不错，保持，但是这个粘贴的UI不好看，而且我希望它小一点
-并且位置是跟着光标的」。
-
-「改的不错，保持」= v0.23.15 键盘信号四件套原样不动（本轮只动菜单壳）；
-「不好看/小一点/跟着光标」= 第 15 轮的 PopupMenu 竖排大列表被否——那是贴控件
-角落的系统下拉，块头大、位置死。换成紧凑胶囊 PopupWindow：横排一行 13sp 小字、
-inverseSurface 深色圆角卡片＋投影，直接弹在文本框递来的光标 rect 正上方（右缘
-出屏夹回、顶部放不下翻下方）；非 focusable 不抢键盘；点外面/选一项自动收。
-
-钉五件事：
-① PopupMenu 整个退场（import 都不留），胶囊壳 PopupWindow + showAtLocation
-   光标锚定在位；
-② TextToolbar 接口形状（1.6.8 showMenu(rect, 四可空回调) + status）不许动，
-   四个动作照旧由文本框回调执行；
-③ 两处挂载点（聊天输入框/消息编辑框）都换成带配色的新签名，LocalView.current
-   仍在 remember 计算体外（CI 编译判例）；
-④ 第 16 轮键盘信号四件套不回退（减法翻正/maxFB/自愈/轮询）；
-⑤ 版本 39/0.23.16，更新日志三段式简版。
-"""
+"""Contracts for the compact native paste menu, cursor anchoring, keyboard liveness, and version metadata."""
 import re
 from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
@@ -89,7 +69,7 @@ def test_both_call_sites_upgraded_colors_and_view_hoist_kept():
 
 
 def test_keyboard_signal_round16_suite_not_regressed():
-    # 「这次改的不错，保持」——第 16 轮四件套一个字不动
+    # Preserve the keyboard visibility and liveness invariants.
     assert re.search(r"\(loc\[1\] \+ root\.height\) - frame\.bottom - systemBottom > root\.height / 5", VOICE), \
         "减法翻正路保持"
     assert re.search(r"maxFB - frame\.bottom > maxFB / 5", VOICE), "maxFB 自校准路保持"
@@ -102,10 +82,9 @@ def test_keyboard_signal_round16_suite_not_regressed():
 
 def test_version_bumped_and_release_notes_brief():
     gradle = _read(BUILD)
-    # 版本号只有一份真相（gradle），所以每一轮的契约文件都跟着钉**当前**那一格：
-    # 第 17 轮把它推到 39，v0.24.0 推到 41，v0.24.1 推到 42，v0.25.0 推到 43，v0.25.1 推到 44，v0.25.2 推到 45，v0.26.0 推到 46，v0.27.0 推到 47，v0.28.0 推到 48，v0.28.1 推到 49，v0.28.2 推到 50，v0.28.3 推到 51，v0.29.0 推到 52，v0.29.1 推到 53，v0.29.2 推到 54，v0.30.0 推到 55，v0.31.0 推到 56，v0.32.0 推到 57，v0.33.0 推到 58，v0.33.1 推到 59，v0.34.0 推到 60、v0.34.1 只换服务端没推、v0.34.2 推到 61、v0.35.0 推到 62、v0.35.4 推到 65、v0.35.5 推到 66、v0.36.0 推到 67、v0.36.1 推到 68、v0.36.4 推到 69、v0.36.5 推到 70、v0.36.6 推到 71、v0.36.7 推到 72、v0.36.8 推到 73、v0.36.9 推到 74。下面断的是现在那一格，不是当年那一轮。
-    assert "versionCode 83" in gradle and 'versionName "0.43.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 83 / 0.43.0，且必须与 docs/releases/v0.43.0.md 同时存在"
+    # Verify the current installer version.
+    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
+        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
     doc = _read(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)

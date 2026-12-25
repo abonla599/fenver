@@ -1,25 +1,4 @@
-"""v0.28.3 真机反馈的兜底契约：空输入框长按弹不出「粘贴」，补一层不抢事件的观察器。
-
-用户原话（附真机截图：聊天页、键盘已起、输入框空着显示「发消息…」）：
-「我在这个界面长按怎么没有粘贴了？0.28.3修复一下」
-
-结案：粘贴胶囊的壳与锚点公式和 v0.23.17（用户验收过的版本）逐字相同，病不在
-这层壳。Compose 1.6.8 的长按链里「粘贴」这一项由 clipboardManager.hasText()
-把关，而 hasText() 只认 text/plain 一种 MIME；国产 ROM 上不少 App 复制出来的
-剪贴板带自定义 MIME（内容确实是文字），闸门说不算，showMenu 收到四个全 null
-的回调，胶囊静默不弹。另一条可疑路径是整条长按链在个别 ROM 上压根没触发。
-两条都在输入框这一层补同一个观察器：文本框自己的链照常跑，只有抬手之后工具条
-仍未弹起才补位——直接读平台剪贴板（coerceToText 收非标准 MIME 的文字），
-复用同一只 PopupTextToolbar 弹「粘贴」。
-
-钉六件事：
-① 观察器挂在输入位锚点 Box 上，只在「空框 + 键盘起 + 语音闸门不在位」时上班；
-② 补位判据是自家工具条没弹起（status 非 Shown），且全程 Final 段、一口不吃；
-③ 闭包全部 rememberUpdatedState 现取（第 8 轮冻快照那个病根不许复发）；
-④ 剪贴板直读用 coerceToText，并拒掉图片/文件项回落的 content:// 与 file://；
-⑤ 壳与锚点公式零改动（PopupTextToolbar 类体、两处挂载、1.6.8 接口形状），
-   版本 51/0.28.3 + docs/releases/v0.28.3.md 三段式简版。
-"""
+"""Contracts for observing long presses on empty input without consuming text input gestures."""
 import re
 from pathlib import Path
 
@@ -136,10 +115,9 @@ def test_pill_shell_and_mounts_untouched():
 
 def test_version_bumped_and_release_notes_brief():
     gradle = _read(BUILD)
-    # 版本号只有一份真相（gradle），所以每一轮的契约文件都跟着钉**当前**那一格：
-    # v0.28.0 推到 48，v0.28.1 推到 49，v0.28.2 推到 50，v0.28.3 推到 51，v0.29.0 推到 52，v0.29.1 推到 53，v0.29.2 推到 54，v0.30.0 推到 55，v0.31.0 推到 56，v0.32.0 推到 57，v0.33.0 推到 58，v0.33.1 推到 59，v0.34.0 推到 60、v0.34.1 只换服务端没推、v0.34.2 推到 61、v0.35.0 推到 62、v0.35.4 推到 65、v0.35.5 推到 66、v0.36.0 推到 67、v0.36.1 推到 68、v0.36.4 推到 69、v0.36.5 推到 70、v0.36.6 推到 71、v0.36.7 推到 72、v0.36.8 推到 73、v0.36.9 推到 74。下面断的是现在那一格。
-    assert "versionCode 83" in gradle and 'versionName "0.43.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 83 / 0.43.0，且必须与 docs/releases/v0.43.0.md 同时存在"
+    # Verify the current installer version.
+    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
+        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
     doc = _read(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)

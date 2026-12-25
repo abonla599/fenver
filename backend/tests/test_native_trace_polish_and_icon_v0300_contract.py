@@ -1,15 +1,4 @@
-"""v0.30.0 的三件界面事：发完自动收键盘、过程面板改成画的、桌面图标换成自己的元素。
-
-用户 2026-10-04 的原话：
-  「这个思考的UI我觉得可以改一下，图片中的这两个UI都可以进行参考。」
-  「每次我发送问题之后键盘自动收起，这样我能少一个收起键盘的动作，直接看到输出结果。」
-  「软件的图标也可以改一下了，因为图标太普通了，没有任何我这个软件的元素。」
-
-读法沿用本仓库判例：本机没有 Gradle 也没有 Android SDK，所以前两条把 Kotlin 源码当文本读
-（CI 那条 `build-native-apk.yml` 从今天起确实会跑 `testDebugUnitTest`，但那是推上去之后的事，
-本机改一行等两分钟不是反馈回路；纯 JVM 判断核那一段由 tools/shell_jvm_tests.py 三秒出结果）。
-图标那两条读 PNG 文件头与 res/ 下的 XML —— 都是"改坏了当场红"而不是"装到手机上才发现"。
-"""
+"""Contracts for keyboard dismissal on send, native trace rendering, and launcher icon assets."""
 import re
 import struct
 from pathlib import Path
@@ -110,11 +99,7 @@ def _png_head(path: Path):
 # ==========================================================================
 
 def test_sending_a_question_stashes_the_keyboard():
-    """sendNow 收下这条消息的那一刻就得把键盘压下去（用户：少一个手动收键盘的动作）。
-
-    用现成的 stashIme 而不是 keyboardController?.hide() 单发：第 8/9 轮真机已经证过
-    这 ROM 上 show 动画会吞掉紧随的一次 hide()，单发压不住。
-    """
+    """Dismiss the keyboard via the shared IME state transition after accepting a send."""
     src = _text(CHAT)
     send = _body(src, "fun sendNow(text: String")
     assert "stashIme()" in send, "发送路径不再收键盘了：用户每次都要多点一下键盘的收起"
@@ -141,12 +126,7 @@ def test_ime_kit_is_declared_before_send_now():
 # 2. 过程面板：状态标记改成画的
 # ==========================================================================
 
-# 缺字风险分两档，不搞一刀切：
-#   BAN_EVERYWHERE —— ▋ ▾ ▸ 这三个几何标记，真机已经判过字体里就是没有（那条
-#     "只剩一个绿方块的气泡"就是 ▋），全文件禁，一个字符串字面量都不许留。
-#   BAN_IN_PANEL  —— ✓ ✗ 是 Unicode 常见符号；v0.30 那轮模型选择页/日程页还留着
-#     Text("✓"），由 v0.23.11 的老契约钉着。v0.36.1 图标语言批把这两处也换成
-#     画出来的 Check，老契约的锚点同批改读 FenverIcon——本档因此只防面板内回退，
+# Avoid glyphs whose availability varies by font; use drawn marks for trace controls.
 #     全文件层面的"字形当图标"由 test_native_fenver_icon_language_v0361_contract 拦。
 BAN_EVERYWHERE = ["▋", "▾", "▸"]
 BAN_IN_PANEL = BAN_EVERYWHERE + ["✓", "✗"]
@@ -167,10 +147,7 @@ def test_the_detector_itself_works():
 
 
 def test_no_status_mark_depends_on_a_font_that_may_not_have_it():
-    """用户真机截图：一条空气泡里只剩一个实心绿方块——那是 ▋ 缺字渲染成的豆腐。
-
-    面板与光标用的每一个标记（呼吸光标、展开箭头、步前 ✓/✗/进行中）一律改画。
-    """
+    """Render trace and cursor status marks without depending on font glyph availability."""
     src = _strip_kotlin_comments(_text(CHAT) + "\n" + _text(PRESENTATION))
     left = _glyph_literals(src)
     assert not left, f"ChatUi.kt 又用字形当状态标记了（{left}）：换台设备就是方块"
@@ -230,10 +207,7 @@ def _has_pre_frame_thinking(src: str) -> bool:
 
 
 def test_panel_is_there_before_the_first_frame_lands():
-    """还在想、一个字都没发的那几十秒也要有东西——原来 trace 为空整块面板不挂。
-
-    这正是用户"复杂任务我看不出它想到哪一步"里最难的那一段：什么都还没有的时候。
-    """
+    """Display the trace panel while awaiting the first response frame."""
     src = _text(PRESENTATION)
     assert _has_pre_frame_thinking(src), \
         "空 trace 且正文还没开始时空着：用户只剩一条光标"
@@ -345,11 +319,9 @@ def test_web_icon_and_manifest_still_agree():
 
 def test_version_bumped_and_release_notes_brief():
     gradle = _text(BUILD)
-    # 版本号只有一份真相（gradle），所以每一轮的契约文件都跟着钉**当前**那一格：
-    # v0.28.0 推到 48，v0.28.1 推到 49，v0.28.2 推到 50，v0.28.3 推到 51，v0.29.0 推到 52，
-    # v0.29.1 推到 53，v0.29.2 推到 54，v0.30.0 推到 55，v0.31.0 推到 56，v0.32.0 推到 57，v0.33.0 推到 58，v0.33.1 推到 59，v0.34.0 推到 60、v0.34.1 只换服务端没推、v0.34.2 推到 61、v0.35.0 推到 62、v0.35.4 推到 65、v0.35.5 推到 66、v0.36.0 推到 67、v0.36.1 推到 68、v0.36.4 推到 69、v0.36.5 推到 70、v0.36.6 推到 71、v0.36.7 推到 72、v0.36.8 推到 73、v0.36.9 推到 74。下面断的是现在那一格。
-    assert "versionCode 83" in gradle and 'versionName "0.43.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 83 / 0.43.0，且必须与 docs/releases/v0.43.0.md 同时存在"
+    # Verify the current installer version.
+    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
+        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
     doc = _text(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)

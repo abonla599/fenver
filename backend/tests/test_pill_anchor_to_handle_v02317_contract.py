@@ -1,20 +1,4 @@
-"""第 18 轮真机反馈的锚点契约（v0.23.17）：胶囊菜单从「选区大框顶边」收锚到「末端把手」。
-
-用户原话（附真机截图：四行长选区，绿色把手在最后一行，胶囊却飘在最上面一行
-之上）：「新版本的这个粘贴离光标还是有点远。」
-
-结案：胶囊壳本身过关（小、原生气质都在），坏在落点取的边——多行选区时文本框
-递来的 rect 是整个选区的大框，第 17 轮按 rect.top 定位，选区越长菜单飘得越高；
-截图里离把手隔了三行多。改锚选区末端：横向贴 rect.right、纵向悬在 rect.bottom
-（最后一行/把手所在）上方，和系统把手工具条同落点；单光标 rect 本来就窄小，
-行为不变照样贴光标。只动这两行公式，壳/动作/收放逻辑零改动。
-
-钉三件事：
-① 落点公式收锚到选区末端（rect.right / rect.bottom），旧顶边公式不许复活；
-② 第 17 轮胶囊壳不变量不回退（PopupWindow、13sp、圆角卡、非 focusable、
-   点外面收、四动作、两处挂载、1.6.8 接口形状）；
-③ 版本 40/0.23.17，更新日志三段式简版。
-"""
+"""Contracts for positioning the compact selection menu near the selection handle."""
 import re
 from pathlib import Path
 
@@ -59,10 +43,9 @@ def test_pill_shell_invariants_not_regressed():
 
 def test_version_bumped_and_release_notes_brief():
     gradle = _read(BUILD)
-    # 版本号只有一份真相（gradle），所以每一轮的契约文件都跟着钉**当前**那一格：
-    # 第 18 轮推到 40，v0.24.0 推到 41，v0.24.1 推到 42，v0.25.0 推到 43，v0.25.1 推到 44，v0.25.2 推到 45，v0.26.0 推到 46，v0.27.0 推到 47，v0.28.0 推到 48，v0.28.1 推到 49，v0.28.2 推到 50，v0.28.3 推到 51，v0.29.0 推到 52，v0.29.1 推到 53，v0.29.2 推到 54，v0.30.0 推到 55，v0.31.0 推到 56，v0.32.0 推到 57，v0.33.0 推到 58，v0.33.1 推到 59，v0.34.0 推到 60、v0.34.1 只换服务端没推、v0.34.2 推到 61、v0.35.0 推到 62、v0.35.4 推到 65、v0.35.5 推到 66、v0.36.0 推到 67、v0.36.1 推到 68、v0.36.4 推到 69、v0.36.5 推到 70、v0.36.6 推到 71、v0.36.7 推到 72、v0.36.8 推到 73、v0.36.9 推到 74。下面断的是现在那一格，不是当年那一轮。
-    assert "versionCode 83" in gradle and 'versionName "0.43.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 83 / 0.43.0，且必须与 docs/releases/v0.43.0.md 同时存在"
+    # Verify the current installer version.
+    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
+        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
     doc = _read(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)
