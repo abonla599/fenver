@@ -3806,7 +3806,8 @@ private fun AttRow(items: List<DraftAttachmentRow<AttItem>>, onRemove: (DraftAtt
                     if (a.image) FenverIcon(FenverIcon.Image, attInk, Modifier.size(16.dp))
                     else FenverIcon(FenverIcon.File, attInk, Modifier.size(16.dp))
                 }
-                Text(a.label, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                Text(a.label, color = MaterialTheme.colorScheme.onSurface,
+                    fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 110.dp))
                 Text(a.ready?.let { fmtSize(it.size) } ?: a.failure?.display ?: "上传中",
                     fontSize = 11.sp, color = if (a.failed) MaterialTheme.colorScheme.error else text3Color())

@@ -90,3 +90,7 @@ def test_return_control_is_in_flow_and_only_settled_thinking_steps_compact():
     assert "FenverSurface(" in full
     assert "if (expanded) items.forEach { TraceStepRow" in full
     assert "if (liveLabel != null)" in full and "TraceLiveBar(status, startedAt)" in full
+
+def test_pending_attachment_label_uses_theme_surface_contrast():
+    row = CHAT.split("private fun AttRow(", 1)[1].split("private fun fmtSize(", 1)[0]
+    assert "Text(a.label, color = MaterialTheme.colorScheme.onSurface," in row
