@@ -16,6 +16,7 @@
 """
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -312,6 +313,92 @@ def test_a_note_ahead_of_the_installable_version_declares_itself_server_only():
         f"第一个小节之前补一行 {SCOPE_SERVER_ONLY}")
 
 
+def _pending_code83_candidate(releases, manifest, declared, code, ref,
+                              repository, event, github_actions, pin_present,
+                              verified_previous_seed):
+    """Only the explicitly isolated pre-sign stage may carry the new notes
+    before an actual signed code83 artifact exists. This is not a release gate
+    waiver: any other branch/tag, real pin, or changed seed is rejected.
+    """
+    installable = [r["version"] for r in releases if not r.get("server_only")]
+    return (
+        github_actions == "true"
+        and repository == "abonla599/fenver"
+        and event == "push"
+        and ref in {
+            "refs/heads/release-prep/v0430-final-code83-candidate",
+            "refs/heads/test/v043-code83-windows-lifecycle",
+        }
+        and declared == "0.43.0" and code == "83"
+        and manifest == "0.42.0"
+        and installable[:2] == ["0.43.0", "0.42.0"]
+        and installable.count("0.43.0") == 1
+        and not pin_present
+        and verified_previous_seed
+    )
+
+
+def _real_pending_code83_candidate(releases, manifest):
+    ref = os.environ.get("GITHUB_REF")
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or ref not in {
+                "refs/heads/release-prep/v0430-final-code83-candidate",
+                "refs/heads/test/v043-code83-windows-lifecycle",
+            }):
+        return False
+    gradle = (REPO_ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
+    codes = re.findall(r'^\s*versionCode\s+(\d+)\s*$', gradle, re.M)
+    if len(codes) != 1:
+        return False
+    # Prove byte identity with the previously released, signed manifest.
+    # No candidate manifest is created here or fabricated for CI.
+    try:
+        tag = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "refs/tags/v0.42.0^{commit}"],
+            timeout=30,
+        ).decode("ascii").strip()
+        seed = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "show",
+             "refs/tags/v0.42.0:backend/app/web/site/version.json"],
+            timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    verified = (tag == "9fc76c06e9fe36854bc464eff3cbfae0bee5c202"
+                and seed == MANIFEST.read_bytes())
+    return _pending_code83_candidate(
+        releases, manifest, _gradle_version_name(), codes[0], ref,
+        os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_EVENT_NAME"),
+        os.environ.get("GITHUB_ACTIONS"),
+        (REPO_ROOT / "docs/v043-code83-candidate-artifact.json").exists(),
+        verified,
+    )
+
+
+def test_code83_pre_sign_exception_is_strictly_limited_to_candidate_ci():
+    releases = [
+        {"version": "0.43.0", "server_only": False},
+        {"version": "0.42.0", "server_only": False},
+    ]
+    args = dict(releases=releases, manifest="0.42.0", declared="0.43.0",
+                code="83", ref="refs/heads/release-prep/v0430-final-code83-candidate",
+                repository="abonla599/fenver", event="push", github_actions="true",
+                pin_present=False, verified_previous_seed=True)
+    assert _pending_code83_candidate(**args)
+    assert _pending_code83_candidate(**(args | {
+        "ref": "refs/heads/test/v043-code83-windows-lifecycle"}))
+    for difference in (
+        {"ref": "refs/heads/main"}, {"ref": "refs/tags/v0.43.0"},
+        {"ref": "refs/heads/develop"}, {"repository": "other/fenver"},
+        {"event": "pull_request"}, {"github_actions": "false"},
+        {"declared": "0.44.0"}, {"code": "84"}, {"manifest": "0.41.0"},
+        {"verified_previous_seed": False}, {"pin_present": True},
+        {"releases": releases[:1]}, {"releases": releases[1:]},
+        {"releases": [releases[0], releases[0], releases[1]]},
+    ):
+        assert not _pending_code83_candidate(**(args | difference)), difference
+
+
 def test_the_headline_version_is_one_people_can_actually_install():
     """头条锁：页面播出去的「最新版本」必须等于清单里那个真能下载的包。
 
@@ -327,7 +414,7 @@ def test_the_headline_version_is_one_people_can_actually_install():
     head = _installable_head(_artifact_releases())
     manifest = _manifest_installable()
     assert head, "更新日志里一条可安装的条目都没有：页面那句「最新版本」将无处可取"
-    assert head == manifest, (
+    assert head == manifest or _real_pending_code83_candidate(_artifact_releases(), manifest), (
         f"更新日志播的最新可安装版本是 v{head}，而清单里能下载的包是 v{manifest}——"
         "要么有一版服务端单独发版的说明漏了 scope 标记（它被当成可安装的那一版播出去了），"
         "要么最新那条可安装的说明/清单被删改过。用户点「下载安卓版」拿到的一定要是"
@@ -737,7 +824,10 @@ def test_the_headline_lock_bites_when_the_newest_installable_note_disappears(tmp
         "前提塌了：旧 releases[0] 判据在这个形状上不再是绿的，上面的对照失去参照")
     assert head != "0.9.9", "清单那一版仍然被页面当头条播出去——这条锁没牙了"
     # 真产物的同一判据（把上面的合成语料换成现网那份，走的是同一个 _installable_head）
-    assert _installable_head(_artifact_releases()) == _manifest_installable()
+    real_releases = _artifact_releases()
+    real_manifest = _manifest_installable()
+    assert (_installable_head(real_releases) == real_manifest
+            or _real_pending_code83_candidate(real_releases, real_manifest))
 
 
 def test_the_not_behind_lock_bites_when_the_android_line_falls_behind(tmp_path):

@@ -74,8 +74,8 @@ def test_actual_packaged_sources_and_evidence_are_fail_closed():
     job = _config()["jobs"][JOB]
     assert job["env"]["OLD_COMMIT"] == "9fc76c06e9fe36854bc464eff3cbfae0bee5c202"
     assert job["env"]["OLD_TREE"] == "fcfb206812112cac392bc208ab8d5b5e954f69f4"
-    assert job["env"]["NEW_COMMIT"] == "f706d47a0555d4bd70e67d5a160219df41dbbf13"
-    assert job["env"]["NEW_TREE"] == "bf9b57a12521f9f2c5b8e9f627eeacab2ac75449"
+    assert job["env"]["NEW_COMMIT"] == "36ea8c57a5b4e542b9d7704c28a144b4987e1715"
+    assert job["env"]["NEW_TREE"] == "1ec4658436de5dcc4824dbea1d731585bc0383f7"
     assert job["env"]["NEW_FRONTEND_MARKER"] == "deviceContextPage = createDeviceContextPage"
     assert job["env"]["NEW_FRONTEND_MARKER"] in (ROOT / "backend/app/web/static/app.js").read_text(encoding="utf-8-sig")
     steps = {step["name"]: step for step in job["steps"] if "name" in step}
