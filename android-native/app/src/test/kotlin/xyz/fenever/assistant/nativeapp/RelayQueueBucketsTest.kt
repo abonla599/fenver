@@ -5,7 +5,7 @@ import org.junit.Test
 import xyz.fenever.assistant.nativeapp.ui.RelayQueueBuckets
 
 class RelayQueueBucketsTest {
-    data class Item(val id: String, val text: String)
+    data class Item(val id: String, val text: String, val attachment: String? = null)
     private fun queue() = RelayQueueBuckets(mutableMapOf(), mutableMapOf(), Item::id) { it.text.length }
     @Test fun independentBucketsAndLimits() {
         val q = queue()
@@ -46,5 +46,41 @@ class RelayQueueBucketsTest {
         assertEquals(listOf(b), q.items("new"))
         q.resume("old")
         assertFalse(q.isPaused("old"))
+    }
+    @Test fun editingCannotBypassBucketCharacterBudgetOrOverwriteAnotherSession() {
+        val q = queue()
+        val first = Item("same", "x".repeat(10_000), "fixture-image-id")
+        val second = Item("second", "y".repeat(10_000))
+        val other = Item("same", "other")
+        assertTrue(q.enqueue("a", first))
+        assertTrue(q.enqueue("a", second))
+        assertTrue(q.enqueue("b", other))
+        assertFalse(q.edit("a", first.id) { it.copy(text = "x".repeat(10_001)) })
+        assertEquals(listOf(first, second), q.items("a"))
+        assertEquals(listOf(other), q.items("b"))
+        assertTrue(q.edit("a", first.id) { it.copy(text = "short") })
+        val updated = q.items("a").first()
+        assertEquals("fixture-image-id", updated.attachment)
+        assertFalse(q.takeHead("a", first))
+        assertTrue(q.takeHead("a", updated))
+        assertFalse(q.edit("a", first.id) { it.copy(text = "stale") })
+        assertEquals(listOf(second), q.items("a"))
+    }
+    @Test fun retainedOverflowIsNeverDroppedAndOnlyNonIncreasingEditsAreAllowed() {
+        val q = queue()
+        val restored = Item("restore", "x".repeat(10_000))
+        val tail = Item("tail", "y".repeat(20_000))
+        q.enqueue("a", restored)
+        assertTrue(q.takeHead("a", restored))
+        assertTrue(q.enqueue("a", tail))
+        q.retain("a", restored)
+        assertEquals(listOf(restored, tail), q.items("a"))
+        assertTrue(q.isPaused("a"))
+        assertFalse(q.edit("a", restored.id) { it.copy(text = "x".repeat(10_001)) })
+        assertEquals(restored, q.items("a").first())
+        assertTrue(q.edit("a", restored.id) { it.copy(text = "x".repeat(5000)) })
+        assertTrue(q.edit("a", tail.id) { it.copy(text = "y".repeat(14_000)) })
+        assertTrue(q.enqueue("a", Item("new", "z".repeat(1_000))))
+        assertFalse(q.enqueue("a", Item("overflow", "z")))
     }
 }

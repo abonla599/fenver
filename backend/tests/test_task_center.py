@@ -773,3 +773,82 @@ def test_running_background_task_does_not_occupy_ordinary_chat_lane(
     assert client.get(f"/v1/tasks/{tid}", headers=other).status_code == 404
     history = client.get(f"/v1/sessions/{sid}", headers=owner).json()["messages"]
     assert not any(m["content"] == "独立任务结果" for m in history)
+
+
+def test_background_step_and_repeated_chat_sessions_overlap_with_scoped_cancel(
+        client, owner, enforced, monkeypatch):
+    """A running real worker is held across repeated real HTTP chat requests.
+
+    Each synthetic session has its own sequential messages, while three
+    sessions run in separate client threads. No device/ROM timing asserted.
+    """
+    entered, release_step = threading.Event(), threading.Event()
+    seen_steps = []
+    monkeypatch.setattr(main.orchestrator.planner, "plan", lambda *a, **kw: ["第一步", "禁止第二步"])
+
+    def blocked_step(step, **kwargs):
+        seen_steps.append(step)
+        entered.set()
+        assert release_step.wait(20), "task barrier timed out"
+        return "独立任务结果"
+
+    monkeypatch.setattr(main.orchestrator.executor, "execute_task", blocked_step)
+    other = enforced("并发任务乙")
+    sessions = []
+    try:
+        tid = create(client, owner)
+        assert entered.wait(5), "actual task worker never entered step"
+        for headers in (owner, owner, other):
+            response = client.post("/v1/sessions?model=fake-model", headers=headers)
+            assert response.status_code == 200, response.text
+            sessions.append((headers, response.json()["session_id"]))
+        start = threading.Barrier(len(sessions))
+
+        def chat_session(index):
+            headers, sid = sessions[index]
+            start.wait(timeout=5)
+            for turn in range(3):
+                message = f"fixture-{index}-turn-{turn}"
+                response = client.post("/v1/chat", headers=headers, json={
+                    "session_id": sid, "messages": [{"role": "user", "content": message}]})
+                assert response.status_code == 200, response.text
+                assert response.json()["reply"] == "（测试回复）"
+            return sid
+
+        with ThreadPoolExecutor(max_workers=len(sessions)) as workers:
+            futures = [workers.submit(chat_session, i) for i in range(len(sessions))]
+            assert {f.result(timeout=15) for f in futures} == {s for _, s in sessions}
+        assert not release_step.is_set()
+        assert seen_steps == ["第一步"]
+        assert read(client, owner, tid)["status"] == "running"
+        assert client.get(f"/v1/tasks/{tid}", headers=other).status_code == 404
+        assert client.post(f"/v1/tasks/{tid}/cancel", headers=other).status_code == 404
+        assert read(client, owner, tid)["status"] == "running"
+        for index, (headers, sid) in enumerate(sessions):
+            response = client.get(f"/v1/sessions/{sid}", headers=headers)
+            assert response.status_code == 200
+            messages = response.json()["messages"]
+            assert [m["content"] for m in messages if m["role"] == "user"] == [
+                f"fixture-{index}-turn-{turn}" for turn in range(3)]
+            assert all(m["content"] != "独立任务结果" for m in messages)
+            wrong_headers = other if headers == owner else owner
+            assert client.get(f"/v1/sessions/{sid}", headers=wrong_headers).status_code == 404
+
+        stop = client.post(f"/v1/tasks/{tid}/cancel", headers=owner)
+        assert stop.status_code == 200
+        assert stop.json()["status"] == "stopping"
+        # Owner cancellation doesn't cancel an ordinary chat in their own session.
+        response = client.post("/v1/chat", headers=owner, json={
+            "session_id": sessions[0][1], "messages": [
+                {"role": "user", "content": "fixture-after-stop"}]})
+        assert response.status_code == 200, response.text
+        assert response.json()["reply"] == "（测试回复）"
+        assert read(client, owner, tid)["stop_requested"]
+    finally:
+        release_step.set()
+        task_center.pool.shutdown()
+
+    assert seen_steps == ["第一步"]
+    assert read(client, owner, tid)["status"] == "cancelled"
+    after = client.get(f"/v1/sessions/{sessions[0][1]}", headers=owner).json()["messages"]
+    assert [m["content"] for m in after if m["role"] == "user"][-1] == "fixture-after-stop"

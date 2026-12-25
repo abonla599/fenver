@@ -147,6 +147,10 @@ jobs:
           fi
           echo "release-notes=ok ${release_note}"
 
+      - name: Reject installer tag without a verified promotion path
+        if: startsWith(github.ref, 'refs/tags/')
+        run: python3 tools/promote_v043_candidate.py --pre-tag
+
       - name: Validate v0.43.0 candidate dispatch before signing
         if: github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/')
         run: python3 tools/promote_v043_candidate.py --pre-sign

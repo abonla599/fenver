@@ -85,8 +85,7 @@ object Prefs {
     // Paid prediction is explicit and scoped to the current account and service origin.
     private fun followUpModelKey(owner: String, server: String): String {
         val scope = "$owner|$server".toByteArray(Charsets.UTF_8)
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(scope)
-            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        val digest = lowerHex(java.security.MessageDigest.getInstance("SHA-256").digest(scope))
         return "followup_model_enabled_$digest"
     }
 
@@ -111,10 +110,14 @@ object Prefs {
      *（Api.outbound 那层防线保留），这里只管存储与兜底夹逼。 */
     private fun budgetMapKey(): String = "context_budget_map"
 
-    private fun budgetMap(): MutableMap<String, Int> =
-        runCatching {
-            json.decodeFromString<Map<String, Int>>(sp.getString(budgetMapKey(), "{}") ?: "{}")
-        }.getOrNull()?.toMutableMap() ?: mutableMapOf()
+    // SharedPreferences remains authoritative. Reuse only the decoded value
+    // of the exact raw string just read; never cache a mutable budget map.
+    private val budgetCache = RawPreferenceValueCache { raw ->
+        runCatching { json.decodeFromString<Map<String, Int>>(raw) }.getOrNull() ?: emptyMap()
+    }
+
+    private fun budgetMap(): Map<String, Int> =
+        budgetCache.read(sp.getString(budgetMapKey(), "{}") ?: "{}")
 
     fun contextBudgetK(providerId: String): Int {
         val cap = 10000 // 硬兜底上限：真实上限由调用方与 ModelInfo.max_context_k 取 min
@@ -129,7 +132,7 @@ object Prefs {
 
     fun setContextBudget(providerId: String, k: Int) {
         if (providerId.isEmpty()) return
-        val map = budgetMap()
+        val map = budgetMap().toMutableMap()
         map[providerId] = k.coerceIn(1, 10000)
         sp.edit().putString(budgetMapKey(), json.encodeToString(map)).apply()
     }

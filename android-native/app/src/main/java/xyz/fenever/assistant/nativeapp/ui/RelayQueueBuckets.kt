@@ -35,8 +35,18 @@ internal class RelayQueueBuckets<T>(
         queues[key] = items.filter { id(it) != id(expected) }
         return true
     }
-    fun edit(key: String, itemId: String, update: (T) -> T) {
-        queues[key] = items(key).map { if (id(it) == itemId) update(it) else it }
+    fun edit(key: String, itemId: String, update: (T) -> T): Boolean {
+        val before = items(key)
+        if (before.none { id(it) == itemId }) return false
+        val after = before.map { if (id(it) == itemId) update(it) else it }
+        // Keep the same text budget as enqueue. A failed preflight may restore
+        // an extra item to a full queue; allow edits that reduce that backlog
+        // but never let editing increase an already over-limit bucket.
+        val previousChars = before.sumOf { chars(it).toLong() }
+        val proposedChars = after.sumOf { chars(it).toLong() }
+        if (proposedChars > 20_000 && proposedChars > previousChars) return false
+        queues[key] = after
+        return true
     }
     fun delete(key: String, itemId: String) {
         val rest = items(key).filter { id(it) != itemId }

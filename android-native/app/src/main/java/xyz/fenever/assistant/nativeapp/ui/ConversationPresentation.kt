@@ -708,7 +708,7 @@ private fun BlinkCursor() {
 }
 
 /* ---------------- 附件缩略图：按 id 现取字节（网页 fileBlobUrl 的原生对位） ----------------
- * LruCache 32 张；取不到 → 📄 文件名胶囊（hydrateImageUrls 的 catch 就是这句"只显示文件名"）。 */
+ * 按实际 Bitmap 分配字节设上限；取不到 → 📄 文件名胶囊（hydrateImageUrls 的 catch 就是这句"只显示文件名"）。 */
 internal data class AttachmentPreviewKey(val identity: RenewalIdentity, val id: String)
 
 @Composable
@@ -739,8 +739,7 @@ private fun AttPreview(a: AttItem,
             if (!current() || !scope.current()) return@LaunchedEffect
             // Decode private bytes off Main; validate scope again before cache/UI.
             val b = withContext(Dispatchers.Default) {
-                val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = 2 }
-                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                decodeAttachmentPreview(bytes)
             }
             if (b != null && current() && scope.current()) { cache.put(cacheKey, b); bmp = b }
         } catch (e: CancellationException) {
@@ -756,6 +755,32 @@ private fun AttPreview(a: AttItem,
             .border(BorderStroke(1.dp, scheme.outline), RoundedCornerShape(10.dp)))
 }
 
+/** Bounds-only inspection precedes pixel allocation. Large source images never
+ * enter the thumbnail cache at their original resolution. Bad/oversize images
+ * keep the existing filename fallback; cached or displayed bitmaps are never
+ * recycled (the image may still be referenced by a composed row). */
+private fun decodeAttachmentPreview(bytes: ByteArray): android.graphics.Bitmap? {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    val sample = attachmentPreviewSample(bounds.outWidth, bounds.outHeight) ?: return null
+    val bitmap = try {
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+            android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+            })
+    } catch (_: OutOfMemoryError) {
+        return null
+    } ?: return null
+    if (bitmap.width !in 1..ATTACHMENT_PREVIEW_MAX_EDGE ||
+        bitmap.height !in 1..ATTACHMENT_PREVIEW_MAX_EDGE ||
+        bitmap.allocationByteCount > ATTACHMENT_PREVIEW_MAX_BYTES) {
+        bitmap.recycle()
+        return null
+    }
+    return bitmap
+}
+
 /* 轻量 Markdown：``` 围栏内是代码卡（--code-bg 深底、line 描边、圆角 14、等宽 13/1.6，
  * 横向可滚），围栏之外再认 **加粗**。完整 MD 排版留给网页版；原生保证可读、形状对得上。
  *
@@ -769,16 +794,18 @@ private fun AttPreview(a: AttItem,
  * 已经到手的字吞掉。 */
 internal fun boldSegments(src: String): List<Pair<String, Boolean>> {
     val out = ArrayList<Pair<String, Boolean>>()
-    var rest = src
+    var cursor = 0
     while (true) {
-        val open = rest.indexOf("**")
-        if (open < 0) { if (rest.isNotEmpty()) out.add(rest to false); break }
-        if (open > 0) out.add(rest.substring(0, open) to false)
-        rest = rest.substring(open + 2)
-        val close = rest.indexOf("**")
-        if (close < 0) { out.add("**" + rest to false); break }
-        out.add(rest.substring(0, close) to true)
-        rest = rest.substring(close + 2)
+        val open = src.indexOf("**", cursor)
+        if (open < 0) {
+            if (cursor < src.length) out.add(src.substring(cursor) to false)
+            break
+        }
+        if (open > cursor) out.add(src.substring(cursor, open) to false)
+        val close = src.indexOf("**", open + 2)
+        if (close < 0) { out.add(src.substring(open) to false); break }
+        out.add(src.substring(open + 2, close) to true)
+        cursor = close + 2
     }
     return out
 }
@@ -803,21 +830,28 @@ private fun boldAnnotated(src: String, color: Color): AnnotatedString {
  * 围栏后第一行若在 40 字符内当语言标记吞掉，闭合围栏后同规则吞掉换行。 */
 internal fun parseRichTextParts(text: String): List<Pair<String, Boolean>> {
     val parts = ArrayList<Pair<String, Boolean>>()
-    var rest = text
+    var cursor = 0
+    // Preserve the historical <40-char language/newline rule. An unrestricted
+    // indexOf('\n', start) would itself repeatedly scan the remaining text
+    // when a message has many fences but no newline.
+    fun shortNewline(start: Int): Int {
+        val end = start + minOf(40, text.length - start)
+        for (i in start until end) if (text[i] == '\n') return i
+        return -1
+    }
     while (true) {
-        val open = rest.indexOf("```")
-        if (open < 0) { parts.add(rest to false); break }
-        if (open > 0) parts.add(rest.substring(0, open) to false)
-        rest = rest.substring(open + 3)
-        val nl = rest.indexOf('\n').takeIf { it >= 0 && it < 40 } ?: 0
-        if (nl > 0) rest = rest.substring(nl + 1)
-        val close = rest.indexOf("```")
-        if (close < 0) { parts.add(rest to true); break }
-        parts.add(rest.substring(0, close) to true)
-        rest = rest.substring((close + 3).let {
-            val after = rest.indexOf('\n', it)
-            if (after >= 0 && after - it < 40) after + 1 else it
-        })
+        val open = text.indexOf("```", cursor)
+        if (open < 0) { parts.add(text.substring(cursor) to false); break }
+        if (open > cursor) parts.add(text.substring(cursor, open) to false)
+        cursor = open + 3
+        val nl = shortNewline(cursor)
+        if (nl > cursor) cursor = nl + 1
+        val close = text.indexOf("```", cursor)
+        if (close < 0) { parts.add(text.substring(cursor) to true); break }
+        parts.add(text.substring(cursor, close) to true)
+        cursor = close + 3
+        val after = shortNewline(cursor)
+        if (after >= 0) cursor = after + 1
     }
     return parts
 }

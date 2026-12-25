@@ -7,6 +7,9 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -148,6 +151,57 @@ class ScopedStreamTransportTest {
                 transport.open("{}", "fixture-run:3", server.origin, "fixture-a") { ++checks == 1 }.close()
             }
             assertTrue(server.received.isEmpty())
+        }
+    }
+    @Test fun timedOutCursorRequestDoesNotReplayUntilExplicitSameScopeResume() {
+        val requests = AtomicInteger()
+        val releaseTimedOutSocket = CountDownLatch(1)
+        val shortRead = ScopedStreamTransport(OkHttpClient.Builder()
+            .connectTimeout(2, TimeUnit.SECONDS).readTimeout(400, TimeUnit.MILLISECONDS).build())
+        Loopback({
+            when (requests.incrementAndGet()) {
+                1 -> response("200 OK", "Content-Type: text/event-stream\r\n",
+                    "id: fixture-run:7\ndata: {}\n\n")
+                2 -> {
+                    check(releaseTimedOutSocket.await(5, TimeUnit.SECONDS))
+                    "" // the client has already timed out; write no bytes
+                }
+                3 -> response("200 OK", "Content-Type: text/event-stream\r\n",
+                    "id: fixture-run:8\ndata: {}\n\n")
+                else -> error("transport automatically replayed a request")
+            }
+        }).use { server ->
+            val body = "{\"fixture\":\"owner-a\"}"
+            var ownerCurrent = true
+            val current = { ownerCurrent }
+            val initial = shortRead.open(body, null, server.origin, "fixture-a", current)
+                .use { it.body!!.string() }
+            assertTrue(initial.contains("id: fixture-run:7"))
+            val cursor = initial.lineSequence().first().removePrefix("id: ")
+            assertTrue(StreamResumePolicy.canResume("fixture-run", cursor, true, 0, 5))
+            try {
+                assertThrows(SocketTimeoutException::class.java) {
+                    shortRead.open(body, cursor, server.origin, "fixture-a", current).close()
+                }
+                assertEquals(2, requests.get())
+            } finally {
+                releaseTimedOutSocket.countDown()
+            }
+            // Only an explicit validated, same-scope cursor retry is allowed.
+            assertTrue(StreamResumePolicy.canResume("fixture-run", cursor, true, 1, 5))
+            val resumed = shortRead.open(body, cursor, server.origin, "fixture-a", current)
+                .use { it.body!!.string() }
+            val nextCursor = resumed.lineSequence().first().removePrefix("id: ")
+            assertTrue(StreamResumePolicy.isNewerCursor("fixture-run", cursor, nextCursor))
+            assertFalse(StreamResumePolicy.isNewerCursor("fixture-run", nextCursor, nextCursor))
+            assertFalse(StreamResumePolicy.isNewerCursor("fixture-run", nextCursor, cursor))
+            ownerCurrent = false
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                shortRead.open(body, nextCursor, server.origin, "fixture-a", current).close()
+            }
+            assertEquals(3, server.received.size)
+            assertEquals(listOf(null, cursor, cursor), server.received.map { it.headers["last-event-id"] })
+            assertTrue(server.received.all { it.body == body && it.headers["authorization"] == "Bearer fixture-a" })
         }
     }
 }

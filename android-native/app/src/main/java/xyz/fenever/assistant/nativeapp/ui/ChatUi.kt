@@ -323,7 +323,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     LaunchedEffect(avatarController) { avatarController.load() }
     // Thumbnails are authenticated private bytes, never a process-global id cache.
     val thumbnailCache = remember(navigationStore) {
-        android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>(48)
+        object : android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>(ATTACHMENT_PREVIEW_CACHE_BYTES) {
+            override fun sizeOf(key: AttachmentPreviewKey, value: android.graphics.Bitmap): Int =
+                value.allocationByteCount.coerceAtLeast(1)
+        }
     }
     DisposableEffect(thumbnailCache) { onDispose { thumbnailCache.evictAll() } }
     var sessionId by navigation.sessionId
@@ -598,7 +601,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         providers.firstOrNull { it.id == serverDefault && it.usable }
 
     fun currentProvider(): ModelInfo? {
-        val listed = providers.firstOrNull { it.id == Prefs.defaultProviderId }
+        // Resolve the persisted identity once, not once per model inspected.
+        val preferredId = Prefs.defaultProviderId
+        val listed = providers.firstOrNull { it.id == preferredId }
         return if (listed != null && listed.usable) listed else serverDefaultProvider()
     }
 
@@ -3164,11 +3169,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 }
                             },
                             onEdit = { id, text ->
-                                if (!queueCurrent()) Unit
+                                if (!queueCurrent()) false
                                 else if (text.isEmpty()) {
                                     setStatus("改成空的了——想发就补几个字，不想发就删除这条", true)
+                                    false
                                 } else {
-                                    relayQueue.edit(qKey, id) { it.copy(text = text) }
+                                    val saved = relayQueue.edit(qKey, id) { it.copy(text = text) }
+                                    if (!saved) setStatus("队列已达字符上限或此消息已离开队列，原内容未变更", true)
+                                    saved
                                 }
                             },
                             onDelete = { id ->
@@ -3916,7 +3924,7 @@ private fun EngineRow(name: String, selected: Boolean = false, onClick: () -> Un
  * 明写在头行（"已暂停"+继续按钮），别让排队的人以为界面卡死。 */
 @Composable
 private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
-                       onTogglePause: () -> Unit, onEdit: (String, String) -> Unit,
+                       onTogglePause: () -> Unit, onEdit: (String, String) -> Boolean,
                        onDelete: (String) -> Unit, onShowNow: (QueuedMsg) -> Unit) {
     // 行内编辑的临时态：普通 remember——队列一有写（接力弹出队首/入队/删除）就换
     // items，若编辑态跟着挂在 items 键上会被重置，半句草稿凭空消失（修复轮 M-4）。
@@ -3964,13 +3972,13 @@ private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
                                 .padding(horizontal = 8.dp, vertical = 6.dp),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = {
-                                onEdit(item.id, draft.trim()); editingId = null
+                                if (onEdit(item.id, draft.trim())) editingId = null
                             }),
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.padding(top = 4.dp)) {
                             ActionPill("保存", onClick = {
-                                onEdit(item.id, draft.trim()); editingId = null
+                                if (onEdit(item.id, draft.trim())) editingId = null
                             }, filled = false)
                             ActionPill("取消", onClick = { editingId = null }, filled = false)
                         }

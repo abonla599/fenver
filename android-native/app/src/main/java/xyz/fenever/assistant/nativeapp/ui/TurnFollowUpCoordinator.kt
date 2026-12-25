@@ -46,7 +46,7 @@ internal class TurnFollowUpCoordinator {
         }
 
     fun finalUser(messages: List<UiMsg>, finalAssistant: UiMsg?): UiMsg? =
-        if (finalAssistant != null) messages.dropLast(1).lastOrNull { it.role == "user" } else null
+        if (finalAssistant != null) lastMatchingBeforeTail(messages) { it.role == "user" } else null
 
     fun modelKey(sessionId: String, sessionEpoch: Int, finalAssistant: UiMsg?): String? {
         val candidate = finalAssistant ?: return null

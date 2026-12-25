@@ -374,3 +374,65 @@ def test_existing_draft_is_not_silently_published(monkeypatch):
     with pytest.raises(ValueError,match="visibility"):
         p.find_release()
     assert p.find_release(created_draft=True)==42
+
+
+@pytest.mark.parametrize("version,code", [
+    ("0.44", 84), ("0.44.0", 84), ("0.44.0", 82),
+    ("0.43.1", 83), ("0.42.0", 84), ("1.0.0", 1),
+    ("0.100.0", 83), ("0.43.0", 84),
+])
+def test_unwired_installer_never_enters_signing_lane(version, code):
+    text = f'versionName "{version}"\nversionCode {code}'
+    with pytest.raises(ValueError, match="promotion path"):
+        p.validate_installer_tag(text, "refs/tags/v" + version)
+    # Future declaration with a low old code and future code with an old
+    # declaration must both be rejected by every manual branch entry.
+    for ref in ("refs/heads/historical", "refs/heads/" + p.BRANCH):
+        with pytest.raises(ValueError):
+            p.validate_dispatch_declarations(text, ref)
+
+
+@pytest.mark.parametrize("version,code", [("0.10", 12), ("0.42.0", 82), ("0.43.0", 83)])
+def test_installer_tag_preserves_existing_release_path(version, code):
+    text = f'versionName "{version}"\nversionCode {code}'
+    assert p.validate_installer_tag(text, "refs/tags/v" + version) == {
+        "versionName": version, "versionCode": str(code),
+    }
+
+
+@pytest.mark.parametrize("text,ref", [
+    ('versionName "0.43.0"\nversionCode 82', "refs/tags/v0.43.0"),
+    ('versionName "0.42.0"\nversionCode 83', "refs/tags/v0.42.0"),
+    ('versionName "0.43"\nversionCode 83', "refs/tags/v0.43"),
+    ('versionName "0.43.0"\nversionCode 83', "refs/tags/v0.44.0"),
+    ('versionName "0.43.0"\nversionCode 83', "refs/heads/other"),
+    ('versionName "0.43.0"\nversionCode 83\nversionCode 84', "refs/tags/v0.43.0"),
+    ('versionName "0.43.0"\nversionCode 80 + 3', "refs/tags/v0.43.0"),
+])
+def test_installer_tag_rejects_malformed_or_mismatched_identity(text, ref):
+    with pytest.raises(ValueError):
+        p.validate_installer_tag(text, ref)
+
+
+def test_unwired_installer_tag_guard_is_fail_closed_before_release_secrets():
+    import yaml
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release-apk.yml").read_text())
+    release = workflow["jobs"]["release"]
+    # A declared server-only release skips the installer job entirely.
+    assert release["needs"] == "scope"
+    assert release["if"] == "needs.scope.outputs.server_only != 'true'"
+    steps = release["steps"]
+    guard_name = "Reject installer tag without a verified promotion path"
+    guard_pos = next(i for i, step in enumerate(steps) if step.get("name") == guard_name)
+    guard = steps[guard_pos]
+    assert guard["if"] == "startsWith(github.ref, 'refs/tags/')"
+    assert guard["run"] == "python3 tools/promote_v043_candidate.py --pre-tag"
+    assert "continue-on-error" not in guard
+    assert all("secrets." not in str(step.get("env", "")) for step in steps[:guard_pos])
+    assert all("assembleRelease" not in str(step.get("run", "")) for step in steps[:guard_pos])
+    # In a branch dispatch, pre-sign must still precede release secrets.
+    dispatch_pos = next(i for i, step in enumerate(steps)
+                        if step.get("name") == "Validate v0.43.0 candidate dispatch before signing")
+    secret_pos = next(i for i, step in enumerate(steps) if "SIGNING KEY MISSING" in step.get("name", ""))
+    assert guard_pos < dispatch_pos < secret_pos
+    assert "continue-on-error" not in steps[dispatch_pos]

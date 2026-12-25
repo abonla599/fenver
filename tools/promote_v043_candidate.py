@@ -38,6 +38,55 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def _literal_version_declarations(active):
+    """Parse only unambiguous literal Gradle version declarations."""
+    values = {}
+    for field, pattern in (
+            ("versionName", r'"((?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*))+)"'),
+            ("versionCode", r"([1-9][0-9]*)")):
+        require(len(re.findall(r"\b" + field + r"\b", active)) == 1,
+                "missing or duplicate " + field)
+        match = re.search(r"(?m)^[ \t]*" + field + r"[ \t]+" + pattern
+                          + r"[ \t]*$", active)
+        require(match is not None, "malformed or incorrect " + field)
+        values[field] = match.group(1)
+    return values
+
+
+def _reject_unwired_versions(values):
+    # Only versions with an explicitly wired release path can enter the
+    # signing lane. Compare numeric components, not lexicographic strings.
+    # This protects both accidental tag pushes and manual signing dispatches.
+    declared = tuple(map(int, values["versionName"].split(".")))
+    accepted = tuple(map(int, TAG[1:].split(".")))
+    require(declared <= accepted and int(values["versionCode"]) <= CODE,
+            "installer version has no verified candidate promotion path")
+
+
+def validate_installer_tag(text, ref):
+    """Reject any newer installer tag before a signing secret is read."""
+    active = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    active = re.sub(r"(?m)//[^\r\n]*", "", active)
+    values = _literal_version_declarations(active)
+    require(ref == "refs/tags/v" + values["versionName"],
+            "installer tag does not match declared version")
+    _reject_unwired_versions(values)
+    if tuple(map(int, values["versionName"].split("."))) >= (0, 43):
+        require(values == {"versionName": TAG[1:], "versionCode": str(CODE)},
+                "installer version has no verified candidate promotion path")
+    if values["versionCode"] == str(CODE):
+        require(values["versionName"] == TAG[1:],
+                "reserved version code does not match installer tag")
+    return values
+
+
+def pre_tag():
+    require(os.environ.get("GITHUB_REPOSITORY") == REPO,
+            "not official installer tag context")
+    text = (ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
+    validate_installer_tag(text, os.environ.get("GITHUB_REF"))
+
+
 def validate_dispatch_declarations(text, ref):
     """Reserve 0.43/code83 to one manual branch, even for malformed declarations.
 
@@ -53,16 +102,8 @@ def validate_dispatch_declarations(text, ref):
     expected_ref = "refs/heads/" + BRANCH
     if ref != expected_ref and (name_hint or code_hint):
         raise ValueError("0.43/code83 may only be signed on its candidate branch")
-    values = {}
-    for field, pattern in (
-            ("versionName", r'"((?:0|[1-9][0-9]*)(?:[.](?:0|[1-9][0-9]*))+)"'),
-            ("versionCode", r"([1-9][0-9]*)")):
-        require(len(re.findall(r"\b" + field + r"\b", active)) == 1,
-                "missing or duplicate " + field)
-        match = re.search(r"(?m)^[ \t]*" + field + r"[ \t]+" + pattern
-                          + r"[ \t]*$", active)
-        require(match is not None, "malformed or incorrect " + field)
-        values[field] = match.group(1)
+    values = _literal_version_declarations(active)
+    _reject_unwired_versions(values)
     reserved = values["versionName"].split(".")[:2] == ["0", "43"] or values["versionCode"] == str(CODE)
     if ref != expected_ref:
         require(not reserved, "0.43/code83 may only be signed on its candidate branch")
@@ -392,6 +433,8 @@ def main():
     try:
         if sys.argv[1:] == ["--pre-sign"]:
             pre_sign()
+        elif sys.argv[1:] == ["--pre-tag"]:
+            pre_tag()
         elif sys.argv[1:] == ["--stage"]:
             stage()
         elif len(sys.argv) == 3 and sys.argv[1] == "--publish":

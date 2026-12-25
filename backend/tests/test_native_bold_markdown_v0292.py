@@ -85,11 +85,14 @@ def _kotlin_reference_agrees_with_source():
     `Regex("\\*\\*(.+?)\\*\\*")`，屏幕上又是另一回事。
     """
     body = _kotlin_body(_text(CHAT_UI), "internal fun boldSegments", "boldSegments")
-    # 三个不可少的动作：找开标记、找闭标记、闭合失败时把 "**" 原样吐回去
-    assert body.count('.indexOf("**")') == 2, "开/闭标记应当各查一次 indexOf(\"**\")"
-    assert '"**" + rest' in body, "未闭合的 ** 必须原样保留（宁可晚一帧变粗，不许吞字）"
-    assert "substring(open + 2)" in body and "substring(close + 2)" in body, \
-        "标记本身要跳过，否则星号会被带进正文"
+    # Cursor implementation retains the same opening/closing delimiters and
+    # preserves unfinished input starting at the opening marker. No tail copy
+    # per closed pair: only emitted segments may allocate substrings.
+    assert 'src.indexOf("**", cursor)' in body
+    assert 'src.indexOf("**", open + 2)' in body
+    assert 'src.substring(open) to false' in body, "未闭合的 ** 必须原样保留"
+    assert "src.substring(open + 2, close) to true" in body and "cursor = close + 2" in body
+    assert "var rest" not in body and "substring(close + 2)" not in body
     assert "Pair<String, Boolean>" in body, "分段结果的形状变了：渲染那侧要跟着改"
     return body
 
