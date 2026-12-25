@@ -49,7 +49,20 @@ jobs:
             exit 1
           fi
           "$emulator" -accel-check
-          printf 'no\n' | "$(dirname "$sdkmanager")/avdmanager" create avd --force --name fenver-smoke --package 'system-images;android-33;default;x86_64'
+          # Use a single explicit registration directory across workflow steps.
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/fenver-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME" >> "$GITHUB_ENV"
+          avd_path="$ANDROID_AVD_HOME/fenver-smoke.avd"
+          printf 'no\n' | "$(dirname "$sdkmanager")/avdmanager" create avd --force --name fenver-smoke --package 'system-images;android-33;default;x86_64' --path "$avd_path"
+          test -s "$avd_path/config.ini"
+          registry="$ANDROID_AVD_HOME/fenver-smoke.ini"
+          if [[ ! -s "$registry" ]]; then
+            # Only register the real, verified AVD created above.
+            printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-33\n' "$avd_path" > "$registry"
+          fi
+          test -s "$registry"
+          "$emulator" -list-avds | grep -Fx fenver-smoke
       - name: Install locked backend test dependencies for queue lane
         run: python -m pip install --no-cache-dir --require-hashes -r backend/requirements.lock
       - name: Assemble exact staging candidate (loopback only)
