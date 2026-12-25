@@ -71,7 +71,11 @@ def test_cross_session_paused_queue_cannot_be_resumed_by_the_old_turn():
 def test_rejected_queue_edit_keeps_draft_and_cannot_trigger_dispatch():
     handler = CHAT.split("onEdit = { id, text ->", 1)[1].split("onDelete =", 1)[0]
     assert "if (!queueCurrent()) false" in handler
-    assert "val saved = relayQueue.edit(qKey, id) { it.copy(text = text) }" in handler
+    assert "val saved = relayQueue.edit(qKey, id) {" in handler
+    assert "it.copy(text = text, k = roundK(Api.estimateTokens(text)).coerceAtLeast(1))" in handler
+    # Queue creation and editing use the exact same original round-to-K policy.
+    assert "val k = roundK(Api.estimateTokens(t)).coerceAtLeast(1)" in CHAT
+    assert "private fun roundK(tokens: Int): Int = Math.round(tokens / 1000.0).toInt()" in CHAT
     assert "if (!saved) setStatus(" in handler
     assert "saved" in handler and "sendNow" not in handler and "maybeRelay" not in handler
     strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]

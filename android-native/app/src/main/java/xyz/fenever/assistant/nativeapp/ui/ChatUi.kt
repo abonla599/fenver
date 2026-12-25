@@ -1926,7 +1926,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return
             }
             val key = queueKeyOf(sessionId)
-            val k = Math.round(Api.estimateTokens(t) / 1000.0).toInt().coerceAtLeast(1)
+            val k = roundK(Api.estimateTokens(t)).coerceAtLeast(1)
             if (!relayQueue.enqueue(key,
                 QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k))) {
                 setStatus("接力队列已满，先发掉一条或清空", true)
@@ -2190,12 +2190,27 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         navigation.current(it, ::identityCurrent)
     }
     val voice = key(voiceOrigin) { rememberVoiceRecorder() }
-    val pressSlot = remember(voiceOrigin) { ExternalInputSlot<VoiceOrigin>() }
+    val pressSlot = remember(voiceOrigin) { ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>() }
     val micSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
-    val systemVoiceSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
+    val systemVoiceSlot = remember(navigationStore) { ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>() }
     DisposableEffect(pressSlot) { onDispose { pressSlot.dispose() } }
     DisposableEffect(micSlot, systemVoiceSlot) { onDispose { micSlot.dispose(); systemVoiceSlot.dispose() } }
-    fun takePress() = pressSlot.consume()?.takeIf(::voiceCurrent)
+    fun takePress() = pressSlot.consume()?.takeIf { voiceCurrent(it.origin) }
+    fun captureVoiceComposer() = VoiceComposerLease(voiceOrigin, composer.capture(),
+        composer.rows, currentReply()?.lease)
+    fun sendRecognized(t: String, lease: VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>) {
+        if (!voiceCurrent(lease.origin)) return
+        // Voice may return after an upload completes, a quote is reselected or
+        // text is edited. That newer payload was not approved with the speech.
+        if (!lease.unchanged(composer, currentReply()?.lease)) {
+            val retained = retainVoiceTranscript(input.text, t)
+            if (retained != input.text) input = TextFieldValue(retained, selection = TextRange(retained.length))
+            voiceMode = false
+            setStatus("草稿已变化，识别文字已保留，请确认后发送")
+            return
+        }
+        sendNow(t, voiceSource = lease.origin)
+    }
     var voiceCancel by remember(voiceOrigin) { mutableStateOf(false) }
     // 第 19 轮：一次「长按真的开成了录音」的计数。粘贴兜底观察器在按下时记下它，
     // 抬手时对不上就说明这一按被语音接管了，整趟让位（详见 pasteBackstop）。
@@ -2231,9 +2246,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 入口按钮也带上它的名字；另给一条手动的「系统语音输入」备用通路（用户点按
     // 才拉起，不违反第 3 轮"不自动弹"的教训）。
     voice.onFinal = { t ->
-        val origin = takePress()
-        if (origin != null) {
-            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendNow(t, voiceSource = origin)
+        val lease = takePress()
+        if (lease != null) {
+            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendRecognized(t, lease)
         }
     }
     voice.onDeferredFinal = { t, error ->
@@ -2296,16 +2311,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val launchSystemVoice = key(navigationStore) {
         rememberSystemVoiceFallback(
             onText = { t ->
-                val origin = systemVoiceSlot.consume()
-                if (origin != null && voiceCurrent(origin)) { voiceHintOn = false; sendNow(t, voiceSource = origin) }
+                val lease = systemVoiceSlot.consume()
+                if (lease != null && voiceCurrent(lease.origin)) { voiceHintOn = false; sendRecognized(t, lease) }
             },
             onFail = { m ->
-                val origin = systemVoiceSlot.consume()
-                if (origin != null && voiceCurrent(origin)) setStatus(m)
+                val lease = systemVoiceSlot.consume()
+                if (lease != null && voiceCurrent(lease.origin)) setStatus(m)
             })
     }
     fun trySystemVoice() {
-        if (voiceCurrent(voiceOrigin) && systemVoiceSlot.begin(voiceOrigin)) launchSystemVoice()
+        if (voiceCurrent(voiceOrigin) && systemVoiceSlot.begin(captureVoiceComposer())) launchSystemVoice()
     }
     // The system animates the edge-to-edge inset. Do not subscribe this entire
     // screen to each animated integer: only visibility transitions reach composition.
@@ -2399,7 +2414,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             ) {
                 requestMicPermission()
             } else {
-                if (!pressSlot.begin(voiceOrigin)) return@start
+                if (!pressSlot.begin(captureVoiceComposer())) return@start
                 voiceCancel = false
                 // 双保险压键盘：第 10 轮起闸门在位时文本框压根不挂载，正常路径这里
                 // 是空转；只防极窄的重组间隙里键盘恰好在升的动画途中。
@@ -3174,7 +3189,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     setStatus("改成空的了——想发就补几个字，不想发就删除这条", true)
                                     false
                                 } else {
-                                    val saved = relayQueue.edit(qKey, id) { it.copy(text = text) }
+                                    val saved = relayQueue.edit(qKey, id) {
+                                        it.copy(text = text, k = roundK(Api.estimateTokens(text)).coerceAtLeast(1))
+                                    }
                                     if (!saved) setStatus("队列已达字符上限或此消息已离开队列，原内容未变更", true)
                                     saved
                                 }

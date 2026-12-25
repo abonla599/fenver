@@ -12,19 +12,20 @@ def test_voice_press_permission_and_system_results_use_original_origin():
     assert "key(voiceOrigin) { rememberVoiceRecorder() }" in chat
     assert "ExternalInputSlot<VoiceOrigin>()" in chat
     assert "pressSlot.dispose()" in chat and "micSlot.dispose(); systemVoiceSlot.dispose()" in chat
-    assert "fun takePress() = pressSlot.consume()?.takeIf(::voiceCurrent)" in chat
-    assert "val origin = takePress()" in chat
-    assert chat.count("sendNow(t, voiceSource = origin)") == 2
+    assert "fun takePress() = pressSlot.consume()?.takeIf { voiceCurrent(it.origin) }" in chat
+    assert "val lease = takePress()" in chat
+    assert chat.count("sendRecognized(t, lease)") == 2
+    assert "sendNow(t, voiceSource = lease.origin)" in chat
     assert "if (takePress() == null) return@denied" in chat
     assert "if (takePress() == null) return@dead" in chat
-    assert "if (!pressSlot.begin(voiceOrigin)) return@start" in chat
+    assert "if (!pressSlot.begin(captureVoiceComposer())) return@start" in chat
     assert "val send = !cancelling && voiceCurrent(voiceOrigin)" in chat
     assert "if (!send) pressSlot.consume()" in chat
     assert "voice.finish(send)" in chat
     assert "val origin = micSlot.consume()" in chat
     assert "micSlot.begin(voiceOrigin)" in chat
-    assert "systemVoiceSlot.begin(voiceOrigin)" in chat
-    assert "val origin = systemVoiceSlot.consume()" in chat
+    assert "systemVoiceSlot.begin(captureVoiceComposer())" in chat
+    assert "val lease = systemVoiceSlot.consume()" in chat
     for name in ("start", "zone", "finish", "tap"):
         assert f"val {name} = {name}Ref.value" in voice
     assert "finish(cancelling || !released)" in voice
@@ -68,3 +69,18 @@ def test_recovered_final_only_text_is_a_current_origin_draft_not_a_send():
     # With the recording overlay gone, a new tap must still be able to edit the draft.
     armed = chat.split("val voiceArmed = ", 1)[1].split("LaunchedEffect(fieldPending", 1)[0]
     assert "!voice.finalizing" in armed
+
+
+def test_voice_callbacks_bind_composer_payload_before_recognition():
+    chat = (UI / "ChatUi.kt").read_text()
+    captured = chat.split("fun captureVoiceComposer()", 1)[1].split("fun sendRecognized", 1)[0]
+    assert "VoiceComposerLease(voiceOrigin, composer.capture()," in captured
+    assert "composer.rows, currentReply()?.lease)" in captured
+    launch = chat.split("val pressSlot =", 1)[1].split("var voiceCancel", 1)[0]
+    gate = launch.split("fun sendRecognized", 1)[1]
+    assert launch.count("ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>()") == 2
+    assert gate.index("if (!voiceCurrent(lease.origin)) return") < gate.index("if (!lease.unchanged(composer, currentReply()?.lease))")
+    retained = gate.split("if (!lease.unchanged(composer, currentReply()?.lease))", 1)[1].split("sendNow(", 1)[0]
+    assert "retainVoiceTranscript(input.text, t)" in retained and "return" in retained
+    assert "pending =" not in retained and "reply" not in retained.lower()
+    assert "sendNow(t, voiceSource = lease.origin)" in gate

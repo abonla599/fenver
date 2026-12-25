@@ -5,7 +5,7 @@ import org.junit.Test
 import xyz.fenever.assistant.nativeapp.ui.RelayQueueBuckets
 
 class RelayQueueBucketsTest {
-    data class Item(val id: String, val text: String, val attachment: String? = null)
+    data class Item(val id: String, val text: String, val attachment: String? = null, val k: Int = 1)
     private fun queue() = RelayQueueBuckets(mutableMapOf(), mutableMapOf(), Item::id) { it.text.length }
     @Test fun independentBucketsAndLimits() {
         val q = queue()
@@ -65,6 +65,18 @@ class RelayQueueBucketsTest {
         assertTrue(q.takeHead("a", updated))
         assertFalse(q.edit("a", first.id) { it.copy(text = "stale") })
         assertEquals(listOf(second), q.items("a"))
+    }
+    @Test fun acceptedEditUpdatesTextAndEstimatedSizeTogetherButRejectedEditKeepsBoth() {
+        val q = queue()
+        val first = Item("first", "x".repeat(10_000), "image", k = 6)
+        val second = Item("second", "y".repeat(10_000), k = 7)
+        assertTrue(q.enqueue("a", first))
+        assertTrue(q.enqueue("a", second))
+        assertFalse(q.edit("a", first.id) { it.copy(text = "x".repeat(10_001), k = 8) })
+        assertEquals(listOf(first, second), q.items("a"))
+        assertTrue(q.edit("a", first.id) { it.copy(text = "short", k = 1) })
+        assertEquals(listOf(first.copy(text = "short", k = 1), second), q.items("a"))
+        assertEquals(8, q.items("a").sumOf { it.k })
     }
     @Test fun retainedOverflowIsNeverDroppedAndOnlyNonIncreasingEditsAreAllowed() {
         val q = queue()
