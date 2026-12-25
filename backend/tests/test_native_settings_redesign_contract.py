@@ -60,6 +60,7 @@ def test_account_details_uses_current_identity_and_shared_avatar_only():
     assert 'contentDescription = if (canEdit) "编辑头像" else "当前头像"' in page
     assert 'if (!avatar.editable || avatar.loading || avatar.saving) return@clickable' in page
     assert 'Text("编辑头像"' not in page
+    assert "FenverIcon(FenverIcon.Edit" not in page
     assert "if (current()) onRefreshAvatar()" in page
     assert 'if (current()) onRequireAuth("recover")' in page
     assert 'if (current()) onRequireAuth("register")' in page

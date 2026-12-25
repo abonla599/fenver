@@ -1030,13 +1030,6 @@ private fun AccountDetailsPage(identity: RenewalIdentity, hostCurrent: () -> Boo
                 contentAlignment = Alignment.Center) {
                 FenverIcon(FenverIcon.Profile, scheme.primary, Modifier.size(52.dp))
             }
-            if (canEdit) Box(Modifier.align(Alignment.BottomEnd)
-                .padding(end = 13.dp, bottom = 13.dp).size(26.dp)
-                .background(scheme.surface, CircleShape)
-                .border(1.dp, scheme.outlineVariant, CircleShape),
-                contentAlignment = Alignment.Center) {
-                FenverIcon(FenverIcon.Edit, scheme.primary, Modifier.size(15.dp))
-            }
         }
         Text(name, style = MaterialTheme.typography.headlineSmall, color = scheme.onSurface,
             textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
