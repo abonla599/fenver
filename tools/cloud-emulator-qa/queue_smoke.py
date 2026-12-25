@@ -109,16 +109,58 @@ def hide_ime():
         adb("shell","input","keyevent","KEYCODE_BACK")
         time.sleep(.7)
 
+def composer_editors(root):
+    return [n for n in root.iter("node") if n.get("class")=="android.widget.EditText"
+            and n.get("enabled")=="true"]
+
+def composer_diagnostics(root):
+    # The auth form is gone before this is called. Report only control shape
+    # and synthetic input presence, not arbitrary text/content descriptions.
+    editors=composer_editors(root)
+    return {"editors":[{"focused":n.get("focused"),"bounds":n.get("bounds"),
+                        "synthetic_text":n.get("text","") in (FIRST,SECOND,THIRD,EDITED),
+                        "length":len(n.get("text",""))} for n in editors],
+            "composer_placeholder":bool(node_matches(root,"问问 Fenver")),
+            "send":bool(node_matches(root,"发送消息")),
+            "queue":bool(node_matches(root,QUEUE))}
+
+def focused_composer():
+    # The collapsed composer intentionally mounts its editable field after
+    # a tap. Wait for that real focus transition rather than sending keys
+    # into the previous window or keyboard animation.
+    root,_=ui()
+    if any(n.get("focused")=="true" for n in composer_editors(root)):
+        return
+    tap(choose_clickable(root,"问问 Fenver"))
+    deadline=time.monotonic()+22
+    tapped_editor=False
+    while time.monotonic()<deadline:
+        time.sleep(.6)
+        root,_=ui()
+        editors=composer_editors(root)
+        if any(n.get("focused")=="true" for n in editors):
+            return
+        if len(editors)==1 and not tapped_editor:
+            tap(editors[0]); tapped_editor=True
+    raise RuntimeError("Composer did not focus: "+json.dumps(composer_diagnostics(root),ensure_ascii=False))
+
 def add_message(text, send_label):
-    click("问问 Fenver")
+    focused_composer()
+    time.sleep(.4)
     type_text(text)
-    # Check that actual composer input and the corresponding action are
-    # visible before tapping; do not mistake a silent keyboard no-op for a send.
-    root,_=snapshot_for([text,send_label])
-    button=choose_clickable(root,send_label)
-    if button.get("enabled")!="true":
-        raise RuntimeError("Synthetic send action is disabled")
-    tap(button)
+    # Wait for actual editor content and enabled action; report bounded
+    # diagnostic shape if the input or send-lane transition fails.
+    deadline=time.monotonic()+35
+    while time.monotonic()<deadline:
+        root,_=ui()
+        editor_has_text=any(n.get("text")==text for n in composer_editors(root))
+        if editor_has_text and node_matches(root,send_label):
+            button=choose_clickable(root,send_label)
+            if button.get("enabled")=="true":
+                tap(button)
+                return
+        time.sleep(.6)
+    raise RuntimeError("Composer send unavailable: "+json.dumps(composer_diagnostics(root),ensure_ascii=False))
 
 def admission_diagnostics(state):
     # Only fixture-safe route/status, synthetic identifiers and boolean shape;
