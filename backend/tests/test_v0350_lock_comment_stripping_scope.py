@@ -243,7 +243,7 @@ def test_the_line_ruler_keeps_line_count_and_the_real_step_line():
         "行号尺指的不是那一行真代码：要么剥多了，要么锚改了")
 
 
-def test_every_workflow_file_is_inside_the_token_ban_surface():
+def test_every_workflow_file_is_inside_the_token_ban_surface(tmp_path):
     """`GATE_TOKEN` 那把禁的面 = 目录里**每一份** workflow 的 run 正文 + 可执行字段那一格的 with。
 
     这一格从前写成 `per_file == _gate_token_hits()`，而两边是**同一个表达式、同一个串**
@@ -292,9 +292,18 @@ def test_every_workflow_file_is_inside_the_token_ban_surface():
         "两把禁在同一个目录上算出了不同的命中清单：本文件 %s，v0331 %s。串相等只说明没漂移，"
         "这里说的是**分歧**——其中一把的判据面（withs / 扩展名 / 目录）被悄悄改窄了"
         % (sorted(per_file), sorted(gate_hits)))
-    raw = (WORKFLOWS_DIR / "release-apk.yml").read_text(encoding="utf-8")
-    assert WF_TOKEN in raw and not per_file, (
-        "注释里那句教学命令被当成 CI 里的真命令了（要么多剥了，要么那句注释已经不在了）")
+    # A controlled, neutral specimen makes the comment check independent of
+    # optional documentation in real workflows.
+    teaching = _synth_workflows(tmp_path / "comment-only", ["echo ok"], name="teaching.yml")
+    specimen = teaching / "teaching.yml"
+    specimen.write_text("# Example local verification: python " + WF_TOKEN
+                        + " --expect v0.0.0\n" + specimen.read_text(encoding="utf-8"),
+                        encoding="utf-8")
+    assert WF_TOKEN in specimen.read_text(encoding="utf-8")
+    assert _surface_hits(teaching, withs=True) == _gate_token_hits(teaching) == []
+    executable = _synth_workflows(tmp_path / "executable", [
+        "python " + WF_TOKEN + " --expect v0.0.0"], name="teaching.yml")
+    assert _surface_hits(executable, withs=True) == _gate_token_hits(executable) == ["teaching.yml"]
 
 
 def _surface_hits(root, withs: bool) -> list:

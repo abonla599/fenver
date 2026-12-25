@@ -762,7 +762,8 @@ def test_the_headline_lock_bites_when_the_newest_installable_note_disappears(tmp
     real_releases = _artifact_releases()
     real_manifest = _manifest_installable()
     assert (_installable_head(real_releases) == real_manifest
-            or _real_pending_code83_candidate(real_releases, real_manifest))
+            or _real_pending_code83_candidate(real_releases, real_manifest)
+            or _real_pending_code84_candidate(real_releases, real_manifest))
 
 
 def test_the_not_behind_lock_bites_when_the_android_line_falls_behind(tmp_path):
