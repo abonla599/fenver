@@ -105,7 +105,10 @@ def test_quick_suggestions_and_attachment_tiles_use_subordinate_surfaces():
 
 
 def test_inline_top_model_entry_preserves_real_callback():
-    header = UI.split("                ChatTopNavigation(", 1)[1].split("// ---------- v0.36.1", 1)[0]
+    top_call = UI.split("                ChatTopNavigation(", 1)[1]
+    transition = "\n                AnimatedContent("
+    assert transition in top_call
+    header = top_call.split(transition, 1)[0]
     top = UI.split("private fun ChatTopNavigation(", 1)[1].split("/* ---------------- 输入卡", 1)[0]
     assert 'modelName = if (providers.any { it.usable }) currentProvider()?.name ?: "选择模型" else null' in header
     assert 'onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }' in header

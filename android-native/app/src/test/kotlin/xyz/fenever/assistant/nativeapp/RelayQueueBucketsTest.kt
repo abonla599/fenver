@@ -20,6 +20,24 @@ class RelayQueueBucketsTest {
         assertTrue(q.items("a").isEmpty())
         assertFalse(q.isPaused("a"))
     }
+    @Test fun sameIntentCannotBeEnqueuedTwiceOrRenamedToAnotherIntent() {
+        val q = queue()
+        val first = Item("same", "original", "file")
+        val second = Item("next", "waiting")
+        assertTrue(q.enqueue("one", first))
+        assertFalse(q.enqueue("one", first))
+        assertFalse(q.enqueue("one", first.copy(text = "new duplicate payload")))
+        assertTrue(q.enqueue("one", second))
+        assertTrue(q.enqueue("two", first))
+        assertFalse(q.edit("one", first.id) { it.copy(id = second.id) })
+        assertFalse(q.edit("one", first.id) { it.copy(id = "new") })
+        assertEquals(listOf(first, second), q.items("one"))
+        assertTrue(q.takeHead("one", first))
+        assertTrue(q.takeHead("one", second))
+        assertTrue(q.items("one").isEmpty())
+        assertEquals(listOf(first), q.items("two"))
+    }
+
     @Test fun exactSnapshotClaimRejectsEditAndDeletedItem() {
         val q = queue()
         val a = Item("a", "old")

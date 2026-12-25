@@ -126,7 +126,10 @@ def test_drawer_footer_icon_contrast_uses_canonical_theme_colors():
 
 def test_compact_chat_navigation_keeps_account_and_model_accessible():
     top = CHAT.split("private fun ChatTopNavigation(", 1)[1].split("/* ---------------- 输入卡", 1)[0]
-    wire = CHAT.split("                ChatTopNavigation(", 1)[1].split("// ---------- v0.36.1", 1)[0]
+    top_call = CHAT.split("                ChatTopNavigation(", 1)[1]
+    transition = "\n                AnimatedContent("
+    assert transition in top_call
+    wire = top_call.split(transition, 1)[0]
     assert "sessionTitle = topTitle" in wire
     assert 'accountName = Prefs.username.ifBlank { "未登录" }' in wire
     assert 'onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ }' in wire

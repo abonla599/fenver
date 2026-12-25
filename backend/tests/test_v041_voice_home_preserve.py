@@ -48,7 +48,10 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     assert ".blockRecordingHistoryTouches(voice.listening)" in messages
     guard = chat.split("private fun Modifier.blockRecordingHistoryTouches", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert "awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }" in guard
-    composer = chat.split("// ---------- .composer", 1)[1].split("// 第 13 轮（用户点名全屏版", 1)[0]
+    composer = chat.split("// ---------- .composer", 1)[1]
+    overlay = "if (voice.listening) {\n                VoiceScreen("
+    assert overlay in composer
+    composer = composer.split(overlay, 1)[0]
     assert ".graphicsLayer { alpha = if (voice.listening) 0f else 1f }" in composer
     assert composer.count("InputCard(") == 1
     hero = deck.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]

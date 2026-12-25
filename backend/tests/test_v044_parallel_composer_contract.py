@@ -122,8 +122,48 @@ def test_stream_done_recovers_canonical_history_without_replaying_a_mutation():
 
 def test_queue_only_shows_resume_when_needed_and_no_misleading_token_roundup():
     strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
-    assert 'ActionPill("继续发送", onClick = onTogglePause)' in strip
+    assert 'label = if (paused) "继续发送" else "暂停队列"' in strip
+    assert 'FenverIcon(if (paused) FenverIcon.Play else FenverIcon.Pause' in strip
+    assert 'fill = if (paused) scheme.primaryContainer else scheme.surfaceVariant' in strip
     assert 'Text("已暂停"' not in strip
     assert 'Text("+${item.k}K"' not in strip
     assert 'fill = scheme.surfaceVariant, label = "编辑排队消息"' in strip
     assert 'fill = scheme.surfaceVariant, label = "删除排队消息"' in strip
+
+
+def test_queue_header_is_semantic_only_and_first_row_owns_one_inline_toggle():
+    strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
+    surface, rows = strip.split("items.forEachIndexed", 1)
+    assert 'stateDescription = if (paused) "${items.size} 条待发送，已暂停"' in surface
+    assert 'Text(' not in surface
+    assert 'ActionPill(' not in strip
+    assert "val hasQueueControl = index == 0" in rows
+    assert rows.count("onClick = onTogglePause") == 1
+    assert rows.index("if (hasQueueControl) {") < rows.index("onClick = onTogglePause")
+    assert rows.index("onClick = onTogglePause") < rows.index('label = "立即插话"')
+    assert "Box(Modifier.fillMaxWidth().height(48.dp)" in rows
+    assert ".padding(horizontal = 4.dp, vertical = 2.dp)" in surface
+
+
+def test_queue_inline_control_keeps_full_touch_targets_outside_drag_zone():
+    strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
+    ghost = CHAT.split("private fun GhostCircleButton(", 1)[1].split("private fun ActionPill(", 1)[0]
+    assert "Box(Modifier.size(48.dp).clip(CircleShape)" in ghost
+    assert "clickable(role = Role.Button" in ghost
+    assert "val actionWidth = with(LocalDensity.current) { 48.dp.toPx() }" in strip
+    assert "actionWidth * (if (hasQueueControl) 4 else 3)" in strip
+    assert ".pointerInput(item.id, rowHeight, reservedActionWidth)" in strip
+    assert "offset.x < size.width - reservedActionWidth" in strip
+    assert "val initial = expected.indexOfFirst { it.id == item.id }" in strip
+    # At 320dp, preserve 68dp of first-row preview after 24dp outer margins,
+    # 8dp queue padding, 24dp handle, four independent 48dp actions and 4dp text padding.
+    assert 320 - 24 - 8 - 24 - 4 * 48 - 4 >= 68
+
+
+def test_normal_enqueue_uses_visible_queue_as_ack_without_composer_status_line():
+    admission = CHAT.split("if (lane == ComposerSendLane.ENQUEUE_PAUSED) relayQueue.pause(key)", 1)[1]
+    admission = admission.split("val draftCapture = composer.capture()", 1)[0]
+    assert 'input = TextFieldValue("")' in admission
+    assert 'setStatus(if (lane == ComposerSendLane.ENQUEUE_PAUSED)' in admission
+    assert '"另一会话仍在生成，结束后可继续发送" else "")' in admission
+    assert "已加入接力队列" not in admission

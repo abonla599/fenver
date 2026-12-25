@@ -39,9 +39,14 @@ def assert_guard(chat, slot, state, projection=PROJECTION):
     assert "verifiedTerminal = !needHistory && suggestionHistoryReady" in stream
     relay = chat.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
     assert relay.index("if (!hostCurrent()) return") < relay.index("val key = queueKeyOf(sidAtSend)")
-    assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("delay(300)")
-    assert relay.index("delay(300)") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch") < relay.index("val fresh = relayQueue.items(key)")
+    assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("scope.launchRelayHandoff {")
+    assert relay.index("scope.launchRelayHandoff {") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launchRelayHandoff") < relay.index("val fresh = relayQueue.items(key)")
+    handoff = (UI / "RelayDispatchSlot.kt").read_text().split("internal fun CoroutineScope.launchRelayHandoff", 1)[1]
+    assert "action: () -> Unit" in handoff
+    assert handoff.index("CoroutineStart.UNDISPATCHED") < handoff.index("coroutineContext.ensureActive()") < handoff.index("action()")
     assert relay.index("val fresh = relayQueue.items(key)") < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
+    before_claim = relay.split("relayQueueVm.claim(", 1)[0]
+    assert "delay(" not in before_claim and "yield()" not in before_claim
 
 
 def test_actual_producer_can_save_assistant_before_done_then_error():
@@ -59,7 +64,7 @@ def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed()
         ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
         ("transient = row.transient, trace = settledTrace()", "transient = false, trace = settledTrace()"),
         ("if (!needHistory && mine())", "if (mine())"),
-        ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch", "if (!hostCurrent()) return@launch"),
+        ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launchRelayHandoff", "if (!hostCurrent()) return@launchRelayHandoff"),
     ):
         assert old in CHAT
         with pytest.raises((AssertionError, ValueError)):

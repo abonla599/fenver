@@ -12,7 +12,10 @@ COMPONENTS = (UI / "FenverComponents.kt").read_text(encoding="utf-8")
 
 def test_recording_hides_entire_composer_without_removing_its_pointer_owner():
     # Scope the lock to the actual composer, not an arbitrary mention in comments.
-    composer = CHAT.split("// ---------- .composer", 1)[1].split("// .model-menu 第 12 轮", 1)[0]
+    composer = CHAT.split("// ---------- .composer", 1)[1]
+    overlay = "if (voice.listening) {\n                VoiceScreen("
+    assert overlay in composer
+    composer = composer.split(overlay, 1)[0]
     composer = re.sub(r"//[^\n]*", "", composer)
     assert re.search(r"Column\(Modifier\.fillMaxWidth\(\)"
                      r"\s*\.graphicsLayer \{ alpha = if \(voice\.listening\) 0f else 1f \}"

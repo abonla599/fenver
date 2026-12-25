@@ -128,8 +128,8 @@ def test_native_ring_and_panel_compose():
     assert "size(24.dp)" in ring, "上下文环应为 24dp"
     assert '"上下文用量 $pct%' in chat, "环的无障碍标签没带百分比"
     card = _block(chat, "private fun InputCard(")
-    assert "ContextRing(" not in card, "输入卡里又出现了上下文环（v0.41 已退场）"
-    assert "ModelChip(" not in card, "输入卡里又出现了模型钮（v0.41 已退场，模型切换只在顶栏）"
+    assert "ContextRing(" not in card, "输入卡不得出现上下文环"
+    assert "ModelChip(" not in card, "模型切换只在顶栏"
     panel = _block(chat, "private fun ContextPanel(")
     for needle in ("轻量整理", "恢复", "Prefs.setContextBudget(", "Slider(", "Text("):
         assert needle in panel, f"账本缺件：{needle}"
@@ -161,11 +161,12 @@ def test_native_relay_queue_data_shape_and_limits():
               "val attachments: List<AttItem>", "val k: Int"):
         assert f in decl, f"QueuedMsg 缺字段：{f}"
     assert "items.size >= 20" in _c("ui/RelayQueueBuckets.kt")
-    assert "items.sumOf(chars) + chars(item) > 20_000" in _c("ui/RelayQueueBuckets.kt")
+    assert "items.sumOf { chars(it).toLong() } + chars(item) > 20_000" in _c("ui/RelayQueueBuckets.kt")
     assert 'private const val QUEUE_DRAFT_KEY = "__draft__"' in c
     qk = c[c.index("private fun queueKeyOf("):]
     assert "sid.ifEmpty { QUEUE_DRAFT_KEY }" in qk[:120], "草稿哨兵没接进 queueKeyOf"
-    cr = c[c.index("private fun canRelay("):]
+    slot = _c("ui/RelayDispatchSlot.kt")
+    cr = slot[slot.index("internal fun canRelay("):]
     expr = cr[:cr.index("\n\n")] if "\n\n" in cr[:400] else cr[:400]
     for gate in ("normal", "sameSession", "foreground", "!paused", "!busy", "hasItem"):
         assert gate in expr, f"canRelay 缺闸：{gate}"
@@ -195,7 +196,15 @@ def test_native_relay_relay_and_force_next():
     c = _c("ui/ChatUi.kt")
     mr = _block(c, "fun maybeRelay(")
     assert "canRelay(" in mr, "maybeRelay 没走那条纯函数"
-    assert "delay(300)" in mr
+    # Immediately reserve the verified head without opening an idle dispatch
+    # window for a new composer send to bypass an existing queue.
+    launch = mr.index("scope.launchRelayHandoff {")
+    claim = mr.index("relayQueueVm.claim(")
+    assert launch < claim
+    handoff = _c("ui/RelayDispatchSlot.kt").split("internal fun CoroutineScope.launchRelayHandoff", 1)[1]
+    assert "action: () -> Unit" in handoff
+    assert handoff.index("CoroutineStart.UNDISPATCHED") < handoff.index("coroutineContext.ensureActive()") < handoff.index("action()")
+    assert "delay(" not in mr[launch:claim] and "yield()" not in mr[launch:claim]
     assert "relayDispatch.active" in mr and "supports_vision" in mr
     assert "relayImageBlocked(" in mr, "队首带图没先过视觉闸"
     assert "currentProvider() != null" in mr, "接力前没同步确认有可用模型"
@@ -593,14 +602,19 @@ def test_m5_new_controls_carry_minimal_accessibility_semantics():
     assert "disabledHint = " in card, "卡上被禁的钮没把原因传给读屏"
 
 
-def test_m2_clamp_comment_states_the_native_reason_not_the_web_one():
-    raw = _t("ui/ChatUi.kt")
-    at = raw.index("fun reconcileBudgetCap(")
-    doc = raw[max(0, at - 900):at]
-    assert "从没为这条记过" in doc, "没写原生取 wanted 的真理由"
-    assert "不夹模型上限" in doc and "1..10000" in doc, "没交代原生 contextBudgetK 夹的是什么"
-    assert raw.count("恒不成立") == 1, \
-        "「恒不成立」这句网页理由又被抄开了：原生读数不夹模型上限，这条不成立"
+def test_m2_clamp_uses_unclamped_stored_value_and_persists_the_model_cap():
+    """Verify actual preference reads and cap writes, not a historical comment."""
+    raw = _c("Prefs.kt")
+    shown = _block(raw, "fun contextBudgetK(")
+    assert "val cap = 10000" in shown
+    assert "budgetMap()[providerId]?.coerceIn(1, cap)" in shown
+    assert "fun contextBudgetWantedK(providerId: String): Int = budgetMap()[providerId] ?: 0" in raw
+    assert "max_context_k" not in shown and "modelCapK" not in shown
+    reconcile = _block(_c("ui/ChatUi.kt"), "fun reconcileBudgetCap(")
+    assert "val stored = Prefs.contextBudgetWantedK(pid)" in reconcile
+    assert "Prefs.contextBudgetK(" not in reconcile
+    assert reconcile.index("if (stored > capK)") < reconcile.index("Prefs.setContextBudget(pid, capK)")
+    assert "budgetClamped = Triple(pid, stored, capK)" in reconcile
 
 
 _AMENDMENT_S2_BANNED_LINE = (
