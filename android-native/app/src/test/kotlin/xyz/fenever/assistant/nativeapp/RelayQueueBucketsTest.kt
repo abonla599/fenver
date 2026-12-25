@@ -95,4 +95,52 @@ class RelayQueueBucketsTest {
         assertTrue(q.enqueue("a", Item("new", "z".repeat(1_000))))
         assertFalse(q.enqueue("a", Item("overflow", "z")))
     }
+
+    private val a = Item("a", "first", "file-a")
+    private val b = Item("b", "second")
+    private val c = Item("c", "third", "file-c")
+
+    @Test fun reorderedPendingItemsBecomeActualDispatchOrderAndKeepPayloads() {
+        val q = queue()
+        listOf(a, b, c).forEach { assertTrue(q.enqueue("one", it)) }
+        assertTrue(q.enqueue("two", b))
+        q.pause("one")
+        val snapshot = q.items("one")
+        assertTrue(q.move("one", snapshot, "c", 0))
+        assertEquals(listOf(c, a, b), q.items("one"))
+        assertTrue(q.isPaused("one"))
+        assertEquals(listOf(b), q.items("two"))
+        assertFalse(q.takeHead("one", a))
+        assertTrue(q.takeHead("one", c))
+        assertTrue(q.takeHead("one", a))
+        assertTrue(q.takeHead("one", b))
+        assertTrue(q.items("one").isEmpty())
+    }
+
+    @Test fun concurrentDispatchOrEditsInvalidateDragSnapshot() {
+        val q = queue()
+        listOf(a, b, c).forEach { q.enqueue("one", it) }
+        val before = q.items("one")
+        assertTrue(q.takeHead("one", a))
+        assertFalse(q.move("one", before, "c", 0))
+        assertEquals(listOf(b, c), q.items("one"))
+        val beforeEdit = q.items("one")
+        assertTrue(q.edit("one", "b") { it.copy(text = "changed") })
+        assertFalse(q.move("one", beforeEdit, "c", 0))
+        assertEquals(listOf(b.copy(text = "changed"), c), q.items("one"))
+    }
+
+    @Test fun badIndexMissingItemAndStaleBucketDoNotMutateQueue() {
+        val q = queue()
+        listOf(a, b, c).forEach { q.enqueue("one", it) }
+        val before = q.items("one")
+        assertFalse(q.move("one", before, "a", -1))
+        assertFalse(q.move("one", before, "a", 3))
+        assertFalse(q.move("one", before, "missing", 1))
+        assertFalse(q.move("other", before, "a", 1))
+        assertEquals(before, q.items("one"))
+        q.clear()
+        assertFalse(q.move("one", before, "a", 1))
+        assertTrue(q.items("one").isEmpty())
+    }
 }

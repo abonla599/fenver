@@ -10,7 +10,14 @@ def assert_composer_controls(source):
     assert "Box(Modifier.size(48.dp).clip(CircleShape)" in ghost
     assert ghost.index(".clickable(") < ghost.index("Box(Modifier.size(size)")
     assert "rotationZ = rotation" in ghost
-    assert ".border(" not in ghost
+    # The 48dp hit target is independent of the painted inner circle. Only
+    # the smaller visual circle receives a theme-aware 1dp contrast outline.
+    outer, visual = ghost.split("Box(Modifier.size(size)", 1)
+    border = ".border(1.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape)"
+    assert ".border(" not in outer and ".background(" not in outer
+    assert visual.count(".border(") == 1 and border in visual
+    assert visual.index(".background(") < visual.index(border)
+    assert ghost.count(".border(") == 1
     assert "contentDescription = label" in ghost and "role = Role.Button" in ghost
     assert "fill ?: if (pressed) scheme.secondaryContainer else scheme.surface" in ghost
     card = source.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
@@ -42,6 +49,10 @@ def test_composer_controls_share_visible_size_and_independent_touch_target():
     import pytest
     for old, new in (
         ("Box(Modifier.size(48.dp).clip(CircleShape)", "Box(Modifier.size(36.dp).clip(CircleShape)"),
+        ("Box(Modifier.size(48.dp).clip(CircleShape)", "Box(Modifier.size(48.dp).clip(CircleShape).border(1.dp, scheme.outline, CircleShape)"),
+        (".border(1.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape)", ""),
+        (".border(1.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape)",
+         ".border(2.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape)"),
         ("GhostCircleButton(onClick = onSend, size = controlSize,", "GhostCircleButton(onClick = onSend, size = 28.dp,"),
         ("else FenverIcon(FenverIcon.Mic, scheme.onSurface, Modifier.size(controlIconSize))",
          "else FenverIcon(FenverIcon.VoiceWave, scheme.onSurface, Modifier.size(controlIconSize))"),

@@ -68,27 +68,62 @@ def test_cross_session_paused_queue_cannot_be_resumed_by_the_old_turn():
     assert "if (!busy) maybeRelay(sessionId, sessionEpoch, normal = true)" in toggle
 
 
-def test_rejected_queue_edit_keeps_draft_and_cannot_trigger_dispatch():
-    handler = CHAT.split("onEdit = { id, text ->", 1)[1].split("onDelete =", 1)[0]
-    assert "if (!queueCurrent()) false" in handler
-    assert "val saved = relayQueue.edit(qKey, id) {" in handler
-    assert "it.copy(text = text, k = roundK(Api.estimateTokens(text)).coerceAtLeast(1))" in handler
-    # Queue creation and editing use the exact same original round-to-K policy.
+def test_queue_edit_moves_exact_payload_back_to_current_empty_composer():
+    handler = CHAT.split("onEdit = { item ->", 1)[1].split("onReorder =", 1)[0]
+    assert "if (queueCurrent() && composerRenderCurrent())" in handler
+    assert "input.text.isNotEmpty() || composer.rows.isNotEmpty()" in handler
+    assert "currentReply() != null || preparingSend || voice.listening || voice.finalizing" in handler
+    assert "} else if (relayQueue.take(qKey, item))" in handler
+    assert handler.index("relayQueue.take(qKey, item)") < handler.index("input = TextFieldValue(item.text")
+    assert "pending = item.attachments" in handler
+    assert "fieldPending = true" in handler
+    assert "sendNow" not in handler and "maybeRelay" not in handler
     assert "val k = roundK(Api.estimateTokens(t)).coerceAtLeast(1)" in CHAT
-    assert "private fun roundK(tokens: Int): Int = Math.round(tokens / 1000.0).toInt()" in CHAT
-    assert "if (!saved) setStatus(" in handler
-    assert "saved" in handler and "sendNow" not in handler and "maybeRelay" not in handler
     strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
-    # Both IME Done and the visible Save button leave the editor open on failure.
-    assert strip.count("if (onEdit(item.id, draft.trim())) editingId = null") == 2
-    assert "onEdit: (String, String) -> Boolean" in strip
+    assert "onEdit(item)" in strip
+    assert "BasicTextField(" not in strip
+
 
 def test_queue_item_actions_are_compact_right_aligned_and_accessible():
     strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
     assert 'ActionPill("编辑"' not in strip and 'ActionPill("删除"' not in strip
     assert "Column(Modifier.weight(1f)" in strip
     assert 'label = "编辑排队消息"' in strip and 'label = "删除排队消息"' in strip
-    assert "FenverIcon.Edit" in strip and "FenverIcon.Trash" in strip
-    assert strip.index("Column(Modifier.weight(1f)") < strip.index('label = "编辑排队消息"') < strip.index('label = "删除排队消息"')
-    assert "onDelete(item.id)" in strip and "latestShowNow(latestItem)" in strip
-    assert 'Text("立即插话"' not in strip and 'onLongClick(label = "立即插话")' in strip
+    assert "FenverIcon.ArrowUp" in strip and "FenverIcon.Edit" in strip and "FenverIcon.Trash" in strip
+    assert strip.index("Column(Modifier.weight(1f)") < strip.index('label = "立即插话"') < strip.index('label = "编辑排队消息"') < strip.index('label = "删除排队消息"')
+    assert "onDelete(item.id)" in strip and "onShowNow(item)" in strip
+    assert 'Text("立即插话"' not in strip and "maxLines = 1, overflow = TextOverflow.Ellipsis" in strip
+
+
+def test_drag_commit_is_session_scoped_and_only_on_valid_gesture_release():
+    strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
+    handler = CHAT.split("onReorder = { expected, itemId, target ->", 1)[1].split("onDelete =", 1)[0]
+    assert "if (queueItems.isNotEmpty()) key(queueIdentity, queueTicket)" in CHAT
+    assert "queueCurrent() && relayQueue.move(qKey, expected, itemId, target)" in handler
+    assert "detectDragGesturesAfterLongPress(" in strip
+    drag = strip.split("onDrag = {", 1)[1].split("onDragEnd =", 1)[0]
+    assert "latestReorder" not in drag
+    assert "d.expected != latestItems" in drag
+    end = strip.split("onDragEnd = {", 1)[1].split("onDragCancel =", 1)[0]
+    assert "d.expected == latestItems" in end
+    assert "latestReorder(d.expected, item.id, d.target(rowHeight, scroll.value))" in end
+    assert "onDragCancel = { drag = null }" in strip
+    assert 'CustomAccessibilityAction("向前移动")' in strip
+    assert 'CustomAccessibilityAction("向后移动")' in strip
+
+
+def test_stream_done_recovers_canonical_history_without_replaying_a_mutation():
+    block = CHAT.split("// The server already persisted a normally completed stream.", 1)[1].split("} else if (persist(messages, settledScope)", 1)[0]
+    assert block.count("refreshMessageMetadata(scopedRead = settledScope)") == 2
+    assert "persist(" not in block and "sendNow(" not in block
+    assert "mine() && settledScope.current() && !historyWritesBlocked()" in block
+    assert "canonicalHistoryMatchesThisTurn(doneId," in CHAT
+
+
+def test_queue_only_shows_resume_when_needed_and_no_misleading_token_roundup():
+    strip = CHAT.split("private fun QueueStrip(", 1)[1].split("@OptIn", 1)[0]
+    assert 'ActionPill("继续发送", onClick = onTogglePause)' in strip
+    assert 'Text("已暂停"' not in strip
+    assert 'Text("+${item.k}K"' not in strip
+    assert 'fill = scheme.surfaceVariant, label = "编辑排队消息"' in strip
+    assert 'fill = scheme.surfaceVariant, label = "删除排队消息"' in strip

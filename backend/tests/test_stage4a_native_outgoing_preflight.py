@@ -1,5 +1,6 @@
 """Actual ChatUi preflight wiring; fake JVM tests exercise the same production reservation."""
 from pathlib import Path
+import re
 import pytest
 
 DIR = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
@@ -45,7 +46,18 @@ def assert_preflight_contract(chat, state):
     relay = chat.split("fun maybeRelay(", 1)[1].split("/* 立即插话", 1)[0]
     assert "busy || preparingSend" in relay
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in relay
-    assert "pending = item.attachments" not in chat and "pending = fn.item.attachments" not in chat
+    # Queue dispatch must never borrow the live composer attachments. Only a
+    # deliberate edit handoff may restore them, and only into an empty, current
+    # composer after the exact pending item is removed from its original queue.
+    edit = chat.split("onEdit = { item ->", 1)[1].split("onReorder =", 1)[0]
+    assert "pending = item.attachments" not in chat.replace(edit, "", 1)
+    assert "pending = fn.item.attachments" not in chat
+    assert "queueCurrent() && composerRenderCurrent()" in edit
+    assert "input.text.isNotEmpty() || composer.rows.isNotEmpty()" in edit
+    assert "currentReply() != null || preparingSend || voice.listening || voice.finalizing" in edit
+    assert edit.index("queueCurrent() && composerRenderCurrent()") < edit.index("relayQueue.take(qKey, item)")
+    assert edit.index("preparingSend") < edit.index("relayQueue.take(qKey, item)") < edit.index("pending = item.attachments")
+    assert "sendNow(" not in edit
     assert "sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)" in chat
     assert "OutgoingIntent(text, attachments.toList(), replyRef)" in state
     assert "fun handoffPreparation(" in state and "fun abandonPreparation(" in state
@@ -66,6 +78,9 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
         ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
         ("sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
+        ("if (queueCurrent() && composerRenderCurrent()) {", "if (queueCurrent()) {"),
+        ("input.text.isNotEmpty() || composer.rows.isNotEmpty()", "false"),
+        ("pending = item.attachments", "pending = item.attachments; sendNow(item.text)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
@@ -91,7 +106,20 @@ def assert_generation_scope(chat):
     assert stream.index("if (!needHistory && mine())") < stream.index("val settledScope = Api.messageScope(identityId, navigationServer)") < stream.index("persist(messages, settledScope)")
     assert "if (mine() && settledScope.renewal?.identity == requestIdentity && settledScope.current())" in stream
     assert "persist(messages, settledScope) && mine()" in stream
-    assert "refreshMessageMetadata(scopedRead = settledScope)" in stream
+    # Every metadata read in terminal reconciliation must retain the scoped
+    # identity/epoch captured after the stream. Merely finding one good call
+    # is not sufficient when there is a read-only retry.
+    metadata_calls = list(re.finditer(r"\brefreshMessageMetadata\s*\(([^()]*)\)", stream))
+    assert metadata_calls
+    assert len(metadata_calls) == len(re.findall(r"\brefreshMessageMetadata\s*\(", stream))
+    settled_start = stream.index("val settledScope = Api.messageScope(identityId, navigationServer)")
+    settled_end = stream.index("if (sameIdentity())", settled_start)
+    assert any(call.group(1).strip() == "scopedRead = settledScope" for call in metadata_calls)
+    assert all(
+        settled_start < call.start() < settled_end
+        and re.fullmatch(r"(?:scopedRead\s*=\s*)?settledScope", call.group(1).strip())
+        for call in metadata_calls
+    )
     assert stream.index("if (sameIdentity())", stream.index("normal = suggestionHistoryReady")) < stream.index("afterStreamEnd(sidAtSend")
     create = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
     assert create.count("if (!requestCurrent() || !navigation.current(") >= 3
@@ -122,3 +150,19 @@ def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
             assert_generation_scope(CHAT.replace(before, after, 1))
+
+def test_generation_scope_rejects_lost_scope_at_each_metadata_read():
+    stream_start = CHAT.index("fun streamInto(")
+    stream_end = CHAT.index("/* app.js stop()", stream_start)
+    reads = list(re.finditer(r"\brefreshMessageMetadata\s*\(([^()]*)\)", CHAT[stream_start:stream_end]))
+    assert reads
+    for read in reads:
+        start = stream_start + read.start()
+        end = stream_start + read.end()
+        for replacement in (
+            "refreshMessageMetadata()",
+            "refreshMessageMetadata(scopedRead = runScope)",
+            "refreshMessageMetadata(scopedRead = Api.messageScope(identityId, navigationServer))",
+        ):
+            with pytest.raises(AssertionError):
+                assert_generation_scope(CHAT[:start] + replacement + CHAT[end:])

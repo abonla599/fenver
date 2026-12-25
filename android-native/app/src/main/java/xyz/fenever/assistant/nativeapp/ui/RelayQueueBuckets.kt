@@ -35,6 +35,18 @@ internal class RelayQueueBuckets<T>(
         queues[key] = items.filter { id(it) != id(expected) }
         return true
     }
+    /** Commit a user reorder only if the entire rendered queue is still current.
+     * A dispatch claim, edit, insertion or deletion invalidates the snapshot.
+     * Moving a pending item changes no pause flag, dispatch slot or payload. */
+    fun move(key: String, expected: List<T>, itemId: String, target: Int): Boolean {
+        val current = items(key)
+        if (current != expected || target !in current.indices) return false
+        val index = current.indexOfFirst { id(it) == itemId }
+        if (index < 0) return false
+        if (index == target) return true
+        queues[key] = current.toMutableList().apply { add(target, removeAt(index)) }.toList()
+        return true
+    }
     fun edit(key: String, itemId: String, update: (T) -> T): Boolean {
         val before = items(key)
         if (before.none { id(it) == itemId }) return false

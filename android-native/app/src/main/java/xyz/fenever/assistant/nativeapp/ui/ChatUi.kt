@@ -41,6 +41,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -119,7 +121,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -129,6 +132,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -136,6 +140,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.TextToolbar
@@ -1365,7 +1370,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                    onTransportMarked: (() -> Unit)? = null,
                    queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
                    requestIdentity: RenewalIdentity = Prefs.requestIdentity(),
-                   runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer)): Boolean {
+                   runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer),
+                   canonicalTextAppend: Boolean = false): Boolean {
         if (!allowHistoryWrite() || busy || !scope.isActive) return false
         val navigationAtSend = navigation.capture()
         if (!navigation.current(navigationAtSend, ::identityCurrent) ||
@@ -1633,6 +1639,29 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             suggestionHistoryReady = refreshMessageMetadata(settledScope)
                             if (!suggestionHistoryReady && mine())
                                 setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+                        } else if (canonicalTextAppend && doneStatus == "completed" &&
+                            !doneId.isNullOrBlank() && !failed && !stopped &&
+                            !control.detachRequested && !control.stopClaimed) {
+                            // The server already persisted a normally completed stream. First
+                            // verify the exact canonical snapshot instead of redundantly PUTting
+                            // the full history (a lost write response must not pause a valid relay).
+                            suggestionHistoryReady = refreshMessageMetadata(scopedRead = settledScope)
+                            // One fresh, read-only retry is safe on the exact same scoped turn.
+                            // Never replay a send or write, and never cross a history conflict.
+                            if (!suggestionHistoryReady && mine() && settledScope.current() && !historyWritesBlocked()) {
+                                delay(120)
+                                if (mine() && settledScope.current() && !historyWritesBlocked())
+                                    suggestionHistoryReady = refreshMessageMetadata(scopedRead = settledScope)
+                            }
+                            if (mine()) {
+                                if (suggestionHistoryReady) NetMinder.noteSuccess()
+                                else {
+                                    // No exact canonical history: keep the queued intents but never
+                                    // overwrite an ambiguous history or auto-dispatch another turn.
+                                    metadataRefreshBlocked = true
+                                    setStatus("会话同步未确认，请重新打开会话查看。", true)
+                                }
+                            }
                         } else if (persist(messages, settledScope) && mine())
                             refreshMessageMetadata(scopedRead = settledScope).also { suggestionHistoryReady = it }
                     }
@@ -2009,6 +2038,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
                 val ticket = reservation ?: return@launch
                 accepted = streamInto(intent.replyRef, replyScope, preparation = ticket,
+                    // Legacy attachment history includes a server-side filename suffix; edited/
+                    // regenerated turns have already written their ending user row. Neither is
+                    // the ordinary server append contract, so keep its existing reconciliation.
+                    canonicalTextAppend = intent.attachments.isEmpty() && intent.text.isNotBlank(),
                     requestIdentity = requestIdentity, runScope = runScope, queuedDispatch = queuedDispatch, onAccepted = {
                     if (queuedItem == null) {
                         composer.accepted(draftCapture, intent.text, intent.attachments)
@@ -3111,7 +3144,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 12.dp, bottom = 4.dp)
                                 .zIndex(2f),
                         ) {
-                            GhostCircleButton(size = 36.dp, label = "回到底部", onClick = {
+                            GhostCircleButton(size = 36.dp, fill = MaterialTheme.colorScheme.surfaceVariant, label = "回到底部", onClick = {
                                 if (drawerCurrent() && navigation.current(bottomTicket, ::identityCurrent)) {
                                     scope.launch {
                                         if (!drawerCurrent() || !navigation.current(bottomTicket, ::identityCurrent))
@@ -3166,7 +3199,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     fun queueCurrent() = queueIdentity == Prefs.requestIdentity() &&
                         navigation.current(queueTicket, ::identityCurrent)
                     val queueItems = relayQueue.items(qKey)
-                    if (queueItems.isNotEmpty())
+                    if (queueItems.isNotEmpty()) key(queueIdentity, queueTicket) {
                         QueueStrip(
                             items = queueItems,
                             paused = relayQueue.isPaused(qKey),
@@ -3184,18 +3217,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     relayQueue.pause(qKey)
                                 }
                             },
-                            onEdit = { id, text ->
-                                if (!queueCurrent()) false
-                                else if (text.isEmpty()) {
-                                    setStatus("改成空的了——想发就补几个字，不想发就删除这条", true)
-                                    false
-                                } else {
-                                    val saved = relayQueue.edit(qKey, id) {
-                                        it.copy(text = text, k = roundK(Api.estimateTokens(text)).coerceAtLeast(1))
+                            onEdit = { item ->
+                                // Move the exact queued payload into the existing composer,
+                                // never overwrite an unrelated draft or restore an in-flight item.
+                                if (queueCurrent() && composerRenderCurrent()) {
+                                    if (input.text.isNotEmpty() || composer.rows.isNotEmpty() ||
+                                        currentReply() != null || preparingSend || voice.listening || voice.finalizing) {
+                                        setStatus("请先处理输入框中的草稿，再编辑待发送消息", true)
+                                    } else if (relayQueue.take(qKey, item)) {
+                                        input = TextFieldValue(item.text, selection = TextRange(item.text.length))
+                                        pending = item.attachments
+                                        homeRecommendationFocus = null
+                                        voiceMode = false
+                                        attachOpen = false
+                                        modelMenuOpen = false
+                                        fieldPending = true
                                     }
-                                    if (!saved) setStatus("队列已达字符上限或此消息已离开队列，原内容未变更", true)
-                                    saved
                                 }
+                            },
+                            onReorder = { expected, itemId, target ->
+                                queueCurrent() && relayQueue.move(qKey, expected, itemId, target)
                             },
                             onDelete = { id ->
                                 if (queueCurrent()) relayQueue.delete(qKey, id)
@@ -3205,6 +3246,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     queueNowConfirm = QueueConfirmation(queueIdentity, queueTicket, item)
                             },
                         )
+                    }
                     if (showTurnFollowUps) {
                         FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,
                             fromModel = modelTurnPrompts != null, enabled = true,
@@ -3904,7 +3946,8 @@ private fun GhostCircleButton(onClick: () -> Unit, size: Dp, rotation: Float = 0
         contentAlignment = Alignment.Center) {
         Box(Modifier.size(size)
             .graphicsLayer { scaleX = scale; scaleY = scale; rotationZ = rotation }
-            .background(fill ?: if (pressed) scheme.secondaryContainer else scheme.surface, CircleShape),
+            .background(fill ?: if (pressed) scheme.secondaryContainer else scheme.surface, CircleShape)
+            .border(1.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape),
             contentAlignment = Alignment.Center) { content() }
     }
 }
@@ -3950,99 +3993,163 @@ private fun EngineRow(name: String, selected: Boolean = false, onClick: () -> Un
  * 队列内容全是用户自己刚打的纯文本：一律 Compose Text/BasicTextField 渲染，
  * 不引入任何内嵌浏览视图、不拼标记语言。空队列由调用方整块不挂；暂停态
  * 明写在头行（"已暂停"+继续按钮），别让排队的人以为界面卡死。 */
+/** A drag previews an immutable ordered snapshot. A concurrent dispatch,
+ * delete, edit or session switch invalidates the drag rather than resurrecting it. */
+private data class QueueDrag(
+    val expected: List<QueuedMsg>, val from: Int, val initialScroll: Int, val delta: Float = 0f,
+) {
+    fun translation(rowHeight: Float, scroll: Int): Float =
+        (delta + scroll - initialScroll).coerceIn(-from * rowHeight,
+            (expected.lastIndex - from) * rowHeight)
+    fun target(rowHeight: Float, scroll: Int): Int =
+        (from + kotlin.math.round(translation(rowHeight, scroll) / rowHeight).toInt())
+            .coerceIn(0, expected.lastIndex)
+}
+
 @Composable
 private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
-                       onTogglePause: () -> Unit, onEdit: (String, String) -> Boolean,
+                       onTogglePause: () -> Unit, onEdit: (QueuedMsg) -> Unit,
+                       onReorder: (List<QueuedMsg>, String, Int) -> Boolean,
                        onDelete: (String) -> Unit, onShowNow: (QueuedMsg) -> Unit) {
-    // 行内编辑的临时态：普通 remember——队列一有写（接力弹出队首/入队/删除）就换
-    // items，若编辑态跟着挂在 items 键上会被重置，半句草稿凭空消失（修复轮 M-4）。
-    // 同 id 的队列写不重置草稿；正在编辑的那条真没了（弹出/删除）才由下面的
-    // LaunchedEffect 回收孤儿编辑态。
-    var editingId by remember { mutableStateOf<String?>(null) }
-    var draft by remember { mutableStateOf("") }
+    val scheme = MaterialTheme.colorScheme
+    val scroll = rememberScrollState()
+    val rowHeight = with(LocalDensity.current) { 48.dp.toPx() }
+    val actionWidth = with(LocalDensity.current) { 144.dp.toPx() }
+    var viewportHeight by remember { mutableIntStateOf(0) }
+    var drag by remember { mutableStateOf<QueueDrag?>(null) }
+    val latestItems by rememberUpdatedState(items)
+    val latestReorder by rememberUpdatedState(onReorder)
     LaunchedEffect(items) {
-        val id = editingId
-        if (id != null && items.none { it.id == id }) {
-            editingId = null; draft = ""
+        if (drag?.expected != items) drag = null
+    }
+    // While held at an edge, scroll through longer queues. Only the preview
+    // moves; actual dispatch order changes once, on a validated gesture-up.
+    LaunchedEffect(drag?.expected, drag?.from) {
+        while (drag != null) {
+            withFrameNanos { }
+            val d = drag ?: break
+            if (d.expected != latestItems) { drag = null; break }
+            val viewport = viewportHeight.toFloat()
+            val center = (d.from + .5f) * rowHeight + d.translation(rowHeight, scroll.value) - scroll.value
+            if (viewport > 0f) {
+                when {
+                    center < rowHeight * .45f -> scroll.scrollBy(-rowHeight / 8)
+                    center > viewport - rowHeight * .45f -> scroll.scrollBy(rowHeight / 8)
+                }
+            }
         }
     }
-    val scheme = MaterialTheme.colorScheme
-    val latestShowNow by rememberUpdatedState(onShowNow)
     FenverSurface(
         modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
         color = scheme.surface,
         border = BorderStroke(1.dp, scheme.outline),
         shape = RoundedCornerShape(16.dp),
     ) {
-        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("${items.size} 条待发送", fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold, color = scheme.onSurface,
-                    modifier = Modifier.weight(1f))
+                    modifier = Modifier.weight(1f).padding(start = 4.dp))
                 if (paused) {
-                    Text("已暂停", fontSize = 12.sp, color = text3Color(),
-                        modifier = Modifier.padding(end = 8.dp))
-                    ActionPill("继续队列", onClick = onTogglePause)
+                    ActionPill("继续发送", onClick = onTogglePause)
                 } else {
                     ActionPill("暂停", onClick = onTogglePause, filled = false)
                 }
             }
-            items.forEach { item ->
-                Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
-                    if (editingId == item.id) {
-                        BasicTextField(
-                            value = draft, onValueChange = { draft = it },
-                            textStyle = TextStyle(fontSize = 13.sp, color = scheme.onSurface),
-                            cursorBrush = SolidColor(scheme.primary),
-                            modifier = Modifier.fillMaxWidth()
-                                .background(scheme.surfaceVariant, RoundedCornerShape(8.dp))
-                                .border(BorderStroke(1.dp, scheme.outline),
-                                    RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 6.dp),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(onDone = {
-                                if (onEdit(item.id, draft.trim())) editingId = null
-                            }),
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.padding(top = 4.dp)) {
-                            ActionPill("保存", onClick = {
-                                if (onEdit(item.id, draft.trim())) editingId = null
-                            }, filled = false)
-                            ActionPill("取消", onClick = { editingId = null }, filled = false)
-                        }
-                    } else {
-                        Row(Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            val latestItem by rememberUpdatedState(item)
-                            Column(Modifier.weight(1f)
-                                .pointerInput(item.id) {
-                                    detectTapGestures(onLongPress = { latestShowNow(latestItem) })
-                                }
-                                .semantics {
-                                    onLongClick(label = "立即插话") {
-                                        latestShowNow(latestItem); true
+            Column(Modifier.fillMaxWidth().heightIn(max = 192.dp)
+                .onSizeChanged { viewportHeight = it.height }
+                .verticalScroll(scroll, enabled = drag == null)) {
+                items.forEachIndexed { index, item -> key(item.id) {
+                    val active = drag?.takeIf { it.expected == items }
+                    val from = active?.from
+                    val target = active?.target(rowHeight, scroll.value)
+                    val dragged = from == index
+                    val translation = when {
+                        dragged -> active?.translation(rowHeight, scroll.value) ?: 0f
+                        from != null && target != null && index > from && index <= target -> -rowHeight
+                        from != null && target != null && index < from && index >= target -> rowHeight
+                        else -> 0f
+                    }
+                    Box(Modifier.fillMaxWidth().height(48.dp).zIndex(if (dragged) 1f else 0f)
+                        .pointerInput(item.id, rowHeight, actionWidth) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    val expected = latestItems
+                                    val initial = expected.indexOfFirst { it.id == item.id }
+                                    if (initial >= 0 && offset.x < size.width - actionWidth) {
+                                        drag = QueueDrag(expected, initial, scroll.value)
                                     }
-                                }) {
-                                Text(item.text, fontSize = 13.sp, color = scheme.onSurface,
-                                    maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                Text("+${item.k}K" + if (item.attachments.isNotEmpty())
-                                    " · ${item.attachments.size} 个附件" else "",
-                                    fontSize = 11.sp, color = text3Color())
+                                },
+                                onDrag = { change, amount ->
+                                    val d = drag
+                                    if (d != null && d.expected[d.from].id == item.id) {
+                                        if (d.expected != latestItems) drag = null
+                                        else {
+                                            change.consume()
+                                            drag = d.copy(delta = d.delta + amount.y)
+                                        }
+                                    }
+                                },
+                                onDragEnd = {
+                                    val d = drag
+                                    if (d != null && d.expected[d.from].id == item.id) {
+                                        if (d.expected == latestItems)
+                                            latestReorder(d.expected, item.id, d.target(rowHeight, scroll.value))
+                                        drag = null
+                                    }
+                                },
+                                onDragCancel = { drag = null },
+                            )
+                        }) {
+                        Row(Modifier.fillMaxSize()
+                            .graphicsLayer { translationY = translation }
+                            .background(if (dragged) scheme.secondaryContainer else scheme.surface,
+                                RoundedCornerShape(10.dp)),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(24.dp).semantics {
+                                contentDescription = "长按拖动调整发送顺序"
+                                customActions = listOfNotNull(
+                                    if (index > 0) CustomAccessibilityAction("向前移动") {
+                                        latestReorder(items, item.id, index - 1)
+                                    } else null,
+                                    if (index < items.lastIndex) CustomAccessibilityAction("向后移动") {
+                                        latestReorder(items, item.id, index + 1)
+                                    } else null,
+                                )
+                            }, contentAlignment = Alignment.Center) {
+                                Canvas(Modifier.size(16.dp)) {
+                                    for (column in 0..1) for (row in 0..2)
+                                        drawCircle(scheme.onSurfaceVariant, radius = size.width * .07f,
+                                            center = Offset(size.width * (.35f + column * .3f),
+                                                size.height * (.2f + row * .3f)))
+                                }
                             }
-                            GhostCircleButton(size = 28.dp, label = "编辑排队消息", onClick = {
-                                editingId = item.id; draft = item.text
+                            Column(Modifier.weight(1f).padding(end = 4.dp)) {
+                                Text(item.text.ifBlank { if (item.attachments.isNotEmpty()) "附件" else "" },
+                                    fontSize = 13.sp, color = scheme.onSurface,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                if (item.attachments.isNotEmpty())
+                                    Text("${item.attachments.size} 个附件", fontSize = 11.sp,
+                                        maxLines = 1, color = text3Color())
+                            }
+                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "立即插话", onClick = {
+                                onShowNow(item)
+                            }) {
+                                FenverIcon(FenverIcon.ArrowUp, scheme.onSurfaceVariant, Modifier.size(17.dp))
+                            }
+                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "编辑排队消息", onClick = {
+                                onEdit(item)
                             }) {
                                 FenverIcon(FenverIcon.Edit, scheme.onSurfaceVariant, Modifier.size(17.dp))
                             }
-                            GhostCircleButton(size = 28.dp, label = "删除排队消息", onClick = {
+                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "删除排队消息", onClick = {
                                 onDelete(item.id)
                             }) {
                                 FenverIcon(FenverIcon.Trash, scheme.onSurfaceVariant, Modifier.size(17.dp))
                             }
                         }
                     }
-                }
+                } }
             }
         }
     }
