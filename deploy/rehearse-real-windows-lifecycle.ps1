@@ -379,39 +379,61 @@ function Assert-Snapshot([int] $Count) {
     }
     Note "SNAPSHOTS verified=$Count fixtures=2"
 }
+function Test-QuietPeriodicWindow([object] $Guard,[object] $Info,[DateTime] $Now) {
+    return ($Guard.State -eq 'Ready' -and $Guard.Settings.Enabled -and $Info.LastTaskResult -eq 0 -and
+        $Info.LastRunTime -le $Now -and $Info.NextRunTime -gt $Info.LastRunTime -and
+        ($Info.NextRunTime - $Now).TotalSeconds -ge 15 -and ($Info.NextRunTime - $Now).TotalSeconds -le 120)
+}
+function Test-PeriodicCompletion([object] $Guard,[object] $Before,[object] $After,[DateTime] $Stopped,[DateTime] $Now) {
+    return ($Guard.State -eq 'Ready' -and $Guard.Settings.Enabled -and $After.LastTaskResult -eq 0 -and
+        $After.LastRunTime -gt $Before.LastRunTime -and $After.LastRunTime -ge $Stopped -and
+        $After.LastRunTime -le $Now)
+}
 function Assert-ScheduledRestart([string] $Version,[bool] $HasMarker,[int] $PriorPid) {
-    # Wait for a real periodic trigger, not a manual task invocation.
-    $guard = Get-OwnGuard
-    $deadline = (Get-Date).AddSeconds(45)
-    while ($guard.State -eq 'Running' -and (Get-Date) -lt $deadline) {
-        Start-Sleep -Seconds 2
-        $guard = Get-OwnGuard
-    }
-    if ($guard.State -eq 'Running' -or -not $guard.Settings.Enabled) { throw 'Watchdog not idle and enabled.' }
-    $prior = $guard | Get-ScheduledTaskInfo
-    # Avoid intentionally killing across a scheduled trigger boundary; it would
-    # consume extra restart budget and obscure which event caused the new PID.
-    if (($prior.NextRunTime - (Get-Date)).TotalSeconds -lt 15) {
-        Start-Sleep -Seconds 18
+    # Wait for an actual settled scheduling window. LastRunTime can be
+    # observed ahead of the runner's wall clock near a trigger boundary;
+    # a fixed sleep can leave a stale scheduler snapshot in the prior sample.
+    # Never manually invoke the task here or relax the subsequent proof.
+    $window = [Diagnostics.Stopwatch]::StartNew()
+    $ready = $false
+    do {
         $guard = Get-OwnGuard
         $prior = $guard | Get-ScheduledTaskInfo
-        if ($guard.State -eq 'Running' -or ($prior.NextRunTime - (Get-Date)).TotalSeconds -lt 10) {
-            throw 'No safe interval before next periodic trigger.'
+        $now = Get-Date
+        if ((Test-QuietPeriodicWindow $guard $prior $now) -and ($prior.NextRunTime - $now).TotalSeconds -ge 20) {
+            $ready = $true
+            break
         }
-    }
+        Start-Sleep -Seconds 2
+    } while ($window.Elapsed.TotalSeconds -lt 150)
+    Note "SCHEDULER-WINDOW ready=$ready state=$($guard.State) enabled=$($guard.Settings.Enabled) prior-last=$($prior.LastRunTime.ToString('o')) next=$($prior.NextRunTime.ToString('o')) result=$($prior.LastTaskResult) observed=$($now.ToString('o'))"
+    if (-not $ready) { throw 'No proven quiet interval before next periodic trigger.' }
+    $live = @(Get-OwnProcesses)
+    if ($PriorPid -notin @($live | ForEach-Object { $_.ProcessId })) { throw 'Prior live backend changed before stop.' }
+    # Re-sample directly before stopping, and refuse a boundary or stale snapshot.
+    $guard = Get-OwnGuard
+    $prior = $guard | Get-ScheduledTaskInfo
     $stoppedAt = [DateTimeOffset]::Now
+    if (-not (Test-QuietPeriodicWindow $guard $prior $stoppedAt.LocalDateTime)) {
+        throw 'Scheduled window changed before stop.'
+    }
+    Note "SCHEDULER-STOP prior-pid=$PriorPid at=$($stoppedAt.ToString('o')) prior-last=$($prior.LastRunTime.ToString('o')) next=$($prior.NextRunTime.ToString('o'))"
     Stop-OwnProcesses
     $newPid = Wait-Health $Version $HasMarker 200
-    $deadline = (Get-Date).AddSeconds(30)
+    $observation = [Diagnostics.Stopwatch]::StartNew()
+    $completed = $false
     do {
         $guard = Get-OwnGuard
         $after = $guard | Get-ScheduledTaskInfo
-        if ($guard.State -ne 'Running' -and $after.LastRunTime -gt $prior.LastRunTime -and $after.LastTaskResult -eq 0) { break }
+        $now = Get-Date
+        if (Test-PeriodicCompletion $guard $prior $after $stoppedAt.LocalDateTime $now) {
+            $completed = $true
+            break
+        }
         Start-Sleep -Seconds 2
-    } while ((Get-Date) -lt $deadline)
-    if ($guard.State -eq 'Running' -or $newPid -eq $PriorPid -or $after.LastRunTime -le $prior.LastRunTime -or $after.LastTaskResult -ne 0 -or -not $guard.Settings.Enabled) {
-        throw 'Actual periodic Scheduler restart not proven.'
-    }
+    } while ($observation.Elapsed.TotalSeconds -lt 90)
+    Note "SCHEDULER-OBSERVED completed=$completed state=$($guard.State) enabled=$($guard.Settings.Enabled) prior-last=$($prior.LastRunTime.ToString('o')) after-last=$($after.LastRunTime.ToString('o')) after-next=$($after.NextRunTime.ToString('o')) result=$($after.LastTaskResult) observed=$($now.ToString('o')) prior-pid=$PriorPid new-pid=$newPid"
+    if (-not $completed -or $newPid -eq $PriorPid) { throw 'Actual periodic Scheduler restart not proven.' }
     $budget = Get-Content -LiteralPath (Join-Path $Data 'watchdog-state.json') -Raw | ConvertFrom-Json
     $newEntries = @($budget.backend | Where-Object { [DateTimeOffset]::Parse($_) -ge $stoppedAt })
     if ($newEntries.Count -ne 1) { throw 'Expected exactly one real watchdog launch ledger entry after the test stop.' }

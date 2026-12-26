@@ -170,3 +170,23 @@ def test_harness_runtime_guard_matches_workflow_if_harness_is_present():
         "$NewVersion -cne 'v0.44.0'",
     ):
         assert predicate in code
+
+def test_scheduler_restart_requires_fresh_window_and_post_stop_metadata():
+    """Do not treat a stale/future Scheduler snapshot as a periodic restart."""
+    code = (ROOT / "deploy/rehearse-real-windows-lifecycle.ps1").read_text(encoding="utf-8-sig")
+    window = code.split("function Test-QuietPeriodicWindow", 1)[1].split("function Test-PeriodicCompletion", 1)[0]
+    done = code.split("function Test-PeriodicCompletion", 1)[1].split("function Assert-ScheduledRestart", 1)[0]
+    stop = code.split("function Assert-ScheduledRestart", 1)[1].split("\ntry {", 1)[0]
+    for guard in ("$Guard.State -eq 'Ready'", "$Guard.Settings.Enabled", "$Info.LastTaskResult -eq 0",
+                  "$Info.LastRunTime -le $Now", "$Info.NextRunTime -gt $Info.LastRunTime", ".TotalSeconds -ge 15"):
+        assert guard in window
+    for guard in ("$Guard.State -eq 'Ready'", "$Guard.Settings.Enabled", "$After.LastTaskResult -eq 0",
+                  "$After.LastRunTime -gt $Before.LastRunTime", "$After.LastRunTime -ge $Stopped",
+                  "$After.LastRunTime -le $Now"):
+        assert guard in done
+    assert stop.count("Test-QuietPeriodicWindow") == 2
+    assert stop.index("Test-QuietPeriodicWindow", stop.index("Test-QuietPeriodicWindow") + 1) < stop.index("Stop-OwnProcesses")
+    assert stop.index("Stop-OwnProcesses") < stop.index("Wait-Health") < stop.index("Test-PeriodicCompletion")
+    assert "Start-ScheduledTask" not in stop
+    assert "$newPid -eq $PriorPid" in stop and "$newEntries.Count -ne 1" in stop
+    assert "SCHEDULER-OBSERVED" in stop and "Assert-Data" in stop
