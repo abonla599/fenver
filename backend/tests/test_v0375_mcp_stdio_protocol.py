@@ -761,3 +761,61 @@ def test_stderr_thread_logs_only_sanitized_lines(caplog):
     ring = "\n".join(client._stderr_ring)
     for label, token in tokens.items():
         assert token not in ring, f"{label} 的密钥原值进了 stderr 环形缓冲"
+
+
+def test_close_can_cancel_a_real_full_unread_stdin_pipe(tmp_path, monkeypatch):
+    """A child not reading stdin must not indefinitely hold close's buffer lock."""
+    from app.core import mcp_stdio_client as mod
+    from app.core.mcp_client import MAX_REQUEST_BYTES
+
+    started, write_returned, closed = threading.Event(), threading.Event(), threading.Event()
+    # No MCP command or tool is executed: this local fixture only holds pipes.
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, cwd=str(tmp_path))
+    actual_stdin = proc.stdin
+
+    class ObservedPipe:
+        def write(self, data):
+            started.set()
+            try:
+                return actual_stdin.write(data)
+            finally:
+                write_returned.set()
+        def flush(self):
+            actual_stdin.flush()
+        def close(self):
+            actual_stdin.close()
+        def __getattr__(self, key):
+            return getattr(actual_stdin, key)
+
+    proc.stdin = ObservedPipe()
+    client = MCPStdioClient(spawner=lambda: proc, call_timeout=10.0)
+    close_thread = None
+    try:
+        client.start()
+        payload = b"x" * (MAX_REQUEST_BYTES - 16) + b"\n"
+        for _ in range(8):
+            client._write_q.put_nowait(payload)
+        assert started.wait(5)
+        assert not write_returned.wait(0.1)
+        monkeypatch.setattr(mod, "CLOSE_GRACE_SECONDS", 0.1)
+
+        def close():
+            client.close()
+            closed.set()
+
+        close_thread = threading.Thread(target=close, daemon=True)
+        close_thread.start()
+        assert closed.wait(3), "close blocked on a BufferedWriter lock held by unread stdin"
+        assert proc.poll() is not None and not client.alive
+        assert not any(thread.is_alive() for thread in client._threads)
+        client.close()  # safe idempotent close, never retries a payload
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=5)
+        if close_thread is not None:
+            close_thread.join(timeout=5)
+        with suppress(Exception):
+            client.close()

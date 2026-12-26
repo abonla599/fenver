@@ -2,18 +2,16 @@
 
 刻意不 import FastAPI——身份规则必须能离线测，也不该被 web 框架绑住。
 
-2026-09-17 凭据模型换过一次：注册不再需要邀请码，改成用户名 + 自设密码。
+注册使用用户名和密码。
 密码**只用来换一枚会话令牌**，运行时鉴权走的仍然是令牌，密码不作为每请求
 凭据——否则它会出现在每一次请求头、代理与访问日志里。
 
-2026-09-18 密保从"每人自设一个问题"换成全站固定的三题（RECOVERY_QUESTIONS）：
+密保使用固定的三个问题（RECOVERY_QUESTIONS）：
 记录里只存三个答案的 bcrypt 摘要（answer_hashes，顺序与常量对齐），不再有自设
 问题，也就不再有"报出问题"这条免凭据信道——问服务器要一句服务器抄出来的话，
 只是白白多一条能回答"这个用户名存在吗"的路。
 
-令牌只存 SHA-256：本文件的数据与 sessions.json 同目录，而本仓库有过 .env
-被跟踪导致密钥泄露 5 个月的前科，明文存令牌等于把所有人的访问权一起放在
-一个随时可能被误提交的文件里。令牌本身是 256 位随机值，故 sha256 足够，
+令牌只持久化 SHA-256 摘要，避免运行时数据泄露直接暴露有效凭据。令牌是 256 位随机值，
 不需要慢哈希。密码反过来必须用慢哈希（bcrypt），它是人会自己编的东西。
 """
 import base64
@@ -42,13 +40,10 @@ PASSWORD_MAX = 512          # 上限只为挡"贴进来一本書"，真正的长
 # 一个人同时在几台设备上用是正当需求（手机 + 桌面 + 浏览器），所以登录是"追加
 # 一枚会话令牌"而不是"顶掉旧的"。但令牌表不能只进不出：一个脚本反复登录就能把
 # 这个人的记录撑大，所以设上限，超了就丢最老的那一枚。
-# v0.28.1：8 收紧到会把「同一人一天内在手机+网页往返登录」挤下线（真机事故：
-# 一次 401 撞上旧壳的 clearAuth 放大成全机身份丢失）。30 仍然挡脚本刷表，
-# 但正常多设备使用碰不到边。
+# 上限定为 30，以约束脚本刷表并支持正常多设备使用。
 MAX_SESSION_TOKENS = 30
 
-# 会话令牌的有效期。此前这枚令牌**永不过期**——一枚 2026-09-18 签发的令牌到
-# 2027 年仍然有效。MAX_SESSION_TOKENS 只防表膨胀，不是过期。
+# 会话令牌有效期独立于数量上限 MAX_SESSION_TOKENS。
 # 30 天是权衡出来的：短到"令牌躺在磁盘上被翻出来"时还有窗口收敛，长到
 # 正常用户不会天天重登。同仓的导出票据早就有 300 秒 TTL，这里是同一类东西。
 SESSION_TOKEN_TTL_SECONDS = 30 * 24 * 3600
@@ -56,12 +51,11 @@ SESSION_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 # **存量令牌**的宽限期（升级到带TTL 的版本之前签发的那些）。
 #
 # 它们在落盘格式里没有签发时刻（token_issued_at 是新加的表，旧记录里没有），
-# 而这份库里13 个真实账号的 24 枚令牌全都还活着——直接判它们过期等于全员
-# 被登出。所以给一次**有界**的宽限：首次升级时为每个账号钉一个
+# 对缺签发时刻的旧令牌提供一次有界宽限：为每个账号设置一个
 # token_legacy_deadline，此后**永不改动**。
 #
 # deadline 是**日历时刻**（钉上时就是 now + 宽限期），判过期用 `now > deadline`。
-# v0.33.1 之前这里比的是 `now - deadline > 宽限期`——减掉一个未来时间，等于把
+# 这里比的是 `now - deadline > 宽限期`——减掉一个未来时间，等于把
 # 宽限期悄悄翻倍，和发布说明对用户承诺的"30 天"不一致。
 #
 # 为什么不按 last_used_at 给每枚令牌算：那个字段是每账号一个（resolve 每命中
@@ -69,8 +63,8 @@ SESSION_TOKEN_TTL_SECONDS = 30 * 24 * 3600
 # 令牌也永不过期"。详见 _token_expired 的注释。
 LEGACY_TOKEN_GRACE_SECONDS = 30 * 24 * 3600
 
-# ---------- v0.34.0：三段时钟与续命凭据 ----------
-# 一句话验收（PRD 20261007 第一节）：一直用的人永远不需要再输口令，连续 400 天
+# ---------- 三段时钟与续命凭据 ----------
+# 凭据规则：一直用的人永远不需要再输口令，连续 400 天
 # 不打开的人必须重新输。三段各管一件事，少任何一段都退回原来的病：
 # 只有滑动期 → 一枚偷到的令牌可以无限续；只有绝对上限 → 正常人半年被登出一次。
 
@@ -82,8 +76,7 @@ SESSION_TOKEN_ABSOLUTE_CAP_SECONDS = 180 * 24 * 3600
 RENEW_ALLOWED_BELOW_SECONDS = 7 * 24 * 3600
 
 # 轮换式续期唯一一处有意的让步：renew 签出新令牌后，老 digest 在这个窗口内还能过
-# resolve()——否则同时在途的 SSE 回答会当场断。常量，**不开放配置**（PRD 第九节
-# 定稿 2）：可配置的安全让步迟早被调成 0 或被调成一天，两个方向都是事故。
+# resolve()——否则同时在途的 SSE 回答会当场断。常量，**不开放配置**：可配置的安全让步迟早被调成 0 或被调成一天，两个方向都是事故。
 # 只对 renew 生效：改密、退出、封号的吊销一律立即（判据 6）。
 TOKEN_DRAIN_WINDOW_SECONDS = 60
 
@@ -94,7 +87,7 @@ DEVICE_SECRET_INACTIVE_SECONDS = 400 * 24 * 3600
 # 全走同一句、同一格预算（与 _LOGIN_FAIL 同一条理由——免凭据端点不许是名单）。
 REAUTH_FAIL = "续命凭据不正确"
 
-# renew 的四个拒绝条件同一句话（PRD 第三节"全部 401，且不签发任何东西"）。
+# renew 的四个拒绝条件同一句话（全部 401 且不签发凭据）。
 # 这句话不区分"令牌不对"与"还早不用续"，是有意的：后者对已经出示会话令牌的调用方
 # 本可以说实话，但同一个端点上多一种措辞就多一条"这枚令牌是什么状态"的可问信道，
 # 而客户端要的行为完全一样（继续用老令牌，或去登录）。
@@ -153,7 +146,7 @@ def hash_secret(secret: str) -> str:
 
 
 def new_device_secret() -> str:
-    """32 字节强随机、base64url 给客户端（PRD 第九节定稿 1）。
+    """32 字节强随机、base64url 给客户端。
 
     用 urlsafe_b64encode 而不是 token_urlsafe：前者长度可预测（43 字符去掉填充），
     客户端与日志里都不会出现 "+/"——会话令牌那边用 token_urlsafe 是历史形状，
@@ -242,7 +235,7 @@ def _token_matches(stored, digest: str) -> bool:
 
 
 def session_id(user_id: str, anchor: float) -> str:
-    """一段会话的对账编号（PRD 第三节响应里的 `session_id`）。
+    """一段会话的对账编号（响应的 `session_id`）。
 
     刻意不是新造的一套标识：它就是"这个人 + 这个锚点"的一个不可逆短摘要。客户端
     拿它只做一件事——判断"我手里这枚令牌和服务器认为的那段会话是不是同一段"，
@@ -265,7 +258,7 @@ class Principal:
     user_id: str
     username: str
     role: str      # "user" | "admin"
-    # v0.34.0：这枚会话还剩几秒（滑动期与绝对上限里更近的那个）。
+    # 这枚会话还剩几秒（滑动期与绝对上限里更近的那个）。
     # 默认 None 是**语义**而不是 convenience：bootstrap 管理员口令与 Cookie 之外的
     # 非会话凭据没有"到期"这回事，中间件据此**不发** X-Token-Expires-In，
     # 客户端就不会拿一个不存在的时间去触发 renew。
@@ -297,10 +290,10 @@ class AuthError(Exception):
         self.reason = reason
         self.taken = taken
         self.charge = charge
-        # v0.24 T3.1：本人改密这一支的"要重新出示凭据"标记（原口令不对、或
+        # 本人改密这一支的"要重新出示凭据"标记（原口令不对、或
         # 身份已不在库里）——HTTP 层据此发 401，不靠 reason 等于哪句文案判。
         self.reauth = reauth
-        # v0.34.0：reauth 端点上"这把续命凭据过期太久了"（连续 400 天没用），
+        # reauth 端点上"这把续命凭据过期太久了"（连续 400 天没用），
         # HTTP 层据此发 410 而不是 401。同样走显式标记，不走文案相等——与
         # taken/charge/reauth 一条纪律（终审 F4）：换措辞不许悄悄改状态码。
         self.gone = gone
@@ -323,7 +316,7 @@ def _quarantine(path: str, why: str) -> None:
 
 
 def _is_disabled(record: dict) -> bool:
-    """账号是否停用——v0.24 起权威字段是 status（"active"/"disabled"）。
+    """账号是否停用——权威字段是 status（"active"/"disabled"）。
 
     老记录只有 disabled 布尔，读取侧继续认它（真实库里就有这样的号）；两边
     任何一边说停用就算停用，宁可严一档，不做"看哪个字段新一点"的花活。
@@ -419,10 +412,15 @@ class AuthStore:
         with self._lock:
             return any(u.get("role") == role for u in self._users.values())
 
+    def active_user(self, user_id: str) -> bool:
+        with self._lock:
+            record = self._users.get(user_id)
+            return isinstance(record, dict) and not _is_disabled(record)
+
     def role_of(self, user_id: str) -> str:
         """这个 user_id 当前的角色；查不到（或记录里没有合法 role）返回 ``"user"``。
 
-        v0.37.5 T5：MCP stdio 工具的管理员闸用它。与 ``has_role`` 同一条纪律——
+        MCP stdio 工具的管理员闸用它。与 ``has_role`` 同一条纪律——
         同一把锁内就地读，**不复制记录、不缓存**：停用/删号/改角色必须下一次调用
         就生效，而记录里躺着口令散列与全部令牌哈希，复制出来的那份没有理由多活一格。
         只做类型检查，不做角色白名单归一：库里写的是什么就答什么，判 "admin" 是
@@ -452,7 +450,7 @@ class AuthStore:
     def _issue_token(self, record: dict, absolute_deadline: float = None) -> str:
         """给这个账号追加一枚会话令牌，超出上限就丢最老的那一枚。
 
-        `absolute_deadline` 是 v0.34.0 的**会话**绝对到期时刻：
+        `absolute_deadline` 是 的**会话**绝对到期时刻：
         - 不传（登录、管理员轮换）= 一段新会话，用 now + 绝对上限；
         - 传（renew）= 继承老令牌的同一个值。
         继承这一条是整个设计的轴：让 renew 自己算 now + 180d，等于每续一次白送
@@ -469,7 +467,7 @@ class AuthStore:
         # 都在按 stored 做列表推导——改形状要动五处，加平行表只动这里与 resolve。
         issued = record.setdefault("token_issued_at", {})
         issued[digest] = time.time()
-        # 绝对上限同样是一张平行表（PRD 第二节）。它的键**只在两种时刻写**：
+        # 绝对上限同样是一张平行表。它的键**只在两种时刻写**：
         # 新会话（= 锚点 + 上限）与 renew 继承。没有任何代码路径往后推它。
         absolute = record.setdefault("token_absolute_deadline", {})
         absolute[digest] = (absolute_deadline if absolute_deadline is not None
@@ -479,8 +477,6 @@ class AuthStore:
             del tokens[:len(tokens) - MAX_SESSION_TOKENS]
             # 三张平行表必须同步裁剪，否则 token_issued_at 随登录次数无界增长，
             # 而它本身就是"某个曾经存在的令牌的签发时刻"这份留痕。
-            # v0.34.0 把这条从"两张"变成"三张"：漏一张就是漂移（PRD 第二节第 3 条
-            # 点名的正是这件事，而 token_issued_at 已经踩过一次）。
             for old in dropped:
                 issued.pop(old, None)
                 absolute.pop(old, None)
@@ -543,7 +539,7 @@ class AuthStore:
                     return True
             except (TypeError, ValueError):
                 return True              # 时间戳坏掉按"过期"处理（fail-closed）
-            # v0.34.0 第二道闸：**绝对上限也归在这里判**。
+            # 第二道闸：**绝对上限也归在这里判**。
             # 这条不能只写在 renew 里——renew 只是"能不能续"的判据，而绝对上限的
             # 含义是"过了这个点，任何路径都不该再认这枚令牌"。只靠 renew 拒绝的
             # 话，一枚到点的令牌仍然能正常调用全部业务端点（实测症状：
@@ -570,9 +566,6 @@ class AuthStore:
             # 某个时刻"（上面那行 = now + 宽限期），所以判过期只能拿 now 直接比。
             # 从前这里写的是 `now - deadline > 宽限期`，而减掉的是个未来时间——
             # 差值要再涨满一个宽限期才成立，于是每枚存量令牌实际吃到**两倍**宽限。
-            # 2026-10-07 第一次真实流量回读时这件事是看得见的：那一次钉上的
-            # deadline 是 2026-11-06，按旧写法要到 2026-12-06 才失效，而 v0.33.0
-            # 的发布说明对用户承诺的是"30 天"。
             return time.time() > float(deadline)
         except (TypeError, ValueError):
             return True
@@ -584,7 +577,7 @@ class AuthStore:
         只报滑动期的话，客户端会一直以为"还有二十九天"而从不去 renew，等到绝对
         上限那天直接 401——那正是本版要消灭的掉线。
 
-        返回 None 是**有信息量的**：存量令牌没有绝对上限记录，v0.34 之前的会话
+        返回 None 是**有信息量的**：存量令牌没有绝对上限记录，的会话
         也就没有可承诺的到期时间，中间件据此不发 X-Token-Expires-In。
 
         纯读，不落盘：这条走的是每个请求的热路径。
@@ -624,7 +617,7 @@ class AuthStore:
         """`tokens` 被整张清空时，三张平行表跟着清空。
 
         漏一张就是漂移：留下的条目是"某个曾经存在的令牌的签发时刻/绝对上限/排水
-        窗"，没人认领却永久占位，而 PRD 第二节第 3 条点名的正是这件事。
+        窗"，没人认领却永久占位，因此必须同步清理。
         """
         for table_name in ("token_issued_at", "token_absolute_deadline",
                            "token_revoked_at"):
@@ -644,7 +637,7 @@ class AuthStore:
         """口令或注册换来的**全新会话**：钉锚点、发令牌、发一把新的续命凭据。
 
         返回 (token, device_secret)。session_anchor 只在这里与 reauth 里写——
-        renew 走 `_renew_locked`，它**不许**动锚点（PRD 第二节第 2 条：reauth 是
+        renew 走 `_renew_locked`，它**不许**动锚点（reauth 是
         唯一能重设锚点的非登录动作，这条把"续期"和"重登"分开，是整个设计的轴）。
 
         刻意**不清**这个人已有的其它 device_secrets：登录是"追加一台设备"，与
@@ -711,7 +704,7 @@ class AuthStore:
                 "tokens": [],
                 "role": "user",
                 "disabled": False,
-                # v0.24 R2 前置：status 是停用判定字段，disabled 保留兼容旧记录；
+                # 前置：status 是停用判定字段，disabled 保留兼容旧记录；
                 # must_change_password 给"管理员建号/重置后首登改密"用，读取缺省 False。
                 "status": "active",
                 "must_change_password": False,
@@ -851,7 +844,7 @@ class AuthStore:
     def resolve(self, token: str):
         """把一枚**会话令牌**换成 Principal。
 
-        受众隔离（PRD 第三节，本版最容易做错的一处）：这条查找路径**不知道**
+        受众隔离：这条查找路径**不知道**
         `device_secrets` 这张表的存在——不是"查到了也拒绝"，而是根本没有那一步。
         续命凭据能换到的只有"一次全新会话"（/v1/auth/reauth），它换不到任何业务
         身份。负向锁：tests/test_v0340_reauth.py 判据 5 + 本函数源码级检查。
@@ -905,12 +898,12 @@ class AuthStore:
         return None
 
     def renew(self, token: str):
-        """换一枚新令牌，**不换会话**：绝对上限原样继承（PRD 第三节）。
+        """换一枚新令牌，**不换会话**：绝对上限原样继承。
 
         四个拒绝条件全部走同一句、同一个 401，而且**不签发任何东西**：
         ① 出示的不是这个账号当前有效的会话令牌（含排水窗外的老 digest）；
-        ② 存量令牌——`token_absolute_deadline` 里没有它，v0.34 之前签发的会话
-          没有绝对上限可继承，让它续期等于把 v0.33 留的那个口子重新打开（判据 8）；
+        ② 存量令牌——`token_absolute_deadline` 里没有它，签发的会话
+          没有绝对上限可继承，让它续期等于把 留的那个口子重新打开（判据 8）；
         ③ 剩余有效期（滑动期与绝对上限里更近的那个）还多于 7 天；
         ④ 已经过了绝对上限。
 
@@ -940,7 +933,7 @@ class AuthStore:
             if left is None or left > RENEW_ALLOWED_BELOW_SECONDS:
                 raise AuthError(RENEW_FAIL)          # 条件 ③：还早，别把续期当心跳
             # 锚点：正常路径登录时就写了；这里兜一次"记录里没有锚点"——把老令牌的
-            # 签发时刻提升进来（PRD 第二节对 session_anchor 的定义就是这个动作），
+            # 签发时刻提升进来，
             # 而不是 now，否则又是一次白送 180 天。
             if record.get("session_anchor") is None:
                 issued = record.get("token_issued_at") or {}
@@ -1042,7 +1035,7 @@ class AuthStore:
         `token_revoked_at` 里同一条也删掉（那 60 秒的宽容只属于 renew，一次退出
         不该在身后留一条还能用一分钟的凭据——判据 6 的负向锁盯的就是这件事）。
 
-        v0.34.0 起，退出同时清掉这个人**全部** device_secrets（PRD 判据 6 的原文
+        ，退出同时清掉这个人**全部** device_secrets（吊销要求
         是"改密/退出/封号连带吊销全部 secrets"）。代价如实认：另一台设备上的静默
         重登能力会跟着没了，它现在还能用手里的令牌用到绝对上限，但到点必须重新输
         一次口令。选这一边而不是"只清这台设备的 secret"，是因为退出这个动作最常见的
@@ -1128,7 +1121,7 @@ class AuthStore:
     def admin_create_user(self, username: str, password: str,
                           security_answers: list = None,
                           role: str = "user") -> dict:
-        """管理端建号（v0.24 T3.1）：初始口令由管理员设定，新账号首登必须改密。
+        """管理端建号：初始口令由管理员设定，新账号首登必须改密。
 
         与 register 同一个形状闸门与"慢哈希挪到锁外"的纪律；两处刻意的不同：
         ① 不发会话令牌——建号动作是管理操作，执行者没有以新身份登录的资格；

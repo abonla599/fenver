@@ -8,7 +8,15 @@ import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.UploadInfo
 
-internal data class AttachmentLaunch(val navigation: SessionReadTicket, val scope: MessageScope, val imageHint: Boolean = false)
+internal data class AttachmentLaunch(
+    val navigation: SessionReadTicket,
+    val scope: MessageScope,
+    val imageHint: Boolean = false,
+    // Bound to the exact visible composer before a picker opens; reply focus
+    // can change without navigation changing. Once a result is accepted, IO
+    // uses only the original reserved row token, not this editor activation.
+    val editorLease: Any,
+)
 internal data class AttachmentPayload(val bytes: ByteArray, val name: String, val mime: String)
 internal data class AttachmentPick(
     val label: String,

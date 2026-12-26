@@ -118,6 +118,9 @@ def test_get_session_after_chat(session_id):
     session_data = data if "session_id" in data else data.get("data", {})
     messages = session_data.get("messages", [])
     assert len(messages) >= 2, f"期望至少2条消息（一问一答），实际: {len(messages)}"
+    from datetime import datetime, timedelta
+    assert all(datetime.fromisoformat(m["created_at"]).utcoffset() == timedelta(0) for m in messages)
+
     print(f"✅ 会话消息数: {len(messages)}")
     for msg in messages:
         print(f"   [{msg['role']}] {msg['content'][:50]}...")

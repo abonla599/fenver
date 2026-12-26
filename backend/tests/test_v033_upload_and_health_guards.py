@@ -326,6 +326,56 @@ def test_dockerignore_directory_patterns_are_directory_only():
                 assert pat.endswith("/"), f"{pat} 缺尾斜杠：会误伤同名文件"
 
 
+
+@pytest.mark.parametrize("rel_path", [
+    "data/users.json", "data/avatars/scoped.json", "data/provider_keys.json",
+    "data/provider_prefs.json", "data/search_keys.json", "data/sessions.json",
+    "data/uploads/index.json", "data/uploads/synthetic.txt", "data/tasks.json",
+    "data/approvals.json", "data/scheduled_actions.json", "data/mcp/tool-state",
+    "data/user_feedback_images/example.png", "backend/data/provider_keys.json",
+    "backend/data/users.json", "feedback.json", "preference-synthetic.txt",
+    "user_feedback.json", "user_feedback_images/example.png", "audit.jsonl",
+    "security_log.jsonl", ".data-root.lock", ".env.txt",
+])
+def test_dockerignore_excludes_private_persistent_and_legacy_runtime_paths(rel_path):
+    # Source matcher over synthetic paths; never create/read actual runtime data.
+    assert _ignored_by_dockerignore(rel_path), "private runtime path is eligible for build context"
+
+
+def test_dockerfile_initializes_empty_mounts_without_copying_the_persistent_data(tmp_path):
+    """Inspect actual build directives and compose mount spec; no Docker engine/network."""
+    import shlex
+    import yaml
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    instructions = [line.strip() for line in dockerfile.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")]
+    copies = [shlex.split(line) for line in instructions if line.upper().startswith(("COPY ", "ADD "))]
+    # Source-only build. In particular, COPY backend/ is safe only if old
+    # backend/data/ is ignored too. A new broad COPY requires explicit review.
+    assert copies == [["COPY", "backend/requirements.txt", "/app/requirements.txt"],
+                      ["COPY", "backend/", "./backend/"]]
+    assert "backend/data/" in _dockerignore_patterns()
+    mkdir = dockerfile.index("mkdir -p /app/data /app/chroma_db")
+    chown = dockerfile.index("chown -R fenver:fenver /app")
+    user = dockerfile.index("\nUSER fenver")
+    assert mkdir < chown < user
+    assert "useradd --system --uid 10001" in dockerfile
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    assert set(compose["services"]["backend"]["volumes"]) == {
+        "./data:/app/data", "./chroma_db:/app/chroma_db",
+    }
+    # Synthetic context fixture: the runtime mount sources need not contribute
+    # any file to the image, while required source is still eligible.
+    for rel in ("backend/requirements.txt", "backend/app/main.py",
+                "data/users.json", "backend/data/sessions.json", "chroma_db/store",
+                "data/provider_keys.json", "data/uploads/index.json"):
+        file = tmp_path / rel
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("synthetic fixture", encoding="utf-8")
+    eligible = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*")
+                if p.is_file() and not _ignored_by_dockerignore(p.relative_to(tmp_path).as_posix())}
+    assert eligible == {"backend/requirements.txt", "backend/app/main.py"}
+
 # ============================================================== 锁 3：/health ==
 
 def _provider_store(monkeypatch, *, records, resolved=None, error=None):

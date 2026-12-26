@@ -48,12 +48,12 @@ def assert_contract(chat, actions=ACTIONS, slot=SLOT, presentation=PRESENTATION)
     assert 'if (confirmed) command.decision else "unknown"' in actions
     assert "val resolved = state.resolved || state.submitting" in presentation
     assert "审批结果未确认，请勿重复提交" in presentation
-    forced = chat.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert "val activeRun = actions.active" in forced
-    guard = "!canReserveRelayInterrupt(turn, turnScope(),\n                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())"
-    reserve = "if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))"
-    assert forced.index(guard) < forced.index(reserve) < forced.index("stopNow()") < forced.index("relayQueueVm.claim(item, origin, head = false)")
-    assert "return" in forced[forced.index(guard):forced.index(reserve)]
+    # The cancelled priority UI no longer owns any stop/claim path at all.
+    # Keep the underlying exact-turn safety guard in the terminal reducer.
+    assert "fun sendQueuedNow(" not in chat
+    assert "relayQueueVm.reserveInterrupt(" not in chat
+    assert "head = false" not in chat
+    assert "queueNowConfirm" not in chat
     terminal = (ROOT / "ui/RelayTerminalCoordinator.kt").read_text()
     assert "runIdentityCurrent && turn.scope == current &&" in terminal
     assert "runSessionId == current.sessionId && runEpoch == current.epoch" in terminal
@@ -69,12 +69,15 @@ def test_exact_rendered_ticket_and_run_own_one_shot_writes():
         ("val cur = approvalAtRender", "val cur = streamApproval"),
         ("Api.confirmApproval(command.rendered.ticketId, command.decision, owner.scope)", "Api.confirmApproval(command.rendered.ticketId, command.decision)"),
         ("actions.completeApproval(command, confirmed && owner.scope.current())", "actions.completeApproval(command, true)"),
-        ("if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn))", "if (false)"),
-        ("!canReserveRelayInterrupt(turn, turnScope(),\n                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())", "false"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
             assert_contract(CHAT.replace(before, after, 1))
+    for unauthorized_entry in (
+        "fun sendQueuedNow(", "relayQueueVm.reserveInterrupt(", "head = false", "queueNowConfirm",
+    ):
+        with pytest.raises(AssertionError):
+            assert_contract(CHAT + "\n" + unauthorized_entry)
     for before, after in (
         ("owner.isApproval(rendered.ticketId) && approval === rendered", "true"),
         ("!scopeCurrent || !owner.claimApproval(rendered.ticketId)", "!scopeCurrent"),

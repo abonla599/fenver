@@ -155,7 +155,7 @@ def test_no_status_mark_depends_on_a_font_that_may_not_have_it():
     assert "Text(" not in cursor, "光标又回到打字形：缺字就是那块绿方块"
     assert "Canvas(" in cursor and "drawRoundRect(" in cursor and "alpha.value" in cursor, "光标改成画的竖条"
     step = _body(src, "private fun TraceStepRow")
-    # v0.36.1 图标语言批：三态标记改走统一入口 FenverIcon（锚点跟着调用改读，判据不变——
+    # 图标约定：三态标记改走统一入口 FenverIcon（锚点跟着调用改读，判据不变——
     # 状态标记仍然必须是画出来的，不许退回字形）。
     for icon in ("FenverIcon.StepDone", "FenverIcon.StepFailed", "FenverIcon.StepBusy"):
         assert icon in step, f"步前标记少了画出来的 {icon}：三态里有一态又靠字形了"
@@ -192,46 +192,49 @@ def test_live_step_reports_elapsed_time_measured_on_the_client():
 
 
 def _has_pre_frame_thinking(src: str) -> bool:
-    """收窄到真实流式气泡的正文容器，而不是注释或别处的调用。
-
-    TracePanel 独立处理非空 trace；正文容器里第一条语句必须同时判空 trace 与正文。
-    不把两种状态重新并成 else，也不允许只判其中一格。
+    """Before any text, trace, or approval, render exactly one small status and return.
+    Trace/approval stays independently accessible, and a text bubble is not fabricated.
     """
     bubble = _body(_strip_kotlin_comments(src), "internal fun StreamingBubble")
-    response = _body(bubble, "WorkspaceResponse")
     return bool(re.match(
-        r"\{\s*if\s*\(\s*trace\.isEmpty\(\)\s*&&\s*text\.isEmpty\(\)\s*\)"
-        r"\s*TraceThinkingNow\(\)(?=\s*\n)", response)
+        r"\{\s*val scheme = MaterialTheme\.colorScheme\s*"
+        r"if\s*\(trace\.isEmpty\(\) && text\.isEmpty\(\) && approval == null\)\s*"
+        r"\{\s*TraceThinkingNow\(\)\s*return\s*\}", bubble)
         and len(re.findall(r"\bTraceThinkingNow\(\)", bubble)) == 1
-        and re.search(r"if\s*\(\s*trace\.isNotEmpty\(\)\s*\)\s*TracePanel\(", bubble))
+        and re.search(r"if\s*\(\s*trace\.isNotEmpty\(\)\s*\)\s*TracePanel\(", bubble)
+        and "if (approval != null)" in bubble
+        and "if (text.isNotEmpty()) WorkspaceResponse {" in bubble)
 
 
 def test_panel_is_there_before_the_first_frame_lands():
-    """Display the trace panel while awaiting the first response frame."""
+    """Show a compact, readable pre-frame status only while genuinely streaming."""
     src = _text(PRESENTATION)
-    assert _has_pre_frame_thinking(src), \
-        "空 trace 且正文还没开始时空着：用户只剩一条光标"
-    assert 'TracePanel(m.trace, m.traceExpanded, null' in src, \
-        "历史气泡传了非空的 liveLabel：落定的回答下面会永远挂着一条进行中的状态条"
+    assert _has_pre_frame_thinking(src)
+    indicator = _body(src, "private fun TraceThinkingNow")
+    assert 'contentDescription = "正在思考"' in indicator
+    assert 'Text("正在思考"' not in indicator
+    assert "ThinkingDots" in indicator
+    assert "BlinkCursor()" not in indicator
+    assert 'TracePanel(m.trace, m.traceExpanded, null' in src
 
 
 def test_pre_frame_thinking_guard_rejects_missing_or_wrong_conditions():
-    """在真源码上变异：少判任一格、改成或、注释掉或移出正文容器均不许绿。"""
+    """Mutation: all three guards and the early return must survive."""
     src = _text(PRESENTATION)
-    guard = "if (trace.isEmpty() && text.isEmpty()) TraceThinkingNow()"
+    guard = "if (trace.isEmpty() && text.isEmpty() && approval == null)"
     assert src.count(guard) == 1 and _has_pre_frame_thinking(src)
-    for replacement in ("", "if (text.isEmpty()) TraceThinkingNow()",
-                        "if (trace.isEmpty()) TraceThinkingNow()",
-                        "if (trace.isEmpty() || text.isEmpty()) TraceThinkingNow()",
-                        "// " + guard):
+    for replacement in ("if (text.isEmpty())",
+                        "if (trace.isEmpty())",
+                        "if (trace.isEmpty() && text.isEmpty())",
+                        "if (trace.isEmpty() || text.isEmpty() || approval == null)"):
         mutated = src.replace(guard, replacement)
         assert mutated != src and not _has_pre_frame_thinking(mutated), replacement
-    moved = src.replace("WorkspaceResponse {\n            " + guard,
-                        guard + "\n        WorkspaceResponse {")
-    assert moved != src and not _has_pre_frame_thinking(moved)
+    assert not _has_pre_frame_thinking(src.replace("TraceThinkingNow()\n        return", "TraceThinkingNow()"))
+    assert not _has_pre_frame_thinking(src.replace("TraceThinkingNow()\n        return", "// TraceThinkingNow()\n        return"))
     panel_guard = "if (trace.isNotEmpty())\n            TracePanel("
     assert src.count(panel_guard) == 1
     assert not _has_pre_frame_thinking(src.replace(panel_guard, "TracePanel("))
+    assert not _has_pre_frame_thinking(src.replace("if (text.isNotEmpty()) WorkspaceResponse", "WorkspaceResponse"))
 
 
 def test_omitted_and_panel_names_survive_the_redesign():
@@ -263,7 +266,7 @@ def test_launcher_art_is_present_at_every_density():
 
 
 def test_adaptive_icon_background_is_the_solid_surface():
-    """v0.36 极简：底色是实心 Surface #121317，渐变与旧色值一起删掉。
+    """极简：底色是实心 Surface #121317，渐变与旧色值一起删掉。
 
     双色图层没了，但旧渐变两端留着就是第二份"对不上的真相"：下次谁照它改图标
     就改错了地方。monochrome 是 Android 13 主题图标唯一的入口，缺了整层退回彩色。

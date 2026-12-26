@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))  # backend 目录
 
 import json
 from app.agents.task_approval import ApprovalNeeded, check_tool
+from app.agents import task_followups
 from app.core import task_progress
 from app.core.guardrails import RoundGuard
 from app.core.llm_client import capture_model_receipt, get_llm_response
@@ -17,17 +18,17 @@ from app.tools.registry import is_available
 
 
 class TaskNeedsUser(Exception):
-    """⚠️ v0.35 A3：这一步不是失败，是**缺用户手里的一个答案**。
+    """⚠️ 这一步不是失败，是**缺用户手里的一个答案**。
 
     谁抛：`TaskAgent._run_fallback`（工具交出挂起结果时）。谁接：
     `Orchestrator.run` —— 它手里才有 `Task`，能把断点与问题落成
-    `TaskStatus.waiting_user`（A1 那份 `resume_cursor`）。
+    `TaskStatus.waiting_user`（`resume_cursor`）。
 
     为什么要**恰好一个**接住它的 except（`except TaskNeedsUser: raise`）：
     TaskAgent 的工具块整个躺在 `except Exception` 里（这份文件的老写法），
     而那条兜底把任何异常都说成"工具调用解析错误，请重试或直接回答"——
     真让它接住这一条，挂起会被模型当成一次坏参数，于是它**重试或直接编一个答案**，
-    这就是提案 §二 第一行写的"问了就是整轮失败"。接住点只有编排器那一个，
+    这就是"问了就是整轮失败"。接住点只有编排器那一个，
     是为了"要不要挂起"这件事只有一个地方说了算。
     """
 
@@ -55,7 +56,7 @@ class TaskAgent:
         # 那类工具（查某个人自己的数据）只能一律拒绝。缺身份是 fail-closed，
         # 不是"当成没身份的人"。
         # provider_id 是发起人那口池子的门牌：调用统一出口时带上它，
-        # 别人的默认、站级的默认都不许顶替这个人选过的模型（v0.25 R1）。
+        # 别人的默认、站级的默认都不许顶替这个人选过的模型。
         self.name = name
         self.model = model
         self.tools_schema = tools_schema
@@ -71,10 +72,10 @@ class TaskAgent:
     def run(self, task: str, resumed_tool: dict = None) -> str:
         """跑完一个子任务，返回给编排器的那句话。
 
-        `resumed_tool`（⭐ v0.35 A3）是"这个子任务里那个工具已经从断点接回来了"的
+        `resumed_tool`是"这个子任务里那个工具已经从断点接回来了"的
         一包：`{"tool_name", "result"}`，由 `Orchestrator` 在带答案续跑时填。
         它被补成对话里**已有的一问一答**（见 _run_fallback 里那段种子），于是模型
-        看到的上下文与挂起前接得上——提案 §四 判据 1 那句"全上下文不丢"落在这里。
+        看到的上下文与挂起前接得上——"全上下文不丢"落在这里。
         不给就是全新的一次，行为与本格加入之前逐字相同。
         """
         with bind_provider(self.user_id, self.provider_id):
@@ -110,20 +111,20 @@ class TaskAgent:
             {"role": "user", "content": prompt}
         ]
 
-        # v0.31 护栏：与 ReAct/两条聊天路径同口径。原先这条路径没有护栏，
+        # 护栏：与 ReAct/两条聊天路径同口径。原先这条路径没有护栏，
         # max_turns 循环里能连续拉起 N 次容器，且无重复检测与失败退避。
         # 每次 execute 建一个实例：跨请求复用会把不同人的计数混在一起。
         #
-        # ⭐ 工单 #31 边角 N5：实例必须先于续跑种子建。种子是**本轮真实吃进去的一份
+        #  实例必须先于续跑种子建。种子是**本轮真实吃进去的一份
         # 工具结果**，在原先的位置（种子之后建）它绕过了 `clip_output`——于是同一轮
         # 里"续跑结果 + 后续工具输出"的累计字数比别的路径多出一整份（上限 16000），
         # 而那句"与执行器 per-call 4000 互补"的预算只对后者生效。执行器那一步已经把
         # `outcome.text` 裁到 4000，这里再记一次不是重复计费，是让**轮预算**看见它。
         guard = RoundGuard()
 
-        # ⭐ v0.35 A3：断点续跑的种子。形状照抄本文件自己那一问一答（assistant 那行带
+        #  断点续跑的种子。形状照抄本文件自己那一问一答（assistant 那行带
         # 工具调用标记、user 那行是"工具执行结果: …"），不另发明第三种形状——模型在
-        # 挂起前看到的就是这个形状，续上来才接得上（提案 §四 判据 1「全上下文不丢」）。
+        # 挂起前看到的就是这个形状，续上来才接得上（保留完整上下文）。
         if resumed_tool:
             _tag = "tool_call"        # 与本文件那条降级协议同一个标记，不写第二份拼法
             messages.append({
@@ -135,11 +136,22 @@ class TaskAgent:
             messages.append({"role": "user",
                              "content": f"工具执行结果: {seed}"})
 
+        seen_followups = set()
         for turn in range(self.max_turns):
+            task_progress.before_model()
+            current = task_progress.current_task()
+            followups = task_followups.snapshot(current, self.user_id, self.provider_id,
+                                                exclude=seen_followups)
+            context = task_followups.context_message(followups)
+            if context:
+                messages.append(context)
             with capture_model_receipt() as capture:
                 response = get_llm_response(self.model, messages,
                                             provider_id=self.provider_id,
                                             user_id=self.user_id)
+            task_followups.acknowledge(current, followups)
+            seen_followups.update(row["request_id"] for row in followups)
+            task_progress.before_model()
             # 同其他模型循环：只拿这一次真实 usage 的 total_tokens 入护栏，
             # 在判工具之前累加；不从 task_usage 推断、不重复记账或补造总数。
             receipt = capture.receipt
@@ -160,7 +172,7 @@ class TaskAgent:
                     if self.verbose:
                         print(f"    [{self.name}] 调用工具: {tool_name}({tool_args})")
 
-                    # v0.31 护栏：执行前检查（成本上限 + 重复检测 + 失败退避）
+                    # 护栏：执行前检查（成本上限 + 重复检测 + 失败退避）
                     guard_blocked = guard.check(
                         tool_name, tool_args if isinstance(tool_args, dict) else {})
                     if guard_blocked:
@@ -179,7 +191,7 @@ class TaskAgent:
                     # 第④件：审批。执行器那道闸门在没带票据时直接拒掉需要审批的工具
                     # （这里不传 granted_ticket），所以这条路径同样拿不到无审批的代码执行。
                     #
-                    # 第⑤件（⭐ v0.35 A3）：挂起。这一行换成 detailed 那一条不是为了多拿
+                    # 第⑤件：挂起。这一行换成 detailed 那一条不是为了多拿
                     # 什么，是因为**只读文本分不出"失败"和"停在断点问用户"**：老写法
                     # `str(result).startswith("✓")` 会把"请输入短信验证码"记成一次工具
                     # 失败，而失败退避两次就熔断（`guardrails.record_outcome` 里
@@ -192,9 +204,9 @@ class TaskAgent:
                     outcome = execute_tool_detailed(tool_name, tool_args,
                                                     user_id=self.user_id)
                     # 护栏：挂起这一格**照旧记这一轮**（轮次是真花掉的，不记就是给
-                    # 重试留免费额度，与频控那份"尝试即计数"同一个口径）。⭐ 工单 #76a：
+                    # 重试留免费额度，与频控那份"尝试即计数"同一个口径）。
                     # 第三态由 `suspended=` 自己说，读的是 outcome.suspended 那格世界事实
-                    # （执行器在 `ToolOutcome` 上统一赋值的那一格）——不是文本前缀（D1），也不从 ok 反猜：
+                    # （执行器在 `ToolOutcome` 上统一赋值的那一格）——不是文本前缀，也不从 ok 反猜：
                     # 挂起时 ok 同样是 False，只传 ok 会让同一轮里第二次挂起把该工具熔断。
                     # #29 已在 `guardrails.record_outcome` 的 `suspended=` 入口开好这一格，这里接上它。
                     guard.record_outcome(tool_name, ok=bool(outcome.ok),
@@ -216,7 +228,7 @@ class TaskAgent:
                 except (ApprovalNeeded, task_progress.ProgressWriteError):
                     raise
                 except TaskNeedsUser:
-                    # ⭐ v0.35 A3 的生死线，位置就是判据：必须排在下面那条兜底 except
+                    #  的生死线，位置就是判据：必须排在下面那条兜底 except
                     # **之前**。删掉这两行，挂起会被兜底那句折成"工具调用解析错误: …，
                     # 请重试或直接回答"回灌给模型 —— 第三态当场退化回失败态，模型会
                     # 照着"直接回答"替用户把验证码编出来。负向锁见
@@ -226,6 +238,13 @@ class TaskAgent:
                     messages.append({"role": "assistant", "content": response})
                     messages.append({"role": "user", "content": f"工具调用解析错误: {e}，请重试或直接回答。"})
             else:
+                # A follow-up may have arrived while the model was responding.
+                # Reconsider this draft within the existing round budget; do
+                # not restart the step or repeat any completed tool call.
+                if turn + 1 < self.max_turns and task_followups.snapshot(
+                        current, self.user_id, self.provider_id, exclude=seen_followups):
+                    messages.append({"role": "assistant", "content": response})
+                    continue
                 # 没有工具调用，视为最终答案
                 return response.strip()
 

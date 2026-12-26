@@ -343,7 +343,7 @@ const API = (() => {
     const taskWrite = method === "POST" && (path === "/v1/tasks"
       || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
     const scopedWrite = taskWrite || (method === "PUT" && path === "/v1/schedule")
-      || (method === "POST" && path === "/v1/me/providers/default")
+      || (method === "POST" && (path === "/v1/me/providers/default" || path === "/v1/feedback/scoped"))
       || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
     // A device status read and revoke must never be retried under a newly adopted Cookie.
     const deviceContext = path === "/v1/device/context" && (method === "GET" || method === "DELETE");
@@ -461,10 +461,11 @@ const API = (() => {
     let resumable = true;       // 收到 cannot_resume 置 false：这一轮续不上了
     let attempt = 0;            // 已经续播过几次
     const scopedQuote = deps.scopedQuote === true;
-    const scopeCurrent = () => !scopedQuote || (typeof deps.scopeCurrent === "function" && deps.scopeCurrent());
+    const scopedSession = scopedQuote || deps.scopedSession === true;
+    const scopeCurrent = () => !scopedSession || (typeof deps.scopeCurrent === "function" && deps.scopeCurrent());
     const quoteCursor = () => !!runId && lastEventId.startsWith(runId + ":")
       && /^\d+$/.test(lastEventId.slice(runId.length + 1));
-    const scopeError = () => Object.assign(new Error("会话已切换，这条引用回复不会重发"), {
+    const scopeError = () => Object.assign(new Error("会话已切换，这条消息不会重发"), {
       kind: "need-history", needHistory: true, retryable: false,
     });
 
@@ -479,7 +480,7 @@ const API = (() => {
         // 从没握手成功 = 还没开这一轮，退避后重开一次同一条流端点是安全的；
         // 已经拿到过 run_id = 服务端正在跑这一轮，只能带游标续播，不能重发生成。
         if (!scopeCurrent()) throw scopeError();
-        if (attempt < maxAttempts && (!scopedQuote || quoteCursor())) {
+        if (attempt < maxAttempts && (!scopedSession || quoteCursor())) {
           attempt += 1;
           if (runId && onStatus) onStatus(resumeStatus);
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt - 1));
@@ -497,7 +498,7 @@ const API = (() => {
         // 410 是明确的"续不上，别重发，去会话里取"；其它非 2xx 是这一轮请求本身的问题。
         // 两种都不回头重发生成；有 run_id 且没到上限的意外状态，当作断线退避后重试。
         const status = res.status;
-        if (status !== 410 && runId && resumable && attempt < maxAttempts && (!scopedQuote || quoteCursor())) {
+        if (status !== 410 && runId && resumable && attempt < maxAttempts && (!scopedSession || quoteCursor())) {
           attempt += 1;
           if (onStatus) onStatus(resumeStatus);
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt - 1));
@@ -580,7 +581,7 @@ const API = (() => {
 
       // 连接关闭却没有终帧 = 断线。拿不到 run_id、或服务端已说续不上，就没有可续播的东西：
       // 转取历史，绝不重发生成。否则带游标退避重开续播，试到上限同样转取历史。
-      if (!runId || !resumable || (scopedQuote && !quoteCursor())) {
+      if (!runId || !resumable || (scopedSession && !quoteCursor())) {
         const err = new Error("这一轮接不上了：不用重发原文，结果会写进会话历史，刷新会话取回");
         err.kind = "need-history";
         err.needHistory = true;
@@ -612,6 +613,7 @@ const API = (() => {
    */
   async function streamChat(opts, onChunk, onEvent) {
     const scopedQuote = typeof opts.replyTo === "string" && !!opts.replyTo;
+    const scopedSession = scopedQuote || (!!opts.sessionId && typeof opts.scopeCurrent === "function");
     const open = async (lastEventId) => {
       const headers = { "Content-Type": "application/json", ...authHeaders(), ...csrfHeaders("POST") };
       if (lastEventId) headers["Last-Event-ID"] = lastEventId;   // 续播凭据：<run_id>:<seq>
@@ -634,7 +636,7 @@ const API = (() => {
         res = await fetch("/v1/chat/stream", {
           method: "POST",
           signal: opts.signal,
-          ...(scopedQuote ? { redirect: "error" } : {}),
+          ...(scopedSession ? { redirect: "error" } : {}),
           credentials: "same-origin",
           headers,
           body: JSON.stringify(body),
@@ -653,7 +655,7 @@ const API = (() => {
     try {
       out = await runResilientStream({
         open, onChunk, onEvent: onEvent || (opts && opts.onEvent),
-        scopedQuote, scopeCurrent: opts.scopeCurrent,
+        scopedQuote, scopedSession, scopeCurrent: opts.scopeCurrent,
         onStatus: opts.onStatus, onRun: opts.onRun, onUnknown: opts.onUnknown,
         sleep: defaultSleep, maxAttempts: STREAM_RESUME_MAX_ATTEMPTS,
         resumeStatus: STREAM_RESUME_STATUS,
@@ -827,6 +829,9 @@ const API = (() => {
     memoryStats: () => request("/v1/memory/stats"),
     feedback: (messageId, rating, comment) =>
       request("/v1/feedback", { method: "POST", body: { message_id: messageId, rating, comment } }),
+    feedbackScoped: (sid, ref, messageId, rating) =>
+      request("/v1/feedback/scoped", { method: "POST", body: {
+        session_id: sid, message_ref: ref, message_id: messageId, rating } }),
     /* 意见反馈 → 管理员收集页（v0.27，与安卓 submitUserFeedback 同一条链路）。
        图片走「先传后附」：每张先 upload() 换成 upload id，再连正文/邮箱一起提交。
        编号在服务端分配（FB-0000NN），这一版起反馈不再跳去仓库 issue。 */

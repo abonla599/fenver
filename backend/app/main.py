@@ -45,7 +45,7 @@ from app import memory_weight_updater
 # 2. feedback_storage 和 analyze_and_update_preference (假设它们在 app 目录下)
 # 注意：如果 preference_analyzer 已经在上面导入成功，这里可以直接从 app.preference_analyzer 导入函数
 try:
-    from app.feedback_storage import save_feedback, FEEDBACK_FILE
+    from app.feedback_storage import save_feedback, save_scoped_feedback, FEEDBACK_FILE
     # 如果 preference_analyzer 模块存在，从中导入具体函数
     # 偏好摘要按人分账之后，"重算一次"这个动作必须说清楚是替谁重算：
     # analyze_and_update_preference(user_id) 服务单个用户，
@@ -58,6 +58,7 @@ try:
         analyze_all_preferences = None
 except ImportError as e:
     save_feedback = None
+    save_scoped_feedback = None
     FEEDBACK_FILE = None
     analyze_and_update_preference = None
     analyze_all_preferences = None
@@ -109,7 +110,7 @@ async def lifespan(app: FastAPI):
     # 紧接着打一行"齐不齐"：出事时人在看日志，而不是去猜当时 /health 回过什么。
     from app.core.selfcheck import log_startup_summary
     log_startup_summary()
-    # v0.24 T1.4：再补一行配置口径——注册开没开、更新去哪个仓找。这两件事直接
+    # 再补一行配置口径——注册开没开、更新去哪个仓找。这两件事直接
     # 决定来人第一次怎么进门，值得在日志里留一句，而不是让人去翻 data/config.json。
     from app.core.config_store import log_config_summary
     log_config_summary()
@@ -118,7 +119,7 @@ async def lifespan(app: FastAPI):
     # 放在启动摘要之后，是因为这条之前已经有人往日志里写过东西。
     from app.core import logsanitizer
     logsanitizer.install_std_filters()
-    # v0.37.5 T6：MCP stdio supervisor + 工具桥。默认配置是双关（全局 false、
+    # MCP stdio supervisor + 工具桥。默认配置是双关（全局 false、
     # 条目空），start() 只读配置、不 spawn；这里失败也绝不打死服务——一个可选的
     # 第三方工具面起不来，不该让聊天、记忆、管理台一起陪葬。
     # 先把 state 上的两个引用置空：启动失败时读口拿到的是 None，而不是一个
@@ -145,19 +146,24 @@ async def lifespan(app: FastAPI):
     # getaddrinfo 不吃 socket 超时），而这段时间工具清单按"能用"处理。
     from app.tools.availability import start_probe
     start_probe()
-    # v0.28.2：发布页快照的暖缓存线程。冷启动先拉一次、之后每半个缓存期照看一眼，
+    # 发布页快照的暖缓存线程。冷启动先拉一次、之后每半个缓存期照看一眼，
     # 让「检查更新」永远走在已经握在手里的快照上——判据与限流账见 releases 模块。
     from app.core import releases as _releases
     _releases.start_cache_warmer()
+    if task_center is not None:
+        task_center.pool.configure_result_reconciliation(lambda: sessions_store)
+    scheduled_actions.enable_scheduler(lambda: sessions_store, scheduled_owner_active)
     start_background_scheduler()
     yield
     # 关闭时执行（如果需要清理资源）
     print("服务正在关闭...")
+    import asyncio
+    await asyncio.to_thread(scheduled_actions.disable_scheduler)
     if task_center is not None:
         # 先等已经受理的后台写入结束，再交还数据根。
         import asyncio
         await asyncio.to_thread(task_center.pool.shutdown)
-    # v0.37.5 T6：先停 MCP stdio 子进程（幂等；桥接注销由 supervisor 回调处理），
+    # 先停 MCP stdio 子进程（幂等；桥接注销由 supervisor 回调处理），
     # 再把 state 上的引用摘掉，后续读口不会拿到一个已关闭的实例。
     if _mcp_supervisor is not None:
         try:
@@ -179,7 +185,7 @@ from app.memory.memory_router import router as memory_router
 from app.core.auth_router import router as auth_router
 from app.core.auth_router import throttle_paid_upstream
 
-# v0.37.5 T6：MCP stdio 的配置/状态面。路由都挂在 /v1/admin/* 之下且带
+# MCP stdio 的配置/状态面。路由都挂在 /v1/admin/* 之下且带
 # RequireAdmin，路由契约与中间件两把锁都覆盖得到（不新增顶层前缀）。
 from app.core.mcp_stdio_admin import router as mcp_stdio_admin_router
 from app.core.device_context_router import router as device_context_router
@@ -356,7 +362,7 @@ class ChatRequest(BaseModel):
     device_context_ref: Optional[str] = Field(
         None, strict=True, min_length=43, max_length=43,
         pattern=r"^[A-Za-z0-9_-]{43}$", repr=False)
-    # v0.39.1 Task 12B：思考**档位标签**（UI 上那几个管理员自填的名字，不是布尔开关）。
+    # 思考**档位标签**（UI 上那几个管理员自填的名字，不是布尔开关）。
     # 这一格从今天起存在，但生产登记表里只有 `none`，所以任何请求都换不出序号、也就
     # 一个字节都发不出去——那是判据不是巧合，锁在 §13 那两格（verified 会带 / 出厂表不带）。
     # 缺省 None 与空串都是"这一格没填"，不发参数；判据绝不许搬进 `field_validator`：
@@ -381,16 +387,28 @@ class FeedbackRequest(BaseModel):
     comment: Optional[str] = Field(None, max_length=MAX_FEEDBACK_COMMENT_CHARS)
 
 
+class ScopedMessageFeedbackRequest(BaseModel):
+    session_id: str
+    message_ref: str
+    message_id: str
+    rating: int = Field(strict=True)
+
+
 # ---------- 会话存储 ----------
-from app.session.session_store import REACTION_EMOJI, SessionLimitError, SessionStore
+from app.session.session_store import REACTION_EMOJI, SessionLimitError, SessionStore, FeedbackMessageAmbiguous
 
 # ⚠️ 导入期副作用：这一行会把 $SESSION_DB_PATH 指向的文件读进来并做 owner 回填，
 # 未设置该变量时就是仓库真实的 data/sessions.json —— 也就是说"只是 import 一下
 # app.main"就会改写用户真实数据，并在旁边落下 sessions.json.bak-<时间戳>。
 # 脚本与测试必须先定 SESSION_DB_PATH / UPLOAD_DIR / USERS_DB_PATH，
 # 再导入本模块（backend/tests/conftest.py 就是为此存在）。
-# fail-fast 是刻意的；改成惰性构造留给 Task 8。
+# fail-fast 是刻意的；改成惰性构造留给 。
 sessions_store = SessionStore()
+from app.core import scheduled_actions
+from app.scheduled_action_router import router as scheduled_router, owner_active as scheduled_owner_active
+from app.tools import scheduled_action_tools
+app.state.scheduled_sessions = lambda: sessions_store
+app.include_router(scheduled_router)
 
 # ---------- 后台定时任务 ----------
 from app.core import approval
@@ -412,6 +430,9 @@ def run_scheduler_cycle():
     是显式收尾，不挂这里）。
     """
     print("--- 开始执行周期性后台任务 ---")
+    # Idempotent outbox replay, including results saved immediately before a crash.
+    if task_center is not None:
+        task_center.pool.reconcile_results()
     cleaned = approval.sweep_stale()
     if cleaned:
         print(f"清理过期审批票据 {cleaned} 张")
@@ -447,7 +468,7 @@ def start_background_scheduler():
     # 它没做事：调用时没传 callback，auto_weight_adjuster 退化成默认 lambda，只往
     # stdout 印一句"未提供回调函数"。真正改权重的是 /v1/feedback 的同步路径，需求已经
     # 被它覆盖。留着的结果是一行永远在说谎的启动日志——本项目最贵的那类东西。
-    # 线程删除后 auto_weight_adjuster 模块本体就成了零引用死代码，2026-10-01 一并删除。
+    # 不再加载自动权重调整模块。
 
 
 
@@ -501,10 +522,8 @@ def release_latest(have: str = None):
 def update_info(request: Request):
     """壳「检查更新」的数据源：把自托管清单翻成壳认得的发布 JSON + 顶层 `apk_sha256`。
 
-    为什么壳不自己问 GitHub 的发布接口：手机到 GitHub 的链路要过运营商、代理与各家
-    ROM 的下载器，正是 2026-09-23 那次"迅雷劫持 → 残包 → 安装失败"的案发通道；
-    而手机到这台服务器是天天在用的链路。2026-10 起更进一步：取数源换成一份我们自己
-    托管的清单（`data/version.json`，没有就回落打包内种子），连那一趟出网也没有了。
+    客户端读取服务器托管的版本清单（`data/version.json`，缺省回落包内种子），
+    无需直接调用外部发布接口，避免不可靠的移动端下载链路。
 
     与那条卡片端点的分工：卡片要的是"要不要提一句"（读不到就**不弹**，ok:false）；
     这条要的是"人主动点了检查"，读不到必须说出来——所以读不到时是 502 带理由，
@@ -543,8 +562,7 @@ def update_info(request: Request):
 def _origin_peer_is_trusted(peer: str) -> bool:
     """这一次请求的**对端**能不能替它声明协议。
 
-    现网形状是后端只绑 127.0.0.1、公网流量一律由 cloudflared 从回环转进来
-    （与 `auth_router._client_ip` 认 CF-Connecting-IP 用的是同一条判据）。所以
+    与 `auth_router._client_ip` 的代理头信任规则一致：
     回环对端（127.0.0.0/8、::1）算可信；此外只认显式配进 `SELF_TRUSTED_PROXIES`
     的 IP/CIDR 逗号清单。非 IP 形状的对端名（测试夹具的默认对端就是这种）解析不出
     ＝不可信，绝不把测试夹具写进生产信任名单。
@@ -576,7 +594,7 @@ def _origin_peer_is_trusted(peer: str) -> bool:
 def _self_origin(request: Request) -> str:
     """这台服务器在这一次请求里的"https://主机"来源；不合格就是空串（＝什么都不换）。
 
-    v0.36.2 起这里自己就把门收死，不再把判据全押给下游（纵深防御，`self_hosted_apk_url`
+    这里自己就把门收死，不再把判据全押给下游（纵深防御，`self_hosted_apk_url`
     那道域白名单照旧不动）：
 
     * **Host**：去空白后不许含 `:`（带端口）、`@`（userinfo）、`/`（路径），
@@ -586,8 +604,7 @@ def _self_origin(request: Request) -> str:
     * **协议**：X-Forwarded-Proto 只有**可信对端**（回环，或显式配进
       `SELF_TRUSTED_PROXIES`）说的话才采信；对端不可信一律空串——Host 与 XFP
       都是客户端随手能写的头，而返回给手机的下载地址必须是我们自己的 https 源。
-      可信对端 + 没带 XFP 时缺省仍是 https（现网 cloudflared 从回环转进来正是
-      这一档）。
+      可信对端未带 XFP 时缺省为 https。
     """
     from app.core import releases
 
@@ -619,7 +636,7 @@ def _fail_reason(e: BaseException) -> str:
 
     SDK 的默认文案不含任何线索（openai 那句 "Connection error." 底下才躺着
     "CERTIFICATE_VERIFY_FAILED：本机卡巴斯基拆了 TLS"），根因只在 __cause__ /
-    __context__ 上。真机上量到这条链四层里有三层是同一句话，所以按文案分组、组内
+    __context__ 上。异常链中可能含重复文案，因此按文案分组、组内
     并掉重名类型：一层原文配一串类型名，才是既说得清又不刷屏的形状。
 
     最后一句要过一次 scrub_secrets：这个函数是**日志与响应体共用的那一个出口**
@@ -650,7 +667,7 @@ def _throttle_chat(http: Request, principal: Principal) -> None:
     真金白银花出去，而那正是这本账要挡的事。判据在 test_chat_throttle.py 里。
 
     实现搬到 `app.core.auth_router.throttle_paid_upstream`：账本必须只有一处，
-    否则记忆接口那条同样出网的通道可以绕开它（v0.24.1 体检查实的问题）。
+    否则记忆接口那条同样出网的通道可以绕开它（体检查实的问题）。
     """
     throttle_paid_upstream(http, principal)
 
@@ -664,7 +681,7 @@ def _prepare_chat(request: ChatRequest, principal: Principal):
     principal 一路传进来而不是在这里再取一次：附件归属必须由"谁在请求"决定，
     请求里那个 attachments 列表只是别人塞进来的 id 集合。
 
-    第四个返回值是**序号**（1..level_count）而不是标签：换算点只此一处（Task 12B B1），
+    第四个返回值是**序号**（1..level_count）而不是标签：换算点只此一处，
     四个出网站点各自都只把这一个数交给 `providers.thinking_kwargs_for`，谁都不许再算
     一遍——两处各算一次就是两份口径，迟早有一份在"清单里有这个标签但配方出网值更少"
     这种畸形记录上漂掉。`None` 表示这次不发思考参数（没填/空串/这条记录没核实过）。
@@ -750,7 +767,7 @@ def _with_reply_context(messages, quote):
 
 
 def _shadow_gate(principal: Principal) -> None:
-    """影子护栏的请求入口前置判定（v0.25 T5.20）：在第一个付费轮出网之前先看线。
+    """影子护栏的请求入口前置判定：在第一个付费轮出网之前先看线。
 
     与轮次边界上的 before_round 判据是同一条规则的两个位置（入口拦截 + 轮内拦截），
     不是两座互不知情的闸——轮首那一个闸在 streaming.py 检查点、政策在这里，
@@ -868,10 +885,12 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
     except (ProviderError, UploadError) as e:
         raise HTTPException(status_code=400, detail=hide_paths(str(e)))
 
+    message_id = str(uuid.uuid4())
     try:
         used_memory_ids = []
         trace = []
-        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+        with bind_provider(principal.user_id, provider["id"], admitted=provider), \
+                scheduled_action_tools.proposal_scope(principal.user_id, request.session_id, message_id):
             if USE_PIPELINE:
                 # Preserve original user input for memory signals, not the referenced excerpt.
                 kwargs = {"user_input_override": ChatPipeline.text_of(messages[-1]["content"])} if quote else {}
@@ -895,25 +914,31 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         print(f"模型调用失败: {reason}", file=sys.stderr, flush=True)
         raise HTTPException(status_code=502, detail=f"模型调用失败：{reason}")
 
-    message_id = str(uuid.uuid4())
     # 落盘前先压一次：客户端把整份过程原样回写时不该绕过预算。
     # compact_trace 产出的就是纯 JSON 安全字典，不必再 json 兜一圈。
     compacted = stream_events.compact_trace(trace) if trace else []
+    user_message_ref = None
     if request.session_id:
         kwargs = {"reply_to": quote} if quote is not None else {}
-        sessions_store.add_message(request.session_id, principal.user_id, "user", user_text, **kwargs)
-        sessions_store.add_message(request.session_id, principal.user_id, "assistant", reply,
-                                   message_id, used_memory_ids, trace=compacted)
+        user_message_ref = sessions_store.add_chat_user_message(
+            request.session_id, principal.user_id, user_text,
+            source_provider_id=provider["id"], **kwargs)
+        sessions_store.add_chat_assistant_message(
+            request.session_id, principal.user_id, reply,
+            message_id, used_memory_ids, trace=compacted,
+            user_message_ref=user_message_ref, reply_to=quote)
     out = {"reply": reply, "message_id": message_id,
            "provider": provider["id"], "model": provider["model"]}
-    # 只加新键，不动既有键：老客户端读 reply 照旧，新客户端据 trace 还原过程面板。
+    # 只加字段，不动既有键：老客户端读 reply 照旧，新客户端据 trace 还原过程面板。
     out["trace"] = compacted
+    if user_message_ref:
+        out["user_message_ref"] = user_message_ref
     return out
 
 
 @app.post("/v1/chat/summarize")
 def chat_summarize(request: ChatRequest, http: Request, principal: Principal = CurrentPrincipal):
-    """把一段对话压成前情摘要（客户端自动压缩用，v0.40）。
+    """把一段对话压成前情摘要（客户端自动压缩用，）。
 
     为什么不复用 /v1/chat：那个端点有 session_id 就往会话历史里**落两条消息**。
     自动压缩是后台动作，把"摘要请求"本身写成用户说过的话、再写一条助手回复，
@@ -1064,7 +1089,7 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     终帧纪律（R3b-3）：被停掉的流在 cancelled 之后必须再补一条 type:"done"
     的缓冲帧收尾。旧 PWA（`api.js` 的 SSE 解析）只认 content/done/error，其余静默
     丢；流若以一个旧客户端看不懂的帧收尾，它按"没 done"判 retryable，会把
-    整轮重发进 /v1/chat 再付一次钱——那正是本版要堵的洞。停的信息放进 done
+    整轮重发进 /v1/chat 再付一次钱——那正是需要避免的重复请求。停的信息放进 done
     的新字段（status/stopped_reason/resumable），旧解析器不受影响。
     """
     from app.core.streaming import (stream_chat_events, StreamCancelled, begin_trace,
@@ -1074,7 +1099,7 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     def before_round():
         """R3b-1 的钱闸·判据侧：检查点在 streaming.py 的轮次边界（付费边界）。
 
-        两个判据、一个钩子（v0.25 R4b 并行安全边界 7）：
+        两个判据、一个钩子（并行安全边界 7）：
         1) 影子积分护栏（shadow_limit_exceeded）——到线就不出网；
         2) 有没有活读者（wait_for_reader）——没读者不留窗口空转。
         它们回答的是同一个问题「这一轮该不该花钱出网」，必须挂在同一个
@@ -1109,17 +1134,19 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     # 引擎在 finally 里把 billed 结进这个字典：cancelled 分支的 done 也要带 usage，
     # 所以它必须在 try: 之前定义（半截消耗同样是真花出去的钱）。
     usage_out: dict = {}
+    user_message_ref = None
+    reply_to = getattr(run, "reply_to", None) if run.session_id else None
 
     begin_trace()
     try:
-        run.append(se.start_frame(run.message_id, provider["model"]))
-
         # 用户消息先落盘：模型调用失败时也不该让用户刚发的话凭空消失
         if run.session_id:
-            reply_to = getattr(run, "reply_to", None)
             kwargs = {"reply_to": reply_to} if reply_to is not None else {}
-            sessions_store.add_message(run.session_id, principal.user_id,
-                                       "user", user_text, **kwargs)
+            user_message_ref = sessions_store.add_chat_user_message(
+                run.session_id, principal.user_id, user_text,
+                source_provider_id=provider["id"], **kwargs)
+        run.append(se.start_frame(run.message_id, provider["model"],
+                                  user_message_ref=user_message_ref))
 
         # tools 走的是同一个 pipeline 实例：非流式那条一直把工具传给模型，
         # 流式这条以前一个都没传，于是界面上工具等于不存在（模型如实说它
@@ -1127,14 +1154,15 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         #
         # 引擎这里必须直接吃 stream_chat_events 的**帧**，不能吃 stream_chat 的文本：
         # 上一版走文本，过程帧被过滤器吃掉、只留在本线程 sink 里，端点每吐出
-        # 一段正文才 drain 一次补发。后果就是用户实测到的那件事——模型只想不说
+        # 一段正文才 drain 一次补发。后果就是模型只想不说
         # 的那几十秒里一个字节都不上屏，"等半天，思考过程和答案一起蹦出来"，
         # 而在这段时间里他没有任何判断依据去按停止。改成逐帧即产即发之后，
         # 思考/工具/搜索在发生的那一刻就进 run 缓冲。
-        with bind_provider(principal.user_id, provider["id"], admitted=provider):
+        with bind_provider(principal.user_id, provider["id"], admitted=provider), \
+                scheduled_action_tools.proposal_scope(principal.user_id, run.session_id, run.message_id):
             for frame in stream_chat_events(provider["model"], messages,
                                             provider_id=provider["id"],
-                                            tools=pipe.tools_schema if pipe else None,
+                                            tools=scheduled_action_tools.augment_schema(pipe.tools_schema) if pipe else None,
                                             user_id=principal.user_id,        # 账本要落在人头上
                                             cancel_event=run.cancel_event,    # 停止的主判据
                                             on_upstream_start=run.attach_upstream,  # 供当场关闭
@@ -1150,9 +1178,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
 
         # 保存助手回复到会话（如果提供了 session_id）——闩内只有一次
         if run.session_id and run.claim_message_save():
-            sessions_store.add_message(
-                run.session_id, principal.user_id, "assistant",
-                full_text, run.message_id, used_memory_ids, trace=trace)
+            sessions_store.add_chat_assistant_message(
+                run.session_id, principal.user_id, full_text,
+                run.message_id, used_memory_ids, trace=trace,
+                user_message_ref=user_message_ref, reply_to=reply_to)
 
         # 按信号写长期记忆，判据与非流式路径同一处（pipeline.save_interaction）
         if pipe is not None:
@@ -1174,9 +1203,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 取消点之前已经产出的过程帧与留痕照发照存：屏幕上看到过的不该在历史里消失。
         trace = se.compact_trace(collect_steps())
         if run.session_id and full_text and run.claim_message_save():
-            sessions_store.add_message(run.session_id, principal.user_id,
-                                       "assistant", full_text,
-                                       run.message_id, used_memory_ids, trace=trace)
+            sessions_store.add_chat_assistant_message(
+                run.session_id, principal.user_id, full_text,
+                run.message_id, used_memory_ids, trace=trace,
+                user_message_ref=user_message_ref, reply_to=reply_to)
         # 到线的成因决定那句话：影子护栏停在「等待你确认是否继续」上（卡片 §3-2），
         # 断线仍停在原来那句上——同一个出口、两条实话，不许合并成一句含糊的"已取消"。
         stop_message = (credits.SHADOW_STOP_MESSAGE
@@ -1208,7 +1238,7 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
 @app.post("/v1/chat/stream")
 def stream_chat_endpoint(request: ChatRequest, http: Request,
                          principal: Principal = CurrentPrincipal):
-    """流式聊天端点，返回 Server-Sent Events（v0.25 R3：带 run_id 与序号，可取消、可续播）。
+    """流式聊天端点，返回 Server-Sent Events（带 run_id 与序号，可取消、可续播）。
 
     端点与生成侧都必须是同步的：模型 token 是从阻塞 socket 上读出来的，
     留在事件循环里会让一个慢请求冻住整台服务（线上 524）。
@@ -1241,7 +1271,7 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
         if run.user_id != principal.user_id:
             # 同权同形的是"能不能接上"，不是"能看见什么"：跨属主补帧时把过程
             # 留痕（思考文本、工具入参与结果、搜索命中、done.trace）整段摘掉。
-            # v0.25 那条通道里只有正文，v0.29 往同一个缓冲添了过程留痕的帧，权限
+            # 那条通道里只有正文，往同一个缓冲添了过程留痕的帧，权限
             # 面不该跟着变大——理由与判据见 stream_runs.scrub_private_trace。
             frames = stream_runs.scrub_private_trace(frames)
         return StreamingResponse(frames, media_type="text/event-stream")
@@ -1311,7 +1341,7 @@ def cancel_stream_run(run_id: str, principal: Principal = CurrentPrincipal):
             "message": "已请求取消：停在下一个块边界，不再发起新的付费调用；"
                        "流以 done 终帧收尾（status=cancelled，cancelled 事件在其之前）"}
 
-# ---------- v0.31 审批层 ----------
+# ---------- 审批层 ----------
 # 确认请求/票据字段/双端文案的契约定稿（安卓与网页端等这份）：
 # - 确认请求：{ticket_id, tool_name, plan_summary, created_at, expires_at, user_id}
 # - 确认动作：POST /v1/approval/confirm {ticket_id, decision: "allow"|"reject"}
@@ -1356,7 +1386,7 @@ def confirm_approval(request: ApprovalConfirmRequest,
         ticket.tool_name, ticket.arguments, user_id=ticket.user_id,
         granted_ticket=ticket)
     if outcome.suspended:
-        # ⭐ 工单 #30：**第三态**。执行器把"停在断点上等人"单独交出来（ok=False 只说
+        #  **第三态**。执行器把"停在断点上等人"单独交出来（ok=False 只说
         # "没有产出结果"，不说是哪一种）；原先这里一律按失败回 executed_with_error，
         # 于是"要用户一句话"被报成"工具坏了"——用户在 App 上看到的是一张失败卡。
         # 响应只增不改：既有键（status/ok/result/message）含义一格未动，status 多了
@@ -1399,7 +1429,7 @@ def get_approval_status(ticket_id: str,
     if ticket is None or ticket.user_id != principal.user_id:
         raise HTTPException(status_code=404, detail="审批票据不存在或已失效")
     if ticket.decision == "allow" and ticket.suspended:
-        # ⭐ 工单 #30：与 confirm 那一路同一个第三态。顺序在 `executed` 之前是有意的：
+        #  与 confirm 那一路同一个第三态。顺序在 `executed` 之前是有意的：
         # suspended 的票据 executed 同样是 True（确实跑到了断点），只看 executed 会
         # 把它读成"跑完了"。
         status = "suspended"
@@ -1559,13 +1589,13 @@ def list_models(principal: Principal = CurrentPrincipal):
     }
 
 # ---------- 模型服务（Provider）配置 ----------
-# 这一面补上了身份依赖，且角色已收归管理员。写侧升级是 Task 7 明写的活：
+# 这一面补上了身份依赖，且角色已收归管理员。写侧升级是 明写的活：
 # 改默认 provider、改 base_url 或塞进一把密钥，就把**所有人**的对话改道到攻击者
 # 指定的上游——那是跨用户外泄通道，不是"他能看到别人的会话"那种局部越权。
-# 邀请码人人可换（Task 3），所以"注册用户"在这道门前不含任何信任量。
+# 邀请码人人可换，所以"注册用户"在这道门前不含任何信任量。
 # 身份依赖本身仍然保留，理由与 /v1/models 那条一样：路由契约要求每条 /v1 路由声明
 # 身份；install_auth 的中间件之外多一把锁（受保护前缀哪天收窄、挂载顺序哪天被动过，
-# 锁不至于只有一把）；将来要按人记账时身份已经在手里。
+# 锁不至于只有一把）；身份用于归属校验。
 # 前端（/app 的设置页）配合收起这些入口，但那只是不让普通用户点到一个必然 403 的
 # 按钮：手搓请求仍旧由这里的依赖拒绝，界面从来不是边界。
 class ProviderRequest(BaseModel):
@@ -1584,11 +1614,11 @@ class ProviderRequest(BaseModel):
     # 「上下文长度」滑杆封顶。钳制/非法值判据只写在 providers._validate 一处。
     max_context_k: Optional[int] = None
     is_default: bool = False
-    # v0.25 R4b T5.3：单价配置面。形状/三态校验全在 credits.parse_pricing，
+    # 单价配置面。形状/三态校验全在 credits.parse_pricing，
     # 这里只开一格传送。None（没填）= 不改（与 paid_by 同一条"旧表单不许洗值"
     # 纪律，见 update 路由的 exclude_none）；显式 {} = 主动取消定价（回到未定价）。
     pricing: Optional[dict] = None
-    # v0.39.1 Task 8：思考能力四格。四格全 Optional=None 是这条设计的要害——
+    # 思考能力四格。四格全 Optional=None 是这条设计的要害——
     # "这次请求没提到它" 与 "用户把它关掉了" 必须是两种可区分的输入，否则一次
     # 普通的改名保存就会把思考配置洗成默认值。清洗/拒收的判据一律在
     # providers._thinking_fields，这里只开传送（与 pricing 同一个分工）。
@@ -1618,7 +1648,7 @@ def _owner_gate(provider_id: str, user_id: str, require_own: bool) -> dict:
 
 
 PROVIDER_CREATE_ID_DETAIL = "创建模型服务不接受自带 id，请留空或由服务端生成"
-# #231（2026-11-25 收口）：路径 id 与 body.id 不一致时，过去是**静默以路径为准**，而
+# 路径 id 与 body.id 不一致时，过去是**静默以路径为准**，而
 # MCP 面对同一件事是响亮的 400——两种口径并存，最坏的结果是「客户端以为改的是 A、
 # 实际改的是 B」而没有任何一处告诉它。现在两路 PUT 共用下面这道闸。
 PROVIDER_PUT_ID_MISMATCH_DETAIL = "请求体里的 id 与路径上的 id 不一致，请不要再传 id（以路径为准）"
@@ -1628,7 +1658,7 @@ def _reject_put_id_mismatch(req: ProviderRequest, provider_id: str) -> None:
     """PUT 两路共用：body 里带了 id 且与路径不一致 ⇒ 400。
 
     只判「带了且不一致」：没带（None）与纯空白都算「没带」，由路径说了算——那是今天
-    两个客户端的正常形状，把正常 PUT 打死不是本单要修的东西。
+    两个客户端的正常形状，把正常 PUT 打死不是目标。
     """
     if req.id is None:
         return
@@ -1664,8 +1694,8 @@ def _reject_client_provider_id(req: ProviderRequest) -> None:
          空白串是**真值**：原样放行就等于让 `"   "` 成为那一条的字面 id，随后
          任何一次同样的空白 POST 都会命中它、走更新分支整条换掉（共享条如此，
          别人名下的私有条也如此，owner 仍沿用库里那位）。归零之后才真的做到
-         "空白算没带、由服务端生成新 id"——现网两个客户端的新建态就是这么发的，
-         把正常创建打死不是本单要修的东西。
+         "空白算没带、由服务端生成新 id"——兼容客户端新建态，
+         把正常创建打死不是目标。
     不在 `providers._validate` 里 strip：PUT 两路把**路径参数**塞进
     `record["id"]`（见 update_provider / update_my_provider），存储层一旦归一，
     "路径里带空白的 PUT"就从"改那一条"变成"造一条新的"——那是 #231 的射程。
@@ -1820,7 +1850,7 @@ def add_my_provider(req: ProviderRequest, principal: Principal = CurrentPrincipa
         saved = provider_store.upsert(record)
     except ProviderError as e:
         raise HTTPException(status_code=400, detail=hide_paths(str(e)))
-    # #230（2026-11-25 收口）：个人面写操作原来**零审计**——冒名覆盖不会被记录，
+    # 个人写操作必须审计，避免冒名覆盖未留记录，
     # 400 拒绝也看不见。与管理员面同一套口径：动作名带 .me 前缀区分归属面，
     # after 只带 _public（那层没有密钥明文）。新建没有 before 可对，落一条 create 就够。
     audit.log(principal, "provider.me.create", target=str(saved.get("id") or ""),
@@ -1885,7 +1915,7 @@ def test_my_provider_draft(req: ProviderRequest, principal: Principal = CurrentP
     """保存前草稿试连：密钥是这个人刚填的，出口照过 scrub。"""
     return _test_draft(req)
 
-# ---------- 搜索源密钥（v0.32 W2：配置面从手写文件升成 HTTP 面） ----------
+# ---------- 搜索源密钥（配置面从手写文件升成 HTTP 面） ----------
 # 为什么只许管理员：登记在这里的 key 服务的是**全站**降级链——谁填的，
 # 谁的凭据就替所有人的搜索请求出头。边界与 /v1/providers 管理员面一模一样。
 # 纪律逐字照抄 providers.py：响应面永不回明文（只有 mask_key 的「末四位」）、
@@ -1935,7 +1965,7 @@ class SearchProxyRequest(BaseModel):
 @app.post("/v1/search/source")
 def search_source_proxy(req: SearchProxyRequest, http: Request,
                         principal: Principal = CurrentPrincipal):
-    """设置页「搜索」那一格的落点（v0.39 L-1）。
+    """设置页「搜索」那一格的落点（L-1）。
 
     浏览器不再保存任何源站 key：源名走同一份白名单，key 只在服务端由
     `search_api_sources` 取用。查询经本站代理，所以按一次付费上游记账；
@@ -2010,7 +2040,10 @@ def submit_feedback(feedback: FeedbackRequest,
     if save_feedback is None:
         raise HTTPException(status_code=503, detail="反馈存储不可用")
 
-    located = sessions_store.find_message(feedback.message_id, principal.user_id)
+    try:
+        located = sessions_store.find_message(feedback.message_id, principal.user_id)
+    except FeedbackMessageAmbiguous:
+        raise HTTPException(status_code=409, detail="消息身份不唯一，请刷新会话")
     if located is None:
         raise HTTPException(status_code=404, detail="消息不存在")
 
@@ -2020,6 +2053,10 @@ def submit_feedback(feedback: FeedbackRequest,
     except Exception as e:
         raise HTTPException(status_code=500, detail=hide_paths(f"反馈保存失败：{e}"))
 
+    return _apply_model_feedback(feedback.rating, principal, located, memory_manager)
+
+
+def _apply_model_feedback(rating, principal, located, memory_manager):
     adjusted = []
     # 消息是你的，不代表消息上挂的 memory_ids 是你的：整份回写会话的端点接受
     # 客户端给的 memory_ids（前端编辑历史要用），于是别人家的记忆 id 能被种进
@@ -2027,7 +2064,7 @@ def submit_feedback(feedback: FeedbackRequest,
     # （owner 必填），这里就不再自己预筛一遍——能被调用方忘记的守卫迟早会被忘记。
     claimed = located.get("message", {}).get("memory_ids") or []
     if claimed and memory_manager is not None:
-        delta = FEEDBACK_WEIGHT_STEP if feedback.rating > 0 else -FEEDBACK_WEIGHT_STEP
+        delta = FEEDBACK_WEIGHT_STEP if rating > 0 else -FEEDBACK_WEIGHT_STEP
         try:
             adjusted = memory_manager.adjust_weights(
                 claimed, principal.user_id, delta).get("updated", [])
@@ -2047,6 +2084,33 @@ def submit_feedback(feedback: FeedbackRequest,
         "memory_weight_adjusted": len(adjusted),
         "used_memories": bool(adjusted),
     }
+
+@app.post("/v1/feedback/scoped")
+def submit_scoped_message_feedback(feedback: ScopedMessageFeedbackRequest,
+                                   principal: Principal = CurrentPrincipal):
+    from app.memory.memory_router import memory_manager
+    if feedback.rating not in (-1, 1):
+        raise HTTPException(status_code=400, detail="反馈值必须为 1 或 -1")
+    if save_scoped_feedback is None:
+        raise HTTPException(status_code=503, detail="反馈存储不可用")
+    try:
+        located = sessions_store.find_scoped_feedback_message(
+            feedback.session_id, principal.user_id, feedback.message_ref, feedback.message_id)
+    except FeedbackMessageAmbiguous:
+        raise HTTPException(status_code=409, detail="消息身份不唯一，请刷新会话")
+    if located is None:
+        raise HTTPException(status_code=404, detail="消息不存在")
+    try:
+        recorded = save_scoped_feedback(feedback.message_id, feedback.rating, principal.user_id,
+                                       feedback.session_id, feedback.message_ref)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=hide_paths(f"反馈保存失败：{e}"))
+    result = (_apply_model_feedback(feedback.rating, principal, located, memory_manager)
+              if recorded else {"status": "success", "message": "相同反馈已记录",
+                                "memory_weight_adjusted": 0, "used_memories": False})
+    return {**result, "session_id": feedback.session_id, "message_ref": feedback.message_ref,
+            "message_id": feedback.message_id, "rating": feedback.rating, "replayed": not recorded}
+
 
 # ---------- 意见反馈（用户写给管理员的话，与上面的 👍/👎 反馈分家） ----------
 # 存储与编号合同在 app/user_feedback_storage.py；这里只做身份、校验与审计。
@@ -2122,7 +2186,7 @@ def admin_list_user_feedback(response: Response, limit: Optional[str] = None,
                              _: Principal = RequireAdmin):
     """反馈收集列表：新的在前 + 未读计数，管理员页角标读的就是这两个数。
 
-    v0.36.3 起支持分页，但**一个参数都不带时仍是旧形状**（items 全量 + unread）：
+    支持分页，但**一个参数都不带时仍是旧形状**（items 全量 + unread）：
     旧调用方不许坏。带了任一参数才多出 `next_before` 游标。`before` 是本页最后
     一条的 FB 编号；limit 只收 1–200；unread=1 只看未读。
     """
@@ -2268,7 +2332,7 @@ def admin_get_user_feedback_image(fb_id: str, index: int, _: Principal = Require
 # 保留旧 Python 调用方所用的导入名。实际处理器只在 task_router 注册一次。
 from app.task_router import (AgentRequest, BackgroundTaskRequest, OrchestrateRequest,
                              ResumeTaskRequest, TaskRuntime, run_agent, orchestrate_task,
-                             start_background_task, resume_background_task, get_task_status,
+                             start_background_task, resume_background_task, add_task_followup, get_task_status,
                              list_all_tasks, cancel_task, delete_task,
                              router as task_router)
 from app.task_service import TaskService
@@ -2277,6 +2341,7 @@ app.state.tasks = TaskRuntime(
     service=TaskService(storage=task_storage, center=task_center),
     engine=orchestrator,
     charge=_throttle_chat,
+    sessions=lambda: sessions_store,
 )
 app.include_router(task_router)
 

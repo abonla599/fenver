@@ -34,6 +34,7 @@ object Prefs {
     private const val IDENTITY_CAP = 5
     private lateinit var sp: SharedPreferences
     private val json = Json { ignoreUnknownKeys = true }
+    private val identityListCache = identityPreferenceCache(json)
     // 加密区建不起来时的退路：令牌只活在这个进程里，进程一死就要重新登录。
     // 宁可多输一次口令，也不把令牌落回明文文件。
     private val tokenMemory = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -44,6 +45,8 @@ object Prefs {
     @Synchronized
     fun init(ctx: Context) {
         identityGeneration++
+        identityListCache.clear()
+        accountDraftHandoff.clear()
         sp = ctx.applicationContext.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         // 续命凭据与会话令牌都进 Keystore 加密区（v0.39 M-8）
         SecretStore.init(ctx)
@@ -72,6 +75,7 @@ object Prefs {
         else sp.getString("base_url", null) ?: BuildConfig.DEFAULT_BASE_URL
         @Synchronized set(value) {
             check(!BuildConfig.STAGING_ONLY) { "测试版服务地址固定" }
+            accountDraftHandoff.clear()
             identityGeneration++
             sp.edit().putString("base_url", value.trim().trimEnd('/')).apply()
         }
@@ -215,13 +219,17 @@ object Prefs {
         set(value) = sp.edit().putString("voice_engine_cls", value).apply()
 
     // ---------- 身份清单（多账户） ----------
+    @Synchronized
     fun readIdentities(): List<Identity> {
-        val raw = sp.getString("identities", null) ?: return emptyList()
-        return runCatching { json.decodeFromString<List<Identity>>(raw) }
-            .getOrNull()?.filter { it.userId.isNotEmpty() } ?: emptyList()
+        val raw = sp.getString("identities", null) ?: run {
+            identityListCache.clear()
+            return emptyList()
+        }
+        return identityListCache.read(raw)
     }
 
     private fun saveIdentities(list: List<Identity>) {
+        identityListCache.clear()
         sp.edit().putString("identities", json.encodeToString(list)).apply()
     }
 
@@ -238,7 +246,8 @@ object Prefs {
     fun currentEntry(): Identity? {
         val list = readIdentities()
         if (list.isEmpty()) return null
-        list.find { it.userId == currentId }?.let { return it }
+        val selected = currentId
+        list.find { it.userId == selected }?.let { return it }
         val hit = list.sortedByDescending { it.addedAt }.first()
         currentId = hit.userId
         return hit
@@ -256,6 +265,9 @@ object Prefs {
      * minSdk 24 没有 java.time，addedAt 用定长毫秒串，排序语义与 ISO 串等价。 */
     @Synchronized
     fun addIdentity(res: AuthResult): List<String> {
+        // A new login is a new local incarnation; never restore a previous login's drafts.
+        currentDraftAccountKey()?.takeIf { it.owner != res.user_id }?.let(accountDraftHandoff::capture)
+        accountDraftHandoff.forgetOwner(res.user_id)
         val list = readIdentities().filter { it.userId != res.user_id }.toMutableList()
         list.add(Identity(userId = res.user_id, username = res.username, role = res.role,
             addedAt = "%013d".format(System.currentTimeMillis())))
@@ -271,6 +283,7 @@ object Prefs {
             val oldest = readIdentities().minByOrNull { it.addedAt }!!
             val dead = tokenFor(oldest.userId)
             saveIdentities(readIdentities().filter { it.userId != oldest.userId })
+            accountDraftHandoff.forgetOwner(oldest.userId)
             dropToken(oldest.userId)
             SecretStore.drop(oldest.userId)
             if (dead.isNotEmpty()) evicted += dead
@@ -280,6 +293,7 @@ object Prefs {
 
     @Synchronized
     fun dropIdentity(userId: String) {
+        accountDraftHandoff.forgetOwner(userId)
         sp.edit().remove(avatarCacheKey(userId, baseUrl)).apply()
         saveIdentities(readIdentities().filter { it.userId != userId })
         // 本机忘掉这个人 = 服务端那把续命凭据在本机也不再留着（调用方会先/随后
@@ -292,6 +306,7 @@ object Prefs {
     @Synchronized
     fun switchTo(userId: String): Boolean {
         val hit = readIdentities().find { it.userId == userId } ?: return false
+        currentDraftAccountKey()?.takeIf { it.owner != hit.userId }?.let(accountDraftHandoff::capture)
         currentId = userId
         return true
     }
@@ -310,6 +325,7 @@ object Prefs {
         @Synchronized set(value) {
             val id = currentEntry()?.userId ?: return
             identityGeneration++
+            if (value.isEmpty()) accountDraftHandoff.forgetOwner(id)
             stashToken(id, value)
         }
 
@@ -362,6 +378,17 @@ object Prefs {
         val generated = xyz.fenever.assistant.core.DeviceContextPayload.newDeviceId()
         return if (runCatching { sp.edit().putString(key, generated).commit() }.getOrDefault(false)) generated else null
     }
+
+    /** Only a still locally authenticated identity may take an ordinary draft archive. */
+    @Synchronized
+    private fun currentDraftAccountKey(): DraftAccountKey? {
+        val hit = readIdentities().find { it.userId == currentId } ?: return null
+        if (tokenFor(hit.userId).isBlank()) return null
+        return DraftAccountKey(hit.userId, baseUrl, hit.addedAt).takeIf { it.valid }
+    }
+
+    @Synchronized internal fun draftAccountKey(identity: RenewalIdentity): DraftAccountKey? =
+        if (requestIdentity() == identity) currentDraftAccountKey() else null
 
     /** Also captures anonymous and explicit-token override requests: switching
      * accounts or same-origin re-entry must invalidate them even without a token. */
@@ -529,6 +556,7 @@ object Prefs {
 
     @Synchronized
     fun clearAuth() {
+        accountDraftHandoff.clear()
         val avatarCache = sp.edit()
         sp.all.keys.filter { it.startsWith(AVATAR_CACHE_PREFIX) }.forEach { avatarCache.remove(it) }
         avatarCache.apply()

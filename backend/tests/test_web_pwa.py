@@ -3715,7 +3715,8 @@ const flow = [];
 const statuses = [];
 let inflight = 0, peak = 0;
 const state = { messages: [], sessions: [], providers: [], me: { role: "user" } };
-const pref = { sessionId: SC.sessionId || "", provider: "p1" };
+const pref = { sessionId: SC.sessionId || "", provider: "p1", userId: "fixture-owner" };
+let messageViewEpoch = 0;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function beat(tag, ms, failStatus) {
   flow.push("start:" + tag);
@@ -3736,6 +3737,12 @@ async function ensureSession() { flow.push("call:ensureSession"); }
 const API = {
   async getSession(id) {
     await beat("getSession", SC.historyMs, SC.historyFail);
+    if (SC.switchWhileHistoryWait) {
+      messageViewEpoch += 1;
+      pref.userId = "new-owner";
+      pref.sessionId = "new-session";
+      state.messages = [{role:"user",content:"new scope"}];
+    }
     return { messages: SC.messages || [] };
   },
   async fileBlobUrl(id) {
@@ -3812,7 +3819,8 @@ def _run_boot_js(scenario: dict) -> dict:
     js = _js()
     emoji_decl = re.search(r"^const MESSAGE_REACTIONS = [^;]+;", js, re.M).group(0)
     snippet = emoji_decl + "\n" + "\n".join(_fn_text(js, n) for n in
-                        ("hydrateImageUrls", "messageMeta", "restore", "loadServerData"))
+                        ("hydrateImageUrls", "messageScope", "sameMessageScope", "messageMeta", "isServerEvent",
+                         "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")
     (d / "harness.cjs").write_text(_BOOT_JS_HARNESS, encoding="utf-8")
@@ -3861,6 +3869,15 @@ def test_the_three_boot_reads_go_out_at_the_same_time():
     for end in ("end:models", "end:sessions"):
         assert _at(fresh, "call:ensureSession") > _at(fresh, end), \
             f"建会话抢在 {end} 前面了：那一趟读的还是空清单"
+
+
+def test_late_boot_history_cannot_overwrite_a_new_identity_scope():
+    out = _run_boot_js({"sessionId": "s-1", "modelsMs": 30, "sessionsMs": 20,
+                        "historyMs": 10, "switchWhileHistoryWait": True,
+                        "messages": [{"role": "user", "content": "stale", "message_ref": "old-ref"}]})
+    assert out["threw"] is None
+    assert out["pointer"] == "new-session" and out["messages"] == 1
+    assert out["metadata"] == [{}], out
 
 
 def test_an_existing_pointer_skips_creating_a_session():

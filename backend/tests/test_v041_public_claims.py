@@ -29,3 +29,19 @@ def test_public_privacy_notice_names_service_access_and_external_provider_visibi
     assert '相关请求内容仍会发送给所选服务商' in notice
     assert '其他普通注册用户不能读取' in notice
     assert '应用里也没有一条把它们交给管理员的路' not in notice
+
+def test_readme_matches_natural_conversation_and_paired_release():
+    readme = (ROOT / 'README.md').read_text(encoding='utf-8')
+    assert '**0.43.0**' in readme and '**0.44.0**' in readme
+    assert '0.43.0（当前正式版）' not in readme
+    assert '0.44.0（候选，尚未发布）' not in readme
+    assert '正式安装包及已发布功能以 [Releases]' in readme
+    assert '取消独立排队面板' in readme and '普通对话气泡' in readme
+    assert '用户可主动选择任务补充要求' in readme
+    assert '待发送消息排序' not in readme and '接力与返回输入框编辑' not in readme
+    assert '不等同于系统推送' in readme
+    note = (ROOT / 'docs/releases/v0.44.0.md').read_text(encoding='utf-8')
+    assert '安装状态以正式发布清单为准' in note
+    assert '候选说明（尚未发布）' not in note
+    assert '已准入或在途的请求不能保证撤回' in note
+    assert '移除本机账号需确认具体账号' in note and '不删除服务器账号' in note

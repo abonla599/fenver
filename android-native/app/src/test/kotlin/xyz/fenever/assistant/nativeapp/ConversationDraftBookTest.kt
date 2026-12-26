@@ -48,6 +48,26 @@ class ConversationDraftBookTest {
         assertTrue(h.ready.isEmpty())
     }
 
+    @Test fun handoffRestoresOrdinaryTextWithoutReplyOrAttachmentAuthority() {
+        val old = Host("a")
+        old.input = Draft("alpha", 3)
+        old.reserve("photo")
+        old.book.selectReply("a", "ref")
+        old.input = Draft("quoted text")
+        val snapshot = old.book.ordinaryDraftValues()
+        assertEquals(Draft("alpha", 3), snapshot["a"])
+        assertFalse(snapshot.values.any { it.text == "quoted text" })
+        old.book.dispose()
+        val fresh = Host("a")
+        fresh.book.restoreOrdinaryDraftValues(snapshot)
+        assertEquals(Draft("alpha", 3), fresh.input)
+        assertTrue(fresh.book.rows.isEmpty())
+        assertFalse(fresh.book.isReplyActive("a", "ref"))
+        fresh.input = Draft("new live text")
+        fresh.book.restoreOrdinaryDraftValues(snapshot)
+        assertEquals("new live text", fresh.input.text)
+    }
+
     @Test fun newLocalAndAdoptionPreserveTheSameDraftCapture() {
         val h = Host()
         h.input = Draft("old")

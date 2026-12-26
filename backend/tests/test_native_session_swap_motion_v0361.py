@@ -1,4 +1,4 @@
-"""v0.36.1 动效批：会话切换「挤入卡片」（方案 A）的源码形状锁。
+"""动效批：会话切换「挤入卡片」的源码形状锁。
 
 射程（一条要求至少一把锁，全部打在剥掉注释后的代码文本上）：
 1. AnimatedContent 以会话 id 为 contentKey——流式 token/消息增长不换 key、不换卡；
@@ -64,12 +64,12 @@ def test_enter_exit_transform_offsets_and_scales_are_exact():
     c = _chat()
     spec = _block(c, "transitionSpec = {")
     # 新卡从抽屉侧（左）挤进来：初偏移 -12% 卡宽 + 0.96 起放 + 淡入
-    # （发版前审查批对齐口径：旧形状 -it/12≈-8.3% 与提案的 -12% 不符，改直写系数；
+    # （旧形状 -it/12≈-8.3% 与要求的 -12% 不符，改直写系数；
     # 乘积是 Float、偏移要 Int，.toInt() 收口也是形状的一部分，一并钉死）
     assert "initialOffsetX = { (-it * 0.12f).toInt() }" in spec, "入场偏移不再是 -12% 卡宽"
     assert "initialScale = 0.96f" in spec, "入场不再从 .96 放大"
     assert "fadeIn(" in spec, "入场丢了淡入"
-    # 旧卡向右退出：+18% 卡宽滑出 + 缩到 .94 + 淡出（旧 it/5=+20% 与提案 +18% 不符）
+    # 旧卡向右退出：+18% 卡宽滑出 + 缩到 .94 + 淡出（旧 it/5=+20% 与要求 +18% 不符）
     assert "targetOffsetX = { (it * 0.18f).toInt() }" in spec, "退场偏移不再是 +18% 卡宽"
     assert "targetScale = 0.94f" in spec, "退场不再缩小到 .94"
     assert "fadeOut(" in spec, "退场丢了淡出"
@@ -103,10 +103,15 @@ def test_new_card_z_index_above_old_and_old_card_is_snapshot():
 def test_leaving_card_interactions_are_all_live_gated():
     """退场那张卡是只读海报：快照的 index 拿不动全局列表，流式气泡/任务卡也不许画上旧卡。"""
     c = _chat()
-    body = _block(c, "val live = card.sid == sessionId")
+    # Focus-state lambdas can occur between the live-card declaration and its history list.
+    # Anchor the actual list body so every original per-action guard assertion remains in scope.
+    anchor = "verticalArrangement = Arrangement.spacedBy(22.dp)) {"
+    assert c.count(anchor) == 1
+    assert c.index("val live = card.sid == sessionId") < c.index(anchor)
+    body = _block(c, anchor)
     assert "if (!live || awaitingReplySync || !currentRow()) return@launch" in body and body.count("if (!editableRow()") >= 2 and "fun currentRow(): Boolean = live &&" in body, \
         "保存/删除/重生成的落地不再被 live 闸门拦住（旧卡一点就按快照 index 动全局）"
-    # v0.39 性能 A 包：挂载条件吃派生量 streamVisible（组合期不读正文），
+    # 性能 A 包：挂载条件吃派生量 streamVisible（组合期不读正文），
     # streamText 的字符串读取挪进 item 体内交给 StreamingBubble。
     assert "if (live && streamVisible) item {" in body, \
         "流式气泡没挂 live 闸门：新会话的字会画到旧卡上"

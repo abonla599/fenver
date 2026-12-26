@@ -4,6 +4,7 @@
 id 的陌生人。归属矩阵本身在 test_isolation.py，这里只管"落盘与重启后仍在"。
 """
 import json
+from datetime import datetime, timezone
 import sys
 from pathlib import Path
 
@@ -107,7 +108,11 @@ def test_public_projection_matches_the_list_and_hides_owner(tmp_path):
     assert set(detail) - set(summary) == {"messages"}, f"两份白名单漂移了：{sorted(detail)}"
     refs = [message["message_ref"] for message in detail["messages"]]
     assert len(set(refs)) == len(refs) and all(refs)
+    times = [m["created_at"] for m in detail["messages"]]
+    assert all(datetime.fromisoformat(t).utcoffset() == timezone.utc.utcoffset(None) for t in times)
     assert detail["messages"] == [
-        {"role": "user", "content": "你好", "message_ref": refs[0], "reaction": None},
+        {"role": "user", "content": "你好", "message_ref": refs[0], "reaction": None,
+         "created_at": times[0]},
         {"role": "assistant", "content": "在的", "message_id": "m-1",
-         "memory_ids": ["mem-1"], "message_ref": refs[1], "reaction": None}], "既有正文和反馈归属不许改变"
+         "memory_ids": ["mem-1"], "message_ref": refs[1], "reaction": None,
+         "created_at": times[1]}], "既有正文和反馈归属不许改变"

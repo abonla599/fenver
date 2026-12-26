@@ -27,6 +27,7 @@ import xyz.fenever.assistant.core.ExportName
 import xyz.fenever.assistant.nativeapp.export.TicketRedeemTransport
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.ConnectionPool
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -44,7 +45,7 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
 
 @Serializable data class AuthResult(val token: String = "", val user_id: String = "",
                                     val username: String = "", val role: String = "user",
-                                    // v0.34.0：登录/注册那一刻服务端同时发的续命凭据。
+                                    // 登录/注册那一刻服务端同时发的续命凭据。
                                     // 存量账号重新登录之前，这个字段一直是空串（判据 8）。
                                     val device_secret: String = "")
 @Serializable data class MeResult(val user_id: String = "", val username: String = "",
@@ -72,33 +73,36 @@ internal class MessageScope(val owner: String, val server: String,
                                        val message_id: String? = null,
                                        val model: String? = null,
                                        val attachments: List<AttachmentDto>? = null,
-                                       // v0.29.0 过程留痕：步的形状异构（按 kind 分四种），
+                                       // 过程留痕：步的形状异构（按 kind 分四种），
                                        // 原样收进 JsonObject 最省也最不丢字段；界面层再翻译成
                                        // UI 模型。json 开了 ignoreUnknownKeys（见 Api.json），
                                        // 服务端将来给步加键，老包也只是看不懂而不是解崩。
                                        val trace: List<JsonObject>? = null,
                                        val message_ref: String? = null, val reaction: String? = null,
-                                       val reply_to: ReplyTarget? = null)
+                                       val reply_to: ReplyTarget? = null,
+                                       val task_result_id: String? = null,
+                                       val reply_user_ref: String? = null,
+                                       val automation_id: String? = null,
+                                       val automation_event_id: String? = null,
+                                       val created_at: String? = null)
 @Serializable data class SessionDetail(val session_id: String = "", val title: String = "新对话",
                                        val created_at: String = "", val model: String = "",
                                        val messages: List<StoredMessage> = emptyList())
-/* v0.39.x 驾驶舱 Task 10：模型卡的原料。新增的思考五格全部带默认值——旧服务端
- * （Task 8/9 之前构建的包）的 /v1/models 根本没有这些键，缺省必须解得开、且不能
+/* 模型卡字段。思考参数带默认值；旧服务端 /v1/models 可能不含这些键，缺省必须解得开、且不能
  * 替服务端说话：默认态只能是「不支持思考 + 改不动」。这与 Done.usage 同一容错纪律
  * （锁：backend/tests/test_v0391_native_cockpit.py 逐格钉 `= 默认值`）。
- * priced/multiplier 是 v0.25 R4b 就在目录里的两格，本单只是把它们接进模型行
+ * priced/multiplier 是目录中的字段，用于模型行
  * （选模型时真正比的两个数：能带多少历史、花多少）。
  *
- * 修复轮 1（I-1）：`multiplier` 必须是**可空** `String? = null`。服务端那一格出自
+ * `multiplier` 必须是**可空** `String? = null`。服务端那一格出自
  * `credits.multiplier_label`，它对 `per_call` 定价**返回 None**（`credits.py` 里明写
- * "per_call → None（不显示倍率，D24）"），而下面的 `json` 只开了 `ignoreUnknownKeys`、
+ * "per_call → None（不显示倍率）"），而下面的 `json` 只开了 `ignoreUnknownKeys`、
  * **没有**开 `coerceInputValues` ⇒ 显式 `null` 撞非空 `String` 会抛 JsonDecodingException
  * ⇒ 整份 `/v1/models` 解不开 ⇒ 手机端「没有可用的模型」，选模型与预算全废。
- * 现网两条今天都是 `priced=false, multiplier="?x"`，所以这颗雷还没被踩到，但只要有
- * 人建一条 per_call 定价就会炸。同一纪律的既有落点：`ModelsResult.default`、
+ * per_call 定价会返回 null；同一空值兼容规则也适用于：`ModelsResult.default`、
  * `StoredMessage.message_id/model`、`Done.usage`——它们正是为这条规则才写成可空。
  * 不在这里开 `coerceInputValues`：那会一次性改掉全站所有 DTO 的"null 当缺省值"语义，
- * 需要单独一票（本单只把这一格的形状钉对）。 */
+ * 此处只定义字段形状。 */
 @Serializable data class ModelInfo(val id: String = "", val name: String = "",
                                    val model: String = "", val supports_vision: Boolean = false,
                                    val usable: Boolean = true, val default: Boolean = false,
@@ -117,7 +121,7 @@ internal class MessageScope(val owner: String, val server: String,
                                     val kind: String = "", val mime: String = "",
                                     val size: Long = 0)
 @Serializable data class ChatReply(val reply: String = "", val message_id: String = "")
-/* v0.39.x 驾驶舱：done 帧的可选 usage（本轮计费口径的结算值，
+/* done 帧的可选 usage（本轮计费口径的结算值，
    backend/app/core/stream_events.py 的 done_frame(usage=…) 是发端）。
    字段与服务端 streaming.billed 的键一一对应；老服务端不发 usage 键——
    ChatEvent.Done.usage 就是 null，收尾链路一律不依赖它。
@@ -131,7 +135,7 @@ internal class MessageScope(val owner: String, val server: String,
    user_feedback_storage.submit）。编号是 FB-xxxxxx 形，用户自己留存、管理员按它定位。 */
 @Serializable data class UserFeedbackResult(val id: String = "", val created_at: String = "")
 
-/* 日程（v0.23 R3）：与服务端 app/main.py 的 /v1/schedule 两面同形。
+/* 日程：与服务端 app/main.py 的 /v1/schedule 两面同形。
    GET 回 {day, items, days}，PUT 回 {day, items, count}——PUT 的响应里**没有** days，
    所以"哪些天有安排"这一份要客户端自己补（见 ui/ScheduleUi.kt 的保存分支）。
    id 只在 GET 那份里有意义（整天 PUT 会重新发号），客户端不拿它做任何判断。 */
@@ -144,14 +148,14 @@ internal class MessageScope(val owner: String, val server: String,
                                             val items: List<ScheduleItemDto> = emptyList(),
                                             val count: Int = 0)
 
-/* /v1/chat/stream 的帧集合（v0.29.0 定稿，唯一真源是 backend/app/core/stream_events.py，
+/* /v1/chat/stream 的帧集合（，唯一真源是 backend/app/core/stream_events.py，
    与网页 api.js 那份内核逐条对齐）。完整八类帧，按出现序：
      start(message_id,model) → thinking(text)* → tool_call(id,name,label,arguments|arguments_text)
      → tool_result(id,name,ok,summary,elapsed_ms,truncated) → search(id,query,results[,source])
      → content(text)* → done(full_text,message_id,model[,trace]) / error(message)。
    旧的 start/content/done/error 字段一个都不动（两个客户端都按 data.type 分发，
-   改了名字会先打断线上）；thinking/tool_call/tool_result/search 是 v0.29.0 新增；
-   cancelled/cannot_resume 是被服务端显式发出的停止/续播帧（v0.25 R3b），
+   改了名字会先打断线上）；thinking/tool_call/tool_result/search 是 新增；
+   cancelled/cannot_resume 是被服务端显式发出的停止/续播帧，
    以及"看不懂的帧不再静默丢"这一型（ChatEvent.Unknown）。
 
    trace 步（done.trace 与会话历史里存的是同一套形状）按 kind 区分：
@@ -161,14 +165,15 @@ internal class MessageScope(val owner: String, val server: String,
    终帧纪律：cancelled 与 cannot_resume **都不是终止帧**——它们是 done 之前的一帧，
    必须等随后那条 type:"done" 收尾。停/续不上的信息全进 done 的新字段
    （status/stopped_reason/resumable），旧骨架 full_text/message_id/model 不变。 */
-/* 一条搜索命中（v0.29.0）：title/url/snippet 全是第三方可控文本，界面只当字面量渲染；
+/* 一条搜索命中：title/url/snippet 全是第三方可控文本，界面只当字面量渲染；
    url 服务端已把非 http(s) 抹成空串，客户端仍要自校验之后才允许挂点击。 */
 data class SearchHit(val title: String, val url: String, val snippet: String)
 
 sealed class ChatEvent {
-    data class Start(val runId: String, val messageId: String, val model: String) : ChatEvent()
+    data class Start(val runId: String, val messageId: String, val model: String,
+                     val userMessageRef: String? = null) : ChatEvent()
     data class Content(val text: String) : ChatEvent()
-    // v0.29.0 过程帧：思考文本（服务端已按 120 字/0.4 秒攒片）、工具一头一尾、搜索命中。
+    // 过程帧：思考文本（服务端已按 120 字/0.4 秒攒片）、工具一头一尾、搜索命中。
     data class Thinking(val text: String) : ChatEvent()
     // 参数合法 JSON 时进 arguments（逐键字符串），否则退化成 arguments_text 整段。
     data class ToolCall(val id: String, val name: String, val label: String,
@@ -180,7 +185,7 @@ sealed class ChatEvent {
     data class Search(val id: String, val query: String,
                       val results: List<SearchHit>,
                       val source: String = "") : ChatEvent()
-    // v0.31 审批层：服务端发来的确认请求。客户端据此显示确认卡片，用户允许/拒绝后
+    // 审批层：服务端发来的确认请求。客户端据此显示确认卡片，用户允许/拒绝后
     // POST /v1/approval/confirm。票据一次性消费，超时作废。
     data class ApprovalRequest(val ticketId: String, val toolName: String,
                                val planSummary: String,
@@ -190,7 +195,7 @@ sealed class ChatEvent {
     // 这条连接追不上服务端缓冲（这一轮续不上了）：同样等随后的 done 收尾，不单独终结。
     data class CannotResume(val message: String) : ChatEvent()
     // trace：服务端裁过的权威步序（含 omitted），老服务端不发这字段就是空表。
-    // usage（v0.39.x 驾驶舱）：本轮计费口径的结算值；老服务端不发就是 null，
+    // usage：本轮计费口径的结算值；老服务端不发就是 null，
     // 收尾与落账都不许依赖它（context_meter 的校准读它只为画环）。
     data class Done(val fullText: String, val messageId: String, val model: String,
                     val status: String, val stoppedReason: String, val resumable: Boolean,
@@ -201,7 +206,7 @@ sealed class ChatEvent {
     data class Unknown(val type: String) : ChatEvent()
 }
 
-/* 断线不重跑整轮的可续播参数（v0.25 安卓 · T2.4/T2.8），与网页 api.js 逐字/逐值对齐：
+/* 断线不重跑整轮的可续播参数，与网页 api.js 逐字/逐值对齐：
    - STREAM_RESUME_STATUS 是断线重连那一句人话，全场只有一份，界面直接落状态条。
    - STREAM_RESUME_MAX_ATTEMPTS=5、BACKOFF_BASE_MS=500 是重连的次数上限与退避起始，
      与网页一致。**上限不是省钱旋钮**：宽限期长短与花销由服务端的轮次边界钱闸决定，
@@ -230,7 +235,7 @@ object Api {
         .writeTimeout(2, TimeUnit.MINUTES)
         .build()
 
-    /* v0.28.2 冷启动「等半天才出模型」的那条线：上面 5 分钟读超时是为流式设的，
+    /* 冷启动「等半天才出模型」的那条线：上面 5 分钟读超时是为流式设的，
      * 但元数据 GET（模型清单/会话列表/身份/健康戳）都是几 KB 的 JSON——弱网或链路
      * 被网关劫持时它们照样挂满五分钟，把"打开软件后一直不能用"钉死在这里。
      * GET 单列一条快线：连接 10 秒、读 15 秒封顶；POST/PUT/DELETE、上传与票据字节
@@ -241,6 +246,10 @@ object Api {
         .readTimeout(15, TimeUnit.SECONDS)
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .build()
+
+    // Only the already-existing second read attempt uses a fresh idle-free pool.
+    private val freshMetaClient = metaClient.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
+    private val canonicalMetadataRead = ScopedMetadataRead(metaClient)
 
     private fun failDetail(body: String, status: Int): String =
         runCatching {
@@ -398,7 +407,7 @@ object Api {
         for (attempt in 0 until 2) {
             if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
             try {
-                metaClient.newCall(req).execute().use { res ->
+                (if (attempt == 0) metaClient.newCall(req) else freshMetaClient.newCall(req)).execute().use { res ->
                     val text = res.body?.string() ?: ""
                     if (!res.isSuccessful) throw ApiException(res.code, failDetail(text, res.code))
                     if (scope != null) SessionRenew.noteExpiry(scope, res.header("X-Token-Expires-In"), res.code)
@@ -460,13 +469,6 @@ object Api {
     internal suspend fun me(identity: RenewalIdentity): MeResult =
         json.decodeFromString(call("/v1/auth/me", expectedIdentity = identity))
 
-    /** 手工令牌收编：POST /v1/auth/adopt 用头凭据换回真实身份（响应与 /v1/auth/me 同形）。 */
-    suspend fun adopt(token: String): MeResult =
-        json.decodeFromString<MeResult>(call("/v1/auth/adopt", "POST", null, token))
-
-    internal suspend fun adopt(token: String, expectedIdentity: RenewalIdentity): MeResult =
-        json.decodeFromString<MeResult>(call("/v1/auth/adopt", "POST", null, token, expectedIdentity))
-
     /** 撤销指定那一枚令牌（删掉清单里某个人时用它自己的令牌，不当场切换身份）。 */
     suspend fun logout(tokenOverride: String) {
         call("/v1/auth/logout", "POST", "{}", tokenOverride)
@@ -499,6 +501,18 @@ object Api {
 
     private suspend fun messageRequest(path: String, body: String?, method: String,
                                        scope: MessageScope): String {
+        if (ScopedMetadataRead.admits(path, body, method)) {
+            val metadata = try {
+                withContext(Dispatchers.IO) {
+                    canonicalMetadataRead.read(path, scope.server, scope.token, scope::current)
+                }
+            } catch (_: TaskWriteScopeChanged) {
+                throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+            }
+            if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
+            if (metadata.code !in 200..299) throw ApiException(metadata.code, failDetail(metadata.text, metadata.code))
+            return metadata.text
+        }
         val response = try {
             withContext(Dispatchers.IO) {
                 taskWriteTransport.exchangeMethod(path, body, scope.server, scope.token, method, scope::current)
@@ -604,7 +618,7 @@ object Api {
         sessionApi.getSessionForExport(id, identity)
 
     /**
-     * 匿名兑换票据字节流（v0.23 T2.5 的 DownloadManager 替代路）。
+     * 匿名兑换票据字节流（的 DownloadManager 替代路）。
      *
      * 不带 Authorization：与网页 location.href 同一身份——链接本身就是凭据。
      * 顺手带过期 token 反而会被鉴权门误伤，网页侧从来不带，这里逐字对齐。
@@ -635,14 +649,10 @@ object Api {
     // ---------- 模型清单 ----------
     suspend fun models(): ModelsResult = callJson("/v1/models")
 
-    // ---------- 模型服务（供应商）：与 api.js 同一组路径 ----------
-    /* /v1/providers 仅管理员；自助面 /v1/me/providers 仅本人。
-       原生侧只消费 /v1/me/providers 的 {shared, mine, default, presets} 与
-       管理员的共享增删改（网页 paneProviders 的按钮集合一字不差搬过来）。 */
+    // ---------- 个人模型服务 ----------
+    /* 消费端只读共享目录，个人配置与个人默认均通过 /v1/me/providers。 */
     suspend fun myProviders(): JsonObject =
         json.parseToJsonElement(call("/v1/me/providers")).jsonObject
-    suspend fun providers(): JsonObject =
-        json.parseToJsonElement(call("/v1/providers")).jsonObject
     suspend fun addMyProvider(rec: JsonObject) { call("/v1/me/providers", "POST", rec.toString()) }
     suspend fun updateMyProvider(id: String, rec: JsonObject) {
         call("/v1/me/providers/" + enc(id), "PUT", rec.toString())
@@ -654,30 +664,18 @@ object Api {
     }
     suspend fun testMyProvider(id: String): JsonObject =
         json.parseToJsonElement(call("/v1/me/providers/" + enc(id) + "/test", "POST")).jsonObject
-    suspend fun setDefaultProvider(id: String) {
-        call("/v1/providers/" + enc(id) + "/default", "POST")
-    }
-    suspend fun testProvider(id: String): JsonObject =
-        json.parseToJsonElement(call("/v1/providers/" + enc(id) + "/test", "POST")).jsonObject
-    suspend fun testProviderDraft(rec: JsonObject): JsonObject =
-        json.parseToJsonElement(call("/v1/providers/test", "POST", rec.toString())).jsonObject
 
     /** /health 免鉴权；build 字段 = 服务端构建戳（构建时由 git tag 烘进包里）。
-     *  v0.34.2 起原生「关于 → 版本」不再显示它：手机上的那一行只报能装的那一版，
+     *  原生「关于 → 版本」不再显示它：手机上的那一行只报能装的那一版，
      *  而 build 的形状就是 vX.Y.Z，摆在一起会被读成第二个可安装版本。
      *  字段本身与这条端点都没动（换包验收、tools\pre_tag_gate.py、网页侧「关于」都读它）。 */
     suspend fun health(): JsonObject =
         json.parseToJsonElement(call("/health")).jsonObject
-    // v0.23 T1.8：这里不再有 latestRelease()——检查更新改走自建服务端的
+    // 这里不再有 latestRelease()——检查更新改走自建服务端的
     // GET /v1/update/info（唯一下载入口，见 update/Updater.kt）；客户端直连
-    // api.github.com 是 v0.22 那类「GitHub 漂了自家不漂」事故的入口，封死。
+    // api.github.com 是 那类「GitHub 漂了自家不漂」事故的入口，封死。
     suspend fun testMyProviderDraft(rec: JsonObject): JsonObject =
         json.parseToJsonElement(call("/v1/me/providers/test", "POST", rec.toString())).jsonObject
-    suspend fun addProvider(rec: JsonObject) { call("/v1/providers", "POST", rec.toString()) }
-    suspend fun updateProvider(id: String, rec: JsonObject) {
-        call("/v1/providers/" + enc(id), "PUT", rec.toString())
-    }
-    suspend fun deleteProvider(id: String) { call("/v1/providers/" + enc(id), "DELETE") }
 
     internal suspend fun models(identity: RenewalIdentity): ModelsResult =
         json.decodeFromString(call("/v1/models", expectedIdentity = identity))
@@ -685,9 +683,6 @@ object Api {
         json.parseToJsonElement(call("/v1/me/providers", expectedIdentity = identity)).jsonObject
     internal suspend fun setMyDefaultProvider(id: String, scope: MessageScope) {
         messageRequest("/v1/me/providers/default", obj(listOf("provider_id" to s(id))), "POST", scope)
-    }
-    internal suspend fun setDefaultProvider(id: String, scope: MessageScope) {
-        messageRequest("/v1/providers/" + enc(id) + "/default", null, "POST", scope)
     }
     internal suspend fun addMyProvider(rec: JsonObject, scope: MessageScope) {
         messageRequest("/v1/me/providers", rec.toString(), "POST", scope)
@@ -702,19 +697,6 @@ object Api {
         json.parseToJsonElement(messageRequest("/v1/me/providers/" + enc(id) + "/test", null, "POST", scope)).jsonObject
     internal suspend fun testMyProviderDraft(rec: JsonObject, scope: MessageScope): JsonObject =
         json.parseToJsonElement(messageRequest("/v1/me/providers/test", rec.toString(), "POST", scope)).jsonObject
-    internal suspend fun addProvider(rec: JsonObject, scope: MessageScope) {
-        messageRequest("/v1/providers", rec.toString(), "POST", scope)
-    }
-    internal suspend fun updateProvider(id: String, rec: JsonObject, scope: MessageScope) {
-        messageRequest("/v1/providers/" + enc(id), rec.toString(), "PUT", scope)
-    }
-    internal suspend fun deleteProvider(id: String, scope: MessageScope) {
-        messageRequest("/v1/providers/" + enc(id), null, "DELETE", scope)
-    }
-    internal suspend fun testProvider(id: String, scope: MessageScope): JsonObject =
-        json.parseToJsonElement(messageRequest("/v1/providers/" + enc(id) + "/test", null, "POST", scope)).jsonObject
-    internal suspend fun testProviderDraft(rec: JsonObject, scope: MessageScope): JsonObject =
-        json.parseToJsonElement(messageRequest("/v1/providers/test", rec.toString(), "POST", scope)).jsonObject
 
     // ---------- 附件 ----------
     private val attachmentTransport = AttachmentTransport(client)
@@ -793,7 +775,7 @@ object Api {
         return if (persona.isNotEmpty()) listOf(ChatMessageDto("system", persona)) + msgs else msgs
     }
 
-    /* ---------------- 驾驶舱纯函数（Task 6，与网页 app.js 同一公式） ----------------
+    /* ---------------- 纯函数（，与网页 app.js 同一公式） ----------------
      * 单位口径钉死：下面三个函数的入参与返回一律是 **token 原值**（estimateTokens
      * 的量纲）；K 只出现在调用方的显示与预算读数处，换算必须显式 ×1000 / 除 1000。
      * 函数名沿用网页的 calibrateUsedK——名里的 K 是历史包袱，语义是 token，别被名字带偏。 */
@@ -850,20 +832,29 @@ object Api {
 
     suspend fun chat(payload: String): ChatReply = callJson("/v1/chat", "POST", payload)
 
-    suspend fun feedback(messageId: String, rating: Int) {
-        call("/v1/feedback", "POST",
-            obj(listOf("message_id" to s(messageId), "rating" to JsonPrimitive(rating))))
-    }
+    internal suspend fun scopedModelFeedback(sessionId: String, messageRef: String, messageId: String,
+                                              rating: Int, scope: MessageScope): ModelFeedbackReceipt =
+        ScopedModelFeedbackApi { path, body -> messageRequest(path, body, "POST", scope) }
+            .submit(sessionId, messageRef, messageId, rating)
 
-    /* 意见反馈 → 管理员收集页（v0.27）。图片先经 /v1/uploads 传上去拿到 upload id，
+    /* 意见反馈 → 反馈处理。图片先经 /v1/uploads 传上去拿到 upload id，
        再把 id 随 text/email 一起提交；服务端在 submit 时把图复制进反馈目录，
        与用户后来删不删自己那份附件无关。空白邮箱不发出去（obj 会跳过 null）。 */
-    suspend fun submitUserFeedback(text: String, email: String,
-                                   imageIds: List<String>): UserFeedbackResult =
-        callJson("/v1/user-feedback", "POST", obj(listOf(
-            "text" to s(text),
+    internal suspend fun submitUserFeedback(text: String, email: String, imageIds: List<String>,
+                                             scope: MessageScope, selectionCurrent: () -> Boolean): UserFeedbackResult {
+        val body = obj(listOf("text" to s(text),
             "email" to email.trim().takeIf { it.isNotEmpty() }?.let { s(it) },
-            "images" to arr(imageIds.ifEmpty { null }))))
+            "images" to arr(imageIds.ifEmpty { null })))
+        fun current() = scope.current() && selectionCurrent()
+        val response = try { withContext(Dispatchers.IO) {
+            taskWriteTransport.exchange("/v1/user-feedback", body, scope.server, scope.token, ::current)
+        } } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "账号或页面已变化，请重新提交反馈。")
+        }
+        if (!current()) throw ApiException(409, "账号或页面已变化，请重新提交反馈。")
+        if (response.code !in 200..299) throw ApiException(response.code, failDetail(response.text, response.code))
+        return json.decodeFromString(response.text)
+    }
 
     /* "停止"终于是一个动作，不再只是关页面/断连的副作用：带 run_id 打服务端取消，
        翻标志、尽力当场关上游、下一个付费轮不发生（见 core/stream_runs.py + main.py 的 cancel 端点）。
@@ -877,7 +868,7 @@ object Api {
         messageRequest("/v1/chat/stream/" + enc(runId) + "/cancel", null, "POST", scope)
     }
 
-    /* v0.31 审批层：一次性票据确认。与网页 api.js 的 confirmApproval / getApprovalStatus
+    /* 审批层：一次性票据确认。与网页 api.js 的 confirmApproval / getApprovalStatus
      * 同一条路径。decision 只接受 "allow" / "reject"；票据超时或已消费时服务端返回 404。 */
     suspend fun confirmApproval(ticketId: String, decision: String): String {
         val body = buildJsonObject {
@@ -910,6 +901,12 @@ object Api {
         write = ::taskWrite,
     )
 
+    internal fun scheduledActions(identity: RenewalIdentity) = ScheduledActionRepository(
+        identity,
+        read = { path, expected -> call(path, expectedIdentity = expected) },
+        write = ::taskWrite,
+    )
+
     private val taskWriteTransport = TaskWriteTransport(client)
 
     private suspend fun taskWrite(path: String, body: String?, identity: RenewalIdentity): String {
@@ -934,7 +931,7 @@ object Api {
         return response.text
     }
 
-    /* 续播内核的一次游标累加（v0.25 安卓 · T2.4/T2.8）。这几个状态跨多次重开存活：
+    /* 续播内核的一次游标累加。这几个状态跨多次重开存活：
        run_id 给"停止"当目标、lastEventId 给续播当凭据、resumable 一旦被 cannot_resume 置
        false 就不再尝试续播、terminal 收到 done/error 才止住重连。 */
     private class StreamResumeState {
@@ -951,12 +948,13 @@ object Api {
        同一条流端点，服务端据此只补缓冲帧、不叫模型不记账。POST 无法用 EventSource，
        所以续播凭据由这里手动塞进头里（协议上这是 SSE 的合法用法）。
        body 每次照发（与网页 api.js 的 open 逐字同语义）：路由是 POST-only，Builder 不挂
-       方法就是 GET——v0.25.0 壳在这里漏过一次 .post()，线上整轮 405。 */
+       方法就是 GET——壳在这里漏过一次 .post()，线上整轮 405。 */
     private val streamTransport = ScopedStreamTransport(client)
 
-    private fun openStream(payload: String, lastEventId: String?, scope: MessageScope): okhttp3.Response {
+    private fun openStream(payload: String, lastEventId: String?, scope: MessageScope,
+                           requestAttempt: StreamRequestAttempt?): okhttp3.Response {
         return try {
-            streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)
+            streamTransport.open(payload, lastEventId, scope.server, scope.token, requestAttempt, scope::current)
         } catch (_: TaskWriteScopeChanged) {
             throw ApiException(409, "账号或服务器已变化，请刷新会话。")
         }
@@ -968,7 +966,8 @@ object Api {
     internal fun streamChat(payload: String,
                    onStatus: ((String) -> Unit)? = null,
                    onRun: ((String) -> Unit)? = null,
-                   messageScope: MessageScope? = null): Flow<ChatEvent> {
+                   messageScope: MessageScope? = null,
+                   requestAttempt: StreamRequestAttempt? = null): Flow<ChatEvent> {
         val scope = messageScope ?: Prefs.requestCapture().let {
             MessageScope(it.identity.owner, it.identity.server, it.takeIf { c -> c.token.isNotEmpty() })
         }
@@ -1008,7 +1007,7 @@ object Api {
                     // Once any reconnect is attempted, never allow a null cursor.
                     if (attempt > 0 && cursor == null) needHistory()
                     val res = try {
-                        openStream(payload, cursor, scope)
+                        openStream(payload, cursor, scope, requestAttempt)
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: java.io.IOException) {
@@ -1082,7 +1081,7 @@ object Api {
     }
 
     /* 单帧分发：先累加游标与 run_id（停止/续播都认它），再按 data.type 落成 ChatEvent。
-       旧事件名 start/content/done/error 原样保留；v0.29.0 新增 thinking/tool_call/
+       旧事件名 start/content/done/error 原样保留；新增 thinking/tool_call/
        tool_result/search 四臂（字段口径以 core/stream_events.py 为唯一真源）；
        cancelled/cannot_resume 是 done 之前的非终帧；认不出的帧不静默丢——落一个
        ChatEvent.Unknown 上报，同时不打断正常收尾。新臂全部用「取不到就给空值」的
@@ -1118,7 +1117,8 @@ object Api {
         val iOf: (JsonObject, String) -> Int =
             { o2, k -> (o2[k] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0 }
         when (val type = o["type"]?.jsonPrimitive?.contentOrNull) {
-            "start" -> col.emit(ChatEvent.Start(st.runId, str("message_id"), str("model")))
+            "start" -> col.emit(ChatEvent.Start(st.runId, str("message_id"), str("model"),
+                (o["user_message_ref"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull))
             "content" -> col.emit(ChatEvent.Content(str("text")))
             "thinking" -> col.emit(ChatEvent.Thinking(sOf(o, "text")))
             "tool_call" -> {
@@ -1200,7 +1200,7 @@ object Api {
             obj(listOf("memory_ids" to arr(ids))))
     }
 
-    // ---------- 日程（v0.23 R3 · T2.7）：与 api.js 的 getSchedule/putSchedule 同两条路 ----------
+    // ---------- 日程：与 api.js 的 getSchedule/putSchedule 同两条路 ----------
     /* 归属人只从凭据里来：这里不拼任何 user_id，服务端按 token 认人（与
        backend/app/core/schedule.py 的"归属人只从凭据里来"同一个口径）。
        day 传空 = 问服务端"今天"，回来的 day 字段就是这一页的锚点（R3-AC-3）。 */
@@ -1224,7 +1224,7 @@ object Api {
             }.toString()))
     }
 
-    /* ---------- v0.40 移动端感知（只读） ---------- */
+    /* ---------- 移动端感知（只读） ---------- */
 
     /* 上传一份设备侧已脱敏的快照。body 由 core.DeviceContextPayload.build() 产出——
      * 这里刻意只收成品字符串：让 Api 自己拼 JSON，脱敏那一道就多了一个可以绕过的地方。

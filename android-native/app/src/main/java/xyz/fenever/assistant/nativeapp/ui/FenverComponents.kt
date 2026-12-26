@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import xyz.fenever.assistant.nativeapp.theme.FenverTokens
 
 /* 部件改版只改变形状、触区与边线；颜色直接使用官网同源的原 MaterialTheme 色板。
  * 禁止对组件表面二次调色，以免侧栏、顶栏等悄悄偏离原墨绿色。 */
@@ -164,6 +165,8 @@ fun FenverButton(
         modifier = modifier.heightIn(min = 48.dp).semantics { role = Role.Button },
         shape = MaterialTheme.shapes.medium,
         color = background,
+        border = if (enabled && kind == FenverButtonKind.Secondary)
+            BorderStroke(1.dp, FenverTokens.ControlOutline) else null,
         contentColor = ink.copy(alpha = if (enabled) 1f else 0.5f),
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
@@ -297,9 +300,7 @@ fun FenverSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
     inline: Boolean = false,
-    // v0.41：壳的底色可覆盖。录音卡传页面底色（background），让「卡片 → 窗口底 →
-    // 底部导轨」三处同一个色阶，从卡片顶一路连续到屏幕底——用户真机截图里的
-    // 「语音输入还是没有填满」就是 surface 与 background 两个色阶接缝造成的。
+    // 录音卡传页面底色（background），使卡片、窗口底与底部导轨颜色一致。
     color: Color = MaterialTheme.colorScheme.surface,
     content: @Composable ColumnScope.() -> Unit,
 ) {

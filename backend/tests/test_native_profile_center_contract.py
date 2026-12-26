@@ -1,4 +1,4 @@
-"""One owner-scoped settings center for both avatar and drawer gear."""
+"""One owner-scoped host, direct profile for avatar and settings root for drawer gear."""
 from pathlib import Path
 
 UI = Path(__file__).resolve().parents[2] / "android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui"
@@ -8,8 +8,8 @@ SETTINGS = (UI / "SettingsUi.kt").read_text(encoding="utf-8")
 HOST = CHAT.split("if (accountPageHostVisible(", 1)[1].split("private fun Modifier.blockRecordingHistoryTouches", 1)[0]
 
 
-def test_avatar_and_gear_enter_one_settings_root_without_mutating_chat():
-    assert "onOpenAccount = { openSettingsCenter() }" in CHAT
+def test_avatar_and_gear_enter_same_host_at_distinct_routes_without_mutating_chat():
+    assert "onOpenAccount = { openSettingsCenter(DIRECT_ACCOUNT_DETAILS) }" in CHAT
     assert "onSettings = { openSettingsCenter(fromDrawer = true) }" in CHAT
     # Inspect the complete helper, including the synchronized current account guard.
     callback = CHAT.split('fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false)', 1)[1].split("setSettingsPage(page)", 1)[0]
@@ -83,5 +83,8 @@ def test_nested_account_switch_preserves_details_origin():
     assert 'ACCOUNTS_FROM_DETAILS = "account-details/accounts"' in NAV
     assert 'currentPage == "account-details" && requested == "accounts" -> ACCOUNTS_FROM_DETAILS' in NAV
     assert 'currentPage == ACCOUNTS_FROM_DETAILS && requested == "" -> "account-details"' in NAV
-    assert 'if (route == ACCOUNTS_FROM_DETAILS) "accounts" else route' in NAV
+    assert 'ACCOUNTS_FROM_DETAILS, ACCOUNTS_FROM_DIRECT -> "accounts"' in NAV
+    assert 'DIRECT_ACCOUNT_DETAILS -> "account-details"' in NAV
+    assert 'currentPage == DIRECT_ACCOUNT_DETAILS && requested == "" -> null' in NAV
+    assert 'currentPage == ACCOUNTS_FROM_DIRECT && requested == "" -> DIRECT_ACCOUNT_DETAILS' in NAV
     assert "page = settingsContentPage(displayedRoute.page)" in CHAT

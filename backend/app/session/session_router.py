@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 from app.core.authz import CurrentPrincipal, Principal
 from app.core.limits import MAX_SESSION_MESSAGES
 from app.core.pathmask import hide_paths
-from app.session.session_store import REACTION_EMOJI, SessionLimitError, SessionStore
+from app.session.session_store import (REACTION_EMOJI, SessionLimitError, SessionStore,
+                                       SessionMessageConflict)
 
 
 class SessionMessagesRequest(BaseModel):
@@ -76,6 +77,8 @@ class SessionRoutes:
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与后端一致。"""
         try:
             replaced = self._get_store().replace(session_id, principal.user_id, req.messages)
+        except SessionMessageConflict as e:
+            raise HTTPException(status_code=409, detail=hide_paths(str(e))) from e
         except SessionLimitError as e:
             # 422 而不是 404：replace 返回 False 的含义是"没有这条会话"，而超限是
             # "这条会话存在，但你给的这份历史存不下"。混成 404 只会让客户端把一次

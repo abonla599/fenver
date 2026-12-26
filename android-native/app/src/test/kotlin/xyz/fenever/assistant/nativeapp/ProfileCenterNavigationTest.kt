@@ -46,6 +46,21 @@ class ProfileCenterNavigationTest {
         }
     }
 
+    @Test fun directAvatarRouteBackReturnsToChatAndNestedAccountsToProfile() {
+        val direct = SettingsRoute(DIRECT_ACCOUNT_DETAILS)
+        assertEquals("account-details", settingsContentPage(direct.page))
+        assertTrue(accountAvatarRouteAllowsEditing(direct.page))
+        assertNull(settingsBackDestination(direct.page))
+        val nested = SettingsRoute(settingsDestination(direct.page, "accounts")!!)
+        assertEquals("accounts", settingsContentPage(nested.page))
+        assertFalse(accountAvatarRouteAllowsEditing(nested.page))
+        assertEquals(direct.page, settingsBackDestination(nested.page))
+        assertNull(settingsBackDestination(settingsBackDestination(nested.page)!!))
+        assertFalse(accountPageHostVisible(direct, false))
+        assertFalse(accountPageHostVisible(nested, false))
+        assertEquals("", settingsBackDestination("account-details"))
+    }
+
     @Test fun nestedAccountSwitchReturnsToDetailsAndNormalAccountsToRoot() {
         val nested = settingsDestination("account-details", "accounts")!!
         assertEquals("accounts", settingsContentPage(nested))

@@ -62,7 +62,7 @@ def test_followups_only_for_canonical_completed_turn():
     assert "candidate.messageRef?.takeIf { it.isNotBlank() }" in COORDINATOR
     assert "followUps.modelKey(sessionId, sessionEpoch, finalAssistant)" in UI
     assert "if (ready.model != proof || ready.local != proof ||" in COORDINATOR
-    assert "followUps.recordSettled(sidAtSend, epochAtSend, messages.lastOrNull())" in UI
+    assert "followUps.recordSettled(sidAtSend, epochAtSend, latestCanonical)" in UI
     assert "followUps.recordReopened(id, ticket.epoch, messages.lastOrNull())" in UI
     assert "ready = Ready(local = proof, model = proof)" in COORDINATOR
     assert "ready = ready.copy(local = last?.let" in COORDINATOR

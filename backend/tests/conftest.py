@@ -6,6 +6,17 @@ import sys
 import tempfile
 from pathlib import Path
 
+# Pytest discovers this package as backend.tests.conftest from the repository
+# root; historical fixtures import tests.conftest using the backend path.
+# A second import previously reset DATA_ROOT and AUTH_COOKIE_SECURE mid-test
+# and constructed another cleanup state. Share the exact module in both names
+# before any environment or test data root side effects. Never widen the
+# existing production/test separation or alter auth assertions.
+for _alias_name in ("backend.tests.conftest", "tests.conftest"):
+    _alias_module = sys.modules.setdefault(_alias_name, sys.modules[__name__])
+    if _alias_module is not sys.modules[__name__]:
+        raise RuntimeError("duplicate test conftest initialization refused")
+
 # 把 backend 目录加进 sys.path（和 test_memory.py 一样的做法）
 backend_path = Path(__file__).resolve().parent.parent
 if str(backend_path) not in sys.path:
@@ -15,11 +26,7 @@ if str(backend_path) not in sys.path:
 # SessionStore 在导入 app.main 时即构造，因此这些设置必须早于下面的 import。
 _TEST_DATA_DIR = tempfile.mkdtemp(prefix="ai-assistant-tests-")
 # **数据根本身**也要隔离，不只是它下面那十几份文件的路径。
-# 理由（2026-10-08 实测）：这台开发机同时就是生产机，`dist\run_backend\` 里跑着的
-# 线上服务持有仓库根的 `.data-root.lock`（v0.33 的 E1 独占锁）。凡是"起整个 app
-# 跑一遍 lifespan"的测试都会去抢同一把锁并**正确地**被拒——`uvicorn 没起来`，
-# 连带把全局日志状态留在半还原的位置，红成另一个文件里的"脱敏坏了"。
-# CI 永远看不见这件事，因为 CI 机器上没有那个进程。锁没错，错的是测试借用生产数据根。
+# 完整应用测试会获取数据根独占锁，因此测试必须使用独立临时数据根，不能接触实际服务数据。
 os.environ["DATA_ROOT"] = _TEST_DATA_DIR
 os.environ["SESSION_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "sessions.json")
 
@@ -28,11 +35,11 @@ os.environ["SESSION_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "sessions.json")
 # enforced 覆盖。
 os.environ["AUTH_MODE"] = "disabled"
 os.environ["ACCESS_TOKEN"] = ""
-# 会话 Cookie 默认 Secure（现网只有 HTTPS）；TestClient 走 http://testserver，
+# 会话 Cookie 安全默认值为 Secure；TestClient 走 http://testserver，
 # 不显式降级则 Cookie 根本回不来，cookie 鉴权在测试里等于没测。生产忘配不会
 # fail-open——降级必须是这里的主动行为（判据见 tests/test_cookie_auth.py）。
 os.environ["AUTH_COOKIE_SECURE"] = "0"
-# H-1 的管理员二次验证默认开；绝大多数既有用例直接打 /v1/admin/* 写接口，
+# 特权操作的二次验证默认开启；绝大多数既有用例直接打 /v1/admin/* 写接口，
 # 统一在测试里关掉，需要演它的用例自己 monkeypatch 回 "1"。
 os.environ["ADMIN_REAUTH_REQUIRED"] = "0"
 
@@ -45,12 +52,11 @@ os.environ["PROVIDERS_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "providers.json")
 os.environ["UPLOAD_DIR"] = os.path.join(_TEST_DATA_DIR, "uploads")
 
 # 长期记忆向量库同样是指不走的进程级单例：`memory_router` 导入时就构造
-# `MemoryManager()`，它只认 CHROMA_DB_PATH。不指走，本机跑测试时那 71 条真实记忆
-# 就在射程内——CI 看不见（CI=true 走内存替身），所以只有人会中招。
+# `MemoryManager()`，它只认 CHROMA_DB_PATH。必须隔离实际记忆存储。
 # 判据由 tests/test_test_isolation.py 守着，新增可重定向的存储时那里会红。
 os.environ["CHROMA_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "chroma_db")
 
-# v0.34.3 补墙（#114）：发版物料的两只口子也必须在墙内。不指走时
+# 发版数据也必须使用测试隔离目录。不指走时
 # `releases.runtime_manifest_path()` 解析到仓库 data/version.json——那是"告诉所有
 # 手机有新版本"的公开宣告；`apk_cache.cache_dir()` 解析到 data/apk——那是线上正在
 # 代管的字节。两者都由测试里随手构造的发布信息/假包写到。隔离判据从
@@ -63,16 +69,18 @@ os.environ["TASKS_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "tasks.json")
 # 偏好摘要与反馈原文也是导入期算成的模块常量，而且线上那个 300 秒定时器可能在
 # 测试会话中途真的跑起来。只在 per-test monkeypatch 里改模块属性不够：CI 的仓库根
 # 没有 data/preference.txt 时，data_file() 会回退到仓库根，定时器就会删根级
-# preference-u_*.txt（#77 的写现网守卫会当场报红）。必须在 import app 之前把
+# preference-u_*.txt（由写入隔离测试检测）。必须在 import app 之前把
 # 环境变量也指到测试临时根，让模块级默认值从一开始就不在仓库根；reload 后也仍读它。
 os.environ["PREFERENCE_FILE"] = os.path.join(_TEST_DATA_DIR, "preference.txt")
 os.environ["FEEDBACK_FILE"] = os.path.join(_TEST_DATA_DIR, "feedback.json")
-# v0.35 A2：一次性审批票据表现在也落盘（data/approvals.json）。指走之外还有一层要紧：
+# 一次性审批票据表现在也落盘（data/approvals.json）。指走之外还有一层要紧：
 # 测试里每确认一次票据都会往这里写一次，而里面装着工具参数与执行结果。
 # 覆盖判据在 test_test_isolation.py（清单从 paths.DATA_PATH_ENV_VARS 派生）。
 os.environ["APPROVALS_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "approvals.json")
 os.environ["USAGE_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "usage.json")
 os.environ["SCHEDULE_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "schedule.json")
+os.environ["SCHEDULED_ACTIONS_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "scheduled_actions.json")
+os.environ["FENVER_SCHEDULED_SEARCH_ENABLED"] = "0"
 # 意见反馈（user_feedback.json）同样是导入期算成模块常量的进程级单例：
 # 必须在 import app.main 之前用环境变量指走，截图目录会跟着数据文件走（见
 # user_feedback_storage._image_dir），所以指一条就够。
@@ -82,29 +90,29 @@ os.environ["USER_FEEDBACK_FILE"] = os.path.join(_TEST_DATA_DIR, "user_feedback.j
 # data/audit.jsonl。隔离判据在 test_test_isolation.py，新增可重定向的存储时那里会红。
 os.environ["AUDIT_LOG_PATH"] = os.path.join(_TEST_DATA_DIR, "audit.jsonl")
 
-# v0.36.3 安全日志：与审计流水同一段。不指走时任何一次 401/429/登录失败都会写进
-# 线上 data/security_log.jsonl——那正是"测试写现网"的形状（判据同 test_test_isolation）。
+# 安全日志：与审计流水同一段。不指走时任何一次 401/429/登录失败都会写进
+# 实际 data/security_log.jsonl——违反测试写入隔离（判据同 test_test_isolation）。
 os.environ["SECURITY_LOG_PATH"] = os.path.join(_TEST_DATA_DIR, "security_log.jsonl")
 
 # 搜索源密钥（博查/Tavily）同样是可指走的进程级存储。指到临时目录**且不写文件**：
 # 缺文件 = 所有 API 源判「未启用」，降级链在测试里恒等于纯 Bing——这既是产品无 key
-# 形态的镜像（v0.32 W1 的硬验收），也让既有那些改 `web_search.search` 的桩继续有效
+# 形态的镜像，也让既有那些改 `web_search.search` 的桩继续有效
 # （若本机 data/search_keys.json 真配了 key，bocha 会抢在 Bing 前面答掉，那些桩就
 # 全绿得没有意义了）。隔离判据同样在 test_test_isolation.py 的派生清单里。
 os.environ["SEARCH_KEYS_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "search_keys.json")
 
-# 搜索用量账本（v0.32 W4）同样是进程级 JSON：指走之后**不建文件**，缺文件 = 空账，
+# 搜索用量账本同样是进程级 JSON：指走之后**不建文件**，缺文件 = 空账，
 # 于是任何一次 web_search 记账都只落进这个临时目录，碰不到用户真实的 data/。
 os.environ["SEARCH_USAGE_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "search_usage.json")
 
-# v0.24 T1.4：运行时配置同样是指不走的进程级单例。指到临时目录之外，还要显式
-# 把注册打开——产品默认注册是关的（D9：开源版"给你自己用"），而既有的注册/登录
+# 运行时配置同样是指不走的进程级单例。指到临时目录之外，还要显式
+# 把注册打开——产品默认注册是关的，而既有的注册/登录
 # 用例全部从"注册可用"出发；注册关闭本身由契约测试单独判（test_v024_foundation_contract）。
 os.environ["CONFIG_DB_PATH"] = os.path.join(_TEST_DATA_DIR, "config.json")
 os.environ["REGISTRATION_OPEN"] = "1"
 # 更新仓库在测试里钉回旧仓：候选只剩一个，出站假对象才数得准（test_release_probe
 # 的"20 次问只出网 1 次"与失败重试那条都按每轮一趟算）。新仓在前、旧仓兜底的
-# 回落序列由 test_v024_foundation_contract 里的 T1.4 用例单独判。
+# 回落序列由 test_v024_foundation_contract 里的  用例单独判。
 with open(os.environ["CONFIG_DB_PATH"], "w", encoding="utf-8") as _f:
     json.dump({"registration_open": True, "update_repo": "abonla599/ai-assistant"}, _f)
 
@@ -121,13 +129,12 @@ with open(os.environ["PROVIDERS_DB_PATH"], "w", encoding="utf-8") as _f:
 # os.environ（`override=False`，所以这里预先置空才算数——置空后 dotenv 不会覆盖）。
 # 后果是**同一份代码在两种机器上给出相反的结果**：带着真 .env 的开发机上，
 # 播种出的 deepseek-chat 抢走站级默认，凡是断言"私有记录不越权、回落默认"的用例
-# 全部翻红（2026-09-26 实测三条）；CI 上没有 .env，于是全绿。
+# 受环境影响而无法稳定验证。
 # 只清这一颗变量，不碰别的——播种判据守的是密钥占位，与真凭据无关。
 os.environ["DEEPSEEK_API_KEY"] = ""
 os.environ["DEEPSEEK_BASE_URL"] = ""
 
-# v0.36.2 嵌入密钥单源：`EMBEDDINGS_PROVIDER_ID` 是 provider 单源的指针。发布后现网
-# .env 会写上它，测试若不摘走，导入期构造的 MemoryManager 会去查那份 provider 库，
+# 嵌入密钥单源：`EMBEDDINGS_PROVIDER_ID` 是 provider 单源的指针。运行环境可能配置该变量，测试若不摘走，导入期构造的 MemoryManager 会去查那份 provider 库，
 # "未设 id 走旧 api_key 路径"与"设了 id"两条分支就分不清是谁在跑。置空 = 指针未设，
 # 测试从"旧部署形状"出发；要演单源分支的用例自己 setenv（见 test_embed_key_source.py）。
 os.environ["EMBEDDINGS_PROVIDER_ID"] = ""
@@ -169,7 +176,7 @@ class _FakeClient:
 def text_as_events(text_fn):
     """把一个"逐块产出 str"的 stream_chat 桩包成同签名的 stream_chat_events 桩。
 
-    v0.29.2 起聊天端点抽干的是 stream_chat_events，不是 stream_chat：过程帧必须在产生
+    聊天端点抽干的是 stream_chat_events，不是 stream_chat：过程帧必须在产生
     的那一刻进 run 缓冲，不能再等正文把它带出来（判据与来龙去脉见
     tests/test_live_trace_relay_v0292.py）。既有的端点用例一律以 stream_chat 为切面，
     不必重写：把同一个 spy 交给这里，两条切面就钉在一起，改一条漏一条会当场红。
@@ -228,13 +235,13 @@ def _stub_llm_calls(monkeypatch):
                     thinking_index=None):
         # 形参要跟真函数一致：这个桩以前少两个参数，真签名一加参数，
         # 所有走流式端点的测试就一起 TypeError——而红出来的信息看着像产品坏了。
-        # thinking_index 是 v0.39.1 Task 12B 新加的那一格，本桩同样只收不用（理由见
+        # thinking_index 是 新加的那一格，本桩同样只收不用（理由见
         # `text_as_events` 里那段）；双向签名锁在 test_v0391_thinking_mapping.py §13。
         for piece in ("（", "测试", "回复）"):
             yield piece
 
     monkeypatch.setattr(streaming, "stream_chat", fake_stream)
-    # 端点自 v0.29.2 起抽干 stream_chat_events：两条切面必须一起钉住，否则这个 autouse
+    # 端点自 抽干 stream_chat_events：两条切面必须一起钉住，否则这个 autouse
     # 桩只挡住一半，剩下的用例会去碰真上游（然后以 TypeError 或网络超时收场）。
     monkeypatch.setattr(streaming, "stream_chat_events", text_as_events(fake_stream))
 
@@ -250,7 +257,7 @@ def _stub_llm_calls(monkeypatch):
 def _stub_dns_resolution(monkeypatch):
     """把 base_url 闸门里的 DNS 解析打桩：测试一律不许真去查 DNS。
 
-    v0.34.2 起 `providers._base_url_reject_reason` 对**域名**会先解析一次再判地址
+    `providers._base_url_reject_reason` 对**域名**会先解析一次再判地址
     形状（此前缺口是"一个好名字 + 一条指着 127.0.0.1 的 A 记录"能过关）。不打桩
     有两个硬伤：
 
@@ -261,7 +268,7 @@ def _stub_dns_resolution(monkeypatch):
        这个坑 conftest 顶部已经为 `.env` 记过一次（"同一份代码在两种机器上给出
        相反的结果"），DNS 是同一类外部状态，只是更不稳。
 
-    这里给的是公网答案，等价于维持既有断言在 v0.34.2 之前的可见行为。闸门自身的
+    这里给的是公网答案，等价于维持既有断言在 的可见行为。闸门自身的
     判据不在这里钉，在 `tests/test_v0342_ssrf_resolve_guards.py`：那里每条用例把
     答案换成它要演的那个地址，"解析到内网必须拒""解析不出必须拒""解析到公网必须放"
     三类各有用例——把解析闸门从 `_base_url_reject_reason` 里删掉，红的是那个文件。
@@ -303,7 +310,7 @@ def _isolated_throttle():
     # APK 代取那本不在 _LEDGERS 里（它在 web_router，窗口/上限都不同），但它同样是
     # 跨用例的进程内状态：不清的话，任何多点几次下载的用例会把 127.0.0.1 这一个
     # 来源攒到 429，饿死后面真点按钮的用例。加新闸门时这里跟着长。
-    # 2026-10-01 跟着长的正是那一档"60 秒同版接力"：上一条用例成功取回的字节会替
+    # 同版接力缓存：上一条用例成功取回的字节会替
     # 下一条把代取整个跳过——于是一条钉"取不到字节必须退发布页"的用例会拿着接力
     # 里的 200 红得莫名其妙。走 reset_apk_gates_for_tests()，让新增的闸门自动跟着清。
     from app.web import web_router
@@ -332,7 +339,7 @@ def _egress_gate():
 
     复审在出网闸下跑全量时拦下了套件既有的若干次出站尝试（搜索降级打 cn.bing.com、
     假解析返回公网 IP 后真连）——「跑测试不出网」此前不成立。次数不写死：那个数随套件
-    演化腐烂（记过 5、实测 4），而「写死一个会变的数」正是 #334 要收掉的那类假话。
+    演化腐烂；预期数量基于实际生成的报告。
     逐处补桩挡不住这一类：触发它们的是全量顺序/时序（后台探测线程、跨用例状态），
     单文件跑不出来——所以装在会话级覆盖整套。只拦非环回：
     环回真服务器（uvicorn / ThreadingHTTPServer）与本地解析照常放行，bind/listen/accept
@@ -382,7 +389,7 @@ def peer_client(peer, **kwargs):
 
     为什么不直接传 `TestClient(app, client=(ip, port))`：那个关键字是 starlette 0.46
     才有的，而 `backend/requirements.txt` 钉的是 `starlette<0.41`——CI 装的就是那一份，
-    用它写会 `TypeError`，凡是用例碰到这个夹具的全场报错（2026-09-21 就是这样把 CI
+    用它写会 `TypeError`，凡是用例碰到这个夹具的全场报错（会使这一类测试
     弄红的：本地跑的是另一套解释器上的 starlette 1.0，两边结论不一样）。包一层 ASGI
     在哪个版本上都是同一件事：限流账看到的对端就是我们要演的那个。
     """
@@ -405,7 +412,7 @@ def peer_client(peer, **kwargs):
 
 @pytest.fixture
 def client():
-    # 对端写成回环，是为了让测试夹具长得像现网：真实部署里后端只绑 127.0.0.1，
+    # 使用回环对端构造可信代理来源测试：
     # 公网流量一律由 cloudflared 从回环转进来。auth_router._client_ip 因此只在
     # "对端是回环"时才认 CF-Connecting-IP——夹具若用 TestClient 默认的
     # client="testclient"，那条判据会把每个请求都当成直连源站，五本限流账的
@@ -501,8 +508,8 @@ def isolated_schedule(tmp_path, monkeypatch):
         schedule._plans, schedule._PATH = prev_plans, prev_path
 
 
-# ---------- #77：测试写现网 data/ 的机器锁 ----------
-# 放在文件末尾而不是顶部：上面的行号被多份注释与工单引用，新代码不插队。
+# ---------- 测试数据写入隔离 ----------
+# 放在文件末尾而不是顶部：共享夹具保留现有声明顺序。
 # app.main 的导入发生在这段之前，但那条路只读不写：四条敏感路径在本文件顶部
 # 就已用 env 指到临时目录（APPROVALS_DB_PATH 在 app.core.approval 导入时即生效），
 # 所以不存在"导入期写盘"的窗口。
@@ -522,7 +529,7 @@ _PROD_GUARD = _prod_guard.activate(_prod_guard.ProductionWriteGuard(
 
 @pytest.fixture(scope="session", autouse=True)
 def _production_data_write_guard():
-    """#77：整个 pytest 会话期间，测试进程不许写现网 data/。
+    """整个 pytest 会话期间，测试进程不许写实际数据目录。
 
     三件事一起判（细节在 `_prod_data_guard` 的模块 docstring）：
     1. 写者归因——会话一开始就挂 `sys.addaudithook`，本进程任何写 `<repo>/data/**`

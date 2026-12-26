@@ -15,14 +15,17 @@ from copy import deepcopy
 from datetime import datetime
 
 from app.core import stream_events as se
+from app.core import task_link_clock
 from app.core.atomic_write import write_json_atomic
 from app.core.limits import MAX_SESSION_MESSAGES
 from app.core.owner_backfill import backfill_owner
 from app.core.paths import data_root
+from app.session.message_time import message_created_now, public_message_created_at
 
 
 REACTION_EMOJI = frozenset(("❤️", "👍", "👎", "‼️", "😂", "✅"))
 REPLY_EXCERPT_CHARS = 500
+MAX_TASK_RESULT_RECEIPTS = 2000
 
 
 class SessionLimitError(ValueError):
@@ -39,6 +42,18 @@ def _default_path() -> str:
     if env_path:
         return os.path.abspath(env_path)
     return os.path.join(data_root(), "data", "sessions.json")
+
+
+class SessionMessageConflict(ValueError):
+    """The requested history edit would overwrite a server-authored result."""
+
+
+class AutomationMessageConflict(SessionMessageConflict):
+    """Do not overwrite an asynchronously published notice."""
+
+
+class FeedbackMessageAmbiguous(ValueError):
+    """A feedback identity aliases multiple rows in one owner history."""
 
 
 class SessionStore:
@@ -127,7 +142,7 @@ class SessionStore:
         # 必须保留，否则客户端一次整体回写就会让该条回答失去反馈效力
         if memory_ids:
             entry["memory_ids"] = [str(m) for m in memory_ids]
-        # 过程留痕（v0.29）：只认「非空、且每一项是带 kind 的 dict」这份形状。存之前
+        # 过程留痕：只认「非空、且每一项是带 kind 的 dict」这份形状。存之前
         # 一律过 compact_trace 再裁一道——这条路径也吃客户端 PUT 回来的整份回写，
         # 不重裁就等于把"客户端能往磁盘塞多大一份 trace"交给对面。老会话没有这个
         # 字段，原样加载、原样回显，一个字节都不动（向后兼容是硬要求）。
@@ -193,10 +208,22 @@ class SessionStore:
         uploads 那边早就是这个形状（`store.public(record)`）。
         """
         out = cls._summary("", record)
-        out["messages"] = [
-            {**m, "reaction": m.get("reaction")} if isinstance(m, dict) else m
-            for m in record.get("messages", [])
-        ]
+        messages = []
+        for message in record.get("messages", []):
+            if not isinstance(message, dict):
+                messages.append(message)
+                continue
+            row = {k: v for k, v in message.items()
+                   if k not in ("source_epoch", "source_tick", "created_at")}
+            row["reaction"] = message.get("reaction")
+            # Only an existing durable user/assistant row can expose its time.
+            # Missing or malformed legacy times are omitted rather than guessed.
+            if row.get("role") in ("user", "assistant") and row.get("message_ref"):
+                created_at = public_message_created_at(message.get("created_at"))
+                if created_at is not None:
+                    row["created_at"] = created_at
+            messages.append(row)
+        out["messages"] = messages
         return out
 
     def list_summaries(self, owner: str) -> list:
@@ -217,7 +244,34 @@ class SessionStore:
 
     def add_message(self, session_id: str, owner: str, role: str, content: str,
                     message_id: str = None, memory_ids: list = None,
-                    trace: list = None, *, reply_to: dict = None) -> bool:
+                    trace: list = None, *, reply_to: dict = None,
+                    source_provider_id: str = None) -> bool:
+        return bool(self._append_message(session_id, owner, role, content, message_id,
+                                         memory_ids, trace, reply_to=reply_to,
+                                         source_provider_id=source_provider_id))
+
+    def add_chat_user_message(self, session_id, owner, content, *, source_provider_id,
+                              reply_to=None):
+        """Return the exact durable reference, never infer it from message text."""
+        return self._append_message(
+            session_id, owner, "user", content, reply_to=reply_to,
+            source_provider_id=source_provider_id)
+
+    def add_chat_assistant_message(self, session_id, owner, content, message_id,
+                                   memory_ids=None, trace=None, *, user_message_ref=None,
+                                   reply_to=None):
+        """Persist an actual model reply with its server-admitted quote, if the
+        exact durable user receipt and quote target still exist unchanged.
+
+        Missing proof never fabricates an association or loses reply text.
+        """
+        return bool(self._append_message(
+            session_id, owner, "assistant", content, message_id, memory_ids, trace,
+            reply_to=reply_to, reply_user_ref=user_message_ref))
+
+    def _append_message(self, session_id, owner, role, content, message_id=None,
+                        memory_ids=None, trace=None, *, reply_to=None,
+                        source_provider_id=None, reply_user_ref=None):
         entry = self._entry(role, content, message_id, memory_ids, trace)
         if entry is None:
             return False
@@ -225,12 +279,33 @@ class SessionStore:
             entry["message_ref"] = self._new_ref()
         if role == "user" and reply_to is not None:
             entry["reply_to"] = deepcopy(reply_to)
+        if role == "user" and isinstance(source_provider_id, str) and source_provider_id:
+            entry["source_provider_id"] = source_provider_id
+            entry["source_epoch"], entry["source_tick"] = task_link_clock.stamp()
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
                 return False
+            if role == "assistant" and reply_to is not None:
+                verified = self._verified_assistant_quote(session, reply_user_ref, reply_to)
+                if verified is not None:
+                    # A replay may only recognize an already server-authored
+                    # association, not a client-supplied message_id alone.
+                    previous = [m for m in session["messages"] if isinstance(m, dict)
+                                and m.get("role") == "assistant"
+                                and m.get("reply_user_ref") == reply_user_ref]
+                    if previous:
+                        if (len(previous) == 1 and previous[0].get("message_id") == entry.get("message_id")
+                                and previous[0].get("content") == entry["content"]
+                                and previous[0].get("reply_to") == verified):
+                            return previous[0].get("message_ref", False)
+                        return False
+                    entry["reply_to"] = deepcopy(verified)
+                    entry["reply_user_ref"] = reply_user_ref
             had_title = "title" in session
             previous_title = session.get("title")
+            if role in ("user", "assistant"):
+                entry["created_at"] = message_created_now()
             session["messages"].append(entry)
             if len(session["messages"]) == 1 and entry["content"]:
                 session["title"] = entry["content"][:20]
@@ -245,7 +320,7 @@ class SessionStore:
                 else:
                     session.pop("title", None)
                 raise
-            return True
+            return entry.get("message_ref", True)
 
     @staticmethod
     def _find_ref(session, message_ref):
@@ -255,20 +330,100 @@ class SessionStore:
                    and isinstance(m.get("content"), str)]
         return matches[0] if len(matches) == 1 else None
 
+    @classmethod
+    def _quote_for_ref(cls, session, message_ref):
+        if not isinstance(message_ref, str) or not message_ref:
+            return None
+        entry = cls._find_ref(session, message_ref)
+        if entry is None:
+            return None
+        content = entry["content"]
+        excerpt = content[:REPLY_EXCERPT_CHARS]
+        if len(content) > REPLY_EXCERPT_CHARS:
+            excerpt += "…"
+        return {"message_ref": message_ref, "role": entry["role"], "excerpt": excerpt}
+
+    @classmethod
+    def _verified_assistant_quote(cls, session, user_ref, admitted_quote):
+        """Only a genuine user append for this exact session and admitted quote
+        can authorize linking a generated assistant reply to the same target.
+        Called under the session lock or on a private replacement snapshot.
+        """
+        if not isinstance(user_ref, str) or not user_ref or not isinstance(admitted_quote, dict):
+            return None
+        target_ref = admitted_quote.get("message_ref")
+        if target_ref == user_ref:
+            return None
+        source = cls._find_ref(session, user_ref)
+        if (source is None or source.get("role") != "user"
+                or not isinstance(source.get("source_provider_id"), str)
+                or not source["source_provider_id"] or source.get("reply_to") != admitted_quote):
+            return None
+        canonical = cls._quote_for_ref(session, target_ref)
+        return canonical if canonical == admitted_quote else None
+
     def resolve_reply(self, session_id: str, owner: str, message_ref: str):
         """Resolve an immutable, bounded quote in the caller's own conversation."""
         with self._lock:
             session = self._sessions.get(session_id)
             if not session or session.get("owner") != owner:
                 return None
-            entry = self._find_ref(session, message_ref)
-            if entry is None:
+            return self._quote_for_ref(session, message_ref)
+
+    @staticmethod
+    def task_result_ref(session_id, owner, task_id):
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+            ["fenver-task-result", owner, session_id, task_id], ensure_ascii=False)))
+
+    def publish_task_result(self, session_id, owner, task_id, answer):
+        """Append the real task result once; a durable receipt survives retries."""
+        ref = self.task_result_ref(session_id, owner, task_id)
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.get("owner") != owner:
+                return "session_missing", None
+            before = session.get("task_result_receipts")
+            receipts = before if isinstance(before, dict) else {}
+            if before is not None and not isinstance(before, dict):
+                return "conflict", None
+            if task_id in receipts:
+                return ("published", ref) if receipts[task_id] == ref else ("conflict", None)
+            # A matching ID without the receipt is not proof of publication
+            # (client history can contain untrusted assistant message IDs).
+            if any(isinstance(m, dict) and (
+                    m.get("message_ref") == ref or m.get("message_id") == ref
+                    or m.get("task_result_id") == task_id) for m in session["messages"]):
+                return "conflict", None
+            if len(receipts) >= MAX_TASK_RESULT_RECEIPTS or len(session["messages"]) >= MAX_SESSION_MESSAGES:
+                return "capacity", None
+            session["messages"].append({
+                "role": "assistant", "content": answer, "message_id": ref,
+                "message_ref": ref, "task_result_id": task_id,
+                "created_at": message_created_now(),
+            })
+            session["task_result_receipts"] = {**receipts, task_id: ref}
+            try:
+                self._flush()
+            except Exception:
+                session["messages"].pop()
+                if before is None:
+                    session.pop("task_result_receipts", None)
+                else:
+                    session["task_result_receipts"] = before
+                raise
+            return "published", ref
+
+    def resolve_task_followup(self, session_id, owner, message_ref):
+        """Read a unique actual user message with optional server provenance."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not session or session.get("owner") != owner:
                 return None
-            content = entry["content"]
-            excerpt = content[:REPLY_EXCERPT_CHARS]
-            if len(content) > REPLY_EXCERPT_CHARS:
-                excerpt += "…"
-            return {"message_ref": message_ref, "role": entry["role"], "excerpt": excerpt}
+            entry = self._find_ref(session, message_ref)
+            if entry is None or entry["role"] != "user":
+                return None
+            return {"content": entry["content"], "provider_id": entry.get("source_provider_id"),
+                    "source_epoch": entry.get("source_epoch"), "source_tick": entry.get("source_tick")}
 
     def set_reaction(self, session_id: str, owner: str, message_ref: str, emoji):
         """Set or clear the caller's own single reaction; never model feedback."""
@@ -298,18 +453,41 @@ class SessionStore:
                     raise
             return {"message_ref": message_ref, "reaction": emoji}
 
+    def _find_unique_message_locked(self, message_id: str, owner: str):
+        located = None
+        for sid, session in self._sessions.items():
+            if session.get("owner") != owner:
+                continue
+            for msg in session.get("messages", []):
+                if isinstance(msg, dict) and msg.get("message_id") == message_id:
+                    if located is not None:
+                        raise FeedbackMessageAmbiguous()
+                    located = {"session_id": sid, "message": deepcopy(msg)}
+        return located
+
     def find_message(self, message_id: str, owner: str):
-        """按 message_id 反查，返回 {"session_id", "message"}；不属于你就当作没有。"""
+        """Legacy owned lookup; never choose an ambiguous identity."""
         if not message_id:
             return None
         with self._lock:
-            for sid, session in self._sessions.items():
-                if session.get("owner") != owner:
-                    continue
-                for msg in session.get("messages", []):
-                    if msg.get("message_id") == message_id:
-                        return {"session_id": sid, "message": dict(msg)}
-        return None
+            return self._find_unique_message_locked(message_id, owner)
+
+    def find_scoped_feedback_message(self, session_id, owner, message_ref, message_id):
+        if not all(isinstance(v, str) and v.strip() for v in (session_id, message_ref, message_id)):
+            return None
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.get("owner") != owner:
+                return None
+            row = self._find_ref(session, message_ref)
+            if (row is None or row.get("role") != "assistant" or row.get("message_id") != message_id
+                    or any(row.get(k) is not None for k in ("task_result_id", "automation_id", "automation_event_id"))):
+                return None
+            located = self._find_unique_message_locked(message_id, owner)
+            if (located is None or located["session_id"] != session_id
+                    or located["message"].get("message_ref") != message_ref):
+                return None
+            return located
 
     def delete(self, session_id: str, owner: str) -> bool:
         with self._lock:
@@ -324,6 +502,64 @@ class SessionStore:
                 self._sessions[session_id] = session
                 raise
             return True
+
+    def publish_automation_notice(self, session_id, owner, automation_id, event_id, content):
+        """Atomic append plus tombstone for an actual, confirmed plan event."""
+        ref = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+            ["fenver-automation", owner, session_id, event_id], ensure_ascii=False)))
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.get("owner") != owner:
+                return "session_missing", None
+            before = session.get("automation_receipts")
+            if before is not None and not isinstance(before, dict):
+                return "conflict", None
+            receipts = before or {}
+            if event_id in receipts:
+                return ("published", ref) if receipts[event_id] == ref else ("conflict", None)
+            if any(isinstance(m, dict) and (m.get("message_ref") == ref
+                    or m.get("message_id") == ref or m.get("automation_event_id") == event_id)
+                   for m in session["messages"]):
+                return "conflict", None
+            if len(receipts) >= 2000 or len(session["messages"]) >= MAX_SESSION_MESSAGES:
+                return "capacity", None
+            session["messages"].append({
+                "role": "assistant", "content": content, "message_id": ref,
+                "message_ref": ref, "automation_id": automation_id,
+                "automation_event_id": event_id, "created_at": message_created_now(),
+            })
+            session["automation_receipts"] = {**receipts, event_id: ref}
+            try:
+                self._flush()
+            except Exception:
+                session["messages"].pop()
+                if before is None:
+                    session.pop("automation_receipts", None)
+                else:
+                    session["automation_receipts"] = before
+                raise
+            return "published", ref
+
+    @staticmethod
+    def _preserve_automation_notices(old, new):
+        for index, prior in enumerate(old):
+            if not isinstance(prior, dict) or not prior.get("automation_event_id"):
+                continue
+            ref = prior.get("message_ref")
+            matches = [m for m in new if m.get("message_ref") == ref
+                       or m.get("message_id") == prior.get("message_id")]
+            if matches:
+                if (len(matches) != 1 or matches[0].get("message_ref") != ref
+                        or matches[0].get("automation_event_id") != prior["automation_event_id"]):
+                    raise AutomationMessageConflict("后台计划消息不可被历史回写覆盖")
+                # The verified notice is server-authored, not a model row
+                # that a client's PUT may decorate with invented tool traces.
+                new[new.index(matches[0])] = deepcopy(prior)
+                continue
+            later = {m.get("message_ref") for m in old[index + 1:]
+                     if isinstance(m, dict) and m.get("message_ref")}
+            point = next((i for i, m in enumerate(new) if m.get("message_ref") in later), len(new))
+            new.insert(point, deepcopy(prior))
 
     def replace(self, session_id: str, owner: str, messages: list) -> bool:
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与存储一致。
@@ -356,6 +592,14 @@ class SessionStore:
             had_title = "title" in session
             previous_title = session.get("title")
             self._merge_message_state(previous, cleaned, hints)
+            # A server-authored asynchronous result can arrive between a
+            # client's read and whole-history PUT. Omission is not verified
+            # deletion; preserve these immutable results and their order.
+            self._preserve_task_results(previous, cleaned)
+            self._preserve_automation_notices(previous, cleaned)
+            self._prune_assistant_quote_links(cleaned)
+            if len(cleaned) > MAX_SESSION_MESSAGES:
+                raise SessionLimitError(f"messages 最多 {MAX_SESSION_MESSAGES} 条")
             session["messages"] = cleaned
             first_user = next((m for m in cleaned if m["role"] == "user"), None)
             if first_user:
@@ -370,6 +614,32 @@ class SessionStore:
                     session.pop("title", None)
                 raise
             return True
+
+    @staticmethod
+    def _preserve_task_results(old, new):
+        for index, prior in enumerate(old):
+            if not isinstance(prior, dict) or not prior.get("task_result_id"):
+                continue
+            ref = prior.get("message_ref")
+            if not isinstance(ref, str) or not ref or not isinstance(prior["task_result_id"], str):
+                raise SessionMessageConflict("任务结果身份无效，请刷新后重试。")
+            matches = [m for m in new if m.get("message_ref") == ref
+                       or m.get("message_id") == prior.get("message_id")]
+            if matches:
+                if (len(matches) != 1 or matches[0].get("message_ref") != ref
+                        or matches[0].get("task_result_id") != prior["task_result_id"]):
+                    raise SessionMessageConflict("任务结果不能通过历史回写覆盖，请刷新后重试。")
+                # Preserve the exact server result, including any current
+                # reaction, rather than accepting client-authored metadata.
+                new[new.index(matches[0])] = deepcopy(prior)
+                continue
+            # Insert before the first surviving later server message, not at
+            # a guessed text position. If no later anchor survives, append.
+            later_refs = {m.get("message_ref") for m in old[index + 1:]
+                          if isinstance(m, dict) and m.get("message_ref")}
+            point = next((i for i, m in enumerate(new) if m.get("message_ref") in later_refs),
+                         len(new))
+            new.insert(point, deepcopy(prior))
 
     @staticmethod
     def _message_identity(message):
@@ -420,9 +690,40 @@ class SessionStore:
         for i, message in enumerate(new):
             if message["role"] not in ("user", "assistant"):
                 continue
+            # A PUT can preserve an unchanged durable time, but a new/edited
+            # client history row has no proven server admission instant.
             prior = matches.get(i)
             message["message_ref"] = prior["message_ref"] if prior else cls._new_ref()
             if prior:
-                for key in ("reaction", "reply_to"):
+                for key in ("reaction", "reply_to", "reply_user_ref", "source_provider_id", "source_epoch", "source_tick",
+                            "task_result_id", "automation_id", "automation_event_id", "created_at",
+                            "memory_ids", "trace"):
+                    # A legacy client may omit these fields, and a matching
+                    # unchanged durable identity is not a new model receipt.
                     if key in prior:
                         message[key] = deepcopy(prior[key])
+                # A valid durable admission timestamp is server-only. On such
+                # an unchanged modern row, even absence of model metadata is
+                # authoritative. Timestamp-less migrated history may still
+                # legitimately receive a previously missing legacy backfill.
+                if public_message_created_at(prior.get("created_at")) is not None:
+                    for key in ("memory_ids", "trace"):
+                        if key not in prior:
+                            message.pop(key, None)
+
+
+    @classmethod
+    def _prune_assistant_quote_links(cls, messages):
+        """A history edit/delete cannot retarget a reply to a different row.
+        Preserve only unchanged, provably linked assistant records. A deleted
+        or edited source/quote removes the linkage, not the response text.
+        """
+        snapshot = {"messages": messages}
+        for row in messages:
+            if not isinstance(row, dict) or row.get("role") != "assistant":
+                continue
+            if "reply_to" not in row and "reply_user_ref" not in row:
+                continue
+            if cls._verified_assistant_quote(snapshot, row.get("reply_user_ref"), row.get("reply_to")) is None:
+                row.pop("reply_to", None)
+                row.pop("reply_user_ref", None)

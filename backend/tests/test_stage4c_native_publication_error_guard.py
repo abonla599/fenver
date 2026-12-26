@@ -23,7 +23,9 @@ def assert_guard(chat, slot, state, projection=PROJECTION):
         assert "@Synchronized\n    fun " + fn in slot
     assert "active === owner && owner.observeRun(id)" in slot
     assert "@Synchronized\n        fun observeRun(id:" in slot
-    assert "is ChatEvent.Start -> actions.observeRun(control, ev.runId)" in stream
+    start = stream.split("is ChatEvent.Start -> {", 1)[1].split("is ChatEvent.Content", 1)[0]
+    assert start.index("actions.observeRun(control, ev.runId)") < start.index("supplementLatch.take(ev.runId, ev.userMessageRef)")
+    assert start.index("scope.launch {") < start.index("taskFollowupRepository.deliver(supplement)")
     assert "needHistory = requiresCanonicalHistory(outcome)" in stream
     helper = state.split("internal fun requiresCanonicalHistory(", 1)[1].split("internal data class TurnCompletion", 1)[0]
     assert "outcome == TurnOutcome.HISTORY_REQUIRED || outcome == TurnOutcome.SERVER_ERROR" in helper
@@ -34,14 +36,23 @@ def assert_guard(chat, slot, state, projection=PROJECTION):
     failure = projection.split("internal fun transientStreamFailure(", 1)[1].split("internal fun projectStreamTerminal(", 1)[0]
     assert "transient = true" in failure
     assert 'TurnOutcome.NOT_STARTED, TurnOutcome.HISTORY_REQUIRED -> StreamTerminalProjection()' in projection
-    assert "if (needHistory && mine())" in stream and "metadataRefreshBlocked = true" in stream
+    assert "val retainedBeforeNetwork = needHistory && !sawServerFrame && queuedDispatch != null &&" in stream
+    assert "sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)" in stream
+    assert "if (retainedBeforeNetwork && mine())" in stream
+    unknown = stream.split("if (needHistory && !retainedBeforeNetwork && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
+    assert "metadataRefreshBlocked = true" in unknown and "relayQueue.pause(queueKeyOf(sidAtSend))" in unknown
     assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
     assert "verifiedTerminal = !needHistory && suggestionHistoryReady" in stream
-    relay = chat.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
+    relay = chat.split("fun maybeRelay(", 1)[1].split("// Only the exact finished turn", 1)[0]
     assert relay.index("if (!hostCurrent()) return") < relay.index("val key = queueKeyOf(sidAtSend)")
-    assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("delay(300)")
-    assert relay.index("delay(300)") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch") < relay.index("val fresh = relayQueue.items(key)")
+    assert relay.index("val relayIdentity = Prefs.requestIdentity()") < relay.index("scope.launchRelayHandoff {")
+    assert relay.index("scope.launchRelayHandoff {") < relay.index("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launchRelayHandoff") < relay.index("val fresh = relayQueue.items(key)")
+    handoff = (UI / "RelayDispatchSlot.kt").read_text().split("internal fun CoroutineScope.launchRelayHandoff", 1)[1]
+    assert "action: () -> Unit" in handoff
+    assert handoff.index("CoroutineStart.UNDISPATCHED") < handoff.index("coroutineContext.ensureActive()") < handoff.index("action()")
     assert relay.index("val fresh = relayQueue.items(key)") < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
+    before_claim = relay.split("relayQueueVm.claim(", 1)[0]
+    assert "delay(" not in before_claim and "yield()" not in before_claim
 
 
 def test_actual_producer_can_save_assistant_before_done_then_error():
@@ -57,9 +68,12 @@ def test_io_publication_and_unknown_error_and_relay_generation_are_fail_closed()
         ("if (runScope.identityCurrent()) actions.observeRun(control, it)", "if (sameIdentity()) actions.observeRun(control, it)"),
         ("scope.launch { if (actions.current(control) && mine()) setStatus(statusText) }", "if (mine()) setStatus(statusText)"),
         ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
+        ("needHistory && !sawServerFrame && queuedDispatch != null &&", "needHistory && queuedDispatch != null &&"),
+        ("sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)", "relayQueueVm.restoreBeforeNetwork(queuedDispatch)"),
+        ("if (retainedBeforeNetwork && mine())", "if (retainedBeforeNetwork)"),
         ("transient = row.transient, trace = settledTrace()", "transient = false, trace = settledTrace()"),
         ("if (!needHistory && mine())", "if (mine())"),
-        ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch", "if (!hostCurrent()) return@launch"),
+        ("if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launchRelayHandoff", "if (!hostCurrent()) return@launchRelayHandoff"),
     ):
         assert old in CHAT
         with pytest.raises((AssertionError, ValueError)):

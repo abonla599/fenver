@@ -1,11 +1,11 @@
-"""v0.32 W3「搜索引用上屏 · 来源留痕可见」的双端契约锁。
+"""「搜索引用上屏 · 来源留痕可见」的双端契约锁。
 
 范围（工作包只动展示层，帧字节一个不改）：
 1. 来源显示口径三端逐字锁：SEARCH_SOURCE_PREFIX 与 SEARCH_SOURCE_LABELS 的真源是
    `app/core/stream_events.py` 的常量（先例：approval.py 的 APPROVAL_*），PWA app.js
    与原生 ChatUi.kt 各定义一次，本文件把三份互等——谁漂一个字就红。
 2. 搜索步标题行的句子：「搜索：{query} · 来自 {源名}」；没有 source 的步（W1 之前的
-   历史数据）必须与 v0.30 已锁文案逐字一致，连前缀一起省。
+   历史数据）必须与 已锁文案逐字一致，连前缀一起省。
 3. 双端引用条数与 url 逐项一致：真源 search_frame 裁出的 rows 喂给两端各自的 URL 闸
    （node 跑网页的 traceSafeUrl、Python 复刻原生 safeTraceUrl 的判据），href 列表
    逐项相等；渲染侧再锁「每条 results 一行」。
@@ -14,7 +14,7 @@
    且 MainActivity 的出口是 ACTION_VIEW。
 
 读法沿用本仓库判例：源码当文本读、剥注释后断言字面量；纯函数交给 node 真跑。
-不动 v0.29/v0.30/v0.31 任何既有锁的文案。
+不动 //任何既有锁的文案。
 """
 import json
 import re
@@ -269,7 +269,7 @@ _SENTENCES = [
     ("x", "bocha", "搜索：x · 来自 博查"),
     ("x", "tavily", "搜索：x · 来自 Tavily"),
     ("x", "searx", "搜索：x · 来自 searx"),          # 未知源：原样，不编不吞
-    ("x", "", "搜索：x"),                              # 没有 source：与 v0.30 锁逐字一致
+    ("x", "", "搜索：x"),                              # 没有 source：与 锁逐字一致
     ("x", None, "搜索：x"),
 ]
 
@@ -343,8 +343,9 @@ def _assert_native_search_pipeline(kt: str, reducer: str, vm: str, history: str)
     assert "val traceBuffer = StreamTraceBuffer()" in kt and "traceBuffer.settledTrace()" in kt
     assert "if (mounted && active.value && text.value != null) trace.value = value.liveSnapshot()" in vm
     assert "trace = traceFromStored(m.trace)" in history and "trace = traceToJson(it.trace)" in kt
-    assert "SessionReadResult(d.session_id, projectCanonicalHistory(d.messages))" in kt
-    assert "messages = projectCanonicalHistory(detail.messages)" in kt
+    assert "SessionReadResult(d.session_id, projectCanonicalHistory(d.messages," in kt
+    assert "reconcileCanonicalReplyHistory(snapshot, messages, detail.messages, taskResultScope," in kt
+    assert "projectCanonicalHistory(stored, scope)" in history
 
 
 def test_native_search_pipes_the_source_through():
@@ -365,7 +366,8 @@ def test_native_search_pipes_the_source_through():
     (0, "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)", "traceBuffer.accept(ev)"),
     (0, "trace = traceToJson(it.trace)", "trace = emptyList()"),
     (3, "trace = traceFromStored(m.trace)", "trace = emptyList()"),
-    (0, "messages = projectCanonicalHistory(detail.messages)", "messages = emptyList()"),
+    (0, "reconcileCanonicalReplyHistory(snapshot, messages, detail.messages, taskResultScope,", "messages = emptyList()"),
+    (3, "projectCanonicalHistory(stored, scope)", "emptyList()"),
     (2, "trace.value = value.liveSnapshot()", "trace.value = emptyList()"),
 ])
 def test_native_search_pipeline_detector_rejects_regressions(owner, before, after):

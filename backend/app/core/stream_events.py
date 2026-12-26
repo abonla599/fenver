@@ -63,7 +63,7 @@ TRACE_CHARS_MAX = 12000
 
 _URL_SAFE_SCHEMES = ("http://", "https://")
 
-# ---------- 来源名的用户侧显示口径（v0.32 W3） ----------
+# ---------- 来源名的用户侧显示口径 ----------
 # search 帧/trace 步里的 source 是降级链的机器源名（search_chain.SOURCES 的 name）。
 # 上屏时两个客户端不许各写各的：这张映射表、这句连接词就是双端逐字锁的第三方真源
 # （先例：approval.py 的 APPROVAL_* 常量）。服务端只在契约测试里读它当基准，
@@ -161,7 +161,7 @@ def search_frame(call_id: str, query: str,
     builtin_tools 把它压成一段给模型看的文本之后就丢了——于是「它到底搜了什么网页」
     这件事用户永远看不见，也没法核对来源。这一帧就是为了把 URL 还给人。
 
-    `source` 是降级链里实际给出结果的源名（v0.32 W1）。与 done_frame 的可选 trace
+    `source` 是降级链里实际给出结果的源名。与 done_frame 的可选 trace
     同一个先例：不给就不出现这个键——帧的既有字节形状对老客户端一个比特都不变。
     """
     rows: List[Dict[str, Any]] = []
@@ -190,14 +190,17 @@ def content_frame(text: str) -> Dict[str, Any]:
     return {"type": FRAME_CONTENT, "text": text}
 
 
-def start_frame(message_id: str, model: str) -> Dict[str, Any]:
-    return {"type": FRAME_START, "message_id": message_id, "model": model}
+def start_frame(message_id: str, model: str, *, user_message_ref: Optional[str] = None) -> Dict[str, Any]:
+    frame = {"type": FRAME_START, "message_id": message_id, "model": model}
+    if user_message_ref:
+        frame["user_message_ref"] = user_message_ref
+    return frame
 
 
 def done_frame(full_text: str, message_id: str, model: str,
                trace: Optional[List[Dict[str, Any]]] = None,
                usage: Optional[Dict[str, int]] = None) -> Dict[str, Any]:
-    """done 多带一个可选 trace：既有字段一个不动，老客户端照旧忽略新键。
+    """done 多带一个可选 trace：既有字段一个不动，老客户端照旧忽略字段。
 
     带上它是因为「过程」只有在客户端中途断掉之后还有用，而客户端只能从 done
     拿回整份留痕，否则刷新一次就变成了一段没有来历的正文。

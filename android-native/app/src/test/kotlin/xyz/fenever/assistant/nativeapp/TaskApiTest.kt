@@ -22,11 +22,13 @@ class TaskApiTest {
         api.listTasks()
         api.taskPage(20, "waiting_user")
         api.taskPage(0, "")
+        api.taskActivityPage(40, "completed", "updated")
         api.getTask("a/b?c")
         assertEquals(listOf(
             "/v1/tasks",
             "/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=20&status=waiting_user",
             "/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=0",
+            "/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=40&status=completed&activity_sort=updated",
             "/v1/tasks/a%2Fb%3Fc",
         ), paths)
     }

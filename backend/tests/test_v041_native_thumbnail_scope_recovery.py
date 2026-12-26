@@ -12,7 +12,7 @@ def test_thumbnail_cache_is_mounted_and_fetch_does_not_rebind_identity():
     assert "messages.any { it.localId == m.localId && it.attachments == m.attachments }" in c
     presentation = UI.with_name("ConversationPresentation.kt").read_text()
     assert "AttachmentPreviewKey(val identity: RenewalIdentity, val id: String)" in presentation
-    preview = presentation.split("private fun AttPreview(", 1)[1].split("/* 轻量 Markdown", 1)[0]
+    preview = presentation.split("internal fun AttPreview(", 1)[1].split("/* 轻量 Markdown", 1)[0]
     assert "Prefs.requestIdentity() != identity" in preview
     assert "Api.messageScope(identity.owner, identity.server)" in preview
     assert "scope.renewal?.identity != identity || !scope.current()" in preview

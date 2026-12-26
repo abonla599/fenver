@@ -469,7 +469,7 @@ def assert_body_action_contract(chat, deck, lease):
     assert "onOpen = { latestChange(true) }" in hero
     assert "bodyContext = focusAtRender.mode == HomeRecommendationMode.BODY" in chat
     assert 'if (bodyContext) Text("发送文字时将带上此主题"' in deck
-    assert 'val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in chat
+    assert 'val inputPlaceholder = if (replying) "回复" else if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in chat
     assert "bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY" in chat
 
     wrapper = chat.split("fun sendFromComposer(", 1)[1].split("fun dismissHomeRecommendation", 1)[0]

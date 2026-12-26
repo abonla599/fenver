@@ -91,6 +91,9 @@ def test_stream_with_session(monkeypatch):
     assert [m["role"] for m in messages] == ["user", "assistant"], f"实际: {messages}"
     assert messages[1]["content"] == "你好呀", "流式分块未正确拼接后保存"
     assert messages[1].get("message_id"), "助手消息未保存 message_id，反馈无法关联"
+    from datetime import datetime, timedelta
+    assert all(datetime.fromisoformat(m["created_at"]).utcoffset() == timedelta(0) for m in messages)
+
 
     # 清理
     client.delete(f"/v1/sessions/{session_id}")
@@ -118,7 +121,7 @@ def test_a_failed_model_call_says_which_exception_and_why(client, monkeypatch, c
         pass
 
     def boom(model, messages, provider_id=None, temperature=0.7, max_tokens=4096, tools=None, max_tool_turns=5, user_id=None, cancel_event=None, on_upstream_start=None, before_round=None):
-        # 真机上量到的一条链，四层里三层是同一句话（截图见 2026-09-18）：
+        # 模拟多层包装异常，保留底层证书错误原因：
         # openai 包 httpx，httpx 又包了一层自己，最里才是 ssl 的校验失败
         err = APIConnectionError("Connection error.")
         err.__cause__ = ConnectError(SSL_TEXT)

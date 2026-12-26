@@ -58,9 +58,3 @@ internal fun canWarmProviderSnapshot(storedOwner: String, storedOrigin: String, 
 /** A mounted host may learn a changed role, never a changed account/origin/generation. */
 internal fun ProviderScopeKey.sameMountAs(mount: ProviderScopeKey?): Boolean =
     mount != null && owner == mount.owner && server == mount.server && generation == mount.generation
-
-internal class ProviderAdoptionIntent(private val origin: ProviderScopeKey) {
-    fun current(scope: ProviderScopeKey?): Boolean = origin.admin && scope == origin
-    fun cleanupAllowed(adopted: ProviderScopeKey, current: ProviderScopeKey?): Boolean =
-        adopted.server == origin.server && adopted == current
-}

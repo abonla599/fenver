@@ -28,13 +28,34 @@ internal class TaskApi(
         return read("/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=$offset$filter", identity)
     }
 
+    suspend fun taskActivityPage(offset: Int, status: String, sort: String): String {
+        require(sort == "status" || sort == "updated")
+        val filter = if (status.isEmpty()) "" else "&status=" + encode(status)
+        return read("/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=$offset$filter&activity_sort=" +
+            encode(sort), identity)
+    }
+
     suspend fun getTask(taskId: String): String = read(path(taskId), identity)
 
-    suspend fun startTask(goal: String, requestId: String, providerId: String): String =
+    suspend fun startTask(goal: String, requestId: String, providerId: String,
+                          sessionId: String? = null): String =
         write("/v1/tasks", body(
             "goal" to goal, "request_id" to requestId, "expected_user_id" to identity.owner,
             "provider_id" to providerId.takeIf { it.isNotBlank() },
+            "session_id" to sessionId?.takeIf { it.isNotBlank() },
         ), identity)
+
+    suspend fun addFollowup(intent: TaskFollowupIntent): String {
+        val target = intent.target
+        require(target.identity == identity && intent.association == TaskFollowupAssociation.EXPLICIT)
+        return write(path(target.taskId) + "/followups", body(
+            "request_id" to intent.requestId,
+            "session_id" to target.sessionId, "expected_user_id" to identity.owner,
+            "expected_provider_id" to target.providerId,
+            "expected_attempt_id" to target.attemptId, "message_ref" to intent.messageRef,
+            "association" to intent.association.wire,
+        ), identity)
+    }
 
     suspend fun resumeTask(taskId: String, checkpoint: String): String =
         write(path(taskId) + "/resume", body("checkpoint_id" to checkpoint), identity)

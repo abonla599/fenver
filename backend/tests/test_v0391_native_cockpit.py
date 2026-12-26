@@ -128,8 +128,8 @@ def test_native_ring_and_panel_compose():
     assert "size(24.dp)" in ring, "上下文环应为 24dp"
     assert '"上下文用量 $pct%' in chat, "环的无障碍标签没带百分比"
     card = _block(chat, "private fun InputCard(")
-    assert "ContextRing(" not in card, "输入卡里又出现了上下文环（v0.41 已退场）"
-    assert "ModelChip(" not in card, "输入卡里又出现了模型钮（v0.41 已退场，模型切换只在顶栏）"
+    assert "ContextRing(" not in card, "输入卡不得出现上下文环"
+    assert "ModelChip(" not in card, "模型切换只在顶栏"
     panel = _block(chat, "private fun ContextPanel(")
     for needle in ("轻量整理", "恢复", "Prefs.setContextBudget(", "Slider(", "Text("):
         assert needle in panel, f"账本缺件：{needle}"
@@ -147,7 +147,7 @@ def test_native_relay_queue_state_and_guards():
     c = _c("ui/ChatUi.kt")
     assert "data class QueuedMsg(" in c
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
-    assert "if (busy) {" in send and "relayQueue.enqueue(" in send, "忙时发送没入队"
+    assert "if (busy || waitingBehind) {" in send and "relayQueue.enqueue(" in send, "忙时发送没入队"
     assert "relayQueue.pause(" in c and "canRelay" in c, "队列没有暂停/会话/前台闸"
     assert "maybeRelay(" in c, "流结束没有接力入口"
     assert "resetQueuesForIdentity" in c or "relayQueue.clear()" in c, "换身份没清队列"
@@ -161,11 +161,12 @@ def test_native_relay_queue_data_shape_and_limits():
               "val attachments: List<AttItem>", "val k: Int"):
         assert f in decl, f"QueuedMsg 缺字段：{f}"
     assert "items.size >= 20" in _c("ui/RelayQueueBuckets.kt")
-    assert "items.sumOf(chars) + chars(item) > 20_000" in _c("ui/RelayQueueBuckets.kt")
+    assert "items.sumOf { chars(it).toLong() } + chars(item) > 20_000" in _c("ui/RelayQueueBuckets.kt")
     assert 'private const val QUEUE_DRAFT_KEY = "__draft__"' in c
     qk = c[c.index("private fun queueKeyOf("):]
     assert "sid.ifEmpty { QUEUE_DRAFT_KEY }" in qk[:120], "草稿哨兵没接进 queueKeyOf"
-    cr = c[c.index("private fun canRelay("):]
+    slot = _c("ui/RelayDispatchSlot.kt")
+    cr = slot[slot.index("internal fun canRelay("):]
     expr = cr[:cr.index("\n\n")] if "\n\n" in cr[:400] else cr[:400]
     for gate in ("normal", "sameSession", "foreground", "!paused", "!busy", "hasItem"):
         assert gate in expr, f"canRelay 缺闸：{gate}"
@@ -174,8 +175,8 @@ def test_native_relay_queue_data_shape_and_limits():
 def test_native_relay_queue_enqueue_stop_and_normal_gates():
     c = _c("ui/ChatUi.kt")
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
-    busy_branch = _block(send, "if (busy) {")
-    assert "relayQueue.enqueue(" in busy_branch and "接力队列已满" in busy_branch, \
+    busy_branch = _block(send, "if (busy || waitingBehind) {")
+    assert "relayQueue.enqueue(" in busy_branch and "等待发送的消息太多" in busy_branch, \
         "队满没提示或没按 20 条上限拦"
     assert 'relayQueue.enqueue(' in busy_branch and "QueuedMsg(" in busy_branch
     st = _block(c, "fun stopNow() {")
@@ -191,35 +192,50 @@ def test_native_relay_queue_enqueue_stop_and_normal_gates():
         "normal 把停止/失败/断线取回也算正常收尾"
 
 
-def test_native_relay_relay_and_force_next():
+def test_native_relay_verified_fifo_without_legacy_priority_entry():
     c = _c("ui/ChatUi.kt")
     mr = _block(c, "fun maybeRelay(")
     assert "canRelay(" in mr, "maybeRelay 没走那条纯函数"
-    assert "delay(300)" in mr
+    # Immediately reserve the verified head without opening an idle dispatch
+    # window for a new composer send to bypass an existing queue.
+    launch = mr.index("scope.launchRelayHandoff {")
+    claim = mr.index("relayQueueVm.claim(")
+    assert launch < claim
+    handoff = _c("ui/RelayDispatchSlot.kt").split("internal fun CoroutineScope.launchRelayHandoff", 1)[1]
+    assert "action: () -> Unit" in handoff
+    assert handoff.index("CoroutineStart.UNDISPATCHED") < handoff.index("coroutineContext.ensureActive()") < handoff.index("action()")
+    assert "delay(" not in mr[launch:claim] and "yield()" not in mr[launch:claim]
     assert "relayDispatch.active" in mr and "supports_vision" in mr
     assert "relayImageBlocked(" in mr, "队首带图没先过视觉闸"
     assert "currentProvider() != null" in mr, "接力前没同步确认有可用模型"
-    assert "relayQueueVm.reserveInterrupt(item, origin, turn)" in c
-    assert "QueueOrigin(confirmation.identity, confirmation.ticket, key)" in c
+    assert "relayQueueVm.reserveInterrupt(" not in c and "sendQueuedNow(" not in c
+    assert "QueueOrigin(relayIdentity, navigation.capture(), key), head = true" in mr
+    assert "head = false" not in c and "stopNow()" not in mr
+    assert "resolveRelayTerminal(sid, epoch, verifiedTerminal, operation," in c
     assert "relayQueue.retain(origin.key, claim.item)" in _c("ui/RelayTerminalCoordinator.kt") and "listOf(item) + rest" in _c("ui/RelayQueueBuckets.kt"), "回队不是 unshift 形状：这条会排到最后或丢掉"
-    fn_at = c.index("relayQueueVm.reserveInterrupt(item, origin, turn)")
-    stop_at = c.index("stopNow()", fn_at)
-    assert fn_at < stop_at, "forceNext 必须在 stopNow 之前落位，否则收尾读不到"
 
 
 def test_native_relay_draft_echo_and_strip_ui():
     c = _c("ui/ChatUi.kt")
     send = _block(c, "fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,")
-    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send and "current(capture) && sentText == text(capture.value).trim()" in _c("ui/ComposerDraftState.kt"), "没判正文是否就是输入框内容"
-    assert 'if (queuedItem == null) {' in send and 'input = TextFieldValue("")' in send, \
-        "无条件清空输入框：接力发送会抹掉用户新写的草稿"
-    assert "Web" not in _block(c, "private fun QueueStrip("), \
-        "队列条不许 WebView/拼 HTML"
-    strip = _block(c, "private fun QueueStrip(")
-    for needle in ("条待发送", "Text(", "onEdit(item)", "立即插话", "暂停"):
-        assert needle in strip, f"QueueStrip 缺件：{needle}"
-    assert "maxLines = 1, overflow = TextOverflow.Ellipsis" in strip
-    assert "if (queueItems.isNotEmpty())" in c, "空队列整块不该挂"
+    assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in send
+    draft = _c("ui/ComposerDraftState.kt")
+    assert "capture.contentRevision == contentRevision" in draft
+    assert "text(readDraft()) == text(capture.value)" in draft
+    assert "sentText == text(capture.value).trim()" in draft
+    assert 'if (text(readDraft()) != text(value)) contentRevision++' in draft
+    assert "capture.revision == revision && readDraft() == capture.value" in draft
+    assert draft.index("editorLease = Any()", draft.index("fun accepted(")) < draft.index("setDraft(empty())")
+    assert "bucketAtRender.state.ownsEditor(editorLeaseAtRender)" in c and "key(editorLease)" in c
+    assert 'if (queuedItem == null) {' in send
+    assert 'composer.accepted(queuedDraftCapture, intent.text, intent.attachments)' in send
+    assert 'input = TextFieldValue("")' not in send
+    pending = _c("ui/PendingChatMessageUi.kt")
+    assert "WebView" not in pending
+    assert "PendingChatMessage(row," in c
+    assert "items(pendingRows," in c
+    assert 'if (live && renderedReply == null)' in c
+    assert "QueueStrip(" not in c and "queueNowConfirm" not in c
 
 
 def test_native_relay_identity_and_ring_remember():
@@ -231,7 +247,8 @@ def test_native_relay_identity_and_ring_remember():
     assert "val ringCtx = remember(identityId, navigationServer, sessionId, sessionEpoch, messages, ringDrop, ringPersona)" in c
     assert "val ringInputTokens = remember(input.text) { Api.estimateTokens(input.text) }" in c
     assert "val ringInfo = remember(ringCtx, ringInputTokens" in c
-    assert "queuedK" in c and "待发 +" in c
+    assert "queuedK" not in c and "待发 +" not in c
+    assert "ringQueue" not in c
     ring_body = _block(c, "fun contextRingInfo(")
     assert "relayQueue.items(" not in ring_body, "queuedK 混进了环读数公式：usedK/pct 不许动"
     assert "relayQueue" not in _block(_c("ui/ContextWindow.kt"), "fun projectContextRing(")
@@ -330,7 +347,8 @@ def test_card_budget_slider_shares_the_panel_map_and_can_edit_gates_cap_only():
         "预算写口排到了 can_edit 分支之后：共享模型的用户被自己改不了的那一栏连坐了"
     gate = card[card.index("if (canEdit)"):]
     assert "onSaveCaps(" in gate, "上限/能力的写口排到了 canEdit 分支之前：只读成了摆设"
-    assert "模型上限" in gate and "本会话预算仍然归你改" in gate, "只读那句实话没写全"
+    assert "模型上限" in gate and "本机预算与思考偏好" in gate, "只读状态必须保留本机偏好"
+    assert "共享模型配置只读" in gate
     panel = _block(chat, "private fun ContextPanel(")
     assert "Prefs.setContextBudget(" in panel
 
@@ -356,19 +374,21 @@ def test_capability_put_body_comes_from_the_full_record():
     assert "paid_by" not in body, "paid_by 不该由界面发（ProviderRequest 没这一格）"
     assert '"id"' not in body, "PUT body 不许带 id：路由按 path 钉这一条"
     assert "ProviderRequest" not in body
-    scope = _block(chat, "private fun providerCapabilityScope(")
-    assert 'shared' in scope and '"admin"' in scope and '"mine"' in scope
+    access = _c("ui/ConsumerProviderAccess.kt")
+    assert "!shared && canEdit" in access and "record.shared == false" in access
     save = _block(chat, "fun saveModelCapabilities(")
     assert "providerRecords[" in save, "写口的记录来源不是那份完整记录缓存"
     assert "capabilityBody(rec" in save
-    assert "Api.updateProvider(" in save and "Api.updateMyProvider(" in save
+    assert "Api.updateProvider(" not in save and "Api.updateMyProvider(" in save
+    assert "consumerMatchesOwnModelRecord(" in save
     loader = _block(chat, "suspend fun loadProviderRecordsNow(")
     assert "loadFullProviderRecords(bootProviderScope, modelRecords, ::hostCurrent," in loader
     assert "onPublished = { providerRecords = it }" in loader
     full_loader = _c("ui/ProviderRecordLoader.kt")
     assert "Api.myProviders(identity)" in full_loader, "记录不是来自 /v1/me/providers"
-    for section in ('"shared"', '"mine"'):
-        assert section in full_loader, f"没把 {section} 那一栏并进缓存"
+    assert 'val mine = rows("mine")' in full_loader
+    assert 'consumerOwnedProviderIds(mine.map(::consumerProviderRef), rows("shared").map(::consumerProviderRef))' in full_loader
+    assert "val out = mine.filter" in full_loader
     assert "remember(navigationStore) { mutableStateOf(mapOf<String, JsonObject>()) }" in chat, \
         "记录缓存不随身份复位：换账号会拿着上一个人的 base_url 往新账号的门里 PUT"
 
@@ -440,10 +460,10 @@ def test_i1_ring_remember_keys_use_values_not_sizes():
     c = _c("ui/ChatUi.kt")
     keys = _between(c, "val ringInfo = remember(", ") { contextRingInfo(ringCtx, ringInputTokens) }")
     for needle in ("ringProviderId", "ringBudget", "ringPersona", "ringDrop",
-                   "ringUsage", "ringClientK", "ringQueue"):
+                   "ringUsage", "ringClientK"):
         assert needle in keys, f"环 remember 键缺按值项：{needle}"
     for dead in ("lastUsageByKey.size", "contextDropBySession.size",
-                 "lastClientKByKey.size"):
+                 "lastClientKByKey.size", "ringQueue", "queuedK"):
         assert dead not in keys, f"环键还挂着假覆盖 {dead}"
 
 
@@ -472,16 +492,14 @@ def test_m3_afterstream_end_survives_cancellation():
 
 
 def test_m4_queue_edit_handoff_preserves_composer_draft_on_queue_writes():
-    """Editing transfers the exact item into the main composer without replacing an existing draft."""
+    """Editing the exact unsent row in place never overwrites ordinary/reply draft."""
     c = _c("ui/ChatUi.kt")
-    strip = _block(c, "private fun QueueStrip(")
-    assert "BasicTextField(" not in strip
-    assert "onEdit(item)" in strip
-    handler = c.split("onEdit = { item ->", 1)[1].split("onReorder =", 1)[0]
-    assert "input.text.isNotEmpty() || composer.rows.isNotEmpty()" in handler
-    assert "queueCurrent() && composerRenderCurrent()" in handler
-    assert handler.index("relayQueue.take(qKey, item)") < handler.index("input = TextFieldValue(item.text")
-    assert "pending = item.attachments" in handler
+    handler = c.split("onEdit = { text ->", 1)[1].split("onDelete =", 1)[0]
+    assert "exactPending()" in handler
+    assert "relayQueue.edit(pendingKey, item.id)" in handler
+    assert "it.copy(text = text," in handler
+    assert "input =" not in handler and "pending =" not in handler
+    assert "taskFollowup =" not in handler and "attachments =" not in handler
 
 
 def test_i1_modelinfo_nullable_cells_declare_null():
@@ -522,25 +540,23 @@ def test_i2_clamp_note_survives_the_status_clear():
     assert lm.index("val clampedNow = reconcileBudgetCap(") < at, "顺序反了：先清后记账"
 
 
-def test_i3_shared_capability_edit_says_the_reauth_gap_and_disables_the_save_pill():
+def test_i3_shared_capabilities_are_read_only_in_the_consumer():
     chat = _c("ui/ChatUi.kt")
     card = _block(chat, "private fun ModelCard(")
-    assert "val reauthBlocked = canEdit && item.shared" in card, \
-        "「只有管理员能按、按了必失败」这一格没单独记账"
-    assert "需要管理员二次验证" in card and "手机本版没接" in card, \
-        "共享模型的能力修改应明确需要二次验证"
-    assert "请到网页管理台" in card, "只说不接没给出路"
-    at = card.index('ModelMiniPill(if (card.saving) "保存中…" else "保存能力"')
-    assert "!reauthBlocked" in card[at:at + 260], \
-        "保存能力钮在必失败的情形下还 enabled：按下去只会拿到 428"
-    assert "与网页一致" not in card, "卡里不许再声称这条通路「与网页一致」"
+    assert "val canEdit = consumerCanEditModel(item.shared, item.can_edit)" in card
+    assert "if (canEdit) {" in card
+    assert "共享模型配置只读" in card
+    assert "本机预算与思考偏好" in card
+    assert card.index("if (canEdit) {") < card.index('ModelMiniPill(if (card.saving) "保存中…" else "保存能力"')
     save = _block(chat, "fun saveModelCapabilities(")
-    guard = save.index("if (item.shared) return")
-    assert guard < save.index("val body =")
-    assert guard < save.index("scope.launch")
-    assert guard < save.index("Api.updateProvider(")
-    assert guard < save.index("Api.updateMyProvider(")
-    assert save.count("Api.updateProvider(") == save.count("Api.updateMyProvider(") == 1
+    guard = save.index("consumerCanEditModel(item.shared, item.can_edit)")
+    proof = save.index("consumerMatchesOwnModelRecord(id, item.shared, item.can_edit, record)")
+    launch = save.index("scope.launch")
+    write = save.index("Api.updateMyProvider(")
+    assert guard < proof < launch < write
+    assert save.index("consumerMatchesOwnModelRecord(id, currentItem.shared, currentItem.can_edit, record)") < write
+    assert "Api.updateProvider(" not in save
+    assert '"/v1/providers' not in _c("Api.kt")
 
 
 def test_m1_picking_a_model_and_closing_share_one_teardown():
@@ -593,14 +609,19 @@ def test_m5_new_controls_carry_minimal_accessibility_semantics():
     assert "disabledHint = " in card, "卡上被禁的钮没把原因传给读屏"
 
 
-def test_m2_clamp_comment_states_the_native_reason_not_the_web_one():
-    raw = _t("ui/ChatUi.kt")
-    at = raw.index("fun reconcileBudgetCap(")
-    doc = raw[max(0, at - 900):at]
-    assert "从没为这条记过" in doc, "没写原生取 wanted 的真理由"
-    assert "不夹模型上限" in doc and "1..10000" in doc, "没交代原生 contextBudgetK 夹的是什么"
-    assert raw.count("恒不成立") == 1, \
-        "「恒不成立」这句网页理由又被抄开了：原生读数不夹模型上限，这条不成立"
+def test_m2_clamp_uses_unclamped_stored_value_and_persists_the_model_cap():
+    """Verify actual preference reads and cap writes, not a historical comment."""
+    raw = _c("Prefs.kt")
+    shown = _block(raw, "fun contextBudgetK(")
+    assert "val cap = 10000" in shown
+    assert "budgetMap()[providerId]?.coerceIn(1, cap)" in shown
+    assert "fun contextBudgetWantedK(providerId: String): Int = budgetMap()[providerId] ?: 0" in raw
+    assert "max_context_k" not in shown and "modelCapK" not in shown
+    reconcile = _block(_c("ui/ChatUi.kt"), "fun reconcileBudgetCap(")
+    assert "val stored = Prefs.contextBudgetWantedK(pid)" in reconcile
+    assert "Prefs.contextBudgetK(" not in reconcile
+    assert reconcile.index("if (stored > capK)") < reconcile.index("Prefs.setContextBudget(pid, capK)")
+    assert "budgetClamped = Triple(pid, stored, capK)" in reconcile
 
 
 _AMENDMENT_S2_BANNED_LINE = (

@@ -689,6 +689,10 @@ DECLARED_HAND_WRITTEN = {
         "v0.40 移动端感知只读工具的 inputSchema 类型字面量（无参数：properties 为空），"
         "只进工具注册表，不上流；这条工具真正的出口是 ToolResponse，由 pipeline 现有的"
         "工具结果通道送回，不是新帧类型",
+    **{("tools/scheduled_action_tools.py", n):
+       "定时任务受控提议工具的 parameters JSON Schema 类型字面量，只进入模型工具注册；"
+       "真实提议按属主及会话存储，由专用鉴权 API 读取，不是客户端 SSE 帧"
+       for n in ("object", "string", "boolean", "integer")},
     **{("core/guardrails.py", n): "RoundGuard 的内部事件记录（护栏的账），进程内读，不上流"
        for n in _GUARD_INTERNAL_EVENTS},
 }

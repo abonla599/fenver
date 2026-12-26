@@ -24,6 +24,11 @@ internal class RelayQueueViewModel : ViewModel() {
     fun restore(claim: RelayDispatch<QueuedMsg, QueueOrigin>) {
         if (dispatch.restoreUnaccepted(claim)) queue.retain(claim.origin.key, claim.item)
     }
+    fun restoreBeforeNetwork(claim: RelayDispatch<QueuedMsg, QueueOrigin>): Boolean {
+        if (!dispatch.restoreAcceptedBeforeNetwork(claim)) return false
+        queue.retain(claim.origin.key, claim.item)
+        return true
+    }
     fun reserveInterrupt(item: QueuedMsg, origin: QueueOrigin, turn: TurnTicket): Boolean {
         val claim = dispatch.reserveInterrupt(item, origin, turn) ?: return false
         if (!queue.take(origin.key, item)) {

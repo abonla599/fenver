@@ -4,6 +4,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))  # backend 目录
 
 from app.core.llm_client import get_llm_response
+from app.core import task_progress
 import json
 
 class Planner:
@@ -22,6 +23,7 @@ class Planner:
 严格用 JSON 数组格式回复，如: ["步骤1描述", "步骤2描述"]
 不要添加任何额外文字，只输出 JSON 数组。"""
 
+        task_progress.before_model()
         response = get_llm_response(self.model, [
             {"role": "system", "content": "你只输出 JSON 数组，无任何其他内容。"},
             {"role": "user", "content": prompt}

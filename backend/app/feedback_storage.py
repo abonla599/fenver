@@ -82,3 +82,21 @@ def save_feedback(message_id: str, rating: int, comment: str, user_id: str):
         _write_all(FEEDBACK_FILE, rows)
 
     return True
+
+def save_scoped_feedback(message_id: str, rating: int, user_id: str, session_id: str,
+                         message_ref: str) -> bool:
+    """Append only a changed rating for this exact, already authorized row."""
+    if type(rating) is not int or rating not in (-1, 1):
+        raise ValueError("invalid rating")
+    ensure_parent(FEEDBACK_FILE)
+    identity = dict(user_id=user_id, message_id=message_id, session_id=session_id,
+                    message_ref=message_ref)
+    with _LOCK:
+        rows = _read_all(FEEDBACK_FILE)
+        previous = next((r for r in reversed(rows) if isinstance(r, dict)
+                         and all(r.get(k) == v for k, v in identity.items())), None)
+        if previous is not None and previous.get("rating") == rating:
+            return False
+        rows.append(dict(identity, rating=rating, comment=""))
+        _write_all(FEEDBACK_FILE, rows)
+        return True

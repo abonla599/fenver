@@ -19,9 +19,11 @@ def assert_voice_preparation_recovery(chat, voice, composer):
     create = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
     assert create.index("sessionCatalog.recordCreated(") < create.index("sessionId = created.session_id") < create.index("val createdTicket = navigation.capture()") < create.index("onPublishedForSend?.invoke(createdTicket)") < create.index("Api.listSessions(listTicket.identity)")
     rollback = send.split("}, onUndispatched = {", 1)[1].split("}, onTransportMarked", 1)[0]
-    assert "if (voiceSource == null && input.text.isEmpty())" in rollback
-    assert "pending + intent.attachments.filterNot" in rollback and "restoreBeforeTransport(" not in rollback
-    assert "}, onTransportMarked = { transportMayHaveStarted = true })" in send
+    assert "if (voiceSource == null && originalDraft.text.isEmpty())" in rollback
+    assert "sendBucket.current() && sendBucket.state.owns(draftCapture)" in rollback
+    assert "originalAttachments + intent.attachments.filterNot" in rollback and "restoreBeforeTransport(" not in rollback
+    marked = send.split("}, onTransportMarked = {", 1)[1].split("})", 1)[0]
+    assert marked.index("transportMayHaveStarted = true") < marked.index("selectedTaskFollowup = null")
     final = send.split("} finally {", 1)[1]
     assert "voiceRecovery?.restoreBeforeTransport(" in final
     assert "accepted || transportMayHaveStarted, Prefs.requestIdentity()" in final
@@ -52,7 +54,7 @@ def test_voice_preparation_has_own_exact_recovery():
     ("chat", "accepted || transportMayHaveStarted, Prefs.requestIdentity()",
      "false, Prefs.requestIdentity()"),
     ("chat", "composer.owns(draftCapture)", "true"),
-    ("chat", "if (voiceSource == null && input.text.isEmpty())", "if (input.text.isEmpty())"),
+    ("chat", "if (voiceSource == null && originalDraft.text.isEmpty())", "if (originalDraft.text.isEmpty())"),
     ("voice", "!navigationCurrent(destination)", "false"),
     ("voice", "created.host !== original.host", "false"),
     ("voice", "created.epoch != original.epoch", "false"),

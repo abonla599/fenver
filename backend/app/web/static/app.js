@@ -2692,8 +2692,7 @@ async function switchSession(id) {
   const full = await API.getSession(id);
   if (!sameMessageScope(scope)) return;
   state.messages = (full.messages || []).map((m) => ({
-    role: m.role, content: m.content, message_id: m.message_id, attachments: m.attachments,
-    ...messageMeta(m),
+    ...projectCanonicalWebRow(m),
     // trace 只进界面不进模型：outbound() 那份历史由 truncateWithin 重新包成
     // {role,content}，而 replaceMessages 回写整份历史时必须带上它（v0.29.0 落盘回放）
     trace: m.trace,
@@ -2870,6 +2869,7 @@ const REACTION_NAMES = ["喜欢","赞同","不赞同","强调","好笑","完成"
 let openMessageMenu = null;
 let replyDraft = null;
 const pendingReactions = new Set();
+const pendingModelFeedback = new Set();
 let messageViewEpoch = 0;
 function clearReplyDraft() {
   replyDraft = null;
@@ -2903,12 +2903,24 @@ function editedUserMessage(m, content) {
   return { ...m, content, message_ref: null, message_id: null, reaction: null,
     reply_to: null, reply_pending: false };
 }
+function isServerEvent(m) {
+  return !!(m.task_result_id || m.automation_id || m.automation_event_id);
+}
 function messageMeta(m) {
   return { message_ref: typeof m.message_ref === "string" && m.message_ref ? m.message_ref : null,
+    task_result_id: m.task_result_id || null, automation_id: m.automation_id || null,
+    automation_event_id: m.automation_event_id || null,
+    created_at: m.message_ref && typeof m.created_at === "string" ? m.created_at : null,
     reaction: MESSAGE_REACTIONS.includes(m.reaction) ? m.reaction : null,
     reply_pending: false, ref_unverified: false,
     reply_to: m.reply_to && typeof m.reply_to.message_ref === "string" && typeof m.reply_to.excerpt === "string"
       ? { message_ref: m.reply_to.message_ref, role: m.reply_to.role, excerpt: m.reply_to.excerpt } : null };
+}
+function projectCanonicalWebRow(m, local) {
+  return { role: m.role, content: m.content, message_id: m.message_id,
+    memory_ids: m.memory_ids, trace: m.trace, model: m.model || local?.model,
+    feedback: !isServerEvent(m) ? local?.feedback : undefined,
+    attachments: m.attachments || local?.attachments, ...messageMeta(m) };
 }
 function quoteMessage(m, node) {
   if (!m.message_ref || state.streaming || m.transient) return;
@@ -3101,9 +3113,9 @@ function messageNode(m, index) {
     node.insertBefore(quote,body);
   }
   tools.querySelector('[data-act="regen"]').classList.toggle("hidden",
-    m.role === "user" || index !== state.messages.length - 1);
-  tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant");
-  tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant");
+    m.role === "user" || isServerEvent(m) || index !== state.messages.length - 1);
+  tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
+  tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   if (m.feedback === 1) tools.querySelector('[data-act="good"]').classList.add("on");
   if (m.feedback === -1) tools.querySelector('[data-act="bad"]').classList.add("on");
   tools.querySelectorAll("button[data-act]").forEach((btn) => {
@@ -3125,6 +3137,7 @@ async function onTool(act, index, btn, expected, scope) {
   if (!m || (scope && !sameMessageScope(scope)) || (expected && expected !== m) || !btn.isConnected || state.streaming || m.transient) return;
   if ((act === "edit" || act === "del") && m.role !== "user") return;
   if (act === "regen" && (m.role !== "assistant" || index !== state.messages.length - 1)) return;
+  if ((m.task_result_id || m.automation_id || m.automation_event_id) && ["regen","good","bad"].includes(act)) return;
   if (["edit","del","regen","reply"].includes(act) && !requireConfirmedHistory()) return;
   if (act === "reply") { quoteMessage(m, btn.closest(".msg")); }
   else if (act === "select") {
@@ -3199,6 +3212,8 @@ async function editMessage(index, btn) {
 
 async function regenerate(index) {
   if (!requireConfirmedHistory()) return;
+  const target = state.messages[index];
+  if (!target || target.task_result_id || target.automation_id || target.automation_event_id) return;
   const scope = messageScope(), snapshot = state.messages;
   const keep = snapshot.slice(0, index);
   if (!await replaceMessages(keep) || !sameMessageScope(scope) || snapshot !== state.messages) return;
@@ -3368,6 +3383,7 @@ const STREAM_PAINT_MS = 50;
 async function runStream(holder) {
   state.streaming = true;
   state.controller = new AbortController();
+  const controllerAtSend = state.controller;
   $("sendBtn").classList.add("hidden");
   $("stopBtn").classList.remove("hidden");
   setStatus("生成中…");
@@ -3424,6 +3440,11 @@ async function runStream(holder) {
   const lastUser = state.messages[state.messages.length - 2] || {};
   const sent = outbound();
   const attachments = (lastUser.attachments || []).map((a) => a.id);
+  // Empty OLD history rows are filtered from context, but the accepted
+  // attachment-only current user is the actual last request message.
+  if (lastUser.role === "user" && !lastUser.transient && lastUser.content === "" &&
+      attachments.length && !(sent[sent.length - 1]?.role === "user" && sent[sent.length - 1].content === ""))
+    sent.push({ role: "user", content: "" });
   // 与环/账本/截断同一口径：显示哪条模型与预算，就实发哪条（pref.provider 兜底）。
   const providerId = budgetProviderId();
   // v0.39.x 驾驶舱账本锚点：这一轮"发出去时"的会话、客户端估算与所用模型。
@@ -3431,6 +3452,7 @@ async function runStream(holder) {
   // 流还在途人就切了会话/换了模型的话，把 A 轮的用量记到 B 头上，校准就成系统性偏差。
   const sidAtSend = pref.sessionId;
   const scopeAtSend = messageScope();
+  const streamStillCurrent = () => state.controller === controllerAtSend && sameMessageScope(scopeAtSend);
   const clientKAtSend = clientContextK().known;
   const providerAtSend = (currentProvider() || {}).id || null;
   let failed = false;
@@ -3438,13 +3460,15 @@ async function runStream(holder) {
   // resumed：这一轮没有从流里真正"跑完"，而是走了断线取回（cannot_resume / 续不上）。
   // 取回的结果虽然能看，但它不是"模型正常答完"的终帧——接力闸不认它（Task 5 裁定）。
   let resumed = false;
+  const snapshotAtSend = state.messages;
+  let receipt = null, receiptConflict = false, terminal = null;
 
   try {
     const done = await API.streamChat(
       { model: providerId, provider: providerId, messages: sent, attachments,
-        sessionId: pref.sessionId, signal: state.controller.signal,
+        sessionId: pref.sessionId, signal: controllerAtSend.signal,
         replyTo: lastUser.reply_to?.message_ref,
-        scopeCurrent: () => sameMessageScope(scopeAtSend),
+        scopeCurrent: streamStillCurrent,
         // Task 13A：发不发这一格由那一个判据决定，取值用**这一轮真正会用的那条记录**
         // （budgetProviderId 的同一口径），拿到 "" 时 api.js 整格省略。清单在这里现读，
         // 不留"这条记录有几个档"的副本（§5.3）——今天两条现网记录都是 unverified，
@@ -3452,14 +3476,21 @@ async function runStream(holder) {
         thinkingLevel: thinkingLevelForSend(
           state.providers.find((p) => p.id === providerId)),
         // 记住这一轮的 run_id：停止要打服务端取消、断线续播也认它（来自 start 帧/帧元数据）。
-        onRun: (runId) => { state.currentRunId = runId; },
+        onRun: (runId) => { if (streamStillCurrent()) state.currentRunId = runId; },
         // 断线重连的人话状态直接落状态条；错误码不许裸奔到这一行。
-        onStatus: (m) => setStatus(m),
+        onStatus: (m) => { if (streamStillCurrent()) setStatus(m); },
         // 看不懂的帧不静默丢：内核已经记了一笔，这里不打断正常收尾。
         onUnknown: () => {},
         // 过程帧（thinking/tool_call/tool_result/search）从这条缝进来：并进 holder.trace
         // 之后挂上同一拍 rAF 重画。onChunk 不变，仍然只吃正文文本。
         onEvent: (evt) => {
+          if (!streamStillCurrent()) return;
+          if (evt.type === "start" && typeof evt.message_id === "string" && evt.message_id) {
+            const next = { messageId: evt.message_id,
+              userRef: typeof evt.user_message_ref === "string" && evt.user_message_ref ? evt.user_message_ref : null };
+            if (receipt && (receipt.messageId !== next.messageId || receipt.userRef !== next.userRef)) receiptConflict = true;
+            else receipt = next;
+          }
           // v0.31 审批帧：不进 trace 面板，单独画确认卡片。同一拍 rAF 重画。
           if (evt.type === "approval_request") {
             holder._approval = {
@@ -3477,14 +3508,16 @@ async function runStream(holder) {
         },
       },
       (chunk) => {
+        if (!streamStillCurrent()) return;
         holder.content += chunk;
         if (body) schedulePaint();
       });
+    terminal = done;
     if (done && done.message_id) holder.message_id = done.message_id;
     if (done && done.model) holder.model = done.model;
     // done 带回的 usage 落账（含 cancelled 终帧——Task 1 已钉住它也带 billed 部分）。
     // 闸：会话仍是出发时那一个才写；切走了这一轮就不落账，别让用量记到新会话头上。
-    if (done && done.usage && pref.sessionId === sidAtSend) {
+    if (done && done.usage && pref.sessionId === sidAtSend && streamStillCurrent()) {
       state.lastUsageBySession[sidAtSend] = {
         prompt_tokens: Number(done.usage.prompt_tokens) || 0,
         clientK: clientKAtSend,
@@ -3499,39 +3532,39 @@ async function runStream(holder) {
     if (done && done.status === "cancelled") {
       aborted = true;
       holder.content = (holder.content || done.full_text || "") + "\n\n_（已停止生成）_";
-      setStatus("已停止生成");
+      if (streamStillCurrent()) setStatus("已停止生成");
     } else if (done && done.status === "cannot_resume") {
       // 这条连接追不上服务端缓冲：去会话里取回已落库的结果，不重发生成。
-      await pullFromHistory(holder);
+      // 终态统一只读核对本轮的 receipt；不能猜服务端最后一句属于这轮。
       resumed = true;
     }
   } catch (e) {
     if (e.name === "AbortError") {
       aborted = true;
       holder.content = (holder.content || "") + "\n\n_（已停止生成）_";
-      setStatus("已停止生成");
+      if (streamStillCurrent()) setStatus("已停止生成");
     } else if (e.kind === "error" || e.retryable === false) {
       // 模型真故障：原因已给出，绝不重发整轮去二次付费。
       failed = true;
       holder.transient = true;
       holder.content = holder.content ? holder.content + "\n\n⚠️ " + e.message : "⚠️ " + e.message;
-      if (!needsAuth(e)) setStatus(e.message, true);
+      if (streamStillCurrent() && !needsAuth(e)) setStatus(e.message, true);
     } else if (e.needHistory) {
       // 断线续不上 / 试到上限：从会话历史取回这一轮已经落库的结果，不重发生成。
-      await pullFromHistory(holder);
+      // 终态统一只读核对本轮的 receipt；不能猜服务端最后一句属于这轮。
       resumed = true;
     } else {
       // 其余是这一轮请求本身没被服务端接受（如限流）：说句实话，同样不重发整段。
       failed = true;
       holder.transient = true;
       holder.content = "⚠️ " + e.message;
-      if (!needsAuth(e)) setStatus(e.message, true);
+      if (streamStillCurrent() && !needsAuth(e)) setStatus(e.message, true);
     }
   } finally {
     // 未决的那拍要取消：流结束后 renderMessages 会整棵重建消息区，
     // 迟到的 paint 会打到已经摘掉的旧节点上。
     if (pending) { clearTimeout(pending); pending = 0; }
-    traceTickStop();
+    if (state.controller === controllerAtSend) traceTickStop();
     // v0.31 审批超时定时器：流结束后不再需要，重建消息时 startApprovalExpiry 会重挂。
     if (holder._approvalTimer) { clearTimeout(holder._approvalTimer); holder._approvalTimer = 0; }
     if (node) node.classList.remove("typing");
@@ -3545,21 +3578,25 @@ async function runStream(holder) {
     holder._traceLive = false;
     closePendingTrace(holder);
     paintTrace(node, holder, { full: true, open: false });
-    state.streaming = false;
-    state.controller = null;
-    state.currentRunId = null;
-    $("stopBtn").classList.add("hidden");
-    $("sendBtn").classList.remove("hidden");
   }
 
-  if (sameMessageScope(scopeAtSend)) {
-    // 服务端凭引用 ref 落的记录是权威版本。引用轮绝不再全量 PUT 覆盖它；失败/断线
-    // 也不把客户端预览当作真实已保存的引用。单独 GET 核验后才开下一次消息动作。
-    if (!lastUser.reply_to?.message_ref) await persistCurrent();
-    await refreshMessageMeta(scopeAtSend, state.messages);
-  }
+  // 所有服务端流处理都由服务端落盘。普通、引用、停止、断线都只读核对；
+  // 全量 PUT 会覆盖另一端在这一轮期间新发的消息甚至伪造停止文案。
+  if (resumed && streamStillCurrent()) setStatus("这一轮接不上了，正在去会话里取回结果…");
+  const confirmed = streamStillCurrent() && await persistCurrent(scopeAtSend, snapshotAtSend, holder, lastUser,
+    receiptConflict ? null : receipt, terminal, { failed, aborted, resumed, receiptConflict },
+    streamStillCurrent);
+  // Identity switch may already have started a new controller; only release our own.
+  if (state.controller !== controllerAtSend) return { normal: false };
+  state.streaming = false;
+  state.controller = null;
+  state.currentRunId = null;
+  $("stopBtn").classList.add("hidden");
+  $("sendBtn").classList.remove("hidden");
+  if (!sameMessageScope(scopeAtSend)) return { normal: false };
   renderMessages();
   await loadSessions().catch(() => {});
+  if (!sameMessageScope(scopeAtSend)) return { normal: false };
   if (hasUnsafeHistory()) requireConfirmedHistory();
   else if (!failed && !aborted) setStatus("");
   updateSendEnabled();
@@ -3568,11 +3605,79 @@ async function runStream(holder) {
   if (!isTouchPrimary()) $("input").focus();
   // 接力闸读的结局（Task 5）：只有"这一轮从流里正常答完"才算 normal——
   // 停止、模型/请求报错、cannot_resume 与断线取回都不放行自动发送。
-  return { normal: !failed && !aborted && !resumed && !hasUnsafeHistory() };
+  return { normal: confirmed && !failed && !aborted && !resumed && !hasUnsafeHistory() };
 }
 
-async function persistCurrent() {
-  await replaceMessages(state.messages);
+async function persistCurrent(scope, snapshot, holder, lastUser, receipt, terminal, outcome, controllerCurrent = () => true) {
+  const current = () => controllerCurrent() && sameMessageScope(scope) && snapshot === state.messages;
+  if (!current()) return false;
+  function unresolved() {
+    if (!current()) return false;
+    lastUser.ref_unverified = true;
+    holder.ref_unverified = true;
+    holder.message_ref = null;
+    setStatus("这一轮的历史尚未确认，请重新打开会话；不会重发", true);
+    return false;
+  }
+  if (!scope.sid || outcome.receiptConflict) return unresolved();
+  try {
+    const full = await API.getSession(scope.sid);
+    if (!current()) return false;
+    const remote = full?.messages;
+    if (!Array.isArray(remote) || remote.some(m => !m || typeof m.content !== "string" ||
+        typeof m.role !== "string")) return unresolved();
+    const refs = remote.map(m=>m.message_ref).filter(Boolean);
+    if (new Set(refs).size !== refs.length) return unresolved();
+    // 新服务：start 带真实用户回执，assistant 用同一轮的唯一 message_id；
+    // 后台结果永远不能冒充这个回复。其它端追加行按权威顺序一起读回。
+    if (receipt?.userRef) {
+      const users = remote.filter(m=>m.message_ref === receipt.userRef);
+      const answers = remote.filter(m=>m.message_id === receipt.messageId);
+      const user = users[0], answer = answers[0];
+      const emptyCancel = terminal?.status === "cancelled" && !terminal.full_text && answers.length === 0;
+      const userAttachments = lastUser.attachments || [];
+      const submittedContent = userAttachments.length
+        ? (lastUser.content ? lastUser.content + "\n" : "") + "[附件] " + userAttachments.map(a=>a.name).join("、")
+        : lastUser.content;
+      if (users.length !== 1 || user.role !== "user" || isServerEvent(user) ||
+          (user.content !== lastUser.content && user.content !== submittedContent) ||
+          (terminal?.message_id && terminal.message_id !== receipt.messageId) ||
+          (!emptyCancel && (answers.length !== 1 || answer.role !== "assistant" ||
+            isServerEvent(answer) || !answer.message_ref || remote.indexOf(answer) <= remote.indexOf(user)))) return unresolved();
+      const byRef = new Map(snapshot.filter(m=>m.message_ref).map(m=>[m.message_ref,m]));
+      const projected = remote.map(m=>{
+        const local = m === user ? lastUser : m === answer ? holder : byRef.get(m.message_ref);
+        return projectCanonicalWebRow(m, local && (m === user || m === answer ||
+          (local.role === m.role && local.content === m.content)) ? local : null);
+      });
+      await hydrateImageUrls(projected.flatMap(m=>m.attachments || []));
+      if (!current()) return false;
+      state.messages = projected;
+      return true;
+    }
+    // 旧服务：不新造用户回执；只有明确完成、整份可见历史逐行吻合时才解除保护。
+    // 不能证明时保留屏幕原文、提示重开，但绝不盲 PUT 或猜最后一条回复。
+    if (outcome.failed || outcome.aborted || outcome.resumed || !terminal ||
+        (terminal.status && terminal.status !== "completed")) return unresolved();
+    const local = snapshot.filter(m=>!m.transient);
+    if (local.length !== remote.length || local.some((m,i)=>m.role !== remote[i].role ||
+      m.content !== remote[i].content || (m.message_id && m.message_id !== remote[i].message_id) ||
+      (m.message_ref && m.message_ref !== remote[i].message_ref))) return unresolved();
+    const unmatched = new Map();
+    local.filter(m=>!m.message_ref && !m.message_id).forEach(m=>{
+      const key = JSON.stringify([m.role,m.content]);
+      unmatched.set(key,(unmatched.get(key)||0)+1);
+    });
+    local.forEach((m,i)=>{
+      if (!m.message_ref && !m.message_id && unmatched.get(JSON.stringify([m.role,m.content])) > 1) return;
+      const metadata = messageMeta(remote[i]);
+      if (m.reply_pending && metadata.reply_to?.message_ref !== m.reply_to?.message_ref) {
+        metadata.reply_to = m.reply_to; metadata.reply_pending = true;
+      }
+      Object.assign(m,metadata);
+    });
+    return !hasUnsafeHistory();
+  } catch (_) { return unresolved(); }
 }
 
 /* 停止是一个"动作"，不再只是关页面的副作用：先让服务端真取消这一轮。
@@ -3596,44 +3701,33 @@ async function stop() {
   if (state.controller) { try { state.controller.abort(); } catch (_) {} }
 }
 
-/* 断线续不上、或服务端判这一轮不可续播时，去会话历史里取回已经落库的助手回复。
- * 关键是"不重发生成"：那一轮的钱要么已经花、要么被服务端的轮次边界钱闸停在了边界，
- * 结果都在 sessions.json 里；重发只会再付一次、再落一条一样的助手消息。
- * 取回只渲染，不再 PUT 覆盖——历史里那条就是这一轮的最终版。 */
-async function pullFromHistory(holder) {
-  setStatus("这一轮接不上了，正在去会话里取回结果…");
-  try {
-    const sess = await API.getSession(pref.sessionId);
-    const list = (sess && sess.messages) || [];
-    for (let i = list.length - 1; i >= 0; i--) {
-      const m = list[i];
-      if (m.role === "assistant") {
-        holder.content = m.content || "";
-        // 断线取回的不止正文：这一轮的过程在服务端已经落盘，取回来照样摊得开
-        if (Array.isArray(m.trace) && m.trace.length) holder.trace = m.trace;
-        if (m.message_id) holder.message_id = m.message_id;
-        if (m.model) holder.model = m.model;
-        setStatus("");
-        return;
-      }
-    }
-    // 历史里还没有这一轮的助手消息（多半服务端还在收尾）：明说，别重发。
-    holder.transient = true;
-    setStatus("这一轮的结果没找到，稍后刷新看看，不用重发", true);
-  } catch (e) {
-    holder.transient = true;
-    if (!needsAuth(e)) setStatus(e.message, true);
-  }
-}
-
 async function sendFeedback(index, rating, btn) {
-  const m = state.messages[index];
-  if (!m.message_id) { setStatus("这条回复缺少 message_id，无法提交反馈", true); return; }
+  const m = state.messages[index], scope = messageScope();
+  if (!m || m.role !== "assistant" || isServerEvent(m) || m.transient || m.ref_unverified ||
+      !scope.sid || !scope.owner || !m.message_id || !m.message_ref ||
+      (rating !== 1 && rating !== -1) || state.streaming) {
+    setStatus("这条回复尚无已确认的模型反馈身份，请刷新会话", true); return;
+  }
+  const ref = m.message_ref, id = m.message_id;
+  const current = () => sameMessageScope(scope) && state.messages[index] === m &&
+    m.message_ref === ref && m.message_id === id;
+  const key = JSON.stringify([scope.epoch, scope.sid, scope.owner, ref, id]);
+  if (!current() || pendingModelFeedback.has(key) || m.feedback === rating) return;
+  pendingModelFeedback.add(key);
   try {
-    await API.feedback(m.message_id, rating);
-    m.feedback = m.feedback === rating ? undefined : rating;
+    // No legacy fallback: a 404 may mean old service, deleted row or another owner.
+    const result = await API.feedbackScoped(scope.sid, ref, id, rating);
+    if (!current()) return;
+    if (!result || result.status !== "success" || result.session_id !== scope.sid ||
+        result.message_ref !== ref || result.message_id !== id || result.rating !== rating ||
+        typeof result.replayed !== "boolean") throw Error("模型反馈回执无效");
+    m.feedback = rating;  // same-rating replay is a receipt, never an undo
     renderMessages();
-  } catch (e) { setStatus("反馈失败：" + e.message, true); }
+  } catch (e) {
+    if (current()) setStatus(e.status === 404
+      ? "这条反馈未确认：服务或消息不支持当前反馈合同，请刷新会话"
+      : "反馈未确认：" + e.message, true);
+  } finally { pendingModelFeedback.delete(key); }
 }
 
 /* ---------------- 搜索源（v0.32 W2；v0.39 L-1）----------------
@@ -5076,15 +5170,17 @@ async function restore() {
   // 没有指针不等于"没什么可做的"：那正是上一个人的对话该消失的时刻。
   // 原先这里直接 return，靠"拿旧 id 去 GET 会撞 404"才把消息清掉——那是运气。
   if (!pref.sessionId) { state.messages = []; return null; }
+  const scope = messageScope();
   try {
-    const full = await API.getSession(pref.sessionId);
+    const full = await API.getSession(scope.sid);
+    if (!sameMessageScope(scope)) return null;
     state.messages = (full.messages || []).map((m) => ({
-      role: m.role, content: m.content, message_id: m.message_id, attachments: m.attachments,
-      ...messageMeta(m),
+      ...projectCanonicalWebRow(m),
       trace: m.trace,   // 重开网页版也看得见上一轮的过程（见 openSession 同一处注释）
     }));
     await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
   } catch (e) {
+    if (!sameMessageScope(scope)) return null;
     // 指针指的这条会话在服务端已经没有了：归零指针，界面按"新对话"走，不是一句错误。
     if (e.status === 404) { pref.sessionId = ""; state.messages = []; return null; }
     return e;

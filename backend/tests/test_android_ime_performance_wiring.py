@@ -45,7 +45,10 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
     timeout = intent.split("delay(IME_OPEN_REQUEST_TIMEOUT_MS)", 1)[1].split("BackHandler", 1)[0]
     assert "fieldPending = false" in timeout and "hide(" not in timeout
     assert "BackHandler(enabled = fieldPending && !keyboardUp)" in CHAT
-    focus = CHAT.split("onComposerFocus = { focused ->", 1)[1].split("voiceArmed =", 1)[0]
+    focus = CHAT.split("onComposerFocus = focusChanged@{ focused ->", 1)[1].split("voiceArmed =", 1)[0]
+    assert "if (!composerRenderCurrent()) return@focusChanged" in focus
+    assert "bucketAtRender.state.ownsEditor(editorLeaseAtRender)" in CHAT
+    assert "if (composerRenderCurrent() && latestTyping" in CHAT
     assert "if (focused)" in focus and "imeStash.removeCallbacksAndMessages(null)" in focus
     assert "if (hardwareKeyboardConnected) hardwareInputLease = true" in focus
     assert "hardwareInputLease = false" in focus and "if (lostFocus) fieldPending = false" in focus

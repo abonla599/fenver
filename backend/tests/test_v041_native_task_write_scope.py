@@ -44,13 +44,13 @@ def test_task_mutations_use_scoped_transport_without_automatic_replay():
 def test_task_ui_carries_the_displayed_identity_and_origin():
     center = (NATIVE / "ui/TaskCenterUi.kt").read_text(encoding="utf-8")
     actions = (NATIVE / "ui/InlineTaskCardActions.kt").read_text(encoding="utf-8")
-    assert "key(identity) { TaskCenterContent(identity, onRequireAuth) }" in center
+    assert "key(identity, taskSessionId) { TaskCenterContent(identity, onRequireAuth, onScrollTop, taskSessionId, onSupplement) }" in center
     assert "val identity = Prefs.requestIdentity()" in center
     assert "fun current() = reads.isMounted() && Prefs.requestIdentity() == identity" in center
     assert "if (identity.owner != owner) return" in center
     assert "val tasks = remember(identity) { Api.tasks(identity) }" in center
-    assert "TaskCenterReadRepository(identity.owner, tasks::taskPage, tasks::getTask)" in center
-    assert "tasks.startTask(request.goal, request.requestId, request.provider)" in center
+    assert "TaskCenterReadRepository(identity.owner, tasks::taskPage, tasks::getTask, tasks::taskActivityPage)" in center
+    assert "tasks.startTask(request.goal, request.requestId, request.provider, request.sessionId)" in center
     assert "tasks.stopTask(task.row.id)" in center
     assert "tasks.resumeTask(task.row.id, task.checkpoint)" in center
     assert "tasks.decideTask(task.row.id, task.card.waitingSince, allow)" in center

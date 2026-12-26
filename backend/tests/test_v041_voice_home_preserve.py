@@ -14,7 +14,7 @@ VOICE = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
 def assert_brand_input_placeholder(chat):
     card = chat.split("private fun InputCard(", 1)[1].split("private fun Modifier.pasteBackstop(", 1)[0]
     card = re.sub(r"//[^\n]*", "", card)
-    assert 'val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in card
+    assert 'val inputPlaceholder = if (replying) "回复" else if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"' in card
     assert 'Text(if (voiceLive) "正在听你说…" else inputPlaceholder,' in card
     assert 'Text(inputPlaceholder,' in card
     assert 'Text("按住说话"' in card
@@ -48,7 +48,10 @@ def assert_voice_home_contract(chat, voice, deck=DECK):
     assert ".blockRecordingHistoryTouches(voice.listening)" in messages
     guard = chat.split("private fun Modifier.blockRecordingHistoryTouches", 1)[1].split("internal fun FollowUpSuggestions", 1)[0]
     assert "awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }" in guard
-    composer = chat.split("// ---------- .composer", 1)[1].split("// 第 13 轮（用户点名全屏版", 1)[0]
+    composer = chat.split("// ---------- .composer", 1)[1]
+    overlay = "if (voice.listening) {\n                VoiceScreen("
+    assert overlay in composer
+    composer = composer.split(overlay, 1)[0]
     assert ".graphicsLayer { alpha = if (voice.listening) 0f else 1f }" in composer
     assert composer.count("InputCard(") == 1
     hero = deck.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
@@ -87,7 +90,7 @@ def test_recording_preserves_home_viewport_and_caps_bottom_panel():
 def test_brand_placeholder_is_shared_by_both_input_states():
     assert_brand_input_placeholder(CHAT)
     for before, after in (
-        ('val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"', 'val inputPlaceholder = "旧文字"'),
+        ('val inputPlaceholder = if (replying) "回复" else if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"', 'val inputPlaceholder = "旧文字"'),
         ('Text(inputPlaceholder,', 'Text("发消息…",'),
         ('else inputPlaceholder,', 'else "点一下打字，按住说话…",'),
     ):

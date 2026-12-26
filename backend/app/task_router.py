@@ -13,6 +13,7 @@ from app.core.pathmask import hide_paths
 from app.core.providers import ProviderError, scrub_secrets, store as provider_store
 from app.core.provider_continuity import bind_provider, ProviderContinuityError
 from app.task_service import TaskService
+from app.agents import task_followups
 
 if TYPE_CHECKING:
     from app.agents.orchestrator import Orchestrator
@@ -25,6 +26,7 @@ class TaskRuntime:
     service: TaskService
     engine: Optional["Orchestrator"]
     charge: Callable[[Request, Principal], None]
+    sessions: Optional[Callable[[], object]] = None
 
 
 def _runtime(http: Request) -> TaskRuntime:
@@ -63,8 +65,8 @@ class OrchestrateRequest(BaseModel):
     # 没有上限就等于按调用方的字数替服务方买单。
     goal: str = Field(..., max_length=MAX_MESSAGE_CHARS)
     task_id: Optional[str] = None
-    # ⭐ v0.35 A3：用户对"挂在断上等输入的那一步"的回答（验证码、收货地址……）。
-    # Optional + 默认 None = 现网那两个字段的老调用方一个比特都不用改；不带它而
+    #  用户对"挂在断上等输入的那一步"的回答（验证码、收货地址……）。
+    # Optional + 默认 None 保持旧调用方兼容；不带它而
     # 恢复一条 waiting_user 的工具断点任务，得到的是"还在等"，不是"从头再跑一遍"
     # （判据在 Orchestrator.run 那一格，理由与它注释里那条一样：没答案就继续 = 替用户编）。
     # 这一格不进日志、不进游标：答案只在续跑的那一次调用里过手，落盘的是**断点**，
@@ -79,6 +81,18 @@ class BackgroundTaskRequest(BaseModel):
     request_id: uuid.UUID
     provider_id: Optional[str] = Field(None, max_length=128)
     expected_user_id: Optional[str] = Field(None, min_length=1, max_length=256)
+    session_id: Optional[str] = Field(None, min_length=1, max_length=128)
+
+
+class TaskFollowupRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    request_id: uuid.UUID
+    session_id: str = Field(..., min_length=1, max_length=128)
+    expected_user_id: str = Field(..., min_length=1, max_length=256)
+    expected_provider_id: str = Field(..., min_length=1, max_length=128)
+    expected_attempt_id: str = Field(..., min_length=1, max_length=64)
+    message_ref: str = Field(..., min_length=1, max_length=64)
+    association: Literal["explicit", "auto"] = "explicit"
 
 
 class ResumeTaskRequest(BaseModel):
@@ -141,12 +155,12 @@ def orchestrate_task(request: OrchestrateRequest, http: Request,
         user_id=principal.user_id,
         provider_id=provider["id"],
         admitted_provider=provider,  # in memory; only the ID enters Task storage
-        # ⭐ v0.35 A3：答案原样递给编排器，判"能不能接"的闸在执行器 + Orchestrator 里。
+        #  答案原样递给编排器，判"能不能接"的闸在执行器 + Orchestrator 里。
         # 这一格不写进日志、不写进游标（里面可能是验证码），也不参与归属判断——
         # 归属在 orchestrator.run 开头那道"是不是你的任务"里已经判完了。
         user_answer=request.user_answer,
         expected_waiting_since=request.expected_waiting_since,
-        # ⭐ 工单 #38：付费额度在这里交出去，由编排器决定"哪一刻才真的该记"。
+        #  付费额度在这里交出去，由编排器决定"哪一刻才真的该记"。
         # 不在端点里提前记账：那会把"没跑、没花钱"的拒绝也记成一笔。
         charge_upstream=lambda: runtime.charge(http, principal),
     )
@@ -158,10 +172,38 @@ def start_background_task(request: BackgroundTaskRequest, http: Request,
     runtime = _attempt(http, principal, require_center=True)
     if request.expected_user_id is not None and request.expected_user_id != principal.user_id:
         raise HTTPException(409, "登录账号已变更，请刷新任务后重新提交。")
+    linkage = {}
+    if request.session_id is not None:
+        if runtime.sessions is None:
+            raise HTTPException(503, "会话关联暂不可用")
+        sessions = runtime.sessions()
+        if sessions.get(request.session_id, principal.user_id) is None:
+            raise HTTPException(404, "会话不存在")
+        linkage["session_id"] = request.session_id
+        linkage["result_sessions"] = sessions
     return runtime.service.center.pool.start(
         runtime.engine, principal.user_id, str(request.request_id), request.goal,
         resolve=lambda: _resolve_agent_provider(principal, request.provider_id),
-        charge=lambda: runtime.charge(http, principal), provider_id=request.provider_id)
+        charge=lambda: runtime.charge(http, principal), provider_id=request.provider_id,
+        **linkage)
+
+
+@router.post("/v1/tasks/{task_id}/followups", status_code=202)
+def add_task_followup(task_id: str, request: TaskFollowupRequest, http: Request,
+                      principal: Principal = CurrentPrincipal):
+    runtime = _attempt(http, principal, require_center=True)
+    if runtime.service.storage is None or runtime.sessions is None:
+        raise HTTPException(503, "补充输入暂不可用")
+    try:
+        return task_followups.admit(
+            task_id, user_id=principal.user_id, body=request, sessions=runtime.sessions(),
+            replay_only=request.association == "auto")
+    except task_followups.FollowupMissing as exc:
+        raise HTTPException(404, "任务不存在") from exc
+    except task_followups.FollowupConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(503, "补充输入未能保存，请刷新后重试。") from exc
 
 
 @router.post("/v1/tasks/{task_id}/resume", status_code=202)
@@ -171,7 +213,8 @@ def resume_background_task(task_id: str, request: ResumeTaskRequest, http: Reque
     return runtime.service.center.pool.resume(
         runtime.engine, principal.user_id, task_id, request,
         resolve=lambda provider_id: _resolve_agent_provider(principal, provider_id),
-        charge=lambda: runtime.charge(http, principal))
+        charge=lambda: runtime.charge(http, principal),
+        **({"result_sessions": runtime.sessions()} if runtime.sessions else {}))
 
 
 @router.get("/v1/tasks/{task_id}")
@@ -186,10 +229,11 @@ def get_task_status(task_id: str, http: Request, principal: Principal = CurrentP
 @router.get("/v1/tasks")
 def list_all_tasks(http: Request, principal: Principal = CurrentPrincipal, mine: bool = False,
                    status: Optional[str] = None, offset: int = Query(0, ge=0),
-                   limit: Optional[int] = Query(None, ge=1, le=100)):
+                   limit: Optional[int] = Query(None, ge=1, le=100),
+                   activity_sort: Optional[str] = None):
     return _runtime(http).service.list_tasks(
         user_id=principal.user_id, is_admin=principal.role == "admin",
-        mine=mine, status=status, offset=offset, limit=limit)
+        mine=mine, status=status, offset=offset, limit=limit, activity_sort=activity_sort)
 
 
 @router.post("/v1/tasks/{task_id}/cancel")
@@ -203,7 +247,7 @@ def cancel_task(task_id: str, http: Request, principal: Principal = CurrentPrinc
     except OSError as exc:
         raise HTTPException(503, "停止请求未能保存，请刷新后重试。") from exc
     if outcome == "stopping":
-        return {"status": "stopping", "task_id": task_id, "message": "当前步骤结束后将停止。"}
+        return {"status": "stopping", "task_id": task_id, "message": "当前正在执行的调用结束后将停止。"}
     if outcome == "executing":
         # 落败的取消拿到一句可判的话，而不是 200 里藏一个"其实没取消"。
         # 用 409：请求本身合法，只是与任务此刻的状态冲突（正在被另一趟占着）。

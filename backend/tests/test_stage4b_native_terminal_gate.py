@@ -22,12 +22,15 @@ def assert_terminal_gate(chat, projection=PROJECTION, relay_terminal=RELAY_TERMI
     cancelled = stream.split("catch (e: StreamNeedHistoryException)", 1)[0].rsplit("catch (e: CancellationException)", 1)[1]
     assert "needHistory = true" in cancelled
     assert "stopped = true" not in cancelled and "已停止生成" not in cancelled
-    unknown = stream.split("if (needHistory && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
+    assert "val retainedBeforeNetwork = needHistory && !sawServerFrame && queuedDispatch != null &&" in stream
+    assert "sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)" in stream
+    assert "if (retainedBeforeNetwork && mine())" in stream
+    unknown = stream.split("if (needHistory && !retainedBeforeNetwork && mine()) {", 1)[1].split("withContext(NonCancellable)", 1)[0]
     assert "metadataRefreshBlocked = true" in unknown and "relayQueue.pause(queueKeyOf(sidAtSend))" in unknown
     assert "pullFromHistory(" not in stream and "lastAssistant" not in stream
     assert stream.index("if (!needHistory && mine())") < stream.index("persist(messages, settledScope)")
     assert "normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory" in stream
-    assert "val latestCanonical = messages.lastOrNull { !it.transient }" in stream
+    assert "val latestCanonical = messages.lastOrNull { !it.transient && !it.isServerEvent }" in stream
     assert "val thisTurnInHistory = canonicalHistoryMatchesThisTurn(doneId,\n                    latestCanonical?.role, latestCanonical?.messageId)" in stream
     proof = projection.split("internal fun canonicalHistoryMatchesThisTurn(", 1)[1]
     assert '!doneId.isNullOrBlank() && latestRole == "assistant" && latestId == doneId' in proof
@@ -54,10 +57,13 @@ def test_unknown_has_no_write_relay_or_false_stop_claim():
     for before, after in (
         ('var doneStatus: String? = null', 'var doneStatus = ""'),
         ("needHistory = requiresCanonicalHistory(outcome)", "needHistory = false"),
+        ("needHistory && !sawServerFrame && queuedDispatch != null &&", "needHistory && queuedDispatch != null &&"),
+        ("sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)", "relayQueueVm.restoreBeforeNetwork(queuedDispatch)"),
+        ("if (retainedBeforeNetwork && mine())", "if (retainedBeforeNetwork)"),
         ("if (!needHistory && mine())", "if (mine())"),
         ("metadataRefreshBlocked = true", "metadataRefreshBlocked = false"),
         ("verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()", "verifiedTerminal = true"),
-        ("val latestCanonical = messages.lastOrNull { !it.transient }", "val latestCanonical = messages.lastOrNull()"),
+        ("val latestCanonical = messages.lastOrNull { !it.transient && !it.isServerEvent }", "val latestCanonical = messages.lastOrNull()"),
         ("canonicalHistoryMatchesThisTurn(doneId,", "canonicalHistoryMatchesThisTurn(null,"),
         ("historyWritesBlocked = ::historyWritesBlocked", "historyWritesBlocked = { false }"),
         ("if (hostCurrent() && owner.scope.identityCurrent())", "if (true)"),
@@ -66,7 +72,7 @@ def test_unknown_has_no_write_relay_or_false_stop_claim():
         # Target actual terminal gate, not an earlier unrelated metadata lock.
         candidate = UI.replace(before, after, 1)
         if before == "metadataRefreshBlocked = true":
-            candidate = UI.replace("if (needHistory && mine()) {\n                metadataRefreshBlocked = true", "if (needHistory && mine()) {\n                metadataRefreshBlocked = false", 1)
+            candidate = UI.replace("if (needHistory && !retainedBeforeNetwork && mine()) {\n                metadataRefreshBlocked = true", "if (needHistory && !retainedBeforeNetwork && mine()) {\n                metadataRefreshBlocked = false", 1)
         with pytest.raises((AssertionError, ValueError)):
             assert_terminal_gate(candidate)
 

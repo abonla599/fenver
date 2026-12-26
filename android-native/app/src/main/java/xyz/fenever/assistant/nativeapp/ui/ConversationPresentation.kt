@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -29,6 +30,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -58,7 +62,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -101,7 +108,7 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
 @Composable
 internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
-                       copyTip: String?,
+                       showMessageTime: Boolean, copyTip: String?,
                        thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
                        thumbnailIdentity: RenewalIdentity, thumbnailEligible: Boolean,
                        thumbnailCurrent: () -> Boolean,
@@ -109,7 +116,8 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
                        onSaveEdit: (String) -> Unit,
                        reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
                        onCopy: (Boolean) -> Unit, onDelete: () -> Unit,
-                       onRegen: () -> Unit, onFeedback: (Int) -> Unit,
+                       onRegen: () -> Unit, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
+                       onFeedback: (Int) -> Unit,
                        onToggleTrace: () -> Unit, onOpenUrl: (String) -> Unit) {
     val mine = m.role == "user"
     val scheme = MaterialTheme.colorScheme
@@ -123,15 +131,14 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
     }
     // The menu is intentionally long-press only: a tap simply leaves the message alone.
     // Feed pointer and accessibility long-click into the same state, without a fake click.
-    // detectTapGestures cancels a pending hold when scrolling consumes pointer movement.
+    // Slop-aware long press also retires an unconsumed timestamp reveal drag.
     val messageGesture = if (active && !editing) Modifier
-        .pointerInput(m.localId) {
-            detectTapGestures(onLongPress = { menuOpen = true })
-        }
+        .messageLongPress(m.localId) { menuOpen = true }
         .semantics(mergeDescendants = true) {
             onLongClick(label = "消息操作") { menuOpen = true; true }
         } else Modifier
-    Column(Modifier.fillMaxWidth(),
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+    Column(Modifier.weight(1f),
         horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
         ConversationRoleLabel(if (mine) "我" else "助手" + (m.model?.let { " · $it" } ?: ""), mine)
@@ -172,7 +179,9 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         } else {
             // 两种消息都有实体气泡；助手使用较低饱和的 surface，与用户底色区分。
             if (mine) {
-                FenverCard(
+                // An attachment-only message has a real interactive preview,
+                // not an empty text bubble whose long-press target is invisible.
+                if (m.content.isNotEmpty() || m.attachments.isEmpty()) FenverCard(
                     modifier = Modifier.widthIn(max = 320.dp).then(messageGesture),
                     color = scheme.surfaceVariant,
                     shape = RoundedCornerShape(24.dp),
@@ -192,9 +201,11 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         }
         // .msg-atts：图片缩略（≤240×168，圆角 10 描边）或 📄 胶囊；只挂在用户侧
         if (m.attachments.isNotEmpty()) {
-            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp)
-                .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.widthIn(max = if (mine) 320.dp else 560.dp)
+                .heightIn(min = 48.dp).then(messageGesture)
+                .padding(horizontal = 4.dp).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 m.attachments.forEach { a ->
                     AttPreview(a, thumbnailCache, thumbnailIdentity, thumbnailEligible, thumbnailCurrent)
                 }
@@ -206,6 +217,15 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
                 .background(scheme.primaryContainer, CircleShape)
                 .padding(horizontal = 9.dp, vertical = 4.dp)
                 .semantics { contentDescription = "表情回应 $emoji" })
+        }
+        if (mine) {
+            val delivery = when (m.localSend?.phase) {
+                LocalSendPhase.SENDING -> "发送中"
+                LocalSendPhase.UNCONFIRMED -> "发送未确认"
+                else -> null
+            }
+            if (delivery != null) Text(delivery, fontSize = 11.sp, color = scheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 6.dp))
         }
         copyTip?.let { tip ->
             Text(tip, fontSize = 12.sp, color = scheme.onSurfaceVariant)
@@ -219,8 +239,13 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
             }
         }
     }
+        if (showMessageTime) MessageTimeGutter(m.createdAtMillis.takeIf {
+            !m.transient && !m.messageRef.isNullOrBlank() && !editing
+        })
+    }
     if (active && menuOpen && !editing) {
         MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
+            feedbackAvailable, feedbackEnabled,
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
             onClose = { menuOpen = false },
@@ -250,50 +275,179 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
-                                 isLastAssistant: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
+                                 isLastAssistant: Boolean, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
+                                 onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
                                  onCopy: () -> Unit, onEdit: () -> Unit,
                                  onDelete: () -> Unit, onRegen: () -> Unit,
                                  onFeedback: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val supported = !m.transient && !m.messageRef.isNullOrBlank()
+    // The native dialog dims and blocks the conversation underneath. Keep the selected
+    // message visible, not a detached wall of buttons. Back or an outside tap dismisses it.
     Dialog(onDismissRequest = onClose) {
-        Surface(shape = RoundedCornerShape(24.dp), color = scheme.surface,
-            border = BorderStroke(1.dp, scheme.outline)) {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("消息操作", style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-                val supported = !m.transient && !m.messageRef.isNullOrBlank()
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            horizontalAlignment = if (m.role == "user") Alignment.End else Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(shape = RoundedCornerShape(28.dp), color = scheme.surface,
+                border = BorderStroke(1.dp, scheme.outline)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
                     MESSAGE_REACTIONS.forEach { emoji ->
                         ToolBtn(emoji, on = m.reaction == emoji,
                             enabled = supported && !reactionPending) { onReaction(emoji) }
                     }
                 }
-                if (!supported) Text("此消息暂不支持引用回复和表情回应，请刷新会话或更新服务端。",
-                    style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    ToolBtn("回复", enabled = supported && !streaming, onClick = onReply)
-                    ToolBtn("复制", onClick = onCopy)
-                    ToolBtn("选择文本", enabled = m.content.isNotEmpty(), onClick = onSelect)
+            }
+            FocusedMessagePreview(m.role, m.content, m.attachments.size)
+            Surface(shape = RoundedCornerShape(18.dp), color = scheme.surface,
+                border = BorderStroke(1.dp, scheme.outline)) {
+                Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                    MessageMenuAction("回复", enabled = supported && !streaming, onClick = onReply)
+                    if (m.content.isNotEmpty()) {
+                        MessageMenuAction("复制", onClick = onCopy)
+                        MessageMenuAction("选择文本", onClick = onSelect)
+                    }
                     if (m.role == "user" && !m.transient) {
-                        ToolBtn("编辑", enabled = !streaming, onClick = onEdit)
-                        ToolBtn("删除", enabled = !streaming, onClick = onDelete)
+                        MessageMenuAction("编辑", enabled = !streaming, icon = FenverIcon.Edit, onClick = onEdit)
+                        MessageMenuAction("删除", enabled = !streaming, icon = FenverIcon.Trash, onClick = onDelete)
                     }
                     if (m.role == "assistant") {
-                        if (isLastAssistant) ToolBtn("重新生成", enabled = !streaming, onClick = onRegen)
-                        if (!m.messageId.isNullOrBlank()) {
+                        if (isLastAssistant) MessageMenuAction("重新生成", enabled = !streaming,
+                            icon = FenverIcon.Refresh, onClick = onRegen)
+                        if (feedbackAvailable) {
                             // Model feedback is not the same as an emoji reaction.
-                            ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1) { onFeedback(1) }
-                            ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1) { onFeedback(-1) }
+                            Row(Modifier.padding(horizontal = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Text("回答反馈", modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                                ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1, enabled = feedbackEnabled) { onFeedback(1) }
+                                ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1, enabled = feedbackEnabled) { onFeedback(-1) }
+                            }
                         }
                     }
+                    if (!supported) Text("此消息暂不支持引用回复和表情回应，请刷新会话或更新服务端。",
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                 }
-                ToolBtn("取消", onClick = onClose)
             }
         }
+    }
+}
+
+/** Individual actions use a full-width, independent 48dp touch target. */
+@Composable
+private fun MessageMenuAction(label: String, enabled: Boolean = true,
+                              icon: FenverIcon? = null, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val ink = scheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f)
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(label, modifier = Modifier.weight(1f), color = ink,
+            style = MaterialTheme.typography.bodyMedium)
+        if (icon != null) FenverIcon(icon, ink)
+    }
+}
+
+/** A bounded, truthful preview; do not substitute the current time or fake read receipts. */
+@Composable
+private fun FocusedMessagePreview(role: String, content: String, attachmentCount: Int) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(20.dp),
+        color = if (role == "user") scheme.surfaceVariant else scheme.surface,
+        border = BorderStroke(1.dp, scheme.outline)) {
+        Column(Modifier.widthIn(max = 320.dp).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (content.isNotEmpty()) Text(content, maxLines = 5, overflow = TextOverflow.Ellipsis,
+                color = scheme.onSurface, style = MaterialTheme.typography.bodyLarge)
+            if (attachmentCount > 0) Text("$attachmentCount 个附件", color = scheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+/** A focus-only viewport above the existing reply-scoped composer. Related rows
+ * come from exact reply_to references, not proximity in history. The only
+ * optimistic row is an actual accepted send, explicitly marked unconfirmed. */
+@Composable
+internal fun ReplyFocusOverlay(message: UiMsg, replies: List<UiMsg>, liveText: String?,
+                               pendingConfirmation: Boolean,
+                               thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                               thumbnailIdentity: RenewalIdentity,
+                               thumbnailCurrent: (UiMsg) -> Boolean,
+                               onDismiss: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val threadState = rememberLazyListState()
+    // The selected target and each direct reply are independently scrollable in
+    // a single list. A newly accepted/confirmed reply brings the latest row into view.
+    LaunchedEffect(message.messageRef, replies.size, liveText != null) {
+        threadState.scrollToItem(replies.size + if (liveText != null) 1 else 0)
+    }
+    Box(Modifier.fillMaxSize().background(scheme.background.copy(alpha = 0.92f))
+        .clickable(onClickLabel = "退出引用回复", onClick = onDismiss)) {
+        Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("回复", modifier = Modifier.weight(1f), color = scheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.labelMedium)
+                ToolBtn("退出引用回复", icon = FenverIcon.Close, onClick = onDismiss)
+            }
+            LazyColumn(Modifier.fillMaxWidth().weight(1f), state = threadState,
+                contentPadding = PaddingValues(vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item(key = "target") {
+                    ReplyThreadBubble(message, selected = true, receiptPending = false,
+                        pendingConfirmation = false, thumbnailCache, thumbnailIdentity, thumbnailCurrent)
+                }
+                items(replies, key = { "reply-${it.localId}" }) { row ->
+                    ReplyThreadBubble(row, selected = false, receiptPending = row.messageRef.isNullOrBlank(),
+                        pendingConfirmation = pendingConfirmation, thumbnailCache, thumbnailIdentity, thumbnailCurrent)
+                }
+                if (liveText != null) item(key = "live-reply") {
+                    // The host supplies only the current quote's real stream text.
+                    if (liveText.isEmpty()) TraceThinkingNow()
+                    else WorkspaceResponse { RichText(liveText, scheme.onSurface, streaming = true); BlinkCursor() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReplyThreadBubble(row: UiMsg, selected: Boolean, receiptPending: Boolean,
+                              pendingConfirmation: Boolean,
+                              thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                              thumbnailIdentity: RenewalIdentity, thumbnailCurrent: (UiMsg) -> Boolean) {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = if (row.role == "user") Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        // Content taps do not count as outside dismissal. Images/files use only
+        // the existing authenticated preview (non-images keep filename fallback).
+        Column(Modifier.widthIn(max = 320.dp)
+            .pointerInput(row.localId) { detectTapGestures(onTap = { }) },
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (row.content.isNotEmpty()) {
+                Surface(shape = RoundedCornerShape(20.dp),
+                    color = if (row.role == "user") scheme.surfaceVariant else scheme.surface,
+                    border = BorderStroke(1.dp, if (selected) scheme.primary else scheme.outline)) {
+                    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                        if (row.role == "assistant") RichText(row.content, scheme.onSurface)
+                        else Text(row.content, style = MaterialTheme.typography.bodyLarge, color = scheme.onSurface)
+                    }
+                }
+            }
+            if (row.attachments.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                row.attachments.forEach { a ->
+                    AttPreview(a, thumbnailCache, thumbnailIdentity, thumbnailCurrent(row)) { thumbnailCurrent(row) }
+                }
+            }
+        }
+        if (receiptPending) Text(if (pendingConfirmation) "发送未确认" else "发送中",
+            color = scheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
     }
 }
 
@@ -329,7 +483,7 @@ private fun UiMsg.textOrEmpty(): String = content
 
 
 /* .msg-tools button：无边、透明底、12px text-3、padding 3/8、圆角 7；.on 吃强调色对。
- * enabled=false 是 R1 的"流式中编辑置灰"：字色再淡一档、不吃点击，按钮还在原位。
+ * enabled=false 表示流式中禁用操作：字色再淡一档、不吃点击，按钮还在原位。
  * icon 非空时这一枚是纯图标钮（👍/👎 那两枚换进 Fenver 图标语言后就是 ThumbUp/ThumbDown），
  * 文字钮照旧：同一语义全 App 只用 FenverIcon 里那一枚。 */
 @Composable
@@ -337,15 +491,17 @@ internal fun ToolBtn(label: String = "", icon: FenverIcon? = null,
                     on: Boolean = false, enabled: Boolean = true,
                     onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
+    val reaction = icon == null && label in MESSAGE_REACTIONS
+    val toggle = reaction || icon == FenverIcon.ThumbUp || icon == FenverIcon.ThumbDown
     val ink = when {
-        !enabled -> text3Color().copy(alpha = 0.35f)
+        !enabled -> scheme.onSurfaceVariant.copy(alpha = 0.35f)
         on -> scheme.primary
-        else -> text3Color()
+        else -> scheme.onSurfaceVariant
     }
     Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
         .clip(RoundedCornerShape(12.dp))
         .background(if (on) scheme.primaryContainer else Color.Transparent)
-        .clickable(enabled = enabled, onClick = onClick)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .then(if (icon != null) Modifier.semantics {
             contentDescription = when (icon) {
                 FenverIcon.ThumbUp -> "赞"
@@ -353,24 +509,29 @@ internal fun ToolBtn(label: String = "", icon: FenverIcon? = null,
                 else -> label
             }
         } else Modifier)
+        .then(if (toggle) Modifier.semantics { selected = on } else Modifier)
+        .then(if (reaction) Modifier.semantics { contentDescription = "表情回应 $label" } else Modifier)
         .padding(horizontal = 8.dp, vertical = 5.dp),
         contentAlignment = Alignment.Center) {
         if (icon != null) FenverIcon(icon, ink, Modifier.size(20.dp))
-        else Text(label, style = MaterialTheme.typography.labelMedium, color = ink)
+        else Text(label, style = MaterialTheme.typography.labelMedium, color = ink,
+            modifier = if (reaction) Modifier.clearAndSetSemantics {} else Modifier)
     }
 }
 
-/* 流式中的那条助手气泡：网页 = .msg.assistant.typing，body 里实时长字 + 呼吸光标。
- * v0.29.0：正文上方先挂过程面板（流式期间默认展开，判据在 ChatScreen 的 streamTrace*）。
- * v0.30：面板在"还在想、一个字都没发"的那几十秒也要出现——原来 trace 为空就整块不挂，
- * 用户看到的只有一个光标（真机截图：气泡里就一个方块）。现在正文还没开口就先给
- * 一行「正在思考 •••」，等第一步落了地再换成带秒数的实时状态条。 */
+/* Ordinary chat before its first frame needs only one small live indicator.
+ * Actual trace and approval controls retain their own explicit UI; streaming text
+ * keeps the existing response bubble and append-only raw-text rendering. */
 @Composable
 internal fun StreamingBubble(text: String, trace: List<TraceItem>, traceExpanded: Boolean,
                             onToggleTrace: () -> Unit, onOpenUrl: (String) -> Unit,
                             approval: ApprovalState? = null,
                             onApprovalDecision: ((String) -> Unit)? = null) {
     val scheme = MaterialTheme.colorScheme
+    if (trace.isEmpty() && text.isEmpty() && approval == null) {
+        TraceThinkingNow()
+        return
+    }
     Column(Modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.Start,
         verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -378,27 +539,25 @@ internal fun StreamingBubble(text: String, trace: List<TraceItem>, traceExpanded
         if (trace.isNotEmpty())
             TracePanel(trace, traceExpanded,
                 if (text.isEmpty()) "正在思考" else "正在生成", onToggleTrace, onOpenUrl)
-        // v0.31 审批卡片：与 PWA .msg-approval 同一套视觉语言与文案。
         if (approval != null)
             ApprovalCard(approval, onApprovalDecision)
-        WorkspaceResponse {
-            if (trace.isEmpty() && text.isEmpty()) TraceThinkingNow()
-            if (text.isEmpty()) BlinkCursor()
-            // v0.39 性能 A 包：流式期显示原始 Markdown（早退不吃解析），落定后
-            // 消息行仍走完整解析恢复排版——取舍与网页流式同一句话。
-            else { RichText(text, scheme.onSurface, streaming = true); BlinkCursor() }
+        if (text.isNotEmpty()) WorkspaceResponse {
+            RichText(text, scheme.onSurface, streaming = true)
+            BlinkCursor()
         }
     }
 }
 
-/* 一个字都还没有的那几秒：只有呼吸三点 + 「正在思考」。
- * 与面板里的实时状态条同款动画，但这里不报秒数——还没开始跑任何一步。 */
+/** Pre-frame waiting indicator: small, left-aligned, accessible; no fake content or progress. */
 @Composable
 private fun TraceThinkingNow() {
-    Row(verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        FenverIcon(FenverIcon.ThinkingDots, text3Color(), Modifier.size(22.dp), phaseState = thinkingPhase())
-        Text("正在思考", fontSize = 12.sp, color = text3Color())
+    val scheme = MaterialTheme.colorScheme
+    Surface(shape = RoundedCornerShape(18.dp), color = scheme.surface,
+        border = BorderStroke(1.dp, scheme.outline)) {
+        Box(Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            .semantics { contentDescription = "正在思考" }, contentAlignment = Alignment.Center) {
+            FenverIcon(FenverIcon.ThinkingDots, text3Color(), Modifier.size(22.dp), phaseState = thinkingPhase())
+        }
     }
 }
 
@@ -410,7 +569,7 @@ private fun thinkingPhase(): State<Float> {
         infiniteRepeatable(tween(1200), RepeatMode.Restart), label = "phase")
 }
 
-/* ---------------- 过程面板（v0.29.0 · 网页 .msg-trace 的原生对位；v0.30 改版） ----------------
+/* ---------------- 过程面板（· 网页 .msg-trace 的原生对位；） ----------------
  * 全部手搓 Column/Row/Text/clickable + Icons.kt 里的 Canvas 直绘图标 —— 本工程没有
  * markdown 库，也不为这一个面板加依赖。配色只吃文件里现成的档位（scheme + text3Color）。
  * 改版要点（对着用户给的两张参考图）：标题行说"查看 N 个步骤"、当前那一步单独一条
@@ -520,7 +679,7 @@ private fun TraceLiveBar(label: String, startedAt: Long) {
     }
 }
 
-/* ---------- v0.31 审批确认卡片 ----------
+/* ---------- 审批确认卡片 ----------
  * 与 PWA .msg-approval 同一套视觉语言（沿用状态条画法：圆角、边框、淡底）与文案。
  * 文案由契约测试钉死，漂一个字就红：
  *   标题：「执行代码确认」
@@ -587,7 +746,7 @@ private fun ApprovalCard(state: ApprovalState,
     }
 }
 
-/* 搜索源名的上屏口径（v0.32 W3）。与 PWA app.js、backend/app/core/stream_events.py
+/* 搜索源名的上屏口径。与 PWA app.js、backend/app/core/stream_events.py
  * 同一张映射表、同一句连接词——三端逐字互锁，谁也不许自己另写一套。 */
 private const val SEARCH_SOURCE_PREFIX = " · 来自 "
 private val SEARCH_SOURCE_LABELS =
@@ -621,7 +780,7 @@ private fun TraceStepRow(t: TraceItem, onOpenUrl: (String) -> Unit, live: Boolea
             Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 // 状态标记改成画出来的：✓/✗/▋ 这些字形在部分设备上没有，
-                // 缺字就成实心方块（v0.30 用户截图里那条"只有方块的气泡"）。
+                // 缺字就成实心方块（缺字时出现方块）。
                 when {
                     t.pending -> {
                         // Historical snapshots never spin, even with a legacy pending flag.
@@ -650,7 +809,7 @@ private fun TraceStepRow(t: TraceItem, onOpenUrl: (String) -> Unit, live: Boolea
             Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 FenverIcon(FenverIcon.TraceEye, scheme.primary, Modifier.size(14.dp))
-                // W3：步带 source 时在标题行尾追加「 · 来自 X」；没有就连前缀一起省，
+                // ：步带 source 时在标题行尾追加「 · 来自 X」；没有就连前缀一起省，
                 // 与 PWA traceStepNode 的 search 臂逐字同文案。
                 val src = searchSourceName(t.source)
                 Text("搜索：${t.query}" + if (src.isEmpty()) "" else SEARCH_SOURCE_PREFIX + src,
@@ -694,8 +853,8 @@ private fun TraceResultRow(r: TraceHit, onOpenUrl: (String) -> Unit) {
 }
 
 /* .typing .msg-body::after { content:"▋"; animation: blink 1s steps(2) } —— 两帧硬切。
- * v0.30 改成画出来的竖条：网页上 ▋ 有字体兜着，原生这边这台设备根本没这个字形，
- * 真机截图中那条空气泡里就剩一块实心绿方块（缺字渲染）。不再赌字体覆盖。 */
+ * 改成画出来的竖条：网页上 ▋ 有字体兜着，原生这边部分设备可能没有这个字形，
+ * 缺字时会渲染成实心方块；因此不依赖字体覆盖。 */
 @Composable
 private fun BlinkCursor() {
     val tr = rememberInfiniteTransition(label = "cursor")
@@ -712,19 +871,20 @@ private fun BlinkCursor() {
 internal data class AttachmentPreviewKey(val identity: RenewalIdentity, val id: String)
 
 @Composable
-private fun AttPreview(a: AttItem,
+internal fun AttPreview(a: AttItem,
                        cache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
                        identity: RenewalIdentity, eligible: Boolean, current: () -> Boolean) {
     val scheme = MaterialTheme.colorScheme
     val tag: @Composable () -> Unit = {
-        Row(Modifier.background(scheme.surfaceVariant, CircleShape)
+        Row(Modifier.widthIn(max = 240.dp).background(scheme.surfaceVariant, CircleShape)
             .border(BorderStroke(1.dp, scheme.outline), CircleShape)
             .padding(horizontal = 10.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically) {
             // 📄 字形换进图标语言：File 一枚 + 文件名（取不到缩略图时的降级胶囊原语义）
             FenverIcon(FenverIcon.File, scheme.onSurfaceVariant, Modifier.size(14.dp))
             Spacer(Modifier.width(6.dp))
-            Text(a.name, fontSize = 12.sp, color = scheme.onSurfaceVariant)
+            Text(a.name, fontSize = 12.sp, color = scheme.onSurfaceVariant,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
     if (a.kind != "image" || Prefs.requestIdentity() != identity) { tag(); return }
@@ -784,7 +944,7 @@ private fun decodeAttachmentPreview(bytes: ByteArray): android.graphics.Bitmap? 
 /* 轻量 Markdown：``` 围栏内是代码卡（--code-bg 深底、line 描边、圆角 14、等宽 13/1.6，
  * 横向可滚），围栏之外再认 **加粗**。完整 MD 排版留给网页版；原生保证可读、形状对得上。
  *
- * 加粗这一层是 2026-10-03 用户点名补的：满屏的 `**` 号。原因不是正则写错，也不是
+ * 加粗这一层是 需要处理正文中的加粗标记。原因不是正则写错，也不是
  * emoji / 全角括号不匹配——是**从来就没有实现过**：整个 RichText 只切 ``` 围栏，
  * 其余一律当纯文本吐给 Text()。所以模型按 Markdown 写的每一条加粗，在原生端都
  * 带着星号原样上屏，而网页版（marked + DOMPurify）一直是正常的。

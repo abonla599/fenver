@@ -852,3 +852,34 @@ def test_background_step_and_repeated_chat_sessions_overlap_with_scoped_cancel(
     assert read(client, owner, tid)["status"] == "cancelled"
     after = client.get(f"/v1/sessions/{sessions[0][1]}", headers=owner).json()["messages"]
     assert [m["content"] for m in after if m["role"] == "user"][-1] == "fixture-after-stop"
+
+
+def test_activity_sort_is_opt_in_on_real_owner_route(client, owner, monkeypatch):
+    from datetime import datetime
+    uid = client.get("/v1/auth/me", headers=owner).json()["user_id"]
+    def add(goal, status, hour, user=uid, interrupted=False):
+        task = ts.Task(goal, user_id=user)
+        task.created_at = "2026-11-01T00:00:00"
+        task.status = status
+        task.interrupted_by_restart = interrupted
+        monkeypatch.setattr(ts, "_now", lambda: datetime(2026, 12, 1, hour))
+        ts.task_store[task.task_id] = task
+        return task
+    add("完成", ts.TaskStatus.COMPLETED, 12)
+    add("执行", ts.TaskStatus.RUNNING, 9)
+    add("中断", ts.TaskStatus.RUNNING, 11, interrupted=True)
+    add("等待", ts.TaskStatus.WAITING_USER, 8)
+    add("别人的", ts.TaskStatus.RUNNING, 16, user="other")
+    def page(sort, offset=0):
+        response = client.get("/v1/tasks", headers=owner, params={
+            "mine": "true", "limit": 2, "activity_sort": sort, "offset": offset})
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 4 and body["waiting_total"] == 1
+        assert body["activity_sort"] == sort
+        assert all(task["user_id"] == uid for task in body["tasks"])
+        return [task["goal"] for task in body["tasks"]]
+    assert page("status") + page("status", 2) == ["等待", "执行", "完成", "中断"]
+    assert page("updated") + page("updated", 2) == ["完成", "中断", "执行", "等待"]
+    legacy = client.get("/v1/tasks?mine=true&limit=20", headers=owner).json()
+    assert "activity_sort" not in legacy and legacy["tasks"][0]["goal"] == "等待"

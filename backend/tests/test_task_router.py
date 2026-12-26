@@ -18,6 +18,7 @@ def test_task_routes_are_mounted_once_with_legacy_entry_points():
         ("POST", "/v1/agent/run"): task_router.run_agent,
         ("POST", "/v1/agent/orchestrate"): main.orchestrate_task,
         ("POST", "/v1/tasks"): task_router.start_background_task,
+        ("POST", "/v1/tasks/{task_id}/followups"): task_router.add_task_followup,
         ("POST", "/v1/tasks/{task_id}/resume"): task_router.resume_background_task,
         ("GET", "/v1/tasks/{task_id}"): task_router.get_task_status,
         ("GET", "/v1/tasks"): task_router.list_all_tasks,
@@ -34,7 +35,7 @@ def test_task_routes_are_mounted_once_with_legacy_entry_points():
         assert route.name == endpoint.__name__
         assert getattr(main, endpoint.__name__) is endpoint
         assert route.status_code == (202 if method == "POST" and path in (
-            "/v1/tasks", "/v1/tasks/{task_id}/resume") else None)
+            "/v1/tasks", "/v1/tasks/{task_id}/resume", "/v1/tasks/{task_id}/followups") else None)
         assert any(dep.call is current_principal for dep in route.dependant.dependencies)
         assert endpoint.__module__ == task_router.__name__
         assert not inspect.iscoroutinefunction(endpoint)

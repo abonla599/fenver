@@ -3,8 +3,6 @@ package xyz.fenever.assistant.nativeapp.ui
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import xyz.fenever.assistant.nativeapp.Api
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 
@@ -36,14 +34,12 @@ internal suspend fun loadFullProviderRecords(
     val identity = RenewalIdentity(active.owner, active.server, active.generation)
     runCatching { fetch(identity) }.onSuccess { data ->
         if (!hostCurrent() || !modelRecords.current(ticket, currentProviderScope())) return
-        val out = mutableMapOf<String, JsonObject>()
-        for (section in listOf("shared", "mine")) {
-            ((data[section] as? JsonArray) ?: JsonArray(emptyList())).forEach { el ->
-                val o = el as? JsonObject ?: return@forEach
-                val rid = o["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                if (rid.isNotEmpty()) out[rid] = o
-            }
-        }
+        fun rows(group: String) = (data[group] as? JsonArray).orEmpty().mapNotNull { it as? JsonObject }
+        val mine = rows("mine")
+        val allowed = consumerOwnedProviderIds(mine.map(::consumerProviderRef), rows("shared").map(::consumerProviderRef))
+        // Never retain full shared configuration in the consumer's write cache.
+        val out = mine.filter { consumerProviderRef(it).id in allowed }
+            .associateBy { consumerProviderRef(it).id }
         if (hostCurrent() && modelRecords.publish(ticket, currentProviderScope())) onPublished(out)
     }.onFailure { if (it is CancellationException) throw it }
 }

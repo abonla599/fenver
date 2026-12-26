@@ -6,7 +6,8 @@ import java.util.UUID
  * Keep both after an uncertain response. A confirmed receipt or an edited goal
  * starts a separate submission. No credentials or task answers are retained. */
 internal class TaskCreationDraft(private val nextId: () -> String = { UUID.randomUUID().toString() }) {
-    class Request(val goal: String, val requestId: String, val provider: String)
+    class Request(val goal: String, val requestId: String, val provider: String,
+                  val sessionId: String?)
 
     private var pending: Request? = null
 
@@ -14,11 +15,14 @@ internal class TaskCreationDraft(private val nextId: () -> String = { UUID.rando
         if (pending?.goal != goal.trim()) pending = null
     }
 
-    fun prepare(goal: String, provider: String): Request {
+    fun prepare(goal: String, provider: String, sessionId: String? = null): Request {
         val target = goal.trim()
         require(target.isNotEmpty())
+        // Identical retries keep the original provider AND conversation.
+        // A changed conversation must be a separately mounted creation form.
         return pending?.takeIf { it.goal == target }
-            ?: Request(target, nextId(), provider).also { pending = it }
+            ?: Request(target, nextId(), provider, sessionId?.takeIf { it.isNotBlank() })
+                .also { pending = it }
     }
 
     fun clear() { pending = null }

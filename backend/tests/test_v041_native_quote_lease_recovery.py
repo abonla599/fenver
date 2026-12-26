@@ -19,8 +19,12 @@ def test_quote_state_has_one_lease_and_rendered_send_cannot_downgrade():
     assert "replyScope?.current() == true" in chat
     assert "origin != currentQuoteOrigin() || !hostCurrent()" in chat
     assert "!composerVm.reply.matches(rendered, origin)" in chat
-    assert "onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
-    assert "onSend = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) }" in chat
+    for control in ("onSendKey", "onSend"):
+        callback = chat.split(control + " = {", 1)[1].split("},", 1)[0]
+        assert "if (composerRenderCurrent())" in callback
+        assert "sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)" in callback
+    assert "bucketAtRender.state.ownsEditor(editorLeaseAtRender)" in chat
+    assert "key(editorLease)" in chat
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in chat
 
 def test_body_context_materialization_preserves_quote_and_explicit_send_guard():

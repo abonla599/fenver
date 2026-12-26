@@ -22,7 +22,9 @@ def test_personal_default_uses_current_host_and_latest_intent_then_preserves_loc
     s = (UI / "SettingsUi.kt").read_text(encoding="utf-8")
     block = s[s.index("fun setMyDefault(id: String)"):s.index("Spacer(Modifier.height(12.dp))", s.index("fun setMyDefault(id: String)"))]
     assert "val intent = ++defaultIntent" in block
-    assert block.count("if (!mounted() || intent != defaultIntent) return@launch") == 2
-    assert block.index("if (!mounted() || intent != defaultIntent)") < block.index("Api.setMyDefaultProvider(id, credential)")
+    guard = "if (!mounted() || intent != defaultIntent || !visibleProvider(id)) return@launch"
+    assert block.count(guard) == 2
+    assert block.index(guard) < block.index("Api.setMyDefaultProvider(id, credential)")
+    assert block.rindex(guard) < block.index("Prefs.defaultProviderId = id")
     assert block.index("synchronized(Prefs)") < block.index("Prefs.defaultProviderId = id")
     assert "catch (e: CancellationException) { throw e }" in block

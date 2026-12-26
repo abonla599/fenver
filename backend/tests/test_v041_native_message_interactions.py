@@ -10,40 +10,40 @@ SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 
 def test_assistant_messages_cannot_edit_or_delete():
     assert 'fun editableRow(): Boolean = currentRow() && m.role == "user"' in UI
-    assert 'if (!editableRow() || editingIndex != index) return@launch' in UI
+    assert 'if (!editableRow() || editingLocalId != m.localId) return@launch' in UI
     assert 'if (!editableRow()) return@launch' in UI
     row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
     assert 'ToolBtn("编辑"' not in row and 'ToolBtn("删除"' not in row
     assert 'if (m.role == "user" && !m.transient) {' in dialog
     own_actions = dialog.split('if (m.role == "user" && !m.transient) {', 1)[1].split('}', 1)[0]
-    assert 'ToolBtn("编辑"' in own_actions and 'ToolBtn("删除"' in own_actions
+    assert 'MessageMenuAction("编辑"' in own_actions and 'MessageMenuAction("删除"' in own_actions
 
 
 def test_completed_message_menu_and_text_selection():
-    assert "active = live && !voice.listening," in UI
+    assert "active = live && !voice.listening && focusMessage == null," in UI
     row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     gesture = row.split("val messageGesture =", 1)[1].split("else Modifier", 1)[0]
     assert "if (active && !editing)" in gesture
-    assert "detectTapGestures(onLongPress = { menuOpen = true })" in gesture
+    assert ".messageLongPress(m.localId) { menuOpen = true }" in gesture
     assert 'onLongClick(label = "消息操作") { menuOpen = true; true }' in gesture
     assert "onClick =" not in gesture and "onTap =" not in gesture
-    for action in ('ToolBtn("更多")', 'ToolBtn("复制")', 'ToolBtn(copyTip',
+    for action in ('MessageMenuAction(', 'ToolBtn("更多")', 'ToolBtn("复制")', 'ToolBtn(copyTip',
                    'ToolBtn("重新生成"', 'ToolBtn(icon = FenverIcon.ThumbUp',
                    'ToolBtn(icon = FenverIcon.ThumbDown', 'ToolBtn(emoji'):
         assert action not in row
     dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
-    assert 'if (isLastAssistant) ToolBtn("重新生成"' in dialog
+    assert 'if (isLastAssistant) MessageMenuAction("重新生成"' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
     assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog
     assert 'if (mine && editing) {' in row
     assert row.count("menuOpen = true") == 2
-    assert row.count(".then(messageGesture)") == 1
+    assert row.count(".then(messageGesture)") == 2
     assert "WorkspaceResponse(messageGesture)" in row
     assert "if (active && menuOpen && !editing)" in row
-    assert 'ToolBtn("复制"' in PRESENTATION
-    assert 'ToolBtn("选择文本"' in PRESENTATION
+    assert 'MessageMenuAction("复制"' in dialog
+    assert 'MessageMenuAction("选择文本"' in dialog
     assert "SelectionContainer {" in PRESENTATION
     assert "else RichText(m.content, scheme.onSurface)" in PRESENTATION
 
@@ -55,7 +55,7 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert 'put("emoji", emoji?.let { JsonPrimitive(it) } ?: JsonNull)' in SESSION_API
     assert '"/messages/" + enc(ref) + "/reaction", body, "PUT", scope' in SESSION_API
     assert 'taskWriteTransport.exchangeMethod(path, body, scope.server, scope.token, method, scope::current)' in API
-    assert 'emoji.takeUnless { it == messages[index].reaction }' in UI
+    assert 'captureMessageReaction(messages, m, emoji)' in UI
     assert 'message_ref?.let { put("message_ref", JsonPrimitive(it)) }' in SESSION_API
     assert '"reply_to" to s(replyTo)' in API
     assert 'replyTo = replyRef' in UI
@@ -63,13 +63,13 @@ def test_reaction_write_is_scoped_and_reply_uses_canonical_reference():
     assert 'sendNow(item.text, reply = null, queuedDispatch = claim)' in UI
     assert 'if (replyRef != null) {' in UI
     assert "val scope = messageScope ?: Prefs.requestCapture().let" in API
-    assert "openStream(payload, cursor, scope)" in API
+    assert "openStream(payload, cursor, scope, requestAttempt)" in API
     assert "StreamResumePolicy.canResume(st.runId, st.lastEventId, st.resumable" in API
     assert "if (attempt > 0 && cursor == null) needHistory()" in API
     assert "Prefs.requestIdentity() == renewal.identity" in API
-    assert "reconcileMessageMetadata(snapshot, messages, detail.messages)" in UI
-    assert "stored.zip(snapshot)" in (NATIVE / "ui/MessageHistoryProjection.kt").read_text()
-    assert "refreshMessageMetadata(settledScope)" in UI
+    assert "reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)" in UI
+    assert "matchedStored.zip(snapshot)" in (NATIVE / "ui/MessageHistoryProjection.kt").read_text()
+    assert "expectedReplyRef = replyRef, expectedReplyUserRef = replyUserReceipt" in UI
     assert "awaitingReplySync" in UI
 
 def test_assistant_bubble_is_shared_and_content_bounded():
@@ -89,3 +89,33 @@ def test_assistant_bubble_is_shared_and_content_bounded():
     assert stream.index("TracePanel(trace") < stream.index("WorkspaceResponse {")
     assert stream.index("ApprovalCard(approval") < stream.index("WorkspaceResponse {")
     assert "RichText(text, scheme.onSurface, streaming = true)" in stream
+
+def test_message_menu_focuses_real_message_and_retains_scoped_actions():
+    dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
+    assert "Dialog(onDismissRequest = onClose)" in dialog
+    assert "FocusedMessagePreview(m.role, m.content, m.attachments.size)" in dialog
+    assert "MESSAGE_REACTIONS.forEach" in dialog
+    assert "enabled = supported && !reactionPending" in dialog
+    assert 'MessageMenuAction("回复", enabled = supported && !streaming, onClick = onReply)' in dialog
+    assert 'MessageMenuAction("复制", onClick = onCopy)' in dialog
+    assert 'MessageMenuAction("选择文本", onClick = onSelect)' in dialog
+    assert "heightIn(min = 48.dp)" in dialog
+    assert "role = Role.Button" in dialog
+    assert 'Text("消息操作"' not in dialog
+
+
+def test_reply_focus_reuses_original_scoped_composer_and_dismisses_without_sending():
+    focus = UI.split("val focusReply = renderedReply", 1)[1].split("// ---------- .messages", 1)[0]
+    assert "it.messageRef == selected.target.message_ref" in focus
+    assert "navigation.current(dismissTicket, ::identityCurrent)" in focus
+    assert "composerVm.reply.matches(selected, currentQuoteOrigin())" in focus
+    assert "composerVm.reply.clearRendered(selected, currentQuoteOrigin())" in focus
+    assert "stashIme()" in focus
+    assert "sendNow(" not in focus and "input =" not in focus
+    assert "ReplyFocusOverlay(focusMessage, relatedReplies," in UI
+    assert "relatedReplyRows(card.msgs, focusMessage)" in UI
+    assert "userScrollEnabled = !voice.listening && focusMessage == null" in UI
+    assert "if (focusMessage != null) Modifier.clearAndSetSemantics {}" in UI
+    assert "renderedReply?.takeUnless { replyFocusVisible }" in UI
+    assert "replying = renderedReply != null" in UI
+    assert 'val inputPlaceholder = if (replying) "回复"' in UI

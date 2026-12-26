@@ -10,6 +10,21 @@ venv
 # 一个从来不存在的路径名，所以它从来没有挡过任何东西。
 chroma_db
 
+# Persistent private runtime state is mounted into the container at run time,
+# never sent as build context (including an old copy under COPY backend/).
+# The Dockerfile creates empty mount targets and chowns them before USER.
+data/
+backend/data/
+# Legacy root fallbacks from paths.data_file(), plus the lock and env backup.
+feedback.json
+preference*.txt
+user_feedback.json
+user_feedback_images/
+audit.jsonl
+security_log.jsonl
+.data-root.lock
+.env.txt
+
 # ---- 桌面版打包产物与本地运维脚本：一个字节都不该进镜像 ----
 #
 # 为什么现在补：这份清单原先只有上面那几行，`grep dist|build|worktrees` 零命中，

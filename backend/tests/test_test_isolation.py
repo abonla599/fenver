@@ -223,3 +223,16 @@ def test_uvicorn_loggers_still_propagate_after_the_whole_suite():
             f"{name}.propagate 被某条用例改成 False 了：caplog 从此收不到它的任何记录，"
             "红会红在离真凶很远的用例上。起 uvicorn 的用例必须自己还原（先例见 "
             "test_live_trace_relay_v0292.py 的 live_server 夹具）。")
+
+def test_conftest_alias_never_reinitializes_auth_or_data_root(monkeypatch):
+    import importlib
+    import os
+    primary = importlib.import_module("backend.tests.conftest")
+    root = os.environ["DATA_ROOT"]
+    monkeypatch.delenv("AUTH_COOKIE_SECURE", raising=False)
+    alternate = importlib.import_module("tests.conftest")
+    assert alternate is primary
+    assert os.environ["DATA_ROOT"] == root
+    assert "AUTH_COOKIE_SECURE" not in os.environ
+    from app.core.auth_router import _cookie_secure
+    assert _cookie_secure() is True

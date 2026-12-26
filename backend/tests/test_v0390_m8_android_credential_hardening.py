@@ -44,11 +44,14 @@ def test_evicted_identities_are_logged_out_server_side():
     # addIdentity 把被挤掉的令牌交回调用方
     assert "fun addIdentity(res: AuthResult): List<String>" in prefs
     assert "evicted += dead" in prefs
-    # 两个调用点都拿这份清单去调服务端 logout
+    # Consumer login is the sole adoption path; each evicted credential
+    # still gets a scoped server logout. Settings cannot manually adopt tokens.
     assert "val evicted = Prefs.addIdentity(res)" in auth
     assert "Api.logout(dead, accepted)" in auth and "Prefs.requestIdentity() != accepted" in auth
-    assert "val dead = Prefs.addIdentity(AuthResult(" in settings
-    assert "Api.logout(dead, accepted)" in settings and "intent.cleanupAllowed(adopted, currentProviderScope())" in settings
+    callers = {p.relative_to(PKG).as_posix() for p in PKG.rglob("*.kt")
+               if "Prefs.addIdentity(" in _src(p)}
+    assert callers == {"ui/AuthUi.kt"}
+    assert "Api.adopt(" not in settings and '"/v1/auth/adopt"' not in _src(PKG / "Api.kt")
     # 退出/删除账号也不再读条目里那个已搬走的 token 字段
     assert "Prefs.tokenFor(ref.userId)" in settings
     assert "Api.logout(tok, accountIdentity)" in settings

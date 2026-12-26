@@ -20,7 +20,7 @@ class AttachmentIntakeTest {
         val errors = mutableListOf<Exception>()
         var reads = 0
         var uploads = 0
-        val ticket = AttachmentLaunch(navigation.capture(), scope)
+        val ticket = AttachmentLaunch(navigation.capture(), scope, editorLease = Any())
         fun current(t: AttachmentLaunch) = navigation.current(t.navigation) { identityCurrent } &&
             t.scope === scope && tokenCurrent
 
@@ -181,7 +181,7 @@ class AttachmentIntakeTest {
         val f = Fixture()
         val slot = ExternalInputSlot<AttachmentLaunch>()
         var launches = 0
-        val newer = AttachmentLaunch(f.navigation.capture(), f.scope)
+        val newer = AttachmentLaunch(f.navigation.capture(), f.scope, editorLease = Any())
         launchAttachmentPicker(slot, f.ticket, f::current, { launches++ }, { f.errors += it })
         launchAttachmentPicker(slot, newer, f::current, { launches++ }, { f.errors += it })
         assertEquals(1, launches)
@@ -197,5 +197,106 @@ class AttachmentIntakeTest {
         f.navigation.beginRead("session-b")
         launchAttachmentPicker(slot, newer, f::current, { launches++ }, { f.errors += it })
         assertEquals(2, launches)
+    }
+
+    private class FocusFixture {
+        var identity = true
+        private var selected: ConversationDraftBucket<String, AttItem>? = null
+        private fun create(): ConversationDraftBucket<String, AttItem> {
+            var input = ""
+            var rows = emptyList<DraftAttachmentRow<AttItem>>()
+            return ConversationDraftBucket({ input }, { input = it }, { rows }, { rows = it },
+                { "" }, { it }, AttItem::id, AttItem::name, { it.kind == "image" }, { identity })
+        }
+        val book = ConversationDraftBook("session-a", ::create, { selected }, { selected = it }, { identity })
+        var draft by book.draft
+        private var navState = SessionNavigationSnapshot<UiMsg>("session-a")
+        val navigation = SessionNavigation("owner", "server", { navState }, { navState = it })
+        val scope = MessageScope("owner", "server", null)
+        val slot = ExternalInputSlot<AttachmentLaunch>()
+        var launches = 0
+
+        // Exact production picker gate: nav + credential + current visible
+        // editor activation. No real credentials, platform URI or device.
+        fun current(t: AttachmentLaunch) = navigation.current(t.navigation) { identity } &&
+            book.ownsActiveEditor(t.editorLease) && t.scope === scope
+        fun launch(): AttachmentLaunch {
+            val t = AttachmentLaunch(navigation.capture(), scope, editorLease = book.active.state.editorLease)
+            launchAttachmentPicker(slot, t, ::current, { launches++ }, { throw it })
+            return t
+        }
+        fun consume(): DraftAttachmentToken? {
+            val t = slot.consume() ?: return null
+            if (!current(t)) return null
+            return book.reserve(book.active, listOf("picked" to false))?.single()
+        }
+    }
+
+    @Test fun pickerResultAfterSameSessionReplyFocusChangeIsDiscardedBeforeAnyReservation() {
+        val f = FocusFixture()
+        f.draft = "ordinary"
+        val ordinary = f.book.active
+        val ticket = f.launch()
+        assertTrue(f.current(ticket))
+        assertTrue(f.book.selectReply("session-a", "message-ref"))
+        f.draft = "quoted"
+        // The navigation coordinate really is still current; focus is the
+        // independent boundary which must reject this ordinary picker result.
+        assertTrue(f.navigation.current(ticket.navigation) { f.identity })
+        assertFalse(f.current(ticket))
+        assertNull(f.consume())
+        assertTrue(f.book.rows.isEmpty())
+        f.book.closeReply()
+        assertSame(ordinary, f.book.active)
+        assertEquals("ordinary", f.draft)
+        assertTrue(f.book.rows.isEmpty())
+
+        val aba = f.launch()
+        assertTrue(f.book.selectReply("session-a", "message-ref"))
+        f.book.closeReply()
+        assertSame(ordinary, f.book.active)
+        assertFalse(f.current(aba))
+        assertNull(f.consume())
+        assertTrue(f.book.rows.isEmpty())
+    }
+
+    @Test fun pickerAcceptedInReplyKeepsOriginalRowAcrossFocusChangeButReopenedEditorRejectsOldLaunch() = runBlocking {
+        val f = FocusFixture()
+        assertTrue(f.book.selectReply("session-a", "message-ref"))
+        val reply = f.book.active
+        f.draft = "reply"
+        val old = f.launch()
+        f.book.closeReply()
+        assertTrue(f.book.selectReply("session-a", "message-ref"))
+        assertSame(reply, f.book.active)
+        assertFalse(f.current(old))
+        assertNull(f.consume())
+
+        val fresh = f.launch()
+        // An ordinary edit inside the same activation does not retire picker.
+        f.draft = "edited reply"
+        assertTrue(f.current(fresh))
+        val token = f.consume()!!
+        assertNull(f.consume()) // platform result consumed once
+        f.book.closeReply()
+        assertFalse(f.current(fresh))
+        assertTrue(reply.owns(token))
+        var reads = 0
+        var uploads = 0
+        completeAttachmentUpload(fresh, { it === fresh && reply.owns(token) && f.identity },
+            read = { reads++; AttachmentPayload(byteArrayOf(1), "file.txt", "text/plain") },
+            onAccepted = { reply.complete(token, it) }, onFailure = { throw it },
+            scopeCurrent = { it === f.scope && token.alive() && f.identity },
+            transport = { payload, scope ->
+                uploads++
+                assertSame(f.scope, scope)
+                UploadInfo(id = "owner-file", name = payload.name, kind = "file", mime = payload.mime, size = 1)
+            }, ioDispatcher = Dispatchers.Unconfined)
+        assertEquals(1, reads)
+        assertEquals(1, uploads)
+        assertTrue(f.book.rows.isEmpty())
+        assertTrue(f.book.selectReply("session-a", "message-ref"))
+        assertEquals("edited reply", f.draft)
+        assertEquals(listOf(AttItem("owner-file", "file.txt", "file", 1)), f.book.active.ready)
     }
 }

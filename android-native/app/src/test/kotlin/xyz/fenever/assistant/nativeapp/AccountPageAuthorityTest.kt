@@ -65,6 +65,58 @@ class AccountPageAuthorityTest {
         assertFalse(authority.matches(identity,b,listOf(a),false))
         assertFalse(authority.matches(identity.copy(owner="b"),b,rows,false))
     }
+    @Test fun noncurrentRemovalNeedsOneExactConfirmation() {
+        val forged = AccountRemovalConfirmation(b, "合成乙")
+        assertFalse(authority.claimRemoval(identity, forged, rows))
+        val offered = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        assertEquals(b, offered.target)
+        assertEquals("合成乙", offered.displayName)
+        assertNull(authority.requestRemoval(identity, b, rows, "合成乙"))
+        assertFalse(authority.claimRemoval(identity, forged, rows))
+        assertTrue(authority.claimRemoval(identity, offered, rows))
+        assertFalse(authority.claimRemoval(identity, offered, rows))
+    }
+
+    @Test fun dismissedRemovalCannotBeReusedForReopenedDialog() {
+        val first = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        authority.dismissRemoval(first)
+        assertFalse(authority.claimRemoval(identity, first, rows))
+        val second = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        authority.dismissRemoval(first)
+        assertFalse(authority.claimRemoval(identity, first, rows))
+        assertTrue(authority.claimRemoval(identity, second, rows))
+    }
+
+    @Test fun removalCannotTargetCurrentAccountOrStaleHost() {
+        assertNull(authority.requestRemoval(identity, a, rows, "合成甲"))
+        assertNull(authority.requestRemoval(identity.copy(server = "https://two.invalid"), b, rows, "合成乙"))
+        assertNull(authority.requestRemoval(identity, b, listOf(a), "合成乙"))
+        assertNull(authority.requestRemoval(identity, b, rows, ""))
+    }
+
+    @Test fun targetReloginOrIdentityChangeInvalidatesConfirmation() {
+        val old = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        val replacement = b.copy(addedAt = "new")
+        assertFalse(authority.claimRemoval(identity, old, listOf(a, replacement)))
+        assertFalse(authority.claimRemoval(identity, old, rows))
+        val second = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        assertFalse(authority.claimRemoval(identity.copy(generation = 2), second, rows))
+        assertFalse(authority.claimRemoval(identity, second, rows))
+    }
+
+    @Test fun switchingToTargetInvalidatesConfirmation() {
+        val offered = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        assertFalse(authority.claimRemoval(identity.copy(owner = "b", generation = 2), offered, rows))
+        assertFalse(authority.claimRemoval(identity, offered, rows))
+    }
+
+    @Test fun disposedRemovalCannotBeClaimedOrReopened() {
+        val offered = authority.requestRemoval(identity, b, rows, "合成乙")!!
+        authority.dispose()
+        assertFalse(authority.claimRemoval(identity, offered, rows))
+        assertNull(authority.requestRemoval(identity, b, rows, "合成乙"))
+    }
+
     @Test fun staleOriginCannotInitiateLogout() {
         active = identity.copy(server="https://other.invalid")
         assertFalse(authority.claimLogout(active,a)); assertEquals(0,revokes)

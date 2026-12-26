@@ -222,3 +222,22 @@ def test_quote_does_not_become_memory_query_or_saved_user_input(
     assert queries == ["请解释"] and memories == ["请解释"]
     assert len(sends) == 1 and "引用敏感资料" in sends[0][-1]["content"]
     assert _messages(client, owner, sid)[1]["content"] == "请解释"
+
+
+def test_ordinary_message_id_is_not_a_unique_render_identity(client, enforced, sessions):
+    """Existing client history protocol accepts duplicated action IDs; refs stay unique.
+
+    The native renderer must not use a server-provided message_id as an item
+    key. This is wire behavior, not a change to the established server API.
+    """
+    owner = enforced("合成重复消息ID")
+    sid = _session(client, owner)
+    assert _replace(client, owner, sid, [
+        {"role": "assistant", "content": "first answer", "message_id": "fixture-shared-id"},
+        {"role": "assistant", "content": "second answer", "message_id": "fixture-shared-id"},
+        {"role": "assistant", "content": "third answer", "message_id": "intent-fixture"},
+    ]).status_code == 200
+    rows = _messages(client, owner, sid)
+    assert [row["message_id"] for row in rows] == ["fixture-shared-id", "fixture-shared-id", "intent-fixture"]
+    assert len({row["message_ref"] for row in rows}) == len(rows)
+    assert all("created_at" not in row for row in rows)

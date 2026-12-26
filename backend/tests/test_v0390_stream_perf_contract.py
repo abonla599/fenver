@@ -103,7 +103,7 @@ def test_final_markdown_render_still_on_message_path():
     node = _function_body(js, "messageNode")
     assert "MD.render(body, m.content)" in node, "终稿的完整 Markdown 渲染被一起删了：排版回归"
     run = _function_body(js, "runStream")
-    assert "persistCurrent()" in run and "renderMessages()" in run, \
+    assert "persistCurrent(scopeAtSend," in run and "renderMessages()" in run, \
         "finally 之后的终稿重渲染链路断了：流式降级就没人补排版了"
 
 

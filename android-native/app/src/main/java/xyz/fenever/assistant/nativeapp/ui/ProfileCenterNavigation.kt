@@ -5,9 +5,14 @@ package xyz.fenever.assistant.nativeapp.ui
 internal class SettingsRoute(val page: String)
 
 private const val ACCOUNTS_FROM_DETAILS = "account-details/accounts"
+internal const val DIRECT_ACCOUNT_DETAILS = "chat/account-details"
+private const val ACCOUNTS_FROM_DIRECT = "chat/account-details/accounts"
 
 internal fun settingsDestination(currentPage: String?, requested: String?): String? =
     when {
+        currentPage == DIRECT_ACCOUNT_DETAILS && requested == "accounts" -> ACCOUNTS_FROM_DIRECT
+        currentPage == ACCOUNTS_FROM_DIRECT && requested == "" -> DIRECT_ACCOUNT_DETAILS
+        currentPage == DIRECT_ACCOUNT_DETAILS && requested == "" -> null
         currentPage == "account-details" && requested == "accounts" -> ACCOUNTS_FROM_DETAILS
         currentPage == ACCOUNTS_FROM_DETAILS && requested == "" -> "account-details"
         else -> requested
@@ -18,7 +23,11 @@ internal fun settingsBackDestination(currentPage: String): String? =
 
 /** Render the existing accounts page for either entry; retain origin for navigation. */
 internal fun settingsContentPage(route: String): String =
-    if (route == ACCOUNTS_FROM_DETAILS) "accounts" else route
+    when (route) {
+        ACCOUNTS_FROM_DETAILS, ACCOUNTS_FROM_DIRECT -> "accounts"
+        DIRECT_ACCOUNT_DETAILS -> "account-details"
+        else -> route
+    }
 
 /** One opaque host is visible for any live settings route. */
 internal fun accountPageHostVisible(route: SettingsRoute?, ownerCurrent: Boolean): Boolean =
@@ -26,4 +35,4 @@ internal fun accountPageHostVisible(route: SettingsRoute?, ownerCurrent: Boolean
 
 /** Only the unique account-details page owns the shared avatar editor. */
 internal fun accountAvatarRouteAllowsEditing(settingsPage: String?): Boolean =
-    settingsPage == "account-details"
+    settingsPage == "account-details" || settingsPage == DIRECT_ACCOUNT_DETAILS

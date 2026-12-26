@@ -41,8 +41,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
-import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -69,6 +67,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -132,7 +131,6 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -200,6 +198,13 @@ import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
 import xyz.fenever.assistant.nativeapp.StreamNeedHistoryException
 import xyz.fenever.assistant.nativeapp.Usage
+import xyz.fenever.assistant.nativeapp.TaskFollowupTarget
+import xyz.fenever.assistant.nativeapp.TaskFollowupRoute
+import xyz.fenever.assistant.nativeapp.TaskFollowupAssociation
+import xyz.fenever.assistant.nativeapp.TaskFollowupRepository
+import xyz.fenever.assistant.nativeapp.TaskFollowupStartLatch
+import xyz.fenever.assistant.nativeapp.TaskFollowupOutcome
+import xyz.fenever.assistant.nativeapp.TaskFollowupStatus
 import xyz.fenever.assistant.core.TaskCard
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
 import xyz.fenever.assistant.nativeapp.theme.FenverTokens
@@ -215,36 +220,25 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
  * 原生没有 blob URL，图片按 id 现取字节解码，取不到退化成 📄 标签（同一降级语义）。 */
 data class AttItem(val id: String, val name: String, val kind: String, val size: Long)
 
-/* v0.39.x 驾驶舱 Task 7「接力队列」：任务执行中继续发送不再被吞，按网页
- * queueFor/enqueueQueueItem 的语义进按会话分桶的内存队列，流正常收尾后自动接力。
- * 全部状态住在 remember——跨进程死亡不落盘，这是本版的产品口径，不是遗漏。 */
-data class QueuedMsg(val id: String, val text: String,
-                    val attachments: List<AttItem>, val k: Int)
+/* 待发消息按会话驻留内存，正常结束并核验后才自动接力。进程退出不持久化。 */
+internal data class QueuedMsg(val id: String, val text: String,
+                    val attachments: List<AttItem>, val k: Int,
+                    val taskFollowup: TaskFollowupRoute? = null)
 
-/** 插话请求：「就现在发这一条」连同出发时的会话坐标——流收尾时对不上号就把它
- *  放回**原会话**的队列头，绝不改发给中途换上的别的会话。 */
-private data class QueueConfirmation(val identity: RenewalIdentity, val ticket: SessionReadTicket, val item: QueuedMsg)
+/** Separate selection identity so clearing an older send cannot clear a new
+ * explicit choice of the same target. No automatic conversational classifier. */
+private class SelectedTaskFollowup(val target: TaskFollowupTarget)
+private class TaskFollowupNotice(val text: String, val error: Boolean = false)
 
 // 会话还没建出来（sessionId 为空）时队列挂在这枚哨兵桶上：草稿期的待发也不许丢。
 private const val QUEUE_DRAFT_KEY = "__draft__"
 private fun queueKeyOf(sid: String): String = sid.ifEmpty { QUEUE_DRAFT_KEY }
 
-/* 接力资格的闸全在这一个纯函数里，静态可查、双端可对照；
- * 「异常收尾/对不上号要暂停」的处置留在调用方，这里只回答能不能接力。 */
-private fun canRelay(normal: Boolean, sameSession: Boolean, foreground: Boolean,
-                     paused: Boolean, busy: Boolean, hasItem: Boolean): Boolean =
-    normal && sameSession && foreground && !paused && !busy && hasItem
-
 /* 接力/插话的图片闸：带图那条只许交给支持视觉的模型（网页 relayImageBlocked 同判据）。 */
 private fun relayImageBlocked(atts: List<AttItem>, vision: Boolean): Boolean =
     atts.any { it.kind == "image" } && !vision
 
-/* 一条已落地的消息。transient = 网页 runStream 失败那条 ⚠️ 气泡：看得见，
- * 但 replaceMessages/outbound 都把它滤掉，不发给服务端、不混进上下文。
- * trace/traceExpanded（v0.29.0）：这条回答的过程步与面板开合。开合记在消息上
- * 而不是组件里——LazyColumn 把条目滚出视口就销毁组合，记在组件上会丢用户点开的选择。
- * localId：还没拿到服务端 message_id 的消息（本地用户消息、⚠️ 占位）在列表里
- * 也要有稳定且唯一的 key——同一句话连发两次时，内容哈希会撞成同一个 key。 */
+/* 已落地消息：transient 只显示、不过持久化或外发；traceExpanded 随消息保存以跨列表回收。没有服务端 message_id 时使用稳定唯一 localId，避免重复内容产生相同键。 */
 private val localMsgSeq = java.util.concurrent.atomic.AtomicLong(0L)
 private fun nextLocalMsgSeq(): Long = localMsgSeq.incrementAndGet()
 
@@ -257,51 +251,35 @@ data class UiMsg(val role: String, val content: String,
                  val traceExpanded: Boolean = false,
                  val localId: Long = nextLocalMsgSeq(),
                  val messageRef: String? = null, val reaction: String? = null,
-                 val replyTo: ReplyTarget? = null)
+                 val replyTo: ReplyTarget? = null, val taskResultId: String? = null,
+                 val replyUserRef: String? = null, val automationId: String? = null,
+                 val automationEventId: String? = null, val localSend: LocalSendPresentation? = null,
+                 val createdAtMillis: Long? = null) {
+    val isServerEvent: Boolean get() = taskResultId != null || automationId != null || automationEventId != null
+}
 
 /** token 原值 → K（四舍五入，与网页 Math.round(used/1000) 同一口径）。 */
 private fun roundK(tokens: Int): Int = Math.round(tokens / 1000.0).toInt()
 
-/* v0.28 贴底的统一手段：超出条目高度的 offset 会被 LazyList 夹到**最大滚动位置**——
- * 最后一项的底边正好贴住视口底（含 6dp 底衬）。不拿"上一帧量到的高度"做减法，
- * 是因为条目会在贴过之后再长高（操作行晚一拍才挂出来）：高度会撒谎，边界不会。 */
+/* 使用超出条目高度的 offset 让 LazyList 夹到滚动边界；条目晚于测量长高时也保持底边可见。 */
 private const val MAX_SCROLL_OFFSET = Int.MAX_VALUE / 2
 
-/* v0.36.1 审查批：落定贴底的**有界**校正上限——补贴最多 3 轮帧检，一轮都不许多。
- * 这条常量存在的意义就是可被静态锁钉死：判据是"校正有界而非无限"，
- * 写死 3、且贴底效果里除了这一个 repeat 之外不许出现任何随帧循环
- * （没有 while(true)、没有 repeat(24)、没有别的 repeat）。
- * 不许把它改大，更不许借它复活 24 帧循环——那正是 v0.36.1 首帧批砍掉的东西。 */
+/* 落定后贴底只做有界帧校正：最多 MAX_BOTTOM_CORRECTIONS 次，不允许布局结果延长校正循环。 */
 private const val MAX_BOTTOM_CORRECTIONS = 3
 
-/* v0.39 性能 A 包：流式发布与跟随的两个节拍（判据见 test_v0390_native_stream_perf.py）。
- * STREAM_PUBLISH_MS——ticker 把 acc 的最新快照发布到 streamText 的窗口：content 帧
- * 到达频率远高于刷新率，逐 token 写 state 会让整棵消息列表逐 token 重组；40ms 一更
- * 在观感上是"连贯打字"，在成本上是每帧最多一次的有界功。批准区间 30..50，锁会红。
- * STREAM_FOLLOW_MS——流式跟随环的判定周期：近底才贴、每轮先 delay 不忙等；
- * 80 与网页 paint 的 50ms 节流同族，慢半拍是因为原生这侧还要量 layoutInfo。 */
+/* 流式正文由有界 ticker 发布，避免逐 token 重组；跟随滚动独立节流，只有近底及内容变化时才滚。 */
 private const val STREAM_PUBLISH_MS = 40L
 private const val STREAM_FOLLOW_MS = 80L
 
-/* v0.36.1 动效批：会话切换的「挤入卡片」（方案 A）节拍与缓动。
- * 只动消息区这一张卡：新卡从抽屉侧（左）轻微滑入 + 缩放淡入，旧卡向右轻微滑出，
- * 像从牌堆里把下一张顶出来。进入 260ms、退出 220ms——先走的不许比进来的慢，
- * 接替感来自这里；缓动 .2f,0f,0f,1f 为标准慢出。
- * 变换全部走 AnimatedContent 自带的 graphicsLayer 通道，不在每帧重组里做重活。 */
+/* 会话切换仅动画化消息卡；新卡滑入、缩放和淡入，旧卡退出。变换由 AnimatedContent 的绘制通道完成。 */
 private const val SESSION_SWAP_ENTER_MS = 260
 private const val SESSION_SWAP_EXIT_MS = 220
 private val SESSION_SWAP_EASING = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
-/** v0.36.1 动效批：切换转场的目标状态——消息区卡片画的就是这一份快照。
- * contentKey 只取 sid：流式 token、消息增长会生成新实例但 key 不变（同一张卡就地
- * 换内容，不触发转场）；只有换会话才换 key，旧卡带着**切换那一刻的 msgs** 退场，
- * 退出过程中绝不读新会话的 messages。 */
+/** 会话切换转场快照：contentKey 只认 sid，流式内容更新不触发切换；退出卡只读切换时的消息快照。 */
 private class SwapTarget(val sid: String, val msgs: List<UiMsg>, val loading: Boolean)
 
-/* 第 7 轮真机反馈改判：第 4 轮为赶跑"点一下就浮出且关不掉的粘贴气泡"，把整屏
- * 文字工具条换成了空壳——代价是键盘开着时长按输入框也什么都出不来，想粘贴没门。
- * 用户钦定：键盘弹着的时候长按要出「粘贴/全选/选择」那套系统工具条。空壳拆掉，
- * 恢复 Compose 默认工具条；长按语音的门控本来就在（键盘在=不接管），互不打架。 */
+/* 键盘显示时保留系统文本工具条；语音长按的门控保证两种手势互斥。 */
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -338,9 +316,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var sessionId by navigation.sessionId
     var sessionEpoch by navigation.epoch
     var sessionLoading by navigation.loading
-    // v0.41 冷启动首帧（用户真机反馈「打开软件会话要加载一下才显示」）：上一次退出时的
-    // 会话清单已经落在本机（按 userId 隔离），首帧直接用它；网络刷新只负责把顺序、标题、
-    // 可用性变得更准。没有快照（首次安装 / 换了账号）时仍是空表，行为与以前完全相同。
+    // 冷启动先加载按身份隔离的本机会话快照；异步刷新标题、排序和可用性，无快照则保持空表。
     val bootOwner = catalogIdentity.owner
     val bootSnapshot = remember(navigationStore) { Prefs.snapshot(bootOwner) }
     val warmSessions = canWarmSessionSnapshot(bootSnapshot.owner, bootSnapshot.sessionsOrigin, catalogIdentity)
@@ -352,9 +328,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var messages by navigation.messages
     // Same mounted owner/server lifetime as the former continuation state.
     val followUps = remember(identityId, Prefs.baseUrl) { TurnFollowUpCoordinator() }
-    // v0.36.1 动效批：会话切换「挤入卡片」的转场快照（见 SwapTarget 注释）——
-    // 换会话/换消息/换加载态都会生成新实例，但 AnimatedContent 的 contentKey 只认
-    // sid：流式 token 与消息增长不触发转场，只有真正的切换才换卡。
+    // 切换转场只按 sid 换卡；消息、加载态和流式内容可以更新同一张卡的快照。
     val swapTarget = remember(sessionId, messages, sessionLoading) {
         SwapTarget(sessionId, messages, sessionLoading)
     }
@@ -387,7 +361,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     // A reopen is only authoritative after its GET succeeds, not when the drawer is tapped.
     var historyAwaitingLoad by navigation.historyAwaitingLoad
-    val reactionsPending = remember(identityId, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
+    val reactionsPending = remember(identityId, navigationServer, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
+    val modelFeedbackPending = remember(identityId, navigationServer, sessionEpoch, sessionId) {
+        mutableStateMapOf<Long, ModelFeedbackTarget>()
+    }
+    val modelFeedbackUnconfirmed = remember(identityId, navigationServer, sessionEpoch, sessionId) {
+        mutableStateMapOf<Long, Boolean>()
+    }
     // 同一份快照也给模型清单：顶栏模型芯片与设置页首帧都不再空一拍。
     val bootProviderScope = remember(identityId, navigationServer) { currentProviderScope() }
     val bootModelsValid = canWarmProviderSnapshot(bootSnapshot.owner, bootSnapshot.modelsOrigin,
@@ -411,30 +391,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val streamTrace by streamUi.traceState
     val streamTraceOpen by streamUi.traceOpenState
     val streamTraceStats by streamUi.traceStatsState
-    // v0.31 审批卡片：流式中收到的 approval_request 帧。用户允许/拒绝/超时后置 resolved。
+    // 审批请求独立显示；允许、拒绝或超时后置 resolved。
     val streamApproval by executionVm.approvalState
     val actions = executionVm.actions
-    // v0.35 #99 任务卡片：当前在 waiting_user 的那一条（由 GET /v1/tasks 找到、详情由
-    // GET /v1/tasks/{id} 现读）。流上的挂起前缀只触发"去读一次"，从不当卡片状态用。
+    // 任务卡只使用当前 waiting_user 任务的服务端详情；流上的挂起前缀仅触发刷新。
     val taskCardVm = remember(navigationStore) { InlineTaskCardViewModel.obtain(navigationStore, Prefs.requestIdentity()) }
     val taskCards = taskCardVm.cards
     val taskCard by taskCardVm.cardState
-    /* v0.39.x 驾驶舱 Task 6 的三张表（都随身份 remember——换账号不能把上一个人的
-     * 用量/整理画到新会话头上，网页 resetViewForIdentity 的本机对位）：
-     * - lastUsageByKey / lastClientKByKey：done.usage 落账与校准锚点，键「会话:模型」；
-     * - contextDropBySession：轻量整理按会话记「从最早处切掉 N 条」，outboundMsgs 与
-     *   clientCtx 读同一张表——只改显示不改发送的整理是假功能。历史 messages 永不动。 */
+    val taskFollowupRepository = remember(navigationStore) {
+        TaskFollowupRepository(Api.tasks(catalogIdentity))
+    }
+    var selectedTaskFollowup by remember(navigationStore, sessionId, sessionEpoch) {
+        mutableStateOf<SelectedTaskFollowup?>(null)
+    }
+    var taskFollowupNotice by remember(navigationStore, sessionId, sessionEpoch) {
+        mutableStateOf<TaskFollowupNotice?>(null)
+    }
+    /* 用量、校准及整理随身份隔离；usage 以会话与模型为键，整理按会话记前缀丢弃量，发送与读数共用表，历史消息自身不修改。 */
     val lastUsageByKey = remember(identityId) { mutableStateMapOf<String, Usage>() }
     val lastClientKByKey = remember(identityId) { mutableStateMapOf<String, Int>() }
     val contextDropBySession = remember(identityId) { mutableStateMapOf<String, Int>() }
-    /* v0.39.x 驾驶舱 Task 7「接力队列」：忙碌时点发送不再吞掉，按会话分桶排队，
-     * 流正常收尾后自动接力。全部住在 remember(identityId)——换账号绝不把上一个
-     * 人的待发替他发出去；列表值用不可变 List，写回 map 才看得见变化。
-     * 内存态、不落盘：跨进程死亡就清空，这是本版口径（网页端同为内存）。 */
+    /* 队列按会话和身份隔离，使用不可变值触发重组；只有已核验的正常终态才自动接力。内存状态不跨进程持久化。 */
     val relayQueueVm = remember(navigationStore) { RelayQueueViewModel.obtain(navigationStore) }
     val relayQueue = relayQueueVm.queue
     val relayDispatch = relayQueueVm.dispatch
-    var queueNowConfirm by remember(navigationStore) { mutableStateOf<QueueConfirmation?>(null) }
     // 退后台整条接力链停下：不在用户看不见的地方替他往外发消息
     var foreground by remember { mutableStateOf(true) }
 
@@ -470,17 +450,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         fileMetadataRoute = null
     }
     var modelMenuOpen by remember { mutableStateOf(false) }
-    /* v0.39.x 驾驶舱 Task 10「模型卡」的四格本机态 + 一条记录缓存：
-     * - providerRecords：/v1/me/providers 那份**完整**记录（含 base_url/api_key_masked/
-     *   is_default/thinking_profile）。全量 PUT 的 body 只能从它取——/v1/models 的目录项
-     *   没有 base_url，拿目录项凑等于把上游地址洗掉。随身份 remember：换账号绝不能
-     *   拿着上一个人的记录往新账号的门里 PUT（网页 resetViewForIdentity 的同一条）。
-     * - modelCardOpen：窄屏一次只展开一张卡（点行展开/收起，同网页 toggleModelDetail 触屏支）。
-     * - modelManage：能力编辑区开关。关掉弹单**不清**它（收起弹单≠退出管理，
-     *   管理员中途去看清单再回来还得接着改）——与网页 hideModelMenu 同一判据。
-     * - budgetClamped：上限被调小后把本机预算夹下来的那一笔（id/夹前/夹后），
-     *   模型卡据此说一句人话；弹单关掉即消化（网页是渲染一次即清，Compose 不许在
-     *   组合期写状态，所以收口点放在 onClose——差在哪已写进 Task 10 报告）。 */
+    /* 模型记录与目录分离：全量 PUT 以 /v1/me/providers 的所有者范围完整记录为准；目录不能补齐未知字段。窄屏仅展开一张卡，关闭弹层不退出管理态；预算夹取通知在关闭时消费，避免组合期写状态。 */
     val modelRecords = remember(navigationStore) { ModelRecordAuthority(bootProviderScope) }
     val modelListReads = remember(navigationStore) { ModelRecordAuthority(bootProviderScope) }
     DisposableEffect(modelRecords, modelListReads) {
@@ -496,11 +466,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var modelSaved by remember { mutableStateOf<Pair<String, String>?>(null) }
     var modelCardError by remember { mutableStateOf("") }
     var budgetClamped by remember(identityId) { mutableStateOf<Triple<String, Int, Int>?>(null) }
-    /* 关弹单的收尾**只有一份**（修复轮 Minor 1 + 6）：右上角 ×、卡里的「设为这条」、
-     * 系统返回键三个出口都走这里。从前 onPick 只关了 modelMenuOpen，卡片展开态与那三句
-     * 提示都没消化 ⇒ 换个模型再打开，还是那张卡展开着、还可能重印上一轮那句。
-     * modelManage 仍然**不清**（收起弹单 ≠ 退出管理，与网页 hideModelMenu 同一判据）。
-     * 清的都是本机快照态，不写 SharedPreferences，所以组合外调用是安全的。 */
+    /* 所有退出弹层的入口共享 closeModelMenu，清除一次性卡片快照和提示但保留管理态；不写持久化偏好。 */
     fun closeModelMenu() {
         modelMenuOpen = false
         modelMenuGeneration++
@@ -519,36 +485,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // 这一轮的 run_id：从 start 帧/onRun 抓来存着——"停止"要打服务端 cancel 就认它，
     // 断线续播也认它。没有它就退化成只能本地断连（等于没停生产）。
-    var editingIndex by remember { mutableStateOf<Int?>(null) }
-    // v0.23 T2.2 AC-3：提交失败回编辑态时，草稿要原样还在——父侧存一份，
-    // 只给 MessageRow 当初始值（子侧照常自己维护输入），重试成功即清空。
+    var editingLocalId by remember { mutableStateOf<Long?>(null) }
+    // 编辑提交失败保留父层草稿供重试初始化；成功后清空。
     var editingDraft by remember { mutableStateOf<String?>(null) }
     var copyTip by remember { mutableStateOf<Pair<Int, String>?>(null) }
-    // 语音模式（第 4 轮真机反馈，对齐参考图）：点 🎙 把输入区换成「按住说话」大按钮，
-    // 说话不再依赖"键盘恰好收着"这种碰运气的手势判定。
+    // 语音模式使用独立按住说话控件，不依赖键盘状态的隐式手势。
     var voiceMode by remember { mutableStateOf(false) }
-    // 语音服务自己拒录音时记下它的包名/应用名：输入卡上给直达入口（第 5 轮：必须
-    // 带上目标 App 的名字——用户会去开本 App「Fenver」自己的麦克风，俩不是一回事）。
+    // 识别服务拒绝录音时使用其实际包名与应用名提示权限入口，区别服务和本应用权限。
     var voiceServicePkg by remember { mutableStateOf<String?>(null) }
     var voiceServiceLabel by remember { mutableStateOf<String?>(null) }
     var voiceHintOn by remember { mutableStateOf(false) }
-    // 第 6 轮真机反馈：默认引擎连不上它自己的服务器（11/SERVER_TERMINATED），
-    // 开麦克风没用——要能换引擎。picker=「换个语音引擎」弹窗；streak 数的是
-    // 连续引擎死亡次数，到 2 就自动轮换下一个候选，别让用户干按。
+    // 引擎错误码 11/SERVER_TERMINATED 表示服务连接异常；连续失败计数触发候选切换，允许手动选择识别引擎。
     var enginePickerOpen by remember { mutableStateOf(false) }
     var engineDeadStreak by remember { mutableStateOf(0) }
-    // v0.36.1：引擎候选改由 effect 在 IO 线程枚举（speechServiceCandidates 走
-    // PackageManager 两次 queryIntentServices + 逐个 getApplicationInfo/Label，
-    // 是同步 binder 往返）。从前它挂在弹窗的组合体里——一开弹窗就在主线程组合
-    // 阶段查系统服务，帧直接被查询钉住。null = 这一枪还没回，弹窗先说"正在查找"。
+    // 识别候选通过 IO effect 查询 PackageManager，避免主线程同步 Binder 查询；null 表示尚未完成。
     var engineCands by remember { mutableStateOf<List<SpeechServiceInfo>?>(null) }
     LaunchedEffect(enginePickerOpen) {
         if (!enginePickerOpen) return@LaunchedEffect
         engineCands = withContext(Dispatchers.IO) { speechServiceCandidates(ctx) }
     }
-    // 第 19 轮（小米真机：「同意过麦克风还是听不到声音」）：语音自检。用户下一次再遇到，
-    // 能在输入卡上一条一条念出来：设备有没有识别服务、跑的是哪个引擎、麦克风授权、
-    // 上一次失败长什么样。null = 还没量（或正在量），界面先说「正在看」。
+    // 语音诊断依次呈现服务、引擎、麦克风授权及最后一次失败；null 表示尚未测量。
     var voiceCheckOpen by remember { mutableStateOf(false) }
     var voiceCheck by remember { mutableStateOf<VoiceCheckup?>(null) }
     val listState = rememberLazyListState()
@@ -567,7 +523,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         metadataRefreshBlocked || historyAwaitingLoad == (sessionId to sessionEpoch)
     fun historyWriteStatus() {
         setStatus("会话历史未确认，已暂停发送和修改。请重新打开会话；输入框草稿会保留。" +
-            if (editingIndex != null) "编辑中的文字请先复制。" else "", true)
+            if (editingLocalId != null) "编辑中的文字请先复制。" else "", true)
     }
     fun allowHistoryWrite(): Boolean {
         if (!hostCurrent()) return false
@@ -576,18 +532,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         return false
     }
 
-    // 提示条 6 秒自己收（第 4 轮真机反馈：红色提示常驻非常影响观感）。
-    // 「生成中…」这类由流程自己清的空串不碍事；常驻从此没有。
+    // 提示六秒自动收起；生成流程的状态由相应流程清除。
     LaunchedEffect(status) {
         if (status.isEmpty()) return@LaunchedEffect
         delay(6000)
         streamUi.setStatus("")
     }
 
-    /* 第 16 轮真机回归（v0.28.0 后「模型丢失 + 会话丢失」）：服务端把每账户令牌
-     * 封顶 8 条、超了静默挤最旧——一条 401 只说明**当前这条令牌**作废，过去用
-     * clearAuth() 会把这台机器上所有身份（含各自的 providerId/lastSessionId）
-     * 一起抹掉，把一次可恢复的过期放大成"账户全没"。改为只 forgetCurrent()。 */
+    /* 单令牌失效时仅遗忘当前身份；其他身份、模型和会话偏好必须保留。 */
     fun logoutIf401(e: Throwable): Boolean {
         if (e is ApiException && e.status == 401) {
             if (!hostCurrent()) return true // Consume stale 401; never forget the newly active identity.
@@ -615,14 +567,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     fun modelCapK(): Int = currentProvider()?.max_context_k?.takeIf { it > 0 } ?: 64
 
-    /* v0.39.x Task 10：上限比本机记着的预算小了（管理员/属主把这一格调小），当场把它
-     * 夹回上限并记一笔该说的那句话。
-     * 判据取 map 里的**原始**那一份（contextBudgetWantedK）。原生这边的理由是：它能把
-     * 「这台设备从没为这条记过」（返回 0，没什么可夹）与「记过且越界」分开——
-     * contextBudgetK 是读数口，只夹 1..10000（Prefs 那一对函数一字未动），**不夹模型上限**，
-     * 所以网页那句"拿夹过的数比上限恒不成立"在这边并不成立，别把它的理由照抄过来。
-     * 返回值（修复轮 I-2）：本轮这句话是不是由状态条说了。调用方那句清状态必须给它让路，
-     * 否则同一帧两次写状态条、只有最后一次可见，这句话用户永远看不见。 */
+    /* 预算夹取以未夹取的原始偏好为准，区分未设值与超过模型上限。记录前后数值；返回是否已写状态提示，避免调用方同帧覆盖。 */
     fun reconcileBudgetCap(pid: String, capK: Int): Boolean {
         if (pid.isEmpty() || capK <= 0) return false
         val stored = Prefs.contextBudgetWantedK(pid)
@@ -641,8 +586,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         return false
     }
 
-    /* 全量 PUT 的原料：/v1/me/providers 的 shared + mine 两段按 id 建一份缓存。
-     * 只在需要编辑时读一次（缓存为空才发这一枪），读不到就让保存键禁用并在卡上明说。 */
+    /* 仅缓存个人完整模型记录；共享模型配置不进入消费者写入状态。 */
     suspend fun loadProviderRecordsNow() {
         loadFullProviderRecords(bootProviderScope, modelRecords, ::hostCurrent,
             ::currentProviderScope, recordsPresent = { providerRecords.isNotEmpty() },
@@ -702,10 +646,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 Prefs.migrateContextBudget()
                 // 清单到手即核对一次：服务端把某条上限调小过，本机预算跟着夹下来并说一声
                 val clampedNow = reconcileBudgetCap(currentProvider()?.id ?: "", modelCapK())
-                // 修复轮 I-2：这句清状态**不能无条件**。上一版这里是"同帧两次写"——
-                // 上面 reconcileBudgetCap 刚把「上限降到了…」写进状态条，这里立刻写回空串，
-                // 只有最后一次可见，那句提示等于从没说过。本轮它说过话就让它留在屏上
-                // （状态条自己 6 秒收，见上面那条 LaunchedEffect(status)）。
+                // 仅在预算夹取未写入提示时清理状态；有效提示交由定时清理。
                 if (providers.any { it.usable } && !clampedNow) setStatus("")
                 persistStartupSnapshot()
             }
@@ -718,23 +659,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    /* 模型卡的唯一写口（网页 saveModelCapabilities 的本机对位）：
-     * PUT 是全量语义 ⇒ body 必须来自那条完整记录 + 这次要改的那几格；打哪扇门只由
-     * 归属决定（shared → 管理员面 /v1/providers，否则自助面），can_edit=false 时界面
-     * 只读、服务端仍二次校验，两边都不许省。
-     * 成功后按「先记录、后清单」重读：反过来的话卡片会在新缓存落地之前自己再发一枪。 */
+    /* 个人模型能力写入使用当前身份的完整个人记录。共享模型始终只读；
+     * 服务端所有者权限仍是最终写操作边界。 */
     fun saveModelCapabilities(id: String, patch: JsonObject) {
         val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return
         if (!hostCurrent() || providerProvenance != active || !modelMenuOpen || !modelManage || modelCardOpen != id || modelSaving) return
-        val item = providers.firstOrNull { it.id == id && it.can_edit } ?: return
-        if (item.shared) return // #228: no native administrator reauthentication yet.
+        val item = providers.singleOrNull { it.id == id } ?: return
+        if (!consumerCanEditModel(item.shared, item.can_edit)) return
         val rec = providerRecords[id].takeIf { modelRecords.provenFor(active) }
         if (rec == null) {
             modelCardError = "没拿到这条模型的完整记录，保存已禁用：模型目录里没有 base_url，拿它 PUT 等于把上游地址洗掉。请先开一次「设置 → 模型服务」再回来。"
             return
         }
-        val adminTarget = providerCapabilityScope(rec) == "admin"
-        if (adminTarget != item.shared) return
+        val record = consumerProviderRef(rec)
+        if (!consumerMatchesOwnModelRecord(id, item.shared, item.can_edit, record)) return
         val body = runCatching { capabilityBody(rec, patch) }.getOrElse {
             modelCardError = it.message ?: "保存失败：模型记录不完整"; return
         }
@@ -748,7 +686,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         scope.launch {
             try {
                 if (!currentSave() || !credential.current() || !modelRecords.provenFor(active) || providerRecords[id] != rec) return@launch
-                if (adminTarget) Api.updateProvider(id, body, credential) else Api.updateMyProvider(id, body, credential)
+                val currentItem = providers.singleOrNull { it.id == id } ?: return@launch
+                if (!consumerMatchesOwnModelRecord(id, currentItem.shared, currentItem.can_edit, record)) return@launch
+                Api.updateMyProvider(id, body, credential)
                 if (!currentSave()) return@launch
                 invalidateProviderRecords()
                 if (sameMenu()) {
@@ -791,6 +731,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     fun drawerCurrent() = hostCurrent() && catalogIdentity == Prefs.requestIdentity()
+    // Dedicated server proposals are keyed to the canonical assistant ID.
+    // A stale session's cards cannot create tasks or leak into the new chat.
+    val scheduledOrigin = navigation.capture()
+    val scheduledCards = rememberScheduledChatCards(catalogIdentity, sessionId, sessionEpoch,
+        messages.lastOrNull { it.role == "assistant" && !it.transient }?.messageId,
+        enabled = !sessionLoading && !historyWritesBlocked()) {
+        drawerCurrent() && navigation.current(scheduledOrigin, ::identityCurrent) &&
+            !sessionLoading && !historyWritesBlocked()
+    }
+    var scheduledTarget by remember(catalogIdentity) {
+        mutableStateOf<xyz.fenever.assistant.nativeapp.ScheduledAutomationTarget?>(null)
+    }
     fun prepareSessionDelete(id: String): SessionDeleteIntent? {
         if (!drawerCurrent() || sessions.none { it.session_id == id }) return null
         val ticket = sessionCatalog.prepareDelete(id, catalogIdentity) ?: return null
@@ -853,17 +805,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun openSession(id: String) {
         if (!drawerCurrent()) return
         val mayResolveMutationLock = !busy && !preparingSend
+        val priorSameSessionRows = messages.takeIf { id == sessionId && !sessionLoading }
         attachOpen = false
         retireFileMetadataRoute()
         composer.select(id)
         val ticket = navigation.beginRead(id)
-        swappedOnce = true   // v0.36.1 动效：从这一次起切换才走「挤入卡片」转场
+        swappedOnce = true   // Subsequent switches use the session transition.
         Prefs.lastSessionId = id
-        editingIndex = null; editingDraft = null
+        editingLocalId = null; editingDraft = null
         // Correct original generation and preserve confirmed-401 recovery.
         val repository = SessionReadRepository<UiMsg> { request ->
             val d = Api.getSession(request.sessionId, catalogIdentity)
-            SessionReadResult(d.session_id, projectCanonicalHistory(d.messages))
+            SessionReadResult(d.session_id, projectCanonicalHistory(d.messages,
+                TaskResultScope(catalogIdentity.owner, request.sessionId)))
         }
         scope.launch {
             when (val outcome = navigation.load(ticket, repository, ::drawerCurrent)) {
@@ -880,6 +834,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
                 SessionReadOutcome.MismatchedSession -> historyWriteStatus()
                 is SessionReadOutcome.Failed -> {
+                    if (outcome.error is CanonicalHistoryIntegrityException && priorSameSessionRows != null &&
+                        navigation.current(ticket, ::identityCurrent) && drawerCurrent()) {
+                        // Keep last known same-session content only. The failed read still
+                        // owns historyAwaitingLoad, so no history writes or quote actions.
+                        messages = invalidateCanonicalMessageMetadata(priorSameSessionRows)
+                        setStatus("会话历史校验未通过；已保留原内容，请重新打开会话。", true)
+                        return@launch
+                    }
                     if (outcome.error is ApiException && outcome.error.status == 404 &&
                         navigation.current(ticket, ::identityCurrent) && drawerCurrent()) composer.drop(id)
                     if (!logoutIf401(outcome.error)) setStatus(outcome.error.message ?: "", true)
@@ -894,49 +856,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (drawerState.currentValue == DrawerValue.Open) drawerTick++
     }
 
-    // 贴底跟随：流式期间对齐网页 paint()（app.js:1556）——本来贴底才滚，上翻阅读不被打断。
-    //
-    // v0.28 把"贴底"的算法从"最后一项高出视口的部分"换成**顶到滚动边界**
-    // （scrollToItem(last, MAX_SCROLL_OFFSET)）：旧算法拿上一帧量到的高度算 offset，
-    // 而落定的那一拍消息条目还会**事后长高**——操作行（复制/编辑/重新生成/删除）
-    // 要等 streaming 标记落下才挂出来。高度一变，按旧高度贴的底就把条目尾巴推进了
-    // 输入卡后面（真机反馈「输入框老是挡着上面的输出」，截图里操作行被切掉半截）。
-    // 越界的 offset 会被 LazyList 夹到最大滚动位置——"贴到最底"从此不依赖高度测量，
-    // 量多高都贴得实。落定分支的退出判据也换成结果导向：最后一项底边已经进了视口
-    // 才算贴完（v0.28 当时是随帧重贴直到那一刻、上限 24 帧；v0.36.1 收敛成
-    // "下一帧量一次、没进视口才补一发"，切会话整屏替换不再背着循环跑）。
-    // v0.29.0 过程面板与贴底的共存：面板长高搭的是 content 帧重跑的顺风车；落定那一拍
-    // 的无条件顶到底会把整块过程连同答案尾行一起送回眼前；生成中分支自带「只有近底才
-    // 跟」闸门，上翻阅读不被打断。
-    // v0.29.2 改判：顺风车没了。服务端把思考帧改成即产即发之后，"只想不说"的那几十秒
-    // 里 streamText 一直是空串——面板在长高、列表却一动不动，最新那几行思考始终在视口
-    // 外，用户看到的仍然是"憋半天没动静"。所以跟着面板的**变化量**重跑这条效果：
-    // 步数与思考总字数。为什么不拿 streamTrace 列表本身当 key——连续思考是就地并进最后
-    // 一步的（30 个分片不许变 30 行），列表身份不变，那样 key 永不触发，等于没修。
-    // 贴底/夹边界的判据一个字没动（test_settled_bottom_and_title_ink 钉的就是那部分），
-    // 生成中分支的近底闸门继续挡住"每个 token 把上翻阅读的人拽回底部"。
-    // v0.39 性能 A 包再改判：跟随的一半拆出去独立成 LaunchedEffect(streamActive) 的
-    // 80ms 环（下面紧跟着那条），这里的 key 从 streamText 换成 streamActive——
-    // 组合期逐 token 读正文本身就是病根，面板变化量（步数 + 思考总字数）留在 key 里
-    // 继续叫醒"落定"那一支的判据重估；落定分支照旧在协程内读 streamText == null。
+    // 流式期间仅近底才跟随，阅读旧消息不被打断。目标为 LazyList 滚动边界而非旧高度，保证落定后延迟挂载的操作行也可见。落定效果的 key 仅使用流式活跃与过程变化摘要，不在组合期逐 token 读取正文；流式滚动由独立节流循环处理。
     LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars) {
         val first = listState.layoutInfo
         val total = first.totalItemsCount
         if (total == 0) return@LaunchedEffect
 
         if (streamText == null && !busy) {
-            // 落定：无视中途上翻，把答案的最后一行送回眼前（对齐网页 renderMessages
-            // 的无条件 scrollTop=scrollHeight）。
-            // v0.36.1 改判：从前这里是一条最多 24 帧的随帧重贴循环，而切会话
-            // messages 整屏替换那一拍也会触发它——一进会话就要连贴十几帧的"回底"，
-            // 正是首帧观感卡顿的组成部分。收敛成"先把最后一项拉进视口，下一帧量一次"。
-            // v0.36.1 审查批再收敛半步：只量一次的话，操作行/图片在量过之后才长高时，
-            // 尾巴还是可能再藏进输入卡。改成【有界】短校正：最多
-            // MAX_BOTTOM_CORRECTIONS(=3) 轮帧检，每轮量一次底边、没进视口才补一发
-            // 夹边界；最后一项已经不在视口里（用户上翻走开）就立刻收手，不跟他抢滚动。
-            // 有界性证据（静态锁钉死，见 test_native_ui_smoothness_v0361）：整个落定
-            // 分支只有这一枚 repeat(MAX_BOTTOM_CORRECTIONS)，没有 while、没有别的
-            // repeat——计数器轮数写死在常量里，不随布局结果续期，绝不是 24 帧循环复活。
+            // 落定后先将尾项拉入视口；最多 MAX_BOTTOM_CORRECTIONS 次检查底边，未到边界才补滚。用户离开尾项时停止校正，循环不按布局结果续期。
             listState.scrollToItem(total - 1, 0)
             repeat(MAX_BOTTOM_CORRECTIONS) {
                 withFrameNanos { }
@@ -952,20 +879,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    // v0.39 性能 A 包：流式跟随独立环——起流（streamActive=true）时开跑，每轮先
-    // delay(STREAM_FOLLOW_MS) 再判"近底"：只有本来就在底部附近（lastVisible >=
-    // total-2，与搬走前同一道闸）才把列表顶到滚动边界；**无变化不滚**（见下）。
-    // streamText 在这里是
-    // **协程内**读取（退出条件），不是组合期 key；收尾那拍 streamActive 翻假，
-    // LaunchedEffect 重入、循环条件不成立即退——面板长高的"只想不说"阶段由这环
-    // 覆盖（streamText 是空串而非 null，条件成立），不再借落定效果的顺风车。
-    // v0.39 修复批：环只在"这一拍真的变了"时才滚。孤儿流场景——用户从 A 切到 B
-    // 后 A 的流静默（没有帧触发孤儿清扫，streamText 仍是 A 的旧串、streamActive
-    // 仍真），没有这道比较时环会在 B 上每 80ms 滚一次底、劫走用户的滚动位置。
-    // 判据是记住上一拍的（正文长度, 过程步数, 思考总字数），三者都没变就
-    // continue；变了才更新标记、再走近底闸门。两个形状细节：初值取环启动那一刻
-    // （streamText 此刻可能是 null，故 ?: -1），起流第一拍不白滚；标记更新排在
-    // 近底判断**之前**——用户上翻时也算"已看见这次变化"，不在他回到底部后补滚。
+    // STREAM_FOLLOW_MS 周期内只在正文长度、过程步数或思考长度变化时考虑滚动。更新变化标记后再检查近底；静默或离开底部不滚。流式状态读取留在协程内。
     LaunchedEffect(streamActive) {
         var lastTextLen = streamText?.length ?: -1
         var lastTraceSize = streamTrace.size
@@ -990,8 +904,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    // v0.28：贴底与否——最后一项的底边在不在视口里。悬浮「跳到底部」小箭头据此
-    // 出现/收起；上面的贴底逻辑每帧也靠同一判据收工，两处共用一份真相。
+    // 最后一项底边是否位于视口决定回底按钮状态。
     var atBottom by remember { mutableStateOf(true) }
     LaunchedEffect(listState) {
         snapshotFlow {
@@ -1019,9 +932,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     fun attachmentCurrent(ticket: AttachmentLaunch) =
         navigation.current(ticket.navigation, ::identityCurrent) &&
+            composer.ownsActiveEditor(ticket.editorLease) &&
             ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()
     fun beginAttachment(slot: ExternalInputSlot<AttachmentLaunch>, imageHint: Boolean = false, launch: () -> Unit) {
-        val ticket = AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer), imageHint)
+        val ticket = AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer),
+            imageHint, composer.active.state.editorLease)
         launchAttachmentPicker(slot, ticket, ::attachmentCurrent, launch) { e ->
             setStatus("无法打开附件选择：" + e.message, true)
         }
@@ -1154,8 +1069,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (sessionId.isEmpty()) return true
         val ticket = navigation.capture()
         return try {
-            // trace 必须随行回写：整份历史是 PUT 全量替换，这一句不带 trace，
-            // 每一次保存都会把服务端落好的过程留痕抹平（v0.29.0 落盘回放）。
+            // 历史全量替换必须保留每条消息的 trace，避免抹掉服务端已落地过程。
             Api.replaceMessages(ticket.sessionId, list.filter { !it.transient }
                 .map { StoredMessage(it.role, it.content, it.messageId, it.model,
                     trace = traceToJson(it.trace), message_ref = it.messageRef) }, messageScope)
@@ -1175,14 +1089,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     setStatus("这个会话已在其他端被删除，已为你刷新", true)
                     attachOpen = false
                     retireFileMetadataRoute()
-                    sessionEpoch++   // v0.36.1：这条会话已经没了，在途的读取/落地一并作废
+                    sessionEpoch++   // In-flight reads and writes are invalid after deletion.
                     composer.drop(sessionId)
                     composer.freshLocal()
                     sessionId = ""
                     Prefs.lastSessionId = ""
                     messages = emptyList()
                     sessionLoading = false
-                    editingIndex = null; editingDraft = null
+                    editingLocalId = null; editingDraft = null
                     val resetTicket = navigation.capture()
                     val listTicket = sessionCatalog.begin(Prefs.requestIdentity())
                     if (listTicket != null) runCatching { Api.listSessions(listTicket.identity) }.onSuccess {
@@ -1198,25 +1112,65 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // Only adopt server refs if the complete persisted history matches the local snapshot.
     // A concurrent edit/other device append must not attach a different message's ref.
     suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null,
-                                       scopedRead: MessageScope? = null): Boolean {
-        if (!hostCurrent()) return false
+                                       scopedRead: MessageScope? = null,
+                                       publishCurrent: () -> Boolean = { true },
+                                       expectedReplyRef: String? = null,
+                                       expectedReplyUserRef: String? = null,
+                                       acceptedTurn: AcceptedTurnProof? = null): Boolean {
+        if (!hostCurrent() || !publishCurrent()) return false
         val sid = sessionId
         val epoch = sessionEpoch
         val requestScope = canonicalReplyScope ?: scopedRead ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
-        val detail = runCatching { Api.getMessageMetadata(sid, requestScope) }.getOrNull() ?: return false
+        val detail = try {
+            Api.getMessageMetadata(sid, requestScope)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return false
+        }
         if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
             detail.session_id != sid) return false
+        if (!publishCurrent()) return false
+        val taskResultScope = TaskResultScope(requestScope.owner, sid)
         // A quoted turn is already persisted by the server, including attachment text.
         // Take canonical history directly rather than replacing it with the local approximation.
         if (canonicalReplyScope != null) {
-            messages = projectCanonicalHistory(detail.messages)
+            val rows = reconcileCanonicalReplyHistory(snapshot, messages, detail.messages, taskResultScope,
+                expectedReplyRef, expectedReplyUserRef) ?: return false
+            messages = rows
             awaitingReplySync = false
             metadataRefreshBlocked = false
+            currentReply()?.let { selected ->
+                if (rows.count { !it.transient && it.messageRef == selected.target.message_ref } != 1)
+                    composerVm.reply.clear(selected)
+            }
             return true
         }
-        when (val projection = reconcileMessageMetadata(snapshot, messages, detail.messages)) {
+        if (acceptedTurn != null) {
+            val rows = reconcileCanonicalAcceptedTurn(snapshot, messages, detail.messages, taskResultScope,
+                acceptedTurn)
+            if (rows == null) {
+                // A changed snapshot is stale, not authority to overwrite the
+                // current screen. An unchanged but contradictory read locks writes.
+                if (messages.filter { !it.transient } == snapshot) {
+                    metadataRefreshBlocked = true
+                    historyWriteStatus()
+                    messages = invalidateCanonicalMessageMetadata(messages)
+                    composerVm.reply.clearCurrent(currentQuoteOrigin())
+                }
+                return false
+            }
+            messages = rows
+            metadataRefreshBlocked = false
+            currentReply()?.let { selected ->
+                if (rows.count { !it.transient && it.messageRef == selected.target.message_ref } != 1)
+                    composerVm.reply.clear(selected)
+            }
+            return true
+        }
+        when (val projection = reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)) {
             MetadataReconciliation.Stale -> return false
             is MetadataReconciliation.Conflict -> {
                 // Proven disagreement: block both positional metadata and legacy
@@ -1227,12 +1181,32 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 composerVm.reply.clearCurrent(currentQuoteOrigin())
                 return false
             }
-            is MetadataReconciliation.Matched -> messages = projection.rows
+            is MetadataReconciliation.Matched -> {
+                if (messages != projection.rows) messages = projection.rows
+            }
         }
         currentReply()?.let { selected ->
             if (messages.none { it.messageRef == selected.target.message_ref }) composerVm.reply.clear(selected)
         }
         return true
+    }
+
+    // Background task results are appended by the server, independently of chat streams.
+    // Read the current session only while idle and visible. A send or edit taking its
+    // reservation during this GET invalidates the poll without touching history or draft.
+    LaunchedEffect(identityId, navigationServer, sessionId, sessionEpoch, foreground) {
+        if (!foreground || sessionId.isBlank()) return@LaunchedEffect
+        val pollTicket = navigation.capture()
+        fun pollCurrent() = foreground && hostCurrent() &&
+            navigation.current(pollTicket, ::identityCurrent) && !sessionLoading &&
+            outgoingPreflight.activeTicket == null && !busy && !preparingSend && !streamVisible &&
+            !awaitingReplySync && !historyWritesBlocked() && reactionsPending.isEmpty() &&
+            editingLocalId == null && settingsPage == null
+        while (true) {
+            delay(8_000)
+            if (!hostCurrent() || !navigation.current(pollTicket, ::identityCurrent)) break
+            if (pollCurrent()) refreshMessageMetadata(publishCurrent = ::pollCurrent)
+        }
     }
 
     /* 会话/模型选择与 Prefs 读取留在屏幕；切片、估算和投影只由 ContextWindow.kt 决定。 */
@@ -1352,18 +1326,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     /* app.js pullFromHistory (retired on Android). Unknown stream result: do not infer a turn from the latest assistant in
      * history. The user may explicitly reopen the session for an authoritative
      * GET, but this read is not proof that an earlier run finished. */
-    /* ---------------- runStream（app.js send/runStream 的移植 · v0.25 安卓 T2.4/T2.5/T2.8） ----------------
-     * content 增量 → 局部气泡重画；done 收尾按 status 分流：
-     *   completed → 落 message_id/model；cancelled → 半截 +「（已停止生成）」照样落本地并持久化；
-     *   cannot_resume → 不重发，去会话历史取回这一轮已落库的最终答案；
-     * error 帧（模型真故障）→ ⚠️ 占位气泡，不重发、不取历史；
-     * 流非正常结束（断线）→ Api.streamChat 内核里带 Last-Event-ID 续播，续不上/到上限抛
-     * StreamNeedHistoryException → 去会话里取回。**绝不回头 POST /v1/chat 重发整轮**——
-     * 老代码 `retryable → Api.chat(payload)` 那一手正是断线/退后台时再付一次钱、再落一条
-     * 一样助手消息的病根。停止 = 先打服务端 cancel（run_id 来自 onRun），本地取消只是兜底。 */
+    /* ---------------- runStream ----------------
+     * 增量只更新当前气泡；completed/cancelled 按终态落地，cannot_resume/断线续播失败读会话历史，模型错误显示本地占位。绝不重新 POST 整轮；停止先取消精确服务端 run，本地取消仅兜底。 */
     /* 接力触发槽：Kotlin 局部函数不能前向引用，streamInto 够不到后面才定义的
      * maybeRelay/sendNow——先声明空槽，sendNow/maybeRelay 全部就位后再接线。 */
     var afterStreamEnd: (String, Int, Boolean, Boolean, TurnTicket) -> Unit = { _, _, _, _, _ -> }
+    // An idle but unpaused backlog still owns FIFO order. The normal handoff
+    // callback (wired below) retains the original history/identity checks.
+    var resumePendingAfterUserSend: () -> Unit = {}
     fun streamInto(replyRef: String? = null, replyScope: MessageScope? = null,
                    preparation: TurnTicket? = null, onAccepted: (() -> Unit)? = null,
                    onUndispatched: (() -> Unit)? = null,
@@ -1371,7 +1341,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                    queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
                    requestIdentity: RenewalIdentity = Prefs.requestIdentity(),
                    runScope: MessageScope = replyScope ?: Api.messageScope(identityId, navigationServer),
-                   canonicalTextAppend: Boolean = false): Boolean {
+                   canonicalTextAppend: Boolean = false,
+                   taskFollowup: TaskFollowupRoute? = null,
+                   localUserRowId: Long? = null): Boolean {
         if (!allowHistoryWrite() || busy || !scope.isActive) return false
         val navigationAtSend = navigation.capture()
         if (!navigation.current(navigationAtSend, ::identityCurrent) ||
@@ -1402,13 +1374,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         try {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             val ownJob = checkNotNull(coroutineContext[Job])
-            // v0.36.1 发版前审查批：runStream 主落点的跨会话守卫（同 openSession /
-            // pullFromHistory 的机制，扣的换成发流这一刻的请求号与会话 id）。用户从 A
-            // 切到 B 之后，A 这一枪的流式回答绝不能 append 进 B 的 messages、更不能
-            // persist 回 B——不匹配的帧与终局落地整包丢弃。
-            // 有意不硬断仍在跑的流：本地 cancel 会改服务端的轮次走向（cancel 与任其
-            // 跑完是两笔账），计费语义不动。A 的这轮由服务端照常收尾落库，用户回到 A
-            // 经 openSession 取回——这是"先不落错会话"下的可接受最小行为。
+            // 流式回调以发起时请求与会话身份为界，旧会话帧不能追加或持久化到新会话。切换视图不硬取消后台流，服务端正常保存原会话，返回时读取历史。
             val epochAtSend = navigationAtSend.epoch
             val sidAtSend = navigationAtSend.sessionId
             val control = try {
@@ -1453,6 +1419,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             fun settledTrace(): List<TraceItem> = traceBuffer.settledTrace()
             // 面板开合：用户点过就带走他的选择；没点过，落定即自动折叠。
             fun settledExpanded(): Boolean = streamUi.settledExpanded()
+            var sawServerFrame = false
+            var transientFailureRowId: Long? = null
             var doneId: String? = null
             var doneModel: String? = null
             var doneStatus: String? = null
@@ -1463,22 +1431,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             var failMsg = ""
             var stopped = false
             var needHistory = false
+            var supplementStartObserved = false
+            var replyStartObserved = false
+            var replyUserReceipt: String? = null
+            val acceptedReceipt = AcceptedTurnReceiptTracker()
+            var terminalOutcome = TurnOutcome.NOT_STARTED
+            val explicitSupplement = taskFollowup?.association == TaskFollowupAssociation.EXPLICIT
+            val awaitingSupplementReceipt = if (explicitSupplement)
+                TaskFollowupNotice("正在提交补充…") else null
             // 错帧只扫一次屏：孤儿流的临时气泡不必每帧都清一遍
             var staleSwept = false
-            // v0.39 性能 A 包：发布 ticker（try 内启动、finally 先 cancel 再清槽）。
+            // 发布 ticker 在 try 内启动；finally 先取消后清理流槽。
             var publishJob: Job? = null
-            // v0.39 修复批：pid/atts/payload 的构造三行整体挪进 try 内的第一段。
-            // 留在 try 外时任一抛错（provider 恰好被删、消息体形状意外）都会绕过
-            // catch/finally——busy、streamText、streamActive 永久卡在真值上：busy
-            // 是发消息的闸，streamActive 还把上面的跟随环钉死在空转。构造仍排在
-            // publishJob = launch 之前：payload 抛错时 ticker 还没起来，不会留下孤儿快照。
+            // 模型、附件和载荷构造也位于 try，异常必须进入 catch/finally 清理 busy 与流槽。
             try {
                 streamUi.begin()
                 setStatus("生成中…")
                 val pid = currentProvider()?.id
-                // v0.39.x 驾驶舱：出发锚点——usage 与校准 clientK 都只写给「出发时那个
-                // 会话+模型」的账（Done 分支过 mine() 闸才落）；预算与 payload 的 provider
-                // 同源（currentProvider 是唯一来源），各读各的必分叉。
+                val supplementLatch = taskFollowup?.takeIf {
+                    it.association == TaskFollowupAssociation.EXPLICIT &&
+                        it.target.matches(requestIdentity, sidAtSend, pid.orEmpty())
+                }?.let(::TaskFollowupStartLatch)
+                if (awaitingSupplementReceipt != null && mine())
+                    taskFollowupNotice = awaitingSupplementReceipt
+                // 用量与校准锚点只写回发起时模型和会话。
                 val usageKey = "$sidAtSend:${pid.orEmpty()}"
                 val clientKAtSend = clientCtx().let { it.personaTokens + it.historyTokens }
                 val atts = messages.lastOrNull { it.role == "user" }?.attachments
@@ -1486,12 +1462,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 档位这一格走发送路径上那同一个闸（pid 与它读的是同一条 currentProvider()
                 // 记录，两次读数中间没有挂起点，不会分叉）。空串在这里转成 null——
                 // Api.chatPayload 的 obj() 跳过 null 键，于是"不发"是整格省略而不是发个空值。
-                val payload = Api.chatPayload(pid, pid, outboundMsgs(pid.orEmpty()), atts, sidAtSend,
+                val freshUser = localUserRowId?.let { rowId ->
+                    messages.singleOrNull { it.localId == rowId && it.role == "user" }
+                }
+                val outbound = appendAttachmentOnlyAcceptedUser(outboundMsgs(pid.orEmpty()), freshUser)
+                val payload = Api.chatPayload(pid, pid, outbound, atts, sidAtSend,
                     thinkingLevelForSend(currentProvider()).takeIf { it.isNotEmpty() }, replyTo = replyRef)
-                // v0.39 性能 A 包：content 帧不再逐条写 streamText——只进 acc；屏上由
-                // 这条 40ms 的 ticker 发布最新快照（无变化不写，省一次整页重组）。
-                // mine() 为假立刻停笔：A 的孤儿流不许把字画到 B 的卡上——守卫比"照发"
-                // 多花的这一行，正是会话切换竞态的旧账（v0.36.1 审查批同一判据）。
+                // 增量帧只入累加器，由 ticker 发布快照；每次写入前核验发起时身份、会话与请求。
                 publishJob = launch {
                     val snapshots = AppendOnlySnapshot()
                     while (isActive) {
@@ -1512,11 +1489,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 画面/持久化落点。认下最新 run_id，用户切了会话按停止也够得着
                     // 真在跑的那条服务端 run，计费语义不变。
                     messageScope = runScope,
+                    requestAttempt = queuedDispatch?.requestAttempt,
                     onRun = {
                         // Publish immediately on IO, without reading Compose or navigation.
                         if (runScope.identityCurrent()) actions.observeRun(control, it)
                     }
                 ).collect { ev ->
+                    sawServerFrame = true
                     // 流式期间切了会话：这一帧整包丢弃，屏上/list/状态行一概不碰；
                     // 头一帧对不上号时顺手把这一轮挂在屏上的临时气泡与过程撤下，
                     // 别让 A 的半截字继续画在 B 的卡上（B 的卡是 live 的，读的就是
@@ -1530,13 +1509,65 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     }
                     if (control.detachRequested) throw CancellationException("stop")
                     when (ev) {
-                        is ChatEvent.Start -> actions.observeRun(control, ev.runId)
+                        is ChatEvent.Start -> {
+                            actions.observeRun(control, ev.runId)
+                            if (localUserRowId != null && replyRef == null)
+                                acceptedReceipt.observe(ev.messageId, ev.userMessageRef)
+                            // Start's durable user_message_ref is read-only
+                            // delivery evidence for this exact locally accepted row.
+                            if (localUserRowId != null && ev.userMessageRef != null) {
+                                messages = messages.map { row ->
+                                    if (row.localId == localUserRowId && row.role == "user" && row.localSend != null)
+                                        row.copy(localSend = row.localSend.observeStart(ev.userMessageRef))
+                                    else row
+                                }
+                            }
+                            if (replyRef != null && !replyStartObserved) {
+                                replyStartObserved = true
+                                replyUserReceipt = ev.userMessageRef
+                            }
+                            // A real server-generated reference only comes from a
+                            // successfully persisted user row on this exact stream.
+                            // Dispatch the separately selected task without suspending
+                            // collection, stopping the chat, or replaying its POST.
+                            if (supplementLatch != null && !supplementStartObserved) {
+                                supplementStartObserved = true
+                                val supplement = supplementLatch.take(ev.runId, ev.userMessageRef)
+                                if (supplement != null && mine()) {
+                                    // Auto sends only candidate context. No
+                                    // synthetic acknowledgement or claim that
+                                    // the task found it relevant.
+                                    val notice = if (explicitSupplement)
+                                        TaskFollowupNotice("正在补充任务…") else null
+                                    if (notice != null) taskFollowupNotice = notice
+                                    scope.launch {
+                                        val outcome = taskFollowupRepository.deliver(supplement) {
+                                            mine() && Prefs.requestIdentity() == supplement.target.identity
+                                        }
+                                        if (notice != null && mine() && taskFollowupNotice === notice) {
+                                            taskFollowupNotice = when (outcome) {
+                                                is TaskFollowupOutcome.Confirmed -> TaskFollowupNotice(
+                                                    if (outcome.receipt.status == TaskFollowupStatus.INCLUDED)
+                                                        "补充已交给任务" else "补充已记录")
+                                                TaskFollowupOutcome.NotSent ->
+                                                    TaskFollowupNotice("任务状态已变化，补充未送达", true)
+                                                TaskFollowupOutcome.Unconfirmed ->
+                                                    TaskFollowupNotice("任务补充结果未确认，请查看任务进度", true)
+                                                TaskFollowupOutcome.Stale -> null
+                                            }
+                                        }
+                                    }
+                                } else if (explicitSupplement && mine()) {
+                                    taskFollowupNotice = TaskFollowupNotice("服务端未确认补充所需消息，聊天照常进行", true)
+                                }
+                            }
+                        }
                         is ChatEvent.Content -> acc.append(ev.text)
                         is ChatEvent.Thinking, is ChatEvent.ToolCall,
                         is ChatEvent.ToolResult, is ChatEvent.Search -> {
                             if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)
                         }
-                        // v0.31 审批帧：不进 trace 面板，单独显示确认卡片。
+                        // 审批帧独立确认卡展示，不进入过程面板。
                         is ChatEvent.ApprovalRequest -> {
                             actions.observeApproval(control, ApprovalState(
                                 ticketId = ev.ticketId, toolName = ev.toolName,
@@ -1570,6 +1601,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 终局落点（消息 append、状态行）整段先对号：切了会话，这一枪的
                 // 收尾对屏幕就是废纸——不写 B 的列表、不占 B 的状态行。
                 val outcome = classifyStreamTerminal(doneStatus, sawCancelled, sawCannotResume, failed)
+                terminalOutcome = outcome
                 needHistory = requiresCanonicalHistory(outcome)
                 if (mine()) {
                     val projection = projectStreamTerminal(outcome, acc.toString(), doneFullText,
@@ -1594,26 +1626,37 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 val msg = e.message ?: "请求失败"
                 if (mine()) {
                     val row = transientStreamFailure(acc.toString(), msg)
-                    messages = messages + UiMsg("assistant", row.content,
+                    val failureRow = UiMsg("assistant", row.content,
                         transient = row.transient, trace = settledTrace(),
                         traceExpanded = settledExpanded())
+                    transientFailureRowId = failureRow.localId
+                    messages = messages + failureRow
                     if (!logoutIf401(e)) setStatus(msg, true)
                 }
             } finally {
-                // finally 里这几行刻意不设守卫：streamText/busy 是全局单例流槽
-                // （busy 闸在，A 的孤儿流没收尾前 B 根本起不了第二轮），这一枪
-                // 终局时清掉它对任何会话都是事实；反过来若守卫掉不清，B 会被
-                // busy=true 永久卡死发不出消息。这里只清临时显示态，不碰 messages、
-                // 不 persist——那两样全在上面的对号分支里。
-                // v0.39 性能 A 包：先撤 ticker 再清槽——反过来的话，被撤的那一拍
-                // 可能把一份孤儿快照写回刚清空的 streamText。
+                // 流结束时先取消发布 ticker，再释放控制及流槽，防止延迟发布覆盖终态。
                 publishJob?.cancel()
                 actions.end(control)
                 streamUi.finish()
+                if (!supplementStartObserved && awaitingSupplementReceipt != null &&
+                    taskFollowupNotice === awaitingSupplementReceipt && mine())
+                    taskFollowupNotice = TaskFollowupNotice("任务补充未获得消息确认，请查看当前会话", true)
             }
             outgoingPreflight.enterLegacyReconciliation(operation)
             // 取回也是落地：切了会话目标就作废——不能对着 B 去取回「这一轮」的结果。
-            if (needHistory && mine()) {
+            // A claim accepted by the UI may still fail before the network
+            // interceptor. Restore only that exact claim once, atomically
+            // sealing its request against late network entry. Never replay an
+            // ambiguous or attempted HTTP exchange; retain its unconfirmed row.
+            val retainedBeforeNetwork = needHistory && !sawServerFrame && queuedDispatch != null &&
+                sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)
+            if (retainedBeforeNetwork && mine()) {
+                messages = messages.filterNot { row ->
+                    row.localId == localUserRowId || row.localId == transientFailureRowId
+                }
+                setStatus("这条消息尚未发送，可长按重试。", true)
+            }
+            if (needHistory && !retainedBeforeNetwork && mine()) {
                 metadataRefreshBlocked = true
                 relayQueue.pause(queueKeyOf(sidAtSend))
                 setStatus("这一轮结果未确认，请重新打开会话查看，不用重发。", true)
@@ -1636,9 +1679,34 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // A quoted turn is server-persisted. Never use the legacy whole-history
                         // PUT after a quote (even if a response failed): it could erase metadata.
                         if (replyRef != null) {
-                            suggestionHistoryReady = refreshMessageMetadata(settledScope)
+                            suggestionHistoryReady = refreshMessageMetadata(settledScope,
+                                expectedReplyRef = replyRef, expectedReplyUserRef = replyUserReceipt)
                             if (!suggestionHistoryReady && mine())
-                                setStatus("引用回复的同步未确认，请重新打开会话后再发送", true)
+                                setStatus("引用回复未被服务端确认，请重新打开会话；旧服务端可能不支持引用。", true)
+                        } else if (localUserRowId != null && (acceptedReceipt.sawUserReceipt || acceptedReceipt.conflicted)) {
+                            // Fresh attachments, normal messages and cancelled turns
+                            // all use the actual accepted user + same stream's Done.
+                            // Display-only stopped suffix/normalized attachment text
+                            // never becomes history PUT; a read may include other clients.
+                            val proof = acceptedReceipt.proof(localUserRowId, doneId, terminalOutcome,
+                                doneFullText.ifEmpty { acc.toString() })
+                            if (!acceptedReceipt.conflicted && proof != null) {
+                                suggestionHistoryReady = refreshMessageMetadata(scopedRead = settledScope,
+                                    acceptedTurn = proof)
+                                if (!suggestionHistoryReady && mine() && settledScope.current() && !historyWritesBlocked()) {
+                                    delay(120)
+                                    if (mine() && settledScope.current() && !historyWritesBlocked())
+                                        suggestionHistoryReady = refreshMessageMetadata(scopedRead = settledScope,
+                                            acceptedTurn = proof)
+                                }
+                            }
+                            if (mine()) {
+                                if (suggestionHistoryReady) NetMinder.noteSuccess()
+                                else {
+                                    metadataRefreshBlocked = true
+                                    setStatus("会话同步未确认，请重新打开会话查看。", true)
+                                }
+                            }
                         } else if (canonicalTextAppend && doneStatus == "completed" &&
                             !doneId.isNullOrBlank() && !failed && !stopped &&
                             !control.detachRequested && !control.stopClaimed) {
@@ -1662,6 +1730,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     setStatus("会话同步未确认，请重新打开会话查看。", true)
                                 }
                             }
+                        } else if (localUserRowId != null) {
+                            // No modern receipt. Older servers already save the
+                            // stream; confirm only an exact snapshot, never PUT a
+                            // normalized or cancelled local approximation.
+                            suggestionHistoryReady = refreshMessageMetadata(scopedRead = settledScope)
+                            if (!suggestionHistoryReady && mine()) {
+                                metadataRefreshBlocked = true
+                                setStatus("会话同步未确认，请重新打开会话查看。", true)
+                            }
                         } else if (persist(messages, settledScope) && mine())
                             refreshMessageMetadata(scopedRead = settledScope).also { suggestionHistoryReady = it }
                     }
@@ -1676,7 +1753,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 任务卡读的是「当前身份在等哪一条」：身份级状态、不是这一轮的消息落点，无需守卫。
                 // 取消态下它自己会再抛 CancellationException——必须 runCatching 接住并留在
                 // NonCancellable 块内：裸调一抛，后面的 afterStreamEnd 就被截掉，
-                // forceNext 插话隐身（用户点了「立即插话」却什么都没有）。
+                // otherwise the pending send's terminal handoff would be skipped.
                 if (traceBuffer.sawSuspend && sameIdentity())
                     runCatching { refreshTaskCard() }
                 if (!historyWritesBlocked()) {
@@ -1686,13 +1763,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 断线取回/服务端 cancelled、cannot_resume 全算异常——异常时不该在用户
                 // 没留神的地方替他接着发消息（maybeRelay 收到 false 会把队列暂停）。
                 // GET success is not proof of THIS turn, especially canonical quoted history.
-                val latestCanonical = messages.lastOrNull { !it.transient }
+                // A real task result may land before or after this turn's saved answer.
+                // Only an ordinary, independently verified done row can prove this turn.
+                val latestCanonical = messages.lastOrNull { !it.transient && !it.isServerEvent }
                 val thisTurnInHistory = canonicalHistoryMatchesThisTurn(doneId,
-                    latestCanonical?.role, latestCanonical?.messageId)
+                    latestCanonical?.role, latestCanonical?.messageId) &&
+                    (replyRef == null || canonicalQuotedAnswerMatchesReceipt(latestCanonical, replyRef, replyUserReceipt))
                 normal = suggestionHistoryReady && thisTurnInHistory && !failed && !stopped && !needHistory && !control.detachRequested && !control.stopClaimed && !awaitingReplySync &&
                     doneStatus != "cancelled" && doneStatus != "cannot_resume" && !historyWritesBlocked()
                 if (mine() && normal && suggestionHistoryReady) {
-                    followUps.recordSettled(sidAtSend, epochAtSend, messages.lastOrNull())
+                    followUps.recordSettled(sidAtSend, epochAtSend, latestCanonical)
                 }
                 verifiedTerminal = !needHistory && suggestionHistoryReady && thisTurnInHistory && !historyWritesBlocked()
                 } catch (_: Exception) {
@@ -1703,6 +1783,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         setStatus("会话同步未确认，请重新打开会话查看。", true)
                     }
                 } finally {
+                    if (mine() && localUserRowId != null) {
+                        messages = messages.map { row ->
+                            if (row.localId == localUserRowId && row.localSend != null)
+                                row.copy(localSend = row.localSend.unresolved())
+                            else row
+                        }
+                    }
                     outgoingPreflight.releaseAfterLegacyReconciliation(operation)
                 }
                 // No suspension after releasing busy, and no cleanup after the callback
@@ -1783,18 +1870,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         // Without the original run id/credential, local detachment is the only safe option.
-        // Stage4B will not claim server cancellation or advance the queue.
+        // Local detachment must not claim server cancellation or advance pending delivery.
         if (hostCurrent() && owner.scope.identityCurrent())
             actions.detach(owner)?.cancel()
     }
 
-    /* IME 压制件（原本挂在语音闸门那段，v0.30 上移到这里）：
-     * sendNow 发完消息要立刻收键盘，而局部函数不能前向引用——这套件必须在 sendNow 之前定义。
-     * 第 9 轮：这 ROM 上键盘的 show 动画会吞掉同窗口里紧随的一次 hide() 调用——
-     * 第 8 轮单发 stashIme 真机实测压不住（胶囊和键盘照样同屏）。改成连发补刀：
-     * 先发落在动画里也无妨，后面 4 发（180/360/540/720ms）落在动画结束之后必收。
-     * 必须 remember：键盘升降正会触发重组，裸 new Handler 会让 DisposableEffect
-     * 的 key 每轮都变、把排队中的补刀全清掉——自己拆自己的台。 */
+    /* IME 压制包含清焦点、隐藏窗口输入法及有界重复隐藏，覆盖与键盘显示动画之间的竞态。 */
     val root = LocalView.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val imeStash = remember { Handler(Looper.getMainLooper()) }
@@ -1805,6 +1886,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val composerHadFocus = remember(navigationStore, sessionEpoch) { booleanArrayOf(false) }
     DisposableEffect(imeStash) { onDispose { imeStash.removeCallbacksAndMessages(null) } }
     fun stashIme() {
+        composerHadFocus[0] = false
         focusManager.clearFocus()
         fieldPending = false
         hardwareInputLease = false
@@ -1825,12 +1907,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    /* app.js send()：空输入且没有附件 → 什么都不做；清单还没回来先补拉一次；
-     * 没有可用模型 → 指路文案（管理员/普通用户两句不一样）并打开「模型服务」。 */
+    /* 空输入不发送；模型清单未加载时先刷新，无可用模型时引导个人模型设置。 */
     fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,
                 queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
                 voiceSource: VoiceOrigin? = null) {
         val queuedItem = queuedDispatch?.item
+        // An explicit supplement belongs to the ordinary composer. Entering
+        // reply focus does not consume it, display it, or attach it to a quote.
+        val supplementSelectionAtClick = if (queuedItem == null && voiceSource == null && reply == null)
+            selectedTaskFollowup else null
+        val selectedRouteAtClick = queuedItem?.taskFollowup ?: supplementSelectionAtClick?.target?.let {
+            TaskFollowupRoute(it, TaskFollowupAssociation.EXPLICIT)
+        }
         val origin = turnScope()
         // A delayed recognition result is not a new user send. Its exact
         // generation/navigation ticket must survive the callback-to-send handoff.
@@ -1858,6 +1946,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (queuedDispatch != null && (!relayDispatch.current(queuedDispatch) ||
                 queuedDispatch.origin.identity != requestIdentity ||
                 !navigation.current(queuedDispatch.origin.ticket, ::identityCurrent))) {
+            retainUnsentQueue()
+            return
+        }
+        if (queuedDispatch != null && currentReply() != null) {
             retainUnsentQueue()
             return
         }
@@ -1895,7 +1987,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         val replyLease = if (reply != null) currentReply()?.takeIf { it.target == reply } else null
-        val replyScope = replyLease?.scope
+        val replyScope = replyLease?.let { selection ->
+            // Reuse this exact selected ref; a normal token renewal may replace only
+            // its credential lease, never its owner, session, or user intent.
+            if (selection.scope.current()) selection.scope
+            else Api.messageScope(identityId, navigationServer).takeIf {
+                it.current() && it.renewal?.identity == selection.origin.identity
+            }
+        }
         val runScope = replyScope ?: Api.messageScope(identityId, navigationServer)
         if (!sameRequest() || runScope.renewal?.identity != requestIdentity || !runScope.current()) {
             keepVoiceDraft(); retainUnsentQueue(); return
@@ -1910,7 +2009,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         fun validReply() = reply == null || (replyScope?.current() == true &&
             replyEpoch == sessionEpoch && replySid == sessionId &&
             replyLease != null && currentReply() === replyLease &&
-            messages.any { it.messageRef == reply.message_ref && !it.transient })
+            composer.isReplyActive(replySid, reply.message_ref) &&
+            messages.count { it.messageRef == reply.message_ref && !it.transient } == 1)
         if (!validReply()) {
             setStatus("引用的消息已变化，请重新选择", true)
             keepVoiceDraft()
@@ -1929,6 +2029,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
         val t = text.trim()
         val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)
+        if (voiceSource != null && reply == null && selectedTaskFollowup != null) {
+            // Delayed recognizer callbacks cannot consume an explicit selection.
+            keepVoiceDraft()
+            setStatus("识别文字已保留，请确认后补充任务")
+            return
+        }
+        // Ordinary messages remain ordinary. Until a typed server decision
+        // is verified, only an explicitly selected task may receive its text.
+        val supplementAtClick = selectedRouteAtClick?.takeIf {
+            it.association == TaskFollowupAssociation.EXPLICIT
+        }
+        val explicitAtClick = supplementAtClick?.association == TaskFollowupAssociation.EXPLICIT
+        if (explicitAtClick && (intent.attachments.isNotEmpty() || reply != null ||
+                intent.text.isBlank() || supplementAtClick?.target?.matches(requestIdentity,
+                    sessionId, currentProvider()?.id.orEmpty()) != true)) {
+            setStatus("补充任务需当前任务模型及纯文字，取消补充后可普通发送", true)
+            retainUnsentQueue()
+            return
+        }
         if (intent.text.isEmpty() && intent.attachments.isEmpty()) {
             retainUnsentQueue()
             return
@@ -1939,7 +2058,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             setStatus("当前回复尚未收尾，草稿已保留，请稍后发送")
             return
         }
-        if (busy) {
+        val waitingBehind = queuedItem == null && reply == null && sessionId.isNotBlank() &&
+            relayQueue.items(queueKeyOf(sessionId)).isNotEmpty()
+        if (waitingBehind && voiceSource != null) {
+            keepVoiceDraft()
+            setStatus("前面还有待发送消息，语音已保留")
+            return
+        }
+        if (busy || waitingBehind) {
             // Only a new manual submission may queue. A queue claim is never
             // queued again. A fresh (unnamed) draft cannot use the shared
             // legacy draft key while another conversation owns the stream.
@@ -1951,27 +2077,48 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 quoted = reply != null, namedSession = sessionId.isNotEmpty(),
                 sameActiveScope = outgoingPreflight.activeTicket?.scope == origin,
             )
-            if (lane != ComposerSendLane.ENQUEUE && lane != ComposerSendLane.ENQUEUE_PAUSED) {
+            if (lane != ComposerSendLane.ENQUEUE && lane != ComposerSendLane.ENQUEUE_PAUSED &&
+                !(waitingBehind && lane == ComposerSendLane.DIRECT)) {
                 setStatus("当前回复尚未收尾，草稿已保留，请稍后发送")
                 return
             }
             val key = queueKeyOf(sessionId)
             val k = roundK(Api.estimateTokens(t)).coerceAtLeast(1)
-            if (!relayQueue.enqueue(key,
-                QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k))) {
-                setStatus("接力队列已满，先发掉一条或清空", true)
+            val queued = QueuedMsg(java.util.UUID.randomUUID().toString(), intent.text, intent.attachments, k,
+                supplementAtClick)
+            val queuedDraftCapture = composer.capture()
+            if (!relayQueue.enqueue(key, queued)) {
+                setStatus("等待发送的消息太多，请先处理前面的消息", true)
                 return
             }
             // A different conversation's terminal event must not authorize
             // this new intent. Retain it under its own exact session and
             // require the user to continue the paused queue when ready.
             if (lane == ComposerSendLane.ENQUEUE_PAUSED) relayQueue.pause(key)
-            pending = emptyList()
-            input = TextFieldValue("")
-            setStatus(if (relayQueue.isPaused(key)) "已加入本会话的暂停队列，可在回复结束后继续"
-                else "已加入接力队列")
+            if (selectedTaskFollowup === supplementSelectionAtClick) selectedTaskFollowup = null
+            // Consume only this accepted local intent. The draft reducer will
+            // retire stale editor callbacks through editor-lease ownership.
+            composer.accepted(queuedDraftCapture, intent.text, intent.attachments)
+            // The newly displayed user bubble is not a persisted server row.
+            val scrollTicket = navigation.capture()
+            scope.launch {
+                withFrameNanos { }
+                if (navigation.current(scrollTicket, ::identityCurrent) && hostCurrent() &&
+                    (relayQueue.items(key).any { it.id == queued.id } ||
+                        messages.any { it.localSend?.queueIntentId == queued.id } ||
+                        relayDispatch.active?.item?.id == queued.id)) {
+                    val total = listState.layoutInfo.totalItemsCount
+                    if (total > 0) listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET)
+                }
+            }
+            // The queued row already acknowledges a normal submission. Keep
+            // an explanation only when another conversation prevents auto-relay.
+            setStatus(if (lane == ComposerSendLane.ENQUEUE_PAUSED)
+                "另一会话仍在生成，结束后可继续发送" else "")
+            if (!busy && !relayQueue.isPaused(key)) resumePendingAfterUserSend()
             return
         }
+        val sendBucket = composer.active
         val draftCapture = composer.capture()
         val draftAtClick = draftCapture.value
         val historyAtClick = messages
@@ -1997,9 +2144,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
                 val provider = currentProvider()
                 if (provider == null) {
-                    setStatus(if (Prefs.role == "admin")
-                        "当前没有可用模型，请在「设置 → 模型服务」中配置"
-                    else "当前没有可用模型：可在「设置 → 模型服务」用自己的 API Key 添加模型，或联系管理员配置", true)
+                    setStatus("当前没有可用模型：可在「设置 → 模型服务」添加个人模型，或联系服务提供方。", true)
                     if (settingsPage == null) setSettingsPage("providers")
                     return@launch
                 }
@@ -2036,33 +2181,53 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     setStatus("当前模型不支持图片，请更换模型或移除图片后再发送", true)
                     return@launch
                 }
+                val validSupplement = supplementAtClick?.takeIf {
+                    it.target.matches(requestIdentity, sessionId, provider.id)
+                }
+                if (explicitAtClick &&
+                    (validSupplement == null ||
+                        (queuedItem == null && selectedTaskFollowup !== supplementSelectionAtClick))) {
+                    setStatus("补充目标已变化，草稿已保留", true)
+                    return@launch
+                }
                 val ticket = reservation ?: return@launch
+                val acceptedUserRow = UiMsg("user", intent.text, attachments = intent.attachments,
+                    replyTo = reply, localSend = LocalSendPresentation(queuedItem?.id,
+                        canonicalRefRequired = reply == null))
                 accepted = streamInto(intent.replyRef, replyScope, preparation = ticket,
-                    // Legacy attachment history includes a server-side filename suffix; edited/
-                    // regenerated turns have already written their ending user row. Neither is
-                    // the ordinary server append contract, so keep its existing reconciliation.
+                    // The legacy no-receipt plain-text case retains its exact read
+                    // path. Fresh attachment/cancel uses a real server receipt when
+                    // available. Explicit edit/regen remains separately staged.
                     canonicalTextAppend = intent.attachments.isEmpty() && intent.text.isNotBlank(),
+                    taskFollowup = validSupplement, localUserRowId = acceptedUserRow.localId,
                     requestIdentity = requestIdentity, runScope = runScope, queuedDispatch = queuedDispatch, onAccepted = {
                     if (queuedItem == null) {
                         composer.accepted(draftCapture, intent.text, intent.attachments)
                     }
-                    messages = messages + UiMsg("user", intent.text, attachments = intent.attachments)
-                    runCatching { stashIme() }
+                    // The local quote is the exact accepted intent, not a claimed
+                    // server receipt. Only the canonical history confirms it.
+                    messages = messages + acceptedUserRow
                     if (reply != null) {
                         awaitingReplySync = true
-                        replyLease?.let(composerVm.reply::clear)
+                    } else {
+                        runCatching { stashIme() }
                     }
                 }, onUndispatched = {
-                    if (queuedItem == null) {
-                        // Voice text has one restoration owner in the outer
-                        // preparation finally; keep the normal attachment rollback.
-                        if (voiceSource == null && input.text.isEmpty())
-                            input = if (draftAtClick.text.isNotEmpty()) draftAtClick
+                    if (queuedItem == null && sendBucket.current() && sendBucket.state.owns(draftCapture)) {
+                        // Recover into the captured composer, never a different
+                        // reply or the ordinary draft restored after exiting focus.
+                        var originalDraft by sendBucket.state.draft
+                        var originalAttachments by sendBucket.state.attachments
+                        if (voiceSource == null && originalDraft.text.isEmpty())
+                            originalDraft = if (draftAtClick.text.isNotEmpty()) draftAtClick
                                 else TextFieldValue(intent.text, selection = TextRange(intent.text.length))
-                        val currentIds = pending.map { it.id }.toSet()
-                        pending = pending + intent.attachments.filterNot { it.id in currentIds }
+                        val currentIds = originalAttachments.map { it.id }.toSet()
+                        originalAttachments = originalAttachments + intent.attachments.filterNot { it.id in currentIds }
                     }
-                }, onTransportMarked = { transportMayHaveStarted = true })
+                }, onTransportMarked = {
+                    transportMayHaveStarted = true
+                    if (selectedTaskFollowup === supplementSelectionAtClick) selectedTaskFollowup = null
+                })
             } finally {
                 reservation?.let { outgoingPreflight.abandonPreparation(it) }
                 val retainedVoice = voiceRecovery?.restoreBeforeTransport(
@@ -2086,7 +2251,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     fun sendComposer(text: String, rendered: ReplyPresentation<ReplyTarget, QuoteOrigin>?, origin: QuoteOrigin) {
         if (origin != currentQuoteOrigin() || !hostCurrent() ||
-            !composerVm.reply.matches(rendered, origin)) {
+            !composerVm.reply.matches(rendered, origin) ||
+            (rendered != null && !composer.isReplyActive(origin.navigation.sessionId, rendered.target.message_ref))) {
             if (hostCurrent()) setStatus("引用的消息已变化，请重新选择", true)
             return
         }
@@ -2094,8 +2260,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     /* 接力（网页 maybeRelay 的原生对位）：正常收尾且还是出发时那个会话才往下发。
-     * 同步闸先过 canRelay；异常（没好好说完/会话或请求号对不上）不静默吞——把这条
-     * 队列标暂停，让「继续队列」成为用户看得见、点得动的出口。 */
+     * 异常或会话不符时保留原发送顺序；只有确知未提交的消息可长按重试。 */
     fun maybeRelay(sidAtSend: String, epochAtSend: Int, normal: Boolean) {
         if (!hostCurrent()) return
         val relayIdentity = Prefs.requestIdentity()
@@ -2111,25 +2276,26 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (!normal || !sameSession) relayQueue.pause(key)
             return
         }
-        scope.launch {
-            // 让 300ms：落定动画与状态行收尾走完再起飞下一条。这 300ms 是竞态窗口
-            // ——用户可能又发了一条/切了会话/退到后台/按了暂停，所以醒来后全量重验。
-            delay(300)
-            if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launch
+        // Claim the pending head before the main dispatcher handles another
+        // send tap. A delay after releasing the previous turn let newly sent
+        // text bypass the queue. The preceding canonical history checks and
+        // every admission guard still apply; cancelled UI scopes cannot dispatch.
+        scope.launchRelayHandoff {
+            if (relayIdentity != Prefs.requestIdentity() || !hostCurrent()) return@launchRelayHandoff
             val fresh = relayQueue.items(key)
             if (epochAtSend == sessionEpoch && sidAtSend == sessionId && !allowHistoryWrite()) {
                 relayQueue.pause(key)
-                return@launch
+                return@launchRelayHandoff
             }
             if (!canRelay(true, epochAtSend == sessionEpoch && sidAtSend == sessionId,
                     foreground, relayQueue.isPaused(key), busy || preparingSend, fresh.isNotEmpty()) ||
-                relayDispatch.active != null) return@launch
+                relayDispatch.active != null) return@launchRelayHandoff
             val item = fresh.first()
             if (relayImageBlocked(item.attachments,
                     currentProvider()?.supports_vision == true)) {
                 relayQueue.pause(key)
-                setStatus("队首这条带图片，当前模型不支持视觉：换视觉模型或移除附件后点「继续」", true)
-                return@launch
+                setStatus("这条消息含图片，当前模型不支持图片。切换支持图片的模型后长按重试。", true)
+                return@launchRelayHandoff
             }
             // 从这里到 sendNow 之间不允许任何挂起点：一 suspend，用户就可能在这空档
             // 又发了一轮，sendNow 的「忙时入队」会把这条重新塞回队列——重复发送。
@@ -2138,11 +2304,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (currentProvider() != null && sessionId.isNotEmpty() &&
                 sessions.any { it.session_id == sessionId }) {
                 val claim = relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)
-                    ?: return@launch
+                    ?: return@launchRelayHandoff
                 // Queue payload goes directly to sendNow, never overwrites composer attachments.
-                // 发完就地清闸是假清：sendNow 的 launch 还没跑起来、busy 还没置真时，
-                // 第二道闸已经敞开，下一个 300ms 协程能穿闸重发。清除统一挪到
-                // afterStreamEnd 入口（每轮收尾只清一次，对本轮和接力轮都成立）。
+                // Keep the exact claim through preparation and acceptance.
+                // Only terminal reconciliation finishes it; a positively
+                // unopened preflight may restore the original item once.
                 sendNow(item.text, reply = null, queuedDispatch = claim)
             } else {
                 relayQueue.pause(key)
@@ -2150,53 +2316,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    /* 立即插话（队列条上那条确认后走这里）：先过闸再离队——点一下就把消息弄丢不可接受，
-     * 闸不过一律回队首 + 暂停 + 说明原因。忙时的发法是先立 forceNext 靶子再停止：
-     * stopNow 的停是暂停与取消，不是发送信号，那条消息要等这一轮按旧坐标收尾后放行。 */
-    fun sendQueuedNow(confirmation: QueueConfirmation) {
-        if (confirmation.identity != Prefs.requestIdentity() ||
-            !navigation.current(confirmation.ticket, ::identityCurrent)) return
-        val item = confirmation.item
-        val key = queueKeyOf(sessionId)
-        if (item !in relayQueue.items(key)) return
-        if (preparingSend) {
-            setStatus("正在准备发送，这条仍保留在队列")
-            return
-        }
-        if (!allowHistoryWrite()) {
-            relayQueue.retain(key, item)
-            return
-        }
-        val blocked = relayImageBlocked(item.attachments,
-            currentProvider()?.supports_vision == true)
-        if (blocked || currentProvider() == null || sessionId.isEmpty()) {
-            relayQueue.retain(key, item)
-            setStatus(if (blocked)
-                "这条带图片，当前模型不支持视觉：换视觉模型或移除附件后再插话"
-            else
-                "没有可用模型或会话还没建起来，这条已放回队列并暂停", true)
-            return
-        }
-        val origin = QueueOrigin(confirmation.identity, confirmation.ticket, key)
-        if (busy) {
-            val turn = outgoingPreflight.activeTicket
-            val activeRun = actions.active
-            if (activeRun != null && turn != null && !canReserveRelayInterrupt(turn, turnScope(),
-                    activeRun.sessionId, activeRun.epoch, activeRun.scope.identityCurrent())) {
-                setStatus("另一会话仍在生成，这条仍保留在队列")
-                return
-            }
-            if (activeRun == null || turn == null || !relayQueueVm.reserveInterrupt(item, origin, turn)) {
-                setStatus("已有一条插话或当前正在收尾，这条仍保留在队列")
-                return
-            }
-            relayQueue.pause(key)
-            stopNow()
-        } else {
-            val claim = relayQueueVm.claim(item, origin, head = false) ?: return
-            sendNow(item.text, reply = null, queuedDispatch = claim)
-        }
-    }
+    resumePendingAfterUserSend = { maybeRelay(sessionId, sessionEpoch, normal = true) }
 
     // Only the exact finished turn may promote its confirmed interrupt. Unknown
     // history cannot authorize another dispatch; the original bucket is paused.
@@ -2210,7 +2330,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             RelayTerminalAction.Automatic -> maybeRelay(sid, epoch, normal)
             RelayTerminalAction.NoAction -> Unit
             RelayTerminalAction.HistoryBlocked -> historyWriteStatus()
-            RelayTerminalAction.RetainedAfterSwitch -> setStatus("插话那轮已切走：这条已放回原会话队列并暂停", true)
+            RelayTerminalAction.RetainedAfterSwitch -> setStatus("这条消息已保留在原会话，等待重试。", true)
             is RelayTerminalAction.Send -> sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)
         }
     }
@@ -2246,8 +2366,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         sendNow(t, voiceSource = lease.origin)
     }
     var voiceCancel by remember(voiceOrigin) { mutableStateOf(false) }
-    // 第 19 轮：一次「长按真的开成了录音」的计数。粘贴兜底观察器在按下时记下它，
-    // 抬手时对不上就说明这一按被语音接管了，整趟让位（详见 pasteBackstop）。
+    // 记录实际开始录音的计数；粘贴观察器比较按下与抬手时计数，语音成功启动则让位。
     var voiceGestureTick by remember { mutableIntStateOf(0) }
     // 自检快照在这里量：要读 voice.checkup()，它只能在录音器备好之后才拿得到
     //（上面那两个 state 是界面开关，先声明后使用没有问题）。
@@ -2273,12 +2392,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (voiceCurrent(voiceOrigin)) setStatus("麦克风授权界面打不开", true)
         }
     }
-    // 识别服务自己拒录音（权限明明给了）：不再拉起系统语音界面兜底——那东西在
-    // 部分 ROM 上会弹它自己的白框错误「似乎出错了呢(2)」，比不响还吓人
-    //（2026-09-28 真机反馈第 3 轮）。第 4 轮：提示中性色 + 直达入口。第 5 轮再修：
-    // 用户拿本 App「Fenver」的麦克风页来对答案——提示必须点名是哪个语音服务 App，
-    // 入口按钮也带上它的名字；另给一条手动的「系统语音输入」备用通路（用户点按
-    // 才拉起，不违反第 3 轮"不自动弹"的教训）。
+    // 识别服务拒绝录音时仅提示其权限与引擎入口，不自动拉起外部语音界面；用户明确点击后才切换。
     voice.onFinal = { t ->
         val lease = takePress()
         if (lease != null) {
@@ -2306,10 +2420,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         setStatus("不肯录音的是" + who + "那个App自己（不是本助手），先打字聊；" +
             "打开「语音帮助」检查权限，或试系统语音输入")
     }
-    // 第 6 轮真机反馈：默认「系统语音引擎」连不上**它自己的**服务器——长按闪一下
-    // 蓝穹顶就回 11（SERVER_TERMINATED），开麦克风怎么给都没用。装回上次选的引擎，
-    // 并给接线：连续两次引擎死且机器上不止一个候选 → 自动轮换下一个；用户手动
-    // 锁过引擎就不自作主张，只把「换个语音引擎」弹窗递过去。
+    // 引擎连接失败时展示候选切换入口，多次连续失败可轮换候选；权限问题与引擎异常分别处理。
     voice.engine = remember(ctx) {
         val p = Prefs.voiceEnginePkg; val c = Prefs.voiceEngineCls
         if (p.isNotEmpty() && c.isNotEmpty()) ComponentName(p, c) else null
@@ -2427,22 +2538,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         fieldPending = false
         hardwareInputLease = false
     }
-    // 第 19 轮改判（小米真机：「虽然我同意了他对我的话筒权限，但是长按输入框的时候还是
-    // 不能接收到声音」）：旧闸 `(voiceMode || !keyboardUp)` 把「键盘起着」整段排除在语音
-    // 之外——用户先点一下输入框（键盘弹起）再长按，这一按根本到不了录音，交给的是文本框
-    // 选字；可空文本框里本来就没有字可选，那道闸拦掉的只有「想说话」这一种动作。
-    // 现在：文本框为空时长按一律归语音（键盘起没起都一样）；框里有字时长按仍归选字；
-    // 🎙 语音模式无条件归语音。
-    // 「键盘不许因长按闪现/抢焦点」的地基一个字没动：键盘没起时闸门在位、文本框压根不
-    // 挂载（voiceArmed 仍吃 !keyboardUp，见上）；键盘起时长按也不再交给文本框，
-    // 长按过判定线就 stashIme() 收键盘再 voice.start()，焦点照旧不落到框上。
+    // 长按按当前手势和语音模式判断；已接管的手势保持原焦点状态，成功开始录音才递增 voiceTick。
     val voiceHoldMod = Modifier.voiceHold(
-        // v0.41（用户点名「键盘弹出时希望长按对话框不会进行语音输入」）：
-        // 键盘竖着的时段长按退回文本框选字，语音只由 🎙 或「键盘收起时空框长按」进入。
+        // 键盘显示时长按保留文本选择；语音从专用按钮或键盘收起时的空框长按进入。
         enabled = { voiceCurrent(voiceOrigin) && settingsPage == null && !busy && !voice.listening && !voice.finalizing && !preparingSend &&
             (voiceMode || (input.text.isEmpty() && !keyboardUp)) &&
             (voiceMode || (!fieldPending && !hardwareTyping)) },
-        // 第 10 轮：短按松手 = 想打字——记一笔 fieldPending 让下面重组挂回文本框请键盘。
+        // 短按释放记录 fieldPending，重新挂载文本框并按明确焦点意图显示键盘。
         onTap = { if (voiceCurrent(voiceOrigin) && !voiceMode && settingsPage == null) fieldPending = true },
         onStart = start@{
             if (!voiceCurrent(voiceOrigin) || busy || preparingSend || voice.listening || voice.finalizing || settingsPage != null) return@start
@@ -2455,8 +2557,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             } else {
                 if (!pressSlot.begin(captureVoiceComposer())) return@start
                 voiceCancel = false
-                // 双保险压键盘：第 10 轮起闸门在位时文本框压根不挂载，正常路径这里
-                // 是空转；只防极窄的重组间隙里键盘恰好在升的动画途中。
+                // 语音门控生效时文本框不挂载；额外隐藏键盘覆盖重组与 IME 动画间隙。
                 voiceGestureTick++
                 stashIme()
                 voice.start()
@@ -2469,9 +2570,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             voice.finish(send)
         },
     )
-    // 语音模式开关：切过去先收键盘（stashIme：clearFocus+窗口控制器双保险，第 8 轮
-    // 实测 clearFocus 单独用在这 ROM 上键盘不收），输入区整块变成「按住说话」；
-    // 切回文字模式不自动弹键盘，用户点输入框自己来，省一次"莫名其妙键盘跳出来"。
+    // 切语音时清焦点并隐藏 IME；切回文字不自动弹键盘，等待明确点击输入。
     fun setVoiceMode(on: Boolean) {
         voiceMode = on
         attachOpen = false
@@ -2479,26 +2578,42 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (on) stashIme()
     }
 
-    fun sendFeedback(index: Int, rating: Int) {
-        val m = messages.getOrNull(index) ?: return
-        if (m.messageId == null) {
-            setStatus("这条回复缺少 message_id，无法提交反馈", true); return
-        }
-        scope.launch {
-            // v0.36.1 发版前审查批：反馈是「请求→按 index 落地」路径——回包慢的
-            // 那一程里切了会话，index 指向的就是 B 的第 index 行，落不得。
-            val epochAtRequest = sessionEpoch
-            val sidAtRequest = sessionId
-            fun stillHere() = epochAtRequest == sessionEpoch && sidAtRequest == sessionId
-            runCatching { Api.feedback(m.messageId, rating) }.onSuccess {
-                if (!stillHere()) return@onSuccess
-                // 网页：同值再点撤销；message_id 缺失那句错误在上方已拦
-                messages = messages.mapIndexed { i, x ->
-                    if (i == index) x.copy(feedback = if (x.feedback == rating) null else rating) else x
+    fun sendFeedback(rendered: UiMsg, rating: Int) {
+        val identity = Prefs.requestIdentity()
+        val ticket = navigation.capture()
+        if (!hostCurrent() || !navigation.current(ticket, ::identityCurrent) || historyWritesBlocked()) return
+        val target = captureModelFeedback(messages, rendered, identity, ticket, rating) ?: return
+        if (modelFeedbackPending[target.localId] != null || modelFeedbackUnconfirmed[target.localId] == true) return
+        val requestScope = Api.messageScope(identityId, navigationServer)
+        if (!requestScope.current() || requestScope.renewal?.identity != identity) return
+        modelFeedbackPending[target.localId] = target
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            fun stillHere() = hostCurrent() && requestScope.current() &&
+                navigation.current(ticket, ::identityCurrent) &&
+                modelFeedbackPending[target.localId] === target &&
+                target.current(messages, Prefs.requestIdentity(), navigation.capture())
+            try {
+                if (!stillHere()) return@launch
+                val receipt = Api.scopedModelFeedback(ticket.sessionId, target.messageRef, target.messageId, rating, requestScope)
+                if (!stillHere()) return@launch
+                val confirmed = applyModelFeedbackReceipt(messages, target, receipt, Prefs.requestIdentity(), navigation.capture())
+                if (confirmed != null) messages = confirmed else {
+                    modelFeedbackUnconfirmed[target.localId] = true
+                    setStatus("反馈回执未确认，暂不重复提交。", true)
                 }
-            }.onFailure {
-                if (!stillHere()) return@onFailure
-                if (!logoutIf401(it)) setStatus("反馈失败：" + it.message, true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (stillHere()) {
+                    if (e is ApiException && e.status == 404) setStatus("此消息无法安全反馈，或服务端版本暂不支持。", true)
+                    else if (e is ApiException && e.status == 409) setStatus("反馈目标身份不唯一或已变化，请刷新会话。", true)
+                    else if (!logoutIf401(e)) {
+                        modelFeedbackUnconfirmed[target.localId] = true
+                        setStatus("反馈结果未确认，暂不重复提交。", true)
+                    }
+                }
+            } finally {
+                if (modelFeedbackPending[target.localId] === target) modelFeedbackPending.remove(target.localId)
             }
         }
     }
@@ -2508,8 +2623,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         ?.ifBlank { "新对话" } ?: "新对话"
 
     fun closeDrawer() { scope.launch { drawerState.close() } }
-    // Both account entry controls open exactly the same settings center.
-    // Drawer shortcuts keep their real destinations, using this same host.
+    // The avatar opens profile directly; the drawer gear opens settings root.
+    // Both share the same guarded host and drawer shortcuts keep their destinations.
     fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false) {
         if (!drawerCurrent() || voice.listening || settingsPage != null || avatarController.editor != null) return
         val me = synchronized(Prefs) {
@@ -2533,7 +2648,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         taskUi?.let { TaskCard.view(it.detailJson, it.busy) }
     }
     // 录音只接管输入区域；上方既有空态仍绘制，手势/推荐写入闸单独判断。
-    val homeContentReady = messages.isEmpty() && !sessionLoading && !busy && !streamVisible &&
+    val homeContentReady = messages.isEmpty() && !sessionLoading && !busy && !preparingSend && !streamVisible &&
         !historyWritesBlocked() && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val homeInputEmpty = input.text.isEmpty() && !hasDraftAttachments() && replyDraft == null
     val homeInputReady = !keyboardUp && !fieldPending && !hardwareTyping && homeInputEmpty
@@ -2547,6 +2662,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // second prompt or gestures until the focus lease is dismissed.
     // An otherwise empty conversation keeps its one heading while typing or retaining a draft.
     val renderHome = homeContentReady && (voice.listening || (!hasDraftAttachments() && replyDraft == null))
+    val replyFocusVisible = !voice.listening && !renderHome && streamApproval == null &&
+        taskView?.visible != true && renderedReply?.let { selected ->
+        composer.isReplyActive(sessionId, selected.target.message_ref) &&
+            messages.count { !it.transient && it.messageRef == selected.target.message_ref } == 1
+    } == true
     val homeHeadingOnly = !voice.listening && (hardwareTyping || input.text.isNotEmpty())
     val showHome = homeContentReady && homeInputReady && !voice.listening
     val homeDeckInteractive = showHome && !modelMenuOpen && settingsPage == null &&
@@ -2681,22 +2801,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         homeRecommendationFocus?.let { dismissHomeRecommendation(it) }
     }
 
-    // 第 11 轮改判（对齐 DeepSeek/豆包）：输入框恢复系统默认文字工具条——键盘起着
-    // 时长按输入框出复制/粘贴/全选（光标旁）；键盘没起时输入位是占位条，单点不挂框
-    // 不冒菜单、长按归语音。语音长按只在键盘收起（或语音模式）时接管，靠 voiceHold
-    // 的 enabled 门控分流。
-    // v0.39.x 驾驶舱：环/账本读数收进 remember——组合每拍都重算一遍全量估算太贵。
-    // 修复轮 I-1：键必须按「值」入，不按 .size——usage/校准/整理都是往既有键上覆写，
-    // size 恒定不变，换默认模型、同一会话第二次轻量整理、设置页改角色/预算回来，
-    // 全都会吃旧缓存。先把 contextRingInfo 读的非快照态取成局部值，逐个入键；
-    // ringTick 保留（预算住在 SharedPreferences，纯非快照写入仍靠它敲拍）。
+    // 键盘显示时长按启用文本工具条，键盘收起或语音模式时由门控决定语音。环与用量估算按实际值缓存而非 map.size；ringTick 覆盖非快照偏好写入。
     val ringProviderId = currentProvider()?.id ?: Prefs.defaultProviderId
     val ringBudget = Prefs.contextBudgetK(ringProviderId)
     val ringPersona = Prefs.persona(sessionId)
     val ringUsage = lastUsageByKey["$sessionId:$ringProviderId"]
     val ringClientK = lastClientKByKey["$sessionId:$ringProviderId"]
     val ringDrop = contextDropBySession[sessionId] ?: 0
-    val ringQueue = relayQueue.items(queueKeyOf(sessionId))
     // Typing recomputes the draft estimate only. History tokenization is keyed
     // to the actual mounted history/persona/drop, not to keystrokes or queue edits.
     val ringCtx = remember(identityId, navigationServer, sessionId, sessionEpoch, messages, ringDrop, ringPersona) {
@@ -2705,15 +2816,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val ringInputTokens = remember(input.text) { Api.estimateTokens(input.text) }
     val ringInfo = remember(ringCtx, ringInputTokens, ringTick, sessionId, sessionEpoch,
         providers, ringProviderId, ringBudget, ringPersona, ringUsage, ringClientK,
-        ringDrop, ringQueue) { contextRingInfo(ringCtx, ringInputTokens) }
-    // 队列的「待发」只在账本里做附注：usedK/pct 是实发口径，还没发出去的不许混进去。
-    val queuedK = relayQueue.items(queueKeyOf(sessionId)).sumOf { it.k }
+        ringDrop) { contextRingInfo(ringCtx, ringInputTokens) }
     ModalNavigationDrawer(
         drawerState = drawerState,
-        // 第 14 轮（用户真机：按住语音向右滑，整页被抽屉手势拖开、录音卡跟着错位，
-        // 「非常影响观感」）：录音进行中锁死抽屉滑动手势——手指正占在语音状态机上，
-        // 任何横向拖拽都不该再被第二套手势抢走。松手退场即恢复。
-        // （此参数名按 material3 BOM 2024.06.00 定；新版改名了，别照旧名写——CI 红过一次）
+        // 录音占有手势期间禁止抽屉滑动，结束后恢复；使用当前 Material3 版本参数名。
         gesturesEnabled = !voice.listening && settingsPage == null,
         drawerContent = {
             SessionDrawer(
@@ -2729,9 +2835,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         retireFileMetadataRoute()
                         composer.freshLocal()
                         sessionId = ""; Prefs.lastSessionId = ""
-                        // v0.36.1：换会话根同样先作废在途的 getSession、清屏再走，
-                        // 旧列表不许挂到"新对话"标题下。
-                        // 动效批：这也是一次切换，打过标后走完整转场。
+                        // 新会话先失效在途读取并清旧列表，再执行会话切换转场。
                         swappedOnce = true
                         sessionEpoch++; sessionLoading = false; messages = emptyList()
                         if (ensureSession(requestCurrent = ::drawerCurrent) && drawerCurrent()) closeDrawer()
@@ -2771,19 +2875,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     avatar = if (drawerCurrent()) avatarController.display else AvatarDisplay(null),
                     onOpenDrawer = { scope.launch { drawerState.open() } },
                     onChooseModel = { modelMenuOpen = true; attachOpen = false; modelMenuGeneration++ },
-                    onOpenAccount = { openSettingsCenter() },
+                    onOpenAccount = { openSettingsCenter(DIRECT_ACCOUNT_DETAILS) },
                 )
 
-                // ---------- v0.36.1 动效批：会话切换「挤入卡片」（方案 A） ----------
-                // 只动消息区这一张卡（输入卡/顶栏/抽屉本体不在转场射程）。
-                // AnimatedContent 以 sessionId 为 contentKey：流式 token、消息增减只换
-                // 快照内容不换 key——同一张卡就地换内容，绝不触发转场；只有换会话才换
-                // key 整卡对调。新卡从抽屉侧（左）轻微滑入、放大、淡入，旧卡向右轻微
-                // 滑出、缩小、淡出；新卡 zIndex 恒高于旧卡（旧卡从底下退走）。
-                // 旧卡画 card.msgs——切换那一刻的快照——退出过程不读新会话的 messages；
-                // 交互回调全部 live 闸门把关，旧卡是一张只许看的过场海报。
-                // 时长/缓动见文件级常量；变换走 AnimatedContent 自带的 graphicsLayer
-                // 通道，本转场不在每帧重组里做任何测量级重活。
+                // ---------- 会话切换转场 ----------
+                // 仅消息区域随 sessionId 改变转场；同会话内容更新不换卡。退场卡只读旧快照且交互受 live 闸门限制，绘制变换由 AnimatedContent 完成。
                 AnimatedContent(
                     targetState = swapTarget,
                     contentKey = { it.sid },
@@ -2793,11 +2889,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         if (animScaleOff || !swappedOnce)
                             EnterTransition.None togetherWith ExitTransition.None
                         else {
-                            // 中缀 togetherWith 必须跟在左值同一行（Kotlin 解析规则），
-                            // 六段式写不清爽——先各自攒出 enter/exit 再拼。
-                            // v0.36.1 审查批对齐口径：位移按 -12%/+18% 卡宽直写
-                            // （旧的 -it/12≈-8.3%、it/5=+20% 与提案对不上）；乘积是
-                            // Float，滑入偏移要 Int，收尾取整、判据仍锁在系数上。
+                            // Kotlin 中缀 togetherWith 与左值同一行；进入/退出位移分别按卡宽 -12%/+18% 计算为整数。
                             val enter = slideInHorizontally(
                                 animationSpec = tween(SESSION_SWAP_ENTER_MS,
                                     easing = SESSION_SWAP_EASING),
@@ -2850,6 +2942,59 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // 判据、悬浮箭头都钉在它上面）；旧卡拿一次性 state——220ms 的
                     // 退场不再关心滚动位置。
                     val areaListState = if (live) listState else rememberLazyListState()
+                    val focusReply = renderedReply?.takeIf { live && replyFocusVisible }
+                    val focusMessage = focusReply?.let { selected ->
+                        card.msgs.singleOrNull { !it.transient && it.messageRef == selected.target.message_ref }
+                    }
+                    // Display only owner/session-scoped canonical instants. The
+                    // passive left-swipe and screen reader action are local view state.
+                    val feedbackIds = remember(card.msgs) { uniqueFeedbackMessageIds(card.msgs) }
+                    val hasMessageTimes = remember(card.msgs) {
+                        card.msgs.any { !it.transient && !it.messageRef.isNullOrBlank() && it.createdAtMillis != null }
+                    }
+                    val canRevealMessageTimes = live && foreground && hasMessageTimes &&
+                        focusMessage == null && editingLocalId == null && !voice.listening &&
+                        settingsPage == null && !modelMenuOpen && !attachOpen &&
+                        drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed
+                    var gestureMessageTimes by remember(card.sid, sessionEpoch) { mutableStateOf(false) }
+                    var accessibleMessageTimes by remember(card.sid, sessionEpoch) { mutableStateOf(false) }
+                    LaunchedEffect(canRevealMessageTimes) {
+                        if (!canRevealMessageTimes) {
+                            gestureMessageTimes = false
+                            accessibleMessageTimes = false
+                        }
+                    }
+                    val showMessageTimes = canRevealMessageTimes && (gestureMessageTimes || accessibleMessageTimes)
+                    fun dismissFocusedReply() {
+                        val selected = focusReply ?: return
+                        if (drawerCurrent() && navigation.current(dismissTicket, ::identityCurrent) &&
+                            card.sid == sessionId &&
+                            composerVm.reply.matches(selected, currentQuoteOrigin())) {
+                            composerVm.reply.clearRendered(selected, currentQuoteOrigin())
+                            stashIme()
+                        }
+                    }
+                    val pendingKey = queueKeyOf(card.sid)
+                    val pendingTicket = navigation.capture()
+                    val pendingIdentity = Prefs.requestIdentity()
+                    fun pendingCurrent() = live && card.sid == sessionId && hostCurrent() &&
+                        pendingIdentity == Prefs.requestIdentity() && navigation.current(pendingTicket, ::identityCurrent) &&
+                        currentReply() == null && !voice.listening
+                    fun pendingRetryCurrent() = pendingCurrent() && foreground && !busy && !preparingSend &&
+                        !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
+                        outgoingPreflight.activeTicket == null && relayDispatch.active == null
+                    val pendingRows = if (live && renderedReply == null) {
+                        val unopened = relayDispatch.active?.takeIf {
+                            relayDispatch.current(it) && it.origin.identity == pendingIdentity &&
+                                it.origin.key == pendingKey && navigation.current(it.origin.ticket, ::identityCurrent)
+                        }?.item ?: relayDispatch.interrupt?.dispatch?.takeIf {
+                            it.origin.identity == pendingIdentity && it.origin.key == pendingKey &&
+                                navigation.current(it.origin.ticket, ::identityCurrent)
+                        }?.item
+                        projectPendingChatRows(relayQueue.items(pendingKey), unopened,
+                            card.msgs.mapNotNull { it.localSend?.queueIntentId }.toHashSet(),
+                            relayQueue.isPaused(pendingKey), pendingRetryCurrent(), QueuedMsg::id)
+                    } else emptyList()
                     // 只禁消息区的误触；录音手势锚点在下面独立 composer，不会被拦截。
                     Box(Modifier.fillMaxSize().zIndex(if (live) 1f else 0f)
                         .blockRecordingHistoryTouches(voice.listening)
@@ -2860,21 +3005,30 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         )) {
                         // ---------- .messages：padding 14/12/6，条目间 gap 22 ----------
                         LazyColumn(Modifier.fillMaxWidth()
-                            .padding(horizontal = 12.dp),
+                            .padding(horizontal = 12.dp)
+                            .messageTimeReveal(canRevealMessageTimes, card.sid to sessionEpoch) {
+                                gestureMessageTimes = it
+                            }
+                            .then(if (canRevealMessageTimes) Modifier.semantics {
+                                customActions = listOf(CustomAccessibilityAction(
+                                    if (accessibleMessageTimes) "隐藏消息时间" else "显示消息时间"
+                                ) { accessibleMessageTimes = !accessibleMessageTimes; true })
+                            } else Modifier)
+                            .then(if (focusMessage != null) Modifier.clearAndSetSemantics {} else Modifier),
                             state = areaListState,
-                            userScrollEnabled = !voice.listening,
+                            userScrollEnabled = !voice.listening && focusMessage == null,
                             contentPadding = PaddingValues(top = 14.dp, bottom = 6.dp),
                             verticalArrangement = Arrangement.spacedBy(22.dp)) {
                             if (card.msgs.isEmpty() && (!live || (!busy && !streamVisible))) {
                                 if (card.loading) item {
-                                    // v0.36.1 读取中：旧消息已清、空态英雄不画——一行了无负担的
-                                    // 提示顶着；数据回来后 key 没变，在同一次转场里填上，
-                                    // 不发生第二次转场。
+                                    // 加载时清旧消息且不显示空态推荐；同一会话数据完成不触发第二次转场。
                                     Text("正在读取会话…", fontSize = 13.sp, color = text3Color(),
                                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 10.dp))
                                 }
                             }
-                            itemsIndexed(card.msgs, key = { _, m -> m.messageId ?: "local-${m.localId}" }, contentType = { _, m -> m.role }) { index, m ->
+                            itemsIndexed(card.msgs, key = { _, m ->
+                                chatMessageRenderKey(m.localId, m.localSend?.queueIntentId)
+                            }, contentType = { _, m -> m.role }) { index, m ->
                                 val actionEpoch = sessionEpoch
                                 val actionServer = navigationServer
                                 fun currentRow(): Boolean = live && drawerCurrent() && actionEpoch == sessionEpoch &&
@@ -2885,12 +3039,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     !streamVisible && !awaitingReplySync && !historyWritesBlocked()
                                 MessageRow(
                                     m = m,
-                                    active = live && !voice.listening,
-                                    isLastAssistant = m.role == "assistant" &&
+                                    active = live && !voice.listening && focusMessage == null,
+                                    isLastAssistant = m.role == "assistant" && !m.isServerEvent &&
                                         index == card.msgs.lastIndex && (!live || !streamVisible),
-                                    editing = live && m.role == "user" && editingIndex == index,
+                                    editing = live && m.role == "user" && editingLocalId == m.localId,
                                     streaming = live && (busy || preparingSend || streamVisible || awaitingReplySync || historyWritesBlocked()),
                                     seedDraft = if (live) editingDraft else null,
+                                    showMessageTime = showMessageTimes,
                                     copyTip = if (live) copyTip?.takeIf { it.first == index }?.second else null,
                                     thumbnailCache = thumbnailCache,
                                     thumbnailIdentity = catalogIdentity,
@@ -2899,17 +3054,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         live && drawerCurrent() && actionEpoch == sessionEpoch && card.sid == sessionId &&
                                             messages.any { it.localId == m.localId && it.attachments == m.attachments }
                                     },
-                                    onStartEdit = { if (editableRow()) { editingDraft = null; editingIndex = index } },
-                                    onCancelEdit = { if (currentRow() && m.role == "user") { editingIndex = null; editingDraft = null } },
+                                    onStartEdit = { if (editableRow()) { editingDraft = null; editingLocalId = m.localId } },
+                                    onCancelEdit = { if (currentRow() && m.role == "user" && editingLocalId == m.localId) { editingLocalId = null; editingDraft = null } },
                                     onSaveEdit = { text ->
                                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                             // 旧卡退场中：index 是快照的 index，拿它动全局
                                             // messages 会删错行——点不动才对。
-                                            if (!editableRow() || editingIndex != index) return@launch
-                                            // v0.36.1 发版前审查批：persist 是挂起点，保存
-                                            // 在途时用户完全可能切了会话——回包之后的每一处
-                                            // 落地（编辑态回填、消息列表、起重流）都必须还是
-                                            // 出发那一号那一会话，否则整包作废。
+                                            if (!editableRow() || editingLocalId != m.localId) return@launch
+                                            // persist 是挂起点；回包后编辑态、列表写入与流启动均核验发起身份与会话。
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val requestIdentity = Prefs.requestIdentity()
@@ -2920,19 +3072,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 epochAtAction == sessionEpoch &&
                                                     sidAtAction == sessionId && currentRow()
                                             val next = messages.take(index).toMutableList()
-                                            next.add(messages[index].copy(content = text, messageRef = null, reaction = null, replyTo = null))
-                                            // T2.2 AC-3：先落服务端，失败就退回编辑态且草稿原样保留
+                                            next.add(editedUserMessage(messages[index], text))
+                                            //  AC-3：先落服务端，失败就退回编辑态且草稿原样保留
                                             // （网页同判据：commit 里 await 抛错就不 renderMessages，
                                             // 编辑框和字都还在，按下一次「保存」即重试）。
                                             if (!applyHistoryMutation(next, requestIdentity, runScope, ::stillHere,
                                                     regenerate = true, publish = {
-                                                        editingIndex = null; editingDraft = null
+                                                        editingLocalId = null; editingDraft = null
                                                         messages = next
                                                     })) {
                                                 if (stillHere()) {
                                                     if (index <= messages.lastIndex) {
-                                                        editingIndex = index; editingDraft = text
-                                                    } else { editingIndex = null; editingDraft = null }
+                                                        editingLocalId = m.localId; editingDraft = text
+                                                    } else { editingLocalId = null; editingDraft = null }
                                                 }
                                                 return@launch
                                             }
@@ -2947,46 +3099,54 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 val quoteScope = Api.messageScope(identityId, actionServer)
                                                 val quoteOrigin = currentQuoteOrigin()
                                                 if (quoteScope.current() && quoteScope.renewal?.identity == quoteOrigin.identity) {
-                                                    composerVm.reply.select(ReplyTarget(ref, m.role, m.content.take(180)),
-                                                        quoteScope, quoteOrigin)
-                                                    setVoiceMode(false)
+                                                    if (composerVm.selectReply(ReplyTarget(ref, m.role, m.content.take(180)),
+                                                            quoteScope, quoteOrigin)) {
+                                                        if (relayQueue.items(queueKeyOf(sessionId)).isNotEmpty())
+                                                            relayQueue.pause(queueKeyOf(sessionId))
+                                                        setVoiceMode(false)
+                                                        fieldPending = true
+                                                    }
                                                 }
                                             }
                                         }
                                     },
                                     onReaction = { emoji ->
-                                        val ref = m.messageRef
-                                        if (currentRow() && !preparingSend && !ref.isNullOrBlank() &&
-                                            messages[index].messageRef == ref && reactionsPending[ref] != true) {
+                                        val target = captureMessageReaction(messages, m, emoji)
+                                        if (currentRow() && !preparingSend && target != null &&
+                                            reactionsPending[target.messageRef] != true) {
+                                            val ref = target.messageRef
+                                            val ticket = navigation.capture()
+                                            val requestIdentity = Prefs.requestIdentity()
                                             val requestScope = Api.messageScope(identityId, actionServer)
-                                            val desired = emoji.takeUnless { it == messages[index].reaction }
-                                            reactionsPending[ref] = true
-                                            scope.launch {
-                                                try {
-                                                    val result = Api.reactToMessage(card.sid, ref, desired, requestScope)
-                                                    if (currentRow() && requestScope.current() &&
-                                                        result.message_ref == ref &&
-                                                        (result.reaction == null || result.reaction in MESSAGE_REACTIONS)) {
-                                                        messages = messages.map {
-                                                            if (it.localId == m.localId && it.messageRef == ref)
-                                                                it.copy(reaction = result.reaction) else it
-                                                        }
-                                                    }
-                                                } catch (ce: CancellationException) {
-                                                    throw ce
-                                                } catch (e: Exception) {
-                                                    if (currentRow() && requestScope.current()) {
-                                                        setStatus("表情回应未确认，请刷新会话后再试", true)
-                                                        if (e is ApiException && (e.status == 404 || e.status == 409)) {
-                                                            messages = messages.map {
-                                                                if (it.localId == m.localId) it.copy(messageRef = null) else it
+                                            if (requestScope.current() && requestScope.renewal?.identity == requestIdentity &&
+                                                navigation.current(ticket, ::identityCurrent)) {
+                                                reactionsPending[ref] = true
+                                                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                                                    fun stillHere() = hostCurrent() && requestScope.current() &&
+                                                        requestIdentity == Prefs.requestIdentity() &&
+                                                        navigation.current(ticket, ::identityCurrent) && target.current(messages)
+                                                    try {
+                                                        if (!stillHere()) return@launch
+                                                        val result = Api.reactToMessage(ticket.sessionId, ref, target.desired, requestScope)
+                                                        if (!stillHere()) return@launch
+                                                        val confirmed = applyMessageReactionReceipt(messages, target,
+                                                            result.message_ref, result.reaction)
+                                                        if (confirmed != null) messages = confirmed
+                                                        else setStatus("表情回应未确认，请刷新会话后再试", true)
+                                                    } catch (ce: CancellationException) {
+                                                        throw ce
+                                                    } catch (e: Exception) {
+                                                        if (stillHere()) {
+                                                            setStatus("表情回应未确认，请刷新会话后再试", true)
+                                                            if (e is ApiException && (e.status == 404 || e.status == 409)) {
+                                                                messages = invalidateMessageReactionTarget(messages, target)
+                                                                currentReply()?.takeIf { it.target.message_ref == ref }
+                                                                    ?.let(composerVm.reply::clear)
                                                             }
-                                                            currentReply()?.takeIf { it.target.message_ref == ref }
-                                                                ?.let(composerVm.reply::clear)
                                                         }
+                                                    } finally {
+                                                        reactionsPending.remove(ref)
                                                     }
-                                                } finally {
-                                                    reactionsPending.remove(ref)
                                                 }
                                             }
                                         }
@@ -3010,7 +3170,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                             if (!live || awaitingReplySync || !currentRow()) return@launch
                                             if (!allowHistoryWrite()) return@launch
-                                            if (busy || preparingSend || streamVisible || m.role != "assistant" || index != messages.lastIndex) return@launch
+                                            if (busy || preparingSend || streamVisible || m.role != "assistant" ||
+                                                m.isServerEvent || index != messages.lastIndex) return@launch
                                             val epochAtAction = sessionEpoch
                                             val sidAtAction = sessionId
                                             val requestIdentity = Prefs.requestIdentity()
@@ -3024,20 +3185,52 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 regenerate = true, publish = { messages = keep })
                                         }
                                     },
-                                    onFeedback = { if (currentRow() && m.role == "assistant") sendFeedback(index, it) },
+                                    feedbackAvailable = live && feedbackMessageShape(m) &&
+                                        m.messageId in feedbackIds && !historyWritesBlocked(),
+                                    feedbackEnabled = modelFeedbackPending[m.localId] == null &&
+                                        modelFeedbackUnconfirmed[m.localId] != true,
+                                    onFeedback = { if (currentRow()) sendFeedback(m, it) },
                                     onToggleTrace = {
                                         // 人点过就尊重人的选择（落定时的"自动折叠"只没被碰过的面板）
-                                        if (live && !voice.listening) messages = messages.mapIndexed { i, x ->
-                                            if (i == index)
+                                        if (currentRow() && !voice.listening) messages = messages.map { x ->
+                                            if (x.localId == m.localId)
                                                 x.copy(traceExpanded = !x.traceExpanded) else x
                                         }
                                     },
                                     onOpenUrl = { url -> if (!voice.listening) onOpenUrl(url) },
                                 )
+                                ScheduledCardsForMessage(scheduledCards, card.sid, m.role, m.messageId, m.transient,
+                                    enabled = currentRow() && !voice.listening && focusMessage == null &&
+                                        !m.isServerEvent && m.messageId in feedbackIds &&
+                                        !m.messageRef.isNullOrBlank() && m.createdAtMillis != null) { target ->
+                                    if (currentRow() && scheduledCards.current() && target.sessionId == sessionId) {
+                                        scheduledTarget = target
+                                        openSettingsCenter("automations")
+                                    }
+                                }
+                                // The confirmation message is independently authored by the
+                                // durable scheduler, not by model text or optimistic UI state.
+                                // Ordinary run notices don't repeat this creation button.
+                                val automationScope = TaskResultScope(catalogIdentity.owner, card.sid)
+                                val confirmedTarget = remember(automationScope, m) {
+                                    automationScope.confirmedAutomationTarget(m)
+                                }
+                                if (confirmedTarget != null && currentRow() && !voice.listening &&
+                                    focusMessage == null && !historyWritesBlocked()) {
+                                    FenverButton("查看定时任务", {
+                                        val latest = messages.getOrNull(index)
+                                        if (currentRow() && !voice.listening && focusMessage == null &&
+                                            !historyWritesBlocked() && confirmedTarget.sessionId == sessionId &&
+                                            latest != null &&
+                                            automationScope.confirmedAutomationTarget(latest) == confirmedTarget) {
+                                            scheduledTarget = confirmedTarget
+                                            openSettingsCenter("automations")
+                                        }
+                                    }, FenverButtonKind.Secondary,
+                                        modifier = Modifier.padding(top = 6.dp).widthIn(max = 176.dp))
+                                }
                             }
-                            // v0.39 性能 A 包：挂载条件吃派生量 streamVisible（组合期
-                            // 只读"有没有正文"这一个布尔），streamText 的字符串读取
-                            // 挪进 item 体内——StreamingBubble 拿最新快照重画它自己。
+                            // 挂载只读 streamVisible 等布尔派生量；正文读取放到气泡内部以局部重组。
                             if (live && streamVisible) item {
                                     // 流式气泡属于"当下这张卡"：旧卡退场 220ms 里若新会话
                                     // 恰好在流式，不许把这轮的字画到旧卡上。
@@ -3078,9 +3271,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     }
                                 })
                             }
-                            // v0.35 #99：卡片挂在消息与流式气泡之后。它是"这一轮停下来等你"，
-                            // 不该夹在历史中间；状态住在 ChatScreen 层，滚出视口再回来还是同一份。
-                            // 动效批：任务卡同样只挂 live 卡——它是当前会话的状态，不是快照。
+                            // 任务卡在当前会话消息与流式气泡之后，随 ChatScreen 状态驻留；仅在 live 卡交互。
                             val tc = taskUi
                             val tv = taskView
                             if (live && tc != null && tv != null && tv.visible) {
@@ -3098,6 +3289,32 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         },
                                     )
                                 }
+                            }
+                            // Pending intents look like user bubbles but never join the
+                            // ordinary history, context/model request, or server write list.
+                            items(pendingRows, key = { "intent-${it.item.id}" }, contentType = { "user" }) { row ->
+                                val item = row.item
+                                fun exactPending() = pendingCurrent() && item in relayQueue.items(pendingKey)
+                                PendingChatMessage(row, active = pendingCurrent(),
+                                    thumbnailCache = thumbnailCache, thumbnailIdentity = catalogIdentity,
+                                    thumbnailCurrent = { pendingCurrent() &&
+                                        (item in relayQueue.items(pendingKey) ||
+                                            relayDispatch.active?.takeIf { relayDispatch.current(it) }?.item == item) },
+                                    onEdit = { text ->
+                                        if (!exactPending() || (text.isBlank() && item.attachments.isEmpty())) false
+                                        else relayQueue.edit(pendingKey, item.id) { it.copy(text = text,
+                                            k = roundK(Api.estimateTokens(text)).coerceAtLeast(1)) }
+                                    },
+                                    onDelete = { if (exactPending()) relayQueue.delete(pendingKey, item.id) },
+                                    onRetry = {
+                                        // Only positively unsent head may be retried.
+                                        // No interrupt, no stop, no leapfrog of earlier intents.
+                                        if (pendingRetryCurrent() && relayQueue.isPaused(pendingKey) &&
+                                            relayQueue.items(pendingKey).firstOrNull() == item) {
+                                            relayQueue.resume(pendingKey)
+                                            maybeRelay(card.sid, pendingTicket.epoch, normal = true)
+                                        }
+                                    })
                             }
                         }
                         // Home is a fixed sibling viewport, not a variable-height lazy item.
@@ -3137,7 +3354,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // no full-width rail, no additional composer/list height.
                         val bottomTicket = navigation.capture()
                         androidx.compose.animation.AnimatedVisibility(
-                            visible = live && !renderHome && !atBottom && !voice.listening &&
+                            visible = live && !renderHome && !atBottom && !voice.listening && focusMessage == null &&
                                 !modelMenuOpen && !attachOpen && !typingSurface && settingsRoute == null,
                             enter = fadeIn(tween(160)),
                             exit = fadeOut(tween(120)),
@@ -3158,6 +3375,28 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     Modifier.size(20.dp))
                             }
                         }
+                        if (focusMessage != null) {
+                            Box(Modifier.fillMaxSize().zIndex(3f)) {
+                                val relatedReplies = remember(card.msgs, focusMessage.messageRef) {
+                                    relatedReplyRows(card.msgs, focusMessage)
+                                }
+                                ReplyFocusOverlay(focusMessage, relatedReplies,
+                                    liveText = if (awaitingReplySync && streamVisible) streamText.orEmpty() else null,
+                                    pendingConfirmation = awaitingReplySync && !busy,
+                                    thumbnailCache = thumbnailCache, thumbnailIdentity = catalogIdentity,
+                                    thumbnailCurrent = { row ->
+                                        live && drawerCurrent() && navigation.current(dismissTicket, ::identityCurrent) &&
+                                            composerVm.reply.matches(focusReply, currentQuoteOrigin()) &&
+                                            messages.any { it.localId == row.localId && it.attachments == row.attachments }
+                                    },
+                                    onDismiss = ::dismissFocusedReply)
+                            }
+                            BackHandler(enabled = !keyboardUp && !fieldPending && settingsPage == null &&
+                                !modelMenuOpen && !attachOpen && drawerState.currentValue == DrawerValue.Closed &&
+                                drawerState.targetValue == DrawerValue.Closed) {
+                                dismissFocusedReply()
+                            }
+                        }
                     }
                 }
 
@@ -3168,7 +3407,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .graphicsLayer { alpha = if (voice.listening) 0f else 1f }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
-                    renderedReply?.let { selection ->
+                    renderedReply?.takeUnless { replyFocusVisible }?.let { selection ->
                         val target = selection.target
                         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,
                             RoundedCornerShape(12.dp)).padding(horizontal = 12.dp),
@@ -3182,71 +3421,46 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             ToolBtn("取消") { composerVm.reply.clearRendered(selection, currentQuoteOrigin()) }
                         }
                     }
+                    selectedTaskFollowup?.takeIf { renderedReply == null }?.let { selection ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("补充任务 · 下一条文字", color = MaterialTheme.colorScheme.primary,
+                                fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            GhostCircleButton(onClick = {
+                                if (selectedTaskFollowup === selection && currentReply() == null && hostCurrent())
+                                    selectedTaskFollowup = null
+                            }, size = 26.dp, label = "取消补充任务") {
+                                FenverIcon(FenverIcon.Close, MaterialTheme.colorScheme.onSurface,
+                                    Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                    taskFollowupNotice?.let { notice ->
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text(notice.text, fontSize = 12.sp, maxLines = 2,
+                                color = if (notice.error) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f))
+                            GhostCircleButton(onClick = {
+                                if (taskFollowupNotice === notice && hostCurrent()) taskFollowupNotice = null
+                            }, size = 26.dp, label = "关闭任务补充状态") {
+                                FenverIcon(FenverIcon.Close, MaterialTheme.colorScheme.onSurface,
+                                    Modifier.size(14.dp))
+                            }
+                        }
+                    }
                     val bucketAtRender = composer.active
-                    fun composerRenderCurrent() = composer.isActive(bucketAtRender) &&
+                    val editorLeaseAtRender = bucketAtRender.state.editorLease
+                    fun composerRenderCurrent() = bucketAtRender.state.ownsEditor(editorLeaseAtRender) &&
+                        composer.isActive(bucketAtRender) &&
                         quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()
                     val rowsAtRender = composer.rows
                     if (rowsAtRender.isNotEmpty())
                         AttRow(rowsAtRender) { row ->
-                            if (composer.isActive(bucketAtRender) && quoteOriginAtRender == currentQuoteOrigin() && hostCurrent())
-                                bucketAtRender.remove(row.token)
+                            if (composerRenderCurrent()) bucketAtRender.remove(row.token)
                         }
-                    // 接力队列条（网页 .queue-strip 对位）：只有待发才挂；暂停态写在
-                    // 头行按钮上——排队的人要看得见「为什么还没发」和出口在哪。
-                    val qKey = queueKeyOf(sessionId)
-                    val queueTicket = navigation.capture()
-                    val queueIdentity = Prefs.requestIdentity()
-                    fun queueCurrent() = queueIdentity == Prefs.requestIdentity() &&
-                        navigation.current(queueTicket, ::identityCurrent)
-                    val queueItems = relayQueue.items(qKey)
-                    if (queueItems.isNotEmpty()) key(queueIdentity, queueTicket) {
-                        QueueStrip(
-                            items = queueItems,
-                            paused = relayQueue.isPaused(qKey),
-                            onTogglePause = {
-                                if (queueCurrent() && relayQueue.isPaused(qKey)) {
-                                    if (busy && outgoingPreflight.activeTicket?.scope != turnScope()) {
-                                        // Do not unpause a different conversation: the
-                                        // old terminal event cannot resume this bucket.
-                                        setStatus("另一会话仍在生成，请等它结束后继续本会话队列")
-                                    } else {
-                                        relayQueue.resume(qKey)
-                                        if (!busy) maybeRelay(sessionId, sessionEpoch, normal = true)
-                                    }
-                                } else if (queueCurrent()) {
-                                    relayQueue.pause(qKey)
-                                }
-                            },
-                            onEdit = { item ->
-                                // Move the exact queued payload into the existing composer,
-                                // never overwrite an unrelated draft or restore an in-flight item.
-                                if (queueCurrent() && composerRenderCurrent()) {
-                                    if (input.text.isNotEmpty() || composer.rows.isNotEmpty() ||
-                                        currentReply() != null || preparingSend || voice.listening || voice.finalizing) {
-                                        setStatus("请先处理输入框中的草稿，再编辑待发送消息", true)
-                                    } else if (relayQueue.take(qKey, item)) {
-                                        input = TextFieldValue(item.text, selection = TextRange(item.text.length))
-                                        pending = item.attachments
-                                        homeRecommendationFocus = null
-                                        voiceMode = false
-                                        attachOpen = false
-                                        modelMenuOpen = false
-                                        fieldPending = true
-                                    }
-                                }
-                            },
-                            onReorder = { expected, itemId, target ->
-                                queueCurrent() && relayQueue.move(qKey, expected, itemId, target)
-                            },
-                            onDelete = { id ->
-                                if (queueCurrent()) relayQueue.delete(qKey, id)
-                            },
-                            onShowNow = { item ->
-                                if (queueCurrent() && item in relayQueue.items(qKey))
-                                    queueNowConfirm = QueueConfirmation(queueIdentity, queueTicket, item)
-                            },
-                        )
-                    }
+                    // Pending messages are rendered only in the conversation stream.
                     if (showTurnFollowUps) {
                         FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,
                             fromModel = modelTurnPrompts != null, enabled = true,
@@ -3269,16 +3483,34 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         namedSession = sessionId.isNotEmpty(),
                         sameActiveScope = outgoingPreflight.activeTicket?.scope == turnScope(),
                     )
+                    val previousEditor = remember(bucketAtRender) { arrayOf(editorLeaseAtRender) }
+                    val restoreEditorFocus = previousEditor[0] !== editorLeaseAtRender &&
+                        composerHadFocus[0] && (keyboardUp || hardwareTyping)
+                    val latestTyping by rememberUpdatedState(keyboardUp || hardwareTyping)
+                    LaunchedEffect(bucketAtRender, editorLeaseAtRender) {
+                        previousEditor[0] = editorLeaseAtRender
+                        if (restoreEditorFocus) {
+                            withFrameNanos { }
+                            if (composerRenderCurrent() && latestTyping && !voiceMode &&
+                                settingsPage == null && foreground) {
+                                runCatching { inputFocus.requestFocus() }
+                            }
+                        }
+                    }
                     InputCard(
-                        input = input, onInput = { edited ->
-                            if (composer.isActive(bucketAtRender) && quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()) {
+                        input = input, editorLease = editorLeaseAtRender, onInput = { edited ->
+                            if (composerRenderCurrent()) {
                                 homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)
                                 input = edited
                             }
                         },
                         focusRequester = inputFocus,
                         bodyRecommendationFocus = composerFocusAtRender?.mode == HomeRecommendationMode.BODY,
-                        onSendKey = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
+                        replying = renderedReply != null,
+                        onSendKey = {
+                            if (composerRenderCurrent())
+                                sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)
+                        },
                         attachOpen = attachOpen,
                         onToggleAttach = {
                             if (composerRenderCurrent()) { attachOpen = !attachOpen; modelMenuOpen = false }
@@ -3300,7 +3532,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         },
                         showStop = composerStopOwner != null,
                         sendLane = sendLane,
-                        onSend = { sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender) },
+                        onSend = {
+                            if (composerRenderCurrent())
+                                sendFromComposer(input.text, renderedReply, quoteOriginAtRender, composerFocusAtRender)
+                        },
                         canSend = draftReady,
                         voiceMod = voiceHoldMod,
                         voiceMode = voiceMode,
@@ -3312,7 +3547,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         keyboardUp = keyboardUp,
                         openingIme = fieldPending,
                         imeProgress = imeProgress,
-                        onComposerFocus = { focused ->
+                        onComposerFocus = focusChanged@{ focused ->
+                            if (!composerRenderCurrent()) return@focusChanged
                             val lostFocus = composerHadFocus[0] && !focused
                             composerHadFocus[0] = focused
                             if (focused) {
@@ -3331,11 +3567,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         onPickEngine = { if (voiceCurrent(voiceOrigin)) enginePickerOpen = true },
                         voiceTick = voiceGestureTick,
                     )
-                    // 引擎选择弹窗（第 6 轮）：默认引擎连不上自家服务器时，换引擎
-                    // 才是正解。列全部候选 + 跟随系统默认 + 系统语音设置直达。
+                    // 识别引擎选择提供候选、系统默认及系统语音设置入口。
                     if (enginePickerOpen) {
-                        // v0.36.1：组合阶段不查系统服务——候选由上面的 LaunchedEffect
-                        // 在 IO 线程枚举好，这里只读结果；没回来时明说"正在查找"。
+                        // 候选由 IO effect 查询，组合只读结果并提示加载状态。
                         val cands = engineCands ?: emptyList()
                         val manualPkg = Prefs.voiceEnginePkg
                         val manualOn = Prefs.voiceEngineCls.isNotEmpty()
@@ -3417,9 +3651,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         }
                     }
-                    // 语音自检（第 19 轮，小米真机「同意过麦克风还是听不到声音」）：
-                    // 四层逐条摊开说人话——设备有没有识别服务 / 跑的是哪个引擎 /
-                    // 麦克风授权 / 上一次失败长什么样。用户照着念，就不用猜是哪一层。
+                    // 语音诊断依次显示识别服务、引擎、权限及上次错误。
                     if (voiceCheckOpen) {
                         Dialog(onDismissRequest = { voiceCheckOpen = false }) {
                             Surface(shape = RoundedCornerShape(20.dp),
@@ -3491,28 +3723,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         }
                     }
-                    // .model-menu 第 12 轮改版：输入卡下挂的小面板退役，点模型钮改出
-                    // 全屏「选择模型」页（豆包同款，见根层 ModelPickerScreen）。
+                    // .model-menu：模型选择页面位于根层，输入卡不再嵌套弹层。
                 }
             }
-            // 第 13 轮（用户点名全屏版「占据整个屏幕很不美观」）：录音界面收小成
-            // 贴在屏幕底部的圆角卡片；原 composer 在录音期间只停止绘制、不卸载，
-            // 不再依赖卡片高度遮挡圆边。手势锚点仍在输入位那个 Box：卡片不挂
-            // pointerInput、不吃事件，已按下手指的后续事件照常发给锚点。
-            // v0.41（用户真机截图：「语音输入还是没有填满」）：原来这里留了 14dp，
-            // 卡片下面露出一条窗口底色，和卡片自身的表面色是两个色阶，看着就是没铺满。
-            // 现在贴到底，卡片底色改用页面底色（见 VoiceScreen），底下那条导轨也是同一个色，
-            // 视觉上从卡片顶一路连续到屏幕底。
+            // 录音底部卡：composer 只停止绘制、不卸载手势节点；覆盖层不接管手势。底部配色与页面连续且贴屏幕底。
             if (voice.listening) {
                 VoiceScreen(voice.heard, { voice.level }, voiceCancel,
                     Modifier.align(Alignment.BottomCenter))
             }
-            // 修复轮 Minor 6：这层全屏弹层从前只有右上角 × 一个出口——本文件唯一的
-            // BackHandler 属于设置弹层（下面那枚），modelMenuOpen 从来没接返回键，
-            // 真机上按返回可能直接退到会话外面。enabled 必须绑 modelMenuOpen：不绑就是
-            // 常驻吃返回键。收尾走 closeModelMenu()，与 × 同一条路（两份收体会漂移）。
+            // 模型选择页只在打开时拦截返回；与关闭按钮共享 closeModelMenu。
             BackHandler(enabled = modelMenuOpen) { closeModelMenu() }
-            // 点模型钮弹出全屏「选择模型」页（对标图 3）：标题 + 右上 × + 模型清单，当前项 ✓。
+            // 模型入口打开全屏选择界面，包含标题、关闭和当前模型。
             if (modelMenuOpen) {
                 ModelPickerScreen(
                     models = providers.filter { it.usable },
@@ -3527,14 +3748,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         val next = if (modelCardOpen == id) "" else id
                         modelCardOpen = next
                         if (next.isNotEmpty()) {
-                            // 成功那句**不在这里清**：它绑着"我保存的是哪一张"（savedId），
-                            // 由打印它的那张卡消化（网页 Task 9 修复轮 Minor 3 同一判据——
-                            // 切出去看一眼再回来，"已保存"不该凭空消失）。错误那句切卡就清。
+                            // 保存提示按 savedId 绑定并由原卡消费；切卡仅清除错误提示。
                             modelCardError = ""
                             val hit = providers.firstOrNull { it.id == next }
                             val active = currentProviderScope()
                             if (!modelRecords.provenFor(active) && providerRecords.isNotEmpty()) invalidateProviderRecords()
-                            if (hit != null && hit.can_edit && !modelRecords.provenFor(active)) loadProviderRecords()
+                            if (hit != null && consumerCanEditModel(hit.shared, hit.can_edit) &&
+                                !modelRecords.provenFor(active)) loadProviderRecords()
                         }
                     },
                     onToggleManage = { on -> modelManage = on },
@@ -3549,9 +3769,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         closeModelMenu()
                     },
                     onPick = { id ->
-                        // 修复轮 Minor 1：换模型走**同一套**收尾。旧代码这里只关了
-                        // modelMenuOpen ⇒ 换个模型再打开，还是那张卡展开着、
-                        // 还可能重印上一轮那句「已保存/夹小了/失败」。
+                        // 换模型共享关闭逻辑，避免保留旧卡展开态或旧提示。
                         val active = currentProviderScope()?.takeIf { it.sameMountAs(bootProviderScope) } ?: return@ModelPickerScreen
                         val expected = RenewalIdentity(active.owner, active.server, active.generation)
                         val credential = synchronized(Prefs) {
@@ -3573,52 +3791,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     },
                 )
             }
-            // v0.39.x 驾驶舱：点上下文环开账本（弹层）。整理/恢复写 contextDropBySession，
-            // 滑杆写 Prefs.setContextBudget——都落在发送真正吃得到的那张表上。
+            // 上下文面板的整理量与预算均写入实际发送使用的状态。
             if (contextPanelOpen) {
                 ContextPanel(
                     info = ringInfo,
                     providerId = currentProvider()?.id ?: "",
-                    queuedK = queuedK,
                     onBudgetChanged = { ringTick++ },
                     onTidy = { applyContextTidy() },
                     onReset = { resetContextTidy() },
                     onClose = { contextPanelOpen = false },
                 )
-            }
-            // 「立即插话」确认弹层：忙时这一枪的代价是停掉正在生成的回答，必须说破
-            // 并让用户点一次确认；空闲时就是「别排队，现在发」。
-            queueNowConfirm?.let { confirmation ->
-                val item = confirmation.item
-                Dialog(onDismissRequest = { queueNowConfirm = null }) {
-                    Surface(shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
-                        Column(Modifier.fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 14.dp)) {
-                            Text("立即插话", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.onSurface)
-                            Text(item.text, fontSize = 13.sp, maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 8.dp))
-                            Text(if (busy)
-                                    "这会停掉正在生成的回答，然后把这条发出去；剩下待发的先暂停。"
-                                else
-                                    "现在没在生成，这条会直接发出去。",
-                                fontSize = 12.sp, color = text3Color())
-                            Row(Modifier.fillMaxWidth().padding(top = 10.dp),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                ActionPill("取消", onClick = { queueNowConfirm = null },
-                                    filled = false)
-                                ActionPill("确认插话", onClick = {
-                                    queueNowConfirm = null
-                                    sendQueuedNow(confirmation)
-                                })
-                            }
-                        }
-                    }
-                }
             }
             // 断网小卡片：顶部居中悬浮，不占布局不推内容；今日静音过就不出
             if (NetMinder.show()) {
@@ -3658,7 +3840,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    // The avatar and drawer gear use this single opaque host and real settings root.
+    // The avatar and drawer gear use this single opaque host with distinct entry routes.
     // Keep it mounted across child navigation, including account-details and accounts.
     if (accountPageHostVisible(displayedRoute, settingsOwnerCurrent) && displayedRoute != null) {
         Dialog(onDismissRequest = { /* Route-specific BackHandler owns dismissal. */ },
@@ -3708,10 +3890,68 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     variantRouteToken = displayedRoute,
                     variantRouteCurrent = { settingsRoute === displayedRoute && drawerCurrent() },
                     accountAvatar = avatarController,
+                    scheduledTarget = scheduledTarget.takeIf { displayedRoute.page == "automations" },
+                    onOpenRelatedAutomationChat = { targetSid ->
+                        val from = navigation.capture()
+                        fun sameAutomationRoute() = displayedRoute === settingsRoute && drawerCurrent() &&
+                            navigation.current(from, ::identityCurrent) && displayedRoute.page == "automations"
+                        if (sameAutomationRoute()) scope.launch {
+                            try {
+                                val canonical = Api.getSession(targetSid, catalogIdentity)
+                                if (sameAutomationRoute() && canonical.session_id == targetSid) {
+                                    setSettingsPage(null)
+                                    closeDrawer()
+                                    scheduledTarget = null
+                                    openSession(targetSid)
+                                }
+                            } catch (ce: CancellationException) { throw ce }
+                            catch (e: Exception) {
+                                if (sameAutomationRoute()) setStatus("相关聊天不可用，请刷新后重试。", true)
+                            }
+                        }
+                    },
+                    taskSessionId = sessionId.takeIf {
+                        it.isNotBlank() && !sessionLoading && !historyWritesBlocked()
+                    },
+                    onSupplementTask = { taskId ->
+                        val ticket = navigation.capture()
+                        val providerId = currentProvider()?.id.orEmpty()
+                        fun sameSelectionRoute() = displayedRoute === settingsRoute && drawerCurrent() &&
+                            navigation.current(ticket, ::identityCurrent) &&
+                            currentProvider()?.id == providerId && Prefs.requestIdentity() == catalogIdentity
+                        fun draftReadyForSupplement() = input.text.isBlank() &&
+                            composer.rows.isEmpty() && currentReply() == null &&
+                            selectedTaskFollowup == null && !preparingSend && !historyWritesBlocked()
+                        if (sameSelectionRoute() && draftReadyForSupplement()) {
+                            scope.launch {
+                                val target = try {
+                                    taskFollowupRepository.select(taskId, ticket.sessionId, providerId) {
+                                        sameSelectionRoute()
+                                    }
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { null }
+                                if (!sameSelectionRoute() || !draftReadyForSupplement()) return@launch
+                                setSettingsPage(null)
+                                closeDrawer()
+                                if (target == null) {
+                                    setStatus("任务与当前会话或模型不一致，未选择补充目标", true)
+                                } else {
+                                    selectedTaskFollowup = SelectedTaskFollowup(target)
+                                    taskFollowupNotice = null
+                                    fieldPending = true
+                                }
+                            }
+                        } else if (sameSelectionRoute()) {
+                            setSettingsPage(null)
+                            closeDrawer()
+                            setStatus("请先处理当前草稿，再选择补充任务", true)
+                        }
+                    },
                     onEditAccountAvatar = ::openAccountAvatar,
                     onRefreshAccountAvatar = ::refreshAccountAvatar,
                     onOpenPage = { destination ->
                         if (settingsRoute === displayedRoute && avatarController.editor == null && drawerCurrent()) {
+                            if (destination == "automations") scheduledTarget = null
                             setSettingsPage(if (destination == null) settingsBackDestination(displayedRoute.page)
                                 else settingsDestination(displayedRoute.page, destination))
                         }
@@ -3721,6 +3961,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // still allow its current-route re-auth flow after that clear.
                         if (settingsRoute === displayedRoute &&
                             avatarController.editor == null && (mode == "login" || drawerCurrent())) {
+                            if (mode == "register" && drawerCurrent()) composerVm.captureForAccountAddition()
                             setSettingsPage(null)
                             closeDrawer()
                             onRequireAuth(mode)
@@ -3824,6 +4065,8 @@ internal fun FollowUpSuggestions(prompts: List<String>, fromModel: Boolean, enab
             Box(Modifier.heightIn(min = 48.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(scheme.surface)
+                .then(if (enabled) Modifier.border(1.dp, FenverTokens.ControlOutline, RoundedCornerShape(16.dp))
+                    else Modifier)
                 .then(if (enabled) Modifier.clickable(onClickLabel = "填入输入框") { onSuggestion(text) }
                     else Modifier.clearAndSetSemantics {})
                 .padding(horizontal = 14.dp, vertical = 8.dp),
@@ -3846,7 +4089,7 @@ private fun AttRow(items: List<DraftAttachmentRow<AttItem>>, onRemove: (DraftAtt
                 RoundedCornerShape(10.dp))
                 .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
                     RoundedCornerShape(10.dp))
-                .padding(start = 6.dp, end = 8.dp, top = 5.dp, bottom = 5.dp),
+                .padding(start = 6.dp, end = 4.dp, top = 1.dp, bottom = 1.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box(Modifier.size(30.dp).background(hoverBg(), RoundedCornerShape(6.dp)),
@@ -3860,7 +4103,9 @@ private fun AttRow(items: List<DraftAttachmentRow<AttItem>>, onRemove: (DraftAtt
                     modifier = Modifier.widthIn(max = 110.dp))
                 Text(a.ready?.let { fmtSize(it.size) } ?: a.failure?.display ?: "上传中",
                     fontSize = 11.sp, color = if (a.failed) MaterialTheme.colorScheme.error else text3Color())
-                Box(Modifier.size(40.dp).clickable(onClickLabel = "移除附件") { onRemove(a) },
+                Box(Modifier.size(48.dp)
+                    .clickable(role = Role.Button, onClickLabel = "移除附件") { onRemove(a) }
+                    .semantics { contentDescription = "移除附件：${a.label}" },
                     contentAlignment = Alignment.Center) {
                     FenverIcon(FenverIcon.Close, text3Color(), Modifier.size(14.dp))
                 }
@@ -3923,12 +4168,8 @@ private fun ChatTopNavigation(sessionTitle: String, modelName: String?, accountN
     }
 }
 
-/* ---------------- 输入卡（第 12 轮真机反馈：豆包三态输入区） ----------------
- * 收起态一行：[声纹] [发消息或按住说话…] [＋]；
- * 单点展开两行：上行「输入消息…」文本区，下行 [声纹] [模型钮] [＋] [发送/停止]。
- * 声纹钮=语音模式开关（切语音换键盘图标+主色）；模型钮点开全屏「选择模型」页。
- * 占位符跟着键盘走：键盘没起「发消息或按住说话…」（长按即说），起了「输入消息…」。
- * 录音中整屏由 VoiceScreen 接管（见 ChatScreen 根层），输入位只留手势锚点。 */
+/* ---------------- 输入卡 ----------------
+ * 收起与展开复用同一组语音和附件控制，输入态由草稿与焦点决定。录音期间保留原输入手势节点，由底部录音卡绘制反馈。 */
 
 /* One 48dp touch target, smaller visual circle: primary send stands out, while the
  * other tools stay quiet. Press/rotation affects the painted icon, not the touch target. */
@@ -3947,7 +4188,7 @@ private fun GhostCircleButton(onClick: () -> Unit, size: Dp, rotation: Float = 0
         Box(Modifier.size(size)
             .graphicsLayer { scaleX = scale; scaleY = scale; rotationZ = rotation }
             .background(fill ?: if (pressed) scheme.secondaryContainer else scheme.surface, CircleShape)
-            .border(1.dp, if (fill == scheme.primary) scheme.primary else scheme.outline, CircleShape),
+            .border(1.dp, if (fill == scheme.primary) scheme.primary else FenverTokens.ControlOutline, CircleShape),
             contentAlignment = Alignment.Center) { content() }
     }
 }
@@ -3962,6 +4203,8 @@ private fun ActionPill(text: String, onClick: () -> Unit, filled: Boolean = true
     Box(Modifier.graphicsLayer { scaleX = scale; scaleY = scale }
         .clip(RoundedCornerShape(12.dp))
         .background(if (filled) scheme.primaryContainer else scheme.surfaceVariant)
+        .then(if (!filled) Modifier.border(1.dp, FenverTokens.ControlOutline, RoundedCornerShape(12.dp))
+            else Modifier)
         .clickable(interactionSource = interaction, indication = null, onClick = onClick)
         .heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 7.dp),
         contentAlignment = Alignment.Center) {
@@ -3971,7 +4214,7 @@ private fun ActionPill(text: String, onClick: () -> Unit, filled: Boolean = true
     }
 }
 
-/* 引擎选择弹窗的一行（第 6 轮）：左侧实心小圆点标"当前在用"，与图标族同手筋。 */
+/* 识别引擎行使用实心圆点表示当前选项。 */
 @Composable
 private fun EngineRow(name: String, selected: Boolean = false, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -3989,177 +4232,11 @@ private fun EngineRow(name: String, selected: Boolean = false, onClick: () -> Un
     }
 }
 
-/* ---------------- 接力队列条（v0.39.x 驾驶舱 Task 7） ----------------
- * 队列内容全是用户自己刚打的纯文本：一律 Compose Text/BasicTextField 渲染，
- * 不引入任何内嵌浏览视图、不拼标记语言。空队列由调用方整块不挂；暂停态
- * 明写在头行（"已暂停"+继续按钮），别让排队的人以为界面卡死。 */
-/** A drag previews an immutable ordered snapshot. A concurrent dispatch,
- * delete, edit or session switch invalidates the drag rather than resurrecting it. */
-private data class QueueDrag(
-    val expected: List<QueuedMsg>, val from: Int, val initialScroll: Int, val delta: Float = 0f,
-) {
-    fun translation(rowHeight: Float, scroll: Int): Float =
-        (delta + scroll - initialScroll).coerceIn(-from * rowHeight,
-            (expected.lastIndex - from) * rowHeight)
-    fun target(rowHeight: Float, scroll: Int): Int =
-        (from + kotlin.math.round(translation(rowHeight, scroll) / rowHeight).toInt())
-            .coerceIn(0, expected.lastIndex)
-}
-
-@Composable
-private fun QueueStrip(items: List<QueuedMsg>, paused: Boolean,
-                       onTogglePause: () -> Unit, onEdit: (QueuedMsg) -> Unit,
-                       onReorder: (List<QueuedMsg>, String, Int) -> Boolean,
-                       onDelete: (String) -> Unit, onShowNow: (QueuedMsg) -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    val scroll = rememberScrollState()
-    val rowHeight = with(LocalDensity.current) { 48.dp.toPx() }
-    val actionWidth = with(LocalDensity.current) { 144.dp.toPx() }
-    var viewportHeight by remember { mutableIntStateOf(0) }
-    var drag by remember { mutableStateOf<QueueDrag?>(null) }
-    val latestItems by rememberUpdatedState(items)
-    val latestReorder by rememberUpdatedState(onReorder)
-    LaunchedEffect(items) {
-        if (drag?.expected != items) drag = null
-    }
-    // While held at an edge, scroll through longer queues. Only the preview
-    // moves; actual dispatch order changes once, on a validated gesture-up.
-    LaunchedEffect(drag?.expected, drag?.from) {
-        while (drag != null) {
-            withFrameNanos { }
-            val d = drag ?: break
-            if (d.expected != latestItems) { drag = null; break }
-            val viewport = viewportHeight.toFloat()
-            val center = (d.from + .5f) * rowHeight + d.translation(rowHeight, scroll.value) - scroll.value
-            if (viewport > 0f) {
-                when {
-                    center < rowHeight * .45f -> scroll.scrollBy(-rowHeight / 8)
-                    center > viewport - rowHeight * .45f -> scroll.scrollBy(rowHeight / 8)
-                }
-            }
-        }
-    }
-    FenverSurface(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-        color = scheme.surface,
-        border = BorderStroke(1.dp, scheme.outline),
-        shape = RoundedCornerShape(16.dp),
-    ) {
-        Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text("${items.size} 条待发送", fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold, color = scheme.onSurface,
-                    modifier = Modifier.weight(1f).padding(start = 4.dp))
-                if (paused) {
-                    ActionPill("继续发送", onClick = onTogglePause)
-                } else {
-                    ActionPill("暂停", onClick = onTogglePause, filled = false)
-                }
-            }
-            Column(Modifier.fillMaxWidth().heightIn(max = 192.dp)
-                .onSizeChanged { viewportHeight = it.height }
-                .verticalScroll(scroll, enabled = drag == null)) {
-                items.forEachIndexed { index, item -> key(item.id) {
-                    val active = drag?.takeIf { it.expected == items }
-                    val from = active?.from
-                    val target = active?.target(rowHeight, scroll.value)
-                    val dragged = from == index
-                    val translation = when {
-                        dragged -> active?.translation(rowHeight, scroll.value) ?: 0f
-                        from != null && target != null && index > from && index <= target -> -rowHeight
-                        from != null && target != null && index < from && index >= target -> rowHeight
-                        else -> 0f
-                    }
-                    Box(Modifier.fillMaxWidth().height(48.dp).zIndex(if (dragged) 1f else 0f)
-                        .pointerInput(item.id, rowHeight, actionWidth) {
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = { offset ->
-                                    val expected = latestItems
-                                    val initial = expected.indexOfFirst { it.id == item.id }
-                                    if (initial >= 0 && offset.x < size.width - actionWidth) {
-                                        drag = QueueDrag(expected, initial, scroll.value)
-                                    }
-                                },
-                                onDrag = { change, amount ->
-                                    val d = drag
-                                    if (d != null && d.expected[d.from].id == item.id) {
-                                        if (d.expected != latestItems) drag = null
-                                        else {
-                                            change.consume()
-                                            drag = d.copy(delta = d.delta + amount.y)
-                                        }
-                                    }
-                                },
-                                onDragEnd = {
-                                    val d = drag
-                                    if (d != null && d.expected[d.from].id == item.id) {
-                                        if (d.expected == latestItems)
-                                            latestReorder(d.expected, item.id, d.target(rowHeight, scroll.value))
-                                        drag = null
-                                    }
-                                },
-                                onDragCancel = { drag = null },
-                            )
-                        }) {
-                        Row(Modifier.fillMaxSize()
-                            .graphicsLayer { translationY = translation }
-                            .background(if (dragged) scheme.secondaryContainer else scheme.surface,
-                                RoundedCornerShape(10.dp)),
-                            verticalAlignment = Alignment.CenterVertically) {
-                            Box(Modifier.size(24.dp).semantics {
-                                contentDescription = "长按拖动调整发送顺序"
-                                customActions = listOfNotNull(
-                                    if (index > 0) CustomAccessibilityAction("向前移动") {
-                                        latestReorder(items, item.id, index - 1)
-                                    } else null,
-                                    if (index < items.lastIndex) CustomAccessibilityAction("向后移动") {
-                                        latestReorder(items, item.id, index + 1)
-                                    } else null,
-                                )
-                            }, contentAlignment = Alignment.Center) {
-                                Canvas(Modifier.size(16.dp)) {
-                                    for (column in 0..1) for (row in 0..2)
-                                        drawCircle(scheme.onSurfaceVariant, radius = size.width * .07f,
-                                            center = Offset(size.width * (.35f + column * .3f),
-                                                size.height * (.2f + row * .3f)))
-                                }
-                            }
-                            Column(Modifier.weight(1f).padding(end = 4.dp)) {
-                                Text(item.text.ifBlank { if (item.attachments.isNotEmpty()) "附件" else "" },
-                                    fontSize = 13.sp, color = scheme.onSurface,
-                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (item.attachments.isNotEmpty())
-                                    Text("${item.attachments.size} 个附件", fontSize = 11.sp,
-                                        maxLines = 1, color = text3Color())
-                            }
-                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "立即插话", onClick = {
-                                onShowNow(item)
-                            }) {
-                                FenverIcon(FenverIcon.ArrowUp, scheme.onSurfaceVariant, Modifier.size(17.dp))
-                            }
-                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "编辑排队消息", onClick = {
-                                onEdit(item)
-                            }) {
-                                FenverIcon(FenverIcon.Edit, scheme.onSurfaceVariant, Modifier.size(17.dp))
-                            }
-                            GhostCircleButton(size = 28.dp, fill = scheme.surfaceVariant, label = "删除排队消息", onClick = {
-                                onDelete(item.id)
-                            }) {
-                                FenverIcon(FenverIcon.Trash, scheme.onSurfaceVariant, Modifier.size(17.dp))
-                            }
-                        }
-                    }
-                } }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
+private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFieldValue) -> Unit,
                       focusRequester: FocusRequester,
-                      bodyRecommendationFocus: Boolean,
+                      bodyRecommendationFocus: Boolean, replying: Boolean,
                       onSendKey: () -> Unit,
                       attachOpen: Boolean, onToggleAttach: () -> Unit,
                       status: String, statusErr: Boolean,
@@ -4185,16 +4262,13 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     val controlIconSize = controlMetrics.iconDp.dp
     val controlGap = controlMetrics.gapDp.dp
     val view = LocalView.current
-    // 第 17 轮（用户验收改判：「粘贴的UI不好看，希望它小一点并且位置跟着光标」）：
-    // 第 15 轮的 PopupMenu 竖排大列表换紧凑胶囊 PopupWindow，弹在光标正上方
-    // （见 PopupTextToolbar）。只罩输入框这一层，别处文本域不受牵连。
+    // 文字工具条使用紧凑光标附近 PopupWindow，仅覆盖此输入区域。
     val toolbarBg = scheme.inverseSurface.toArgb()
     val toolbarFg = scheme.inverseOnSurface.toArgb()
     val nativeToolbar = remember(view, toolbarBg, toolbarFg) {
         PopupTextToolbar(view, toolbarBg, toolbarFg)
     }
-    // v0.28.3（真机「空框长按没粘贴」兜底，见 pasteBackstop 注释）：键盘起+空框+
-    // 语音闸门不在位时，长按归文本框自家链条；链条哑了（工具条没弹起）才补位。
+    // 键盘显示、空框、语音门控关闭时，文本长按链未弹工具条才由粘贴观察器补位。
     val latestInput by rememberUpdatedState(input)
     // The paste popup needs only the latest position on demand. Geometry changes
     // every inset frame but must not write to the Compose snapshot.
@@ -4202,10 +4276,10 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     // The running reply owns its progress; it must not expand an empty
     // composer. Typing, a draft (including attachment-only) or IME opens it.
     val expanded = composerExpanded(keyboardUp, openingIme, input.text.isNotEmpty() || canSend)
-    // 语音闸门在位就不挂文本框（第 10 轮零键盘闪机制原样保留）：没框就没焦点可抢。
+    // 语音门控生效时不挂载文本框，防止抢焦点。
     val gateOn = voiceMode || voiceArmed || voiceLive
-    // 用户要求收起、展开文字输入都用简短品牌占位，长按说明只留在可访问语义。
-    val inputPlaceholder = if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"
+    // 收起与展开共享简短输入占位，长按说明由可访问语义提供。
+    val inputPlaceholder = if (replying) "回复" else if (bodyRecommendationFocus) "围绕此内容展开对话" else "问问 Fenver"
     // The editable line and hint share the same font metrics and content origin.
     // Keep the field's outer padding only once; an independently padded hint
     // used to appear 7dp below and 6dp to the right of its own caret.
@@ -4214,9 +4288,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
         platformStyle = PlatformTextStyle(includeFontPadding = false))
     val pasteGuardMod = Modifier.pasteBackstop(
         toolbar = nativeToolbar,
-        // 「键盘起 + 空框 + 语音闸门不在位」三条件原样保留（只在键盘竖着、文本框真的
-        // 挂出来的时候才可能弹粘贴）。第 19 轮空框长按改归语音后，两者靠 voiceTick
-        // 分流：这一按期间语音真的开起来了，兜底观察器整趟让位。
+        // 粘贴补位只适用于键盘显示的空文本框、语音门控关闭；voiceTick 变化表示语音已接管。
         eligible = { !gateOn && keyboardUp && !voiceMode && latestInput.text.isEmpty() },
         anchorRect = { fieldRect[0] },
         voiceTick = { voiceTick },
@@ -4236,11 +4308,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     ) {
         Column(Modifier.padding(horizontal = controlMetrics.horizontalPaddingDp.dp,
             vertical = controlMetrics.verticalPaddingDp.dp)) {
-            // 输入位行：锚点 Box 三态同一个节点——收起/展开切换不销毁它，
-            // 已按下的手指不会半路丢录音状态机（第 11 轮锚点槽位教训）。
-            // The field mounts on the existing explicit focus intent, but the single
-            // voice/attachment control pair follows the IME's measured animation.
-            // No duplicate rows, competing timer, or extra inset padding.
+            // 输入锚点在三态共享同一节点，不销毁按下中的语音手势。文本框响应明确焦点意图；按钮随 IME 测量动画移动，不重复布局或引入额外 inset。
             Layout(
                 modifier = Modifier.fillMaxWidth(),
                 content = {
@@ -4270,6 +4338,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                         } else {
                             CompositionLocalProvider(
                                 LocalTextToolbar provides nativeToolbar) {
+                            key(editorLease) {
                             BasicTextField(
                                 value = input, onValueChange = onInput,
                                 textStyle = composerTextStyle,
@@ -4280,7 +4349,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                     // A newly focused text field (also when a draft already exists)
                                     // cancels older delayed hides. Focus is NOT keyboard visibility.
                                     .onFocusChanged { onComposerFocus(it.isFocused) }
-                                    // v0.28.3：兜底粘贴弹胶囊要贴着框——把根坐标量下来备着
+                                    // 粘贴补位需要输入框根坐标以定位工具条。
                                     .onGloballyPositioned { fieldRect[0] = it.boundsInRoot() },
                                 // 网页：Enter 发送、Shift+Enter 换行。手机键盘对位：Send 键=发送，
                                 // 键盘上的回车/换行键照常插入换行（Gboard 上 Shift 语义由键面自己给）。
@@ -4296,6 +4365,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                                     }
                                 },
                             )
+                            }
                             }
                         }
                     }
@@ -4318,8 +4388,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                         }
                         if (canSend && expanded && sendLane != ComposerSendLane.BLOCKED) {
                             GhostCircleButton(onClick = onSend, size = controlSize,
-                                fill = scheme.primary, label = if (sendLane == ComposerSendLane.DIRECT)
-                                    "发送消息" else "加入接力队列") {
+                                fill = scheme.primary, label = "发送消息") {
                                 FenverIcon(FenverIcon.ArrowUp, scheme.onPrimary, Modifier.size(controlIconSize))
                             }
                         }
@@ -4358,19 +4427,14 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
                     actions.placeRelative(width - actions.width, controlY(actions.height))
                 }
             }
-            // 语音修复行（第 5 轮点名开麦 → 第 6 轮加换引擎）：真机证明这台手机的
-            // 病根是引擎连不上自家服务器，不是麦克风——「换个语音引擎」排第一位，
-            // 开麦入口降级为辅助。三枚胶囊用 FlowRow 摊开，窄屏换行不挤没。
+            // 语音异常时显示帮助入口，由帮助面板处理权限与引擎选择。
             if (voiceHintOn) {
                 Row(Modifier.fillMaxWidth().padding(top = 6.dp),
                     horizontalArrangement = Arrangement.End) {
                     ActionPill(onClick = onPickEngine, text = "语音帮助", filled = false)
                 }
             }
-            // 状态条：6 秒自收（见 ChatScreen 的 LaunchedEffect），不再常驻挡视线
-            //（第 4 轮真机反馈）。模型胶囊第 12 轮起搬进展开态下行（豆包同款 Auto 钮），
-            // Normal generation is already presented in the assistant reply;
-            // only actionable notices/errors belong in the composer.
+            // 状态提示定时收起。生成进度由助手消息呈现，输入卡仅显示可操作提示及错误。
             if (status.isNotEmpty() && (statusErr || status != "生成中…")) {
                 Text(status, Modifier.fillMaxWidth().padding(top = 6.dp),
                     fontSize = 12.sp, maxLines = 2,
@@ -4380,17 +4444,7 @@ private fun InputCard(input: TextFieldValue, onInput: (TextFieldValue) -> Unit,
     }
 }
 
-/* 第 15 轮起长按菜单不再是 Compose 自绘气泡（点外面不关）。第 15 轮的壳是系统
- * PopupMenu——原生但长相是贴控件角落的竖排大列表；第 17 轮用户验收改判：
- * 「这次改的不错，保持，但是这个粘贴的UI不好看，而且我希望它小一点并且位置是
- * 跟着光标的」。换紧凑胶囊 PopupWindow：横排一行 13sp 小字、10dp 圆角深色卡片
- * （inverseSurface 配色，和系统文本选择条一个味道）、带投影；位置直接用文本框
- * 递来的光标/选区 rect。第 18 轮再收（真机：「粘贴离光标还是有点远」）：多行
- * 选区的 rect 是整个大框，按顶边定位选区长就飘远——改锚选区末端把手：贴 rect
- * 右缘、悬最后一行上方；放不下翻到下方。
- * 非 focusable：不抢输入框焦点、键盘不收；点外面自动收（outsideTouchable）、
- * 选一项即关。动作仍走文本框原回调——只换壳不改行为。接口形状照 BOM 2024.06.00
- * （Compose 1.6.8）的 showMenu(rect, 四个可空回调)；新版才换 textActions/showToolbar 名。 */
+/* 文字工具条使用非 focusable PopupWindow，紧凑横排且保持输入焦点和键盘。按光标或选区末端坐标定位，空间不足则翻到下方。点外部或选择动作后关闭；动作沿用文本框原回调。接口适配当前 Compose TextToolbar。 */
 internal class PopupTextToolbar(
     private val view: View,
     private val bgColor: Int,
@@ -4434,10 +4488,7 @@ internal class PopupTextToolbar(
         val w = row.measuredWidth
         val h = row.measuredHeight
         val screenW = ctx.resources.displayMetrics.widthPixels
-        // 第 18 轮（真机：「粘贴离光标还是有点远」+截图）：多行选区递来的 rect
-        // 是整个选区的大框，第 17 轮按 rect 顶边定位——选区长就飘得远。改锚到
-        // 选区末端（绿色把手所在）：横向贴着 rect 右缘、纵向悬在最后一行上方，
-        // 和系统把手工具条同落点；单光标 rect 本来就小，行为不变照样贴光标。
+        // 多行选区 rect 按末端位置定位：横向贴右缘，纵向位于最后一行上方；单光标亦适用。
         val x = (rect.right - w - 6f * dp)
             .coerceAtMost(screenW - w - 8f * dp)
             .coerceAtLeast(8f * dp)
@@ -4460,20 +4511,7 @@ internal class PopupTextToolbar(
         get() = if (popup != null) TextToolbarStatus.Shown else TextToolbarStatus.Hidden
 }
 
-/* v0.28.3（真机反馈「在这个界面长按怎么没有粘贴了」+截图：键盘起、空框）：
- * Compose 1.6.8 的长按链条里，「粘贴」一项被 clipboardManager.hasText() 把关——
- * 它只认 text/plain 这一种 MIME。国产 ROM 上不少 App 复制出来的剪贴板带的是
- * 自定义/非标准 MIME（内容其实是文字），hasText() 说不算，于是 showMenu 收到
- * 四个全 null 的回调，胶囊静默不弹，用户眼里就是"长按没反应、粘贴没了"。
- * 另一条可疑路径是整条长按链在个别 ROM 上压根没触发（同样无声无息）。
- *
- * 兜底观察器与 voiceHold 同款姿势：挂在输入位锚点 Box 上、PointerEventPass.Final
- * 收事件、一口不吃——文本框自己的正常链照常跑；只有"长按抬手后工具条仍未弹起"
- * （status != Shown，子节点 Main 段先于父节点 Final 段处理同一记 up，判定时机
- * 天然靠后）才补位：直接读平台剪贴板（coerceToText 能把非标准 MIME 里的文字
- * 硬取出来），复用同一只 PopupTextToolbar 弹「粘贴」，插入走 onInput 光标位。
- * 只管空框长按这一被点名的场景：框里有字时长按选词出剪切/复制/粘贴，那条链
- * 的判定不经过 hasText 门（复制项由选区决定），没有同样的哑点。 */
+/* 粘贴补位：当前 Compose hasText 只识别标准文本 MIME，非标准文本可能返回空动作。观察器在 PointerEventPass.Final 不消费普通手势；仅在空框长按释放后工具条仍未显示、且语音未接管时，使用平台 coerceToText 与原输入回调定位粘贴。非空选区沿用系统工具条。 */
 @Composable
 private fun Modifier.pasteBackstop(
     toolbar: PopupTextToolbar,
@@ -4492,9 +4530,7 @@ private fun Modifier.pasteBackstop(
         val holdMs = viewConfiguration.longPressTimeoutMillis
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = false)
-            // 第 19 轮：空文本框的长按现在一律归语音（voiceHold 的 enabled 不再让键盘）。
-            // 两个 pointerInput 挂在同一个节点上，谁先看到抬手不定——所以拿"这一按期间
-            // 语音有没有真的开起来"当判据（计数在 voice.start() 那一刻 +1），不赌时序。
+            // 空框长按竞争由实际 voice.start 时递增的计数判定；不依赖两个 pointerInput 看到释放的先后。
             val tickAtDown = tickRef.value()
             if (!eligibleRef.value()) return@awaitEachGesture
             // 一趟循环等这一指头真正离开：滑出/丢指/取消都拿不到干净的抬手，直接让位。
@@ -4533,11 +4569,8 @@ private fun readClipText(ctx: android.content.Context): String? {
     return t
 }
 
-/* ---------------- v0.39.x 驾驶舱 Task 6：上下文环与账本（原生 Compose） ----------------
- * 网页版是 conic-gradient + aria-label；Compose 这边用 Canvas 画弧 + semantics 标签，
- * 颜色全部吃既有 colorScheme（≥70% error / 其余 primary，网页的 --fv-warn 本来就是
- * 空头支票落到 --danger，这里不新增 token）。动态文本一律 Text/semantics 字面量——
- * 模型名、账本读数是服务端或本机原文，绝不拼 HTML/注解字符串往界面里塞。 */
+/* ---------------- 上下文用量 ----------------
+ * Canvas 绘制用量弧并提供 semantics；配色来自 colorScheme，模型名及用量以文本展示，不拼接标记语言。 */
 @Composable
 private fun ContextRing(pct: Int, usedK: Int, budgetK: Int, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -4559,7 +4592,7 @@ private fun ContextRing(pct: Int, usedK: Int, budgetK: Int, onClick: () -> Unit)
  * usage 时才说——客户端不猜服务端注入了什么）、预算滑杆（写 Prefs.setContextBudget，
  * 与 outbound 同源）、「轻量整理」「恢复」（写 contextDropBySession，实发真的少）。 */
 @Composable
-private fun ContextPanel(info: ContextRingInfo, providerId: String, queuedK: Int,
+private fun ContextPanel(info: ContextRingInfo, providerId: String,
                          onBudgetChanged: () -> Unit, onTidy: () -> Unit,
                          onReset: () -> Unit, onClose: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -4574,8 +4607,9 @@ private fun ContextPanel(info: ContextRingInfo, providerId: String, queuedK: Int
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("上下文账本", fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
                         color = scheme.onSurface, modifier = Modifier.weight(1f))
-                    Box(Modifier.size(32.dp).clip(CircleShape)
-                        .clickable(onClick = onClose), contentAlignment = Alignment.Center) {
+                    Box(Modifier.size(48.dp).clip(CircleShape)
+                        .clickable(role = Role.Button, onClick = onClose)
+                        .semantics { contentDescription = "关闭上下文账本" }, contentAlignment = Alignment.Center) {
                         FenverIcon(FenverIcon.Close, scheme.onSurfaceVariant, Modifier.size(18.dp))
                     }
                 }
@@ -4609,10 +4643,6 @@ private fun ContextPanel(info: ContextRingInfo, providerId: String, queuedK: Int
                     Text("本轮发送已从最早处切掉 ${info.dropped} 条；历史原文未动。",
                         fontSize = 12.sp, color = text3Color(),
                         modifier = Modifier.padding(bottom = 8.dp))
-                    // 待发是附注不是实发：接力队列的 K 不进 usedK/pct 那条公式。
-                    if (queuedK > 0)
-                        Text("待发 +${queuedK}K（接力队列）", fontSize = 12.sp,
-                            color = text3Color(), modifier = Modifier.padding(bottom = 6.dp))
                     Text("预算 $k/${hi}K", fontSize = 13.sp, color = scheme.onSurface,
                         modifier = Modifier.padding(bottom = 2.dp))
                     Slider(value = k.toFloat(),
@@ -4640,9 +4670,7 @@ private fun ContextPanel(info: ContextRingInfo, providerId: String, queuedK: Int
     }
 }
 
-/* 模型切换钮（ⒶAuto）：第 13 轮起收起态也挂——用户点名「不然我进去了怎么找到」，
- * 就贴在 ＋ 左边；展开态下行照旧。点开全屏「选择模型」页（ModelPickerScreen）。
- * 外观收编到 FenverChip，触控区与顶栏那枚同源。 */
+/* 模型切换控件打开根层选择页，使用 FenverChip 与顶栏统一的触控样式。 */
 @Composable
 private fun ModelChip(chipModel: String, onToggleChip: () -> Unit) {
     FenverChip(
@@ -4654,14 +4682,8 @@ private fun ModelChip(chipModel: String, onToggleChip: () -> Unit) {
     )
 }
 
-/* ---------------- v0.39.x 驾驶舱 Task 10：模型卡 / 模型管理（与网页 Task 9 同一把尺） ----------------
- * 三态只认服务端派生的 thinking_status（providers._thinking_status），界面不按模型名猜；
- * 本版白名单只有 none ⇒ 所有 supports_thinking=true 的条目结构上都是 unverified，
- * 卡上没有任何「已开启」的说法，verified 一支今天不可达但代码路径要在（P0c 补 verified
- * 旗标后自动可用）。预算与思考偏好都只在本机（Prefs 那两张 map），与上下文面板同一份，
- * 卡片绝不另存一份真相。能力 PUT 是全量语义：body 每一格来自 /v1/me/providers。
- * 窄屏纪律：整页 fillMaxSize + 一列 verticalScroll，卡贴在行下面跟着滚，不开第二层弹窗、
- * 也不给固定高度（本 App 是 adjustResize，键盘与导航条会挤，写死高度就是撑破视口）。 */
+/* ---------------- 模型选择与管理 ----------------
+ * 思考状态只认服务端派生字段，不按模型名猜测。预算及偏好复用 Prefs，能力全量 PUT 使用当前所有者的完整记录；窄屏管理页使用可滚动布局，不另开嵌套弹窗。 */
 
 /** 三态文案（与网页 thinkingStatusLabel 逐字同值）：verified 说的是「参数形状已核实」，
  *  不是「这个模型一定支持思考」，所以措辞落在"可切换强度"。 */
@@ -4675,7 +4697,7 @@ private fun thinkingStatusLabel(status: String): String = when (status) {
 private fun thinkingStateReason(status: String): String = when (status) {
     "unsupported" -> "这个模型没有思考能力，所以开关不给点。"
     "unverified" -> "这个模型标了支持思考，但参数配方还未核实（本版服务端白名单只有 none）：" +
-        "现在把开关打开也发不出去，所以这里禁用，核实通过后（P0c）这一栏自动能用。"
+        "现在把开关打开也发不出去，所以这里禁用，核实通过后这一栏自动能用。"
     else -> ""
 }
 
@@ -4734,10 +4756,7 @@ private fun thinkingStaleLevelNote(item: ModelInfo?): String {
     return head + "这一轮按默认档「$willSend」发（且只在服务端说这条记录已核实时才发）。"
 }
 
-/* 档位标签：只清洗（去空/去重）**不截断**——界面悄悄砍掉第 4 档等于把"没配上"演成
- * "配上了"，长度上限由服务端拒收并把那句理由写在卡上。分隔符与后端 _clean_levels 同尺：
- * 后端拿到的已经是列表、对每项只 strip，从不按空格劈开一项，所以这里也不能把 \s 当分隔符
- * （网页 Task 9 的 Minor 7：「快速 思考」被劈成两档，管理员填两个、库里存四个）。 */
+/* 思考档位仅去空与去重，不静默截断。仅按明确分隔符拆分，保留值内部空格；超限由服务端拒绝并显示原因。 */
 private fun parseThinkingLevels(text: String): List<String> {
     val out = mutableListOf<String>()
     text.split(Regex("[,，、;；]+")).forEach { raw ->
@@ -4754,14 +4773,6 @@ private fun budgetClampNote(modelName: String, from: Int, to: Int): String {
     return "$modelName 的上限降到了 ${to}K：这台设备上原本记着的预算是 ${from}K，" +
         "已经按上限夹小，多出来的那部分不会带上。要把窗口放大，先把上限调回去、" +
         "再拖这只滑杆（原来那个数已经被夹掉，不会自己回来）。"
-}
-
-/* 打哪扇门只由归属决定（服务端那份 can_edit 已经算过角色，这里不再猜第二次）：
- * 共享条目 → 管理员面 /v1/providers（真门是 RequireAdmin + 二次验证），
- * 自己的条目 → 自助面 /v1/me/providers（真门是属主闸）。 */
-private fun providerCapabilityScope(rec: JsonObject): String {
-    val shared = rec["shared"]?.jsonPrimitive?.booleanOrNull == true
-    return if (shared) "admin" else "mine"
 }
 
 /* 全量 PUT 的 body：每一格都从 /v1/me/providers 那条**完整记录**里取——/v1/models 的
@@ -4801,12 +4812,7 @@ private data class ModelCardUi(
     val clampId: String, val clampFrom: Int, val clampTo: Int,
 )
 
-/* 卡上的小胶囊钮：禁用态必须**真的**点不动（clickable(enabled=false)），
- * 不是把颜色调淡骗人；选中态吃 primary 描边。一族钮同一只手筋，与 ActionPill 同源。
- * 修复轮 Minor 5：读屏念不出"颜色变淡了"，所以禁用态要念得出「不可用：原因」。
- * 原因由调用方给 `disabledHint`——这里至少有三种"为什么点不动"（思考参数未核实 /
- * 完整记录还没读回来 / 共享模型要管理员二次验证），写死一句通用的等于又造一个假实话。
- * 名字不另加 contentDescription：钮上的 Text 本身就是可读标签，再加一份就是双读。 */
+/* 禁用控件使用 clickable(enabled=false) 并提供具体可访问禁用原因。选中态使用主色描边；Text 自身作为标签，避免重复读屏。 */
 @Composable
 private fun ModelMiniPill(text: String, enabled: Boolean, selected: Boolean = false,
                           disabledHint: String = "", onClick: () -> Unit) {
@@ -4847,8 +4853,9 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
         Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
             Text("选择模型", fontSize = 18.sp, fontWeight = FontWeight.SemiBold,
                 color = scheme.onSurface, modifier = Modifier.align(Alignment.Center))
-            Box(Modifier.align(Alignment.CenterEnd)
-                .clickable(onClick = onClose).padding(8.dp)) {
+            Box(Modifier.align(Alignment.CenterEnd).size(48.dp).clip(CircleShape)
+                .clickable(role = Role.Button, onClick = onClose)
+                .semantics { contentDescription = "关闭模型选择" }, contentAlignment = Alignment.Center) {
                 FenverIcon(FenverIcon.Close, scheme.onSurface, Modifier.size(22.dp))
             }
         }
@@ -4888,8 +4895,7 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
                                 color = statusInk)
                             Text("${if (m.shared) "共享" else "我的"} · " +
                                 "${if (m.max_context_k > 0) m.max_context_k else 64}K · " +
-                                // 修复轮 I-1：multiplier 是可空（服务端对 per_call 定价回
-                                // null），兜底写法与网页同串（app.js 的 `item.multiplier || "?x"`）
+                                // multiplier 可空，按调用计价无倍数时显示未知占位。
                                 "${if (m.priced) (m.multiplier ?: "?x") else "未定价"}",
                                 fontSize = 11.5.sp, color = text3Color(), maxLines = 1,
                                 overflow = TextOverflow.Ellipsis)
@@ -4918,20 +4924,9 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                       onSaveCaps: (String, JsonObject) -> Unit, onPick: (String) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val rec = card.records[item.id]
-    val canEdit = item.can_edit
-    /* 修复轮 I-3（说实话，不补 CookieJar）：管理员改**共享**条目的能力字段，服务端那道门
-     * 是 RequireAdmin + RequireAdminReauth，而它判的是 `request.cookies` 里那张二次验证票
-     * （authz.py 的 `_admin_reauth_valid`）。原生这条通路**结构上没有**：两个 OkHttpClient
-     * 都没设 cookieJar（OkHttp 默认 NO_COOKIES），`Api.request()` 只加 Authorization: Bearer
-     * ——所以这一格按下去必回 428。网页那边真有那条链（api.js 收到 428 弹 #reauthModal、
-     * POST /v1/auth/admin-reauth 换票再重打）。真正的接线另立 **#228**，本单不做，
-     * 只做两件事：把这句实话写在管理区里 + 把那颗必失败的「保存能力」钮禁用。
-     * 判据取 `canEdit && item.shared`：can_edit 服务端已经算过角色，只有管理员才为 true，
-     * 再放宽成只看 shared 就会把这句话印到根本没管理区的用户卡上。 */
-    val reauthBlocked = canEdit && item.shared
-    // Minor 5：管理区这几颗钮至少有三种"为什么点不动"，原因在这里一次算清给读屏念
+    val canEdit = consumerCanEditModel(item.shared, item.can_edit)
+    // 只有个人完整记录能进入能力编辑区。
     val capsHint = when {
-        reauthBlocked -> "共享模型要管理员二次验证，本版没接"
         rec == null -> "这条模型的完整记录还没读回来"
         card.saving -> "正在保存"
         else -> ""
@@ -4990,8 +4985,7 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                     Prefs.setContextBudget(item.id, budgetK)
                     onBudgetTouched()
                 },
-                // 修复轮 Minor 5：滑杆自己不带文字，读屏只能念出"滑块"——给它名字和当前格。
-                // 既有的 ContextPanel 那只同缺，按审查口径不在本单范围，已登记进报告。
+                // 滑杆提供名称与当前值的可访问语义。
                 modifier = Modifier.semantics {
                     contentDescription = "本会话预算"
                     stateDescription = "$budgetK / $hi K"
@@ -5018,7 +5012,7 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                     modifier = Modifier.weight(1f), maxLines = 2)
                 ModelMiniPill(if (thinkingOn) "开" else "关", enabled = ctlEnabled,
                     selected = ctlEnabled && thinkingOn,
-                    // Minor 5：禁用态要念得出原因，这里的原因就是那一枚三态标签本身
+                    // 禁用态以具体状态标签作为可访问原因。
                     disabledHint = if (ctlEnabled) "" else thinkingStatusLabel(item.thinking_status)) {
                     thinkingOn = !thinkingOn
                     Prefs.setThinkingEnabled(item.id, thinkingOn)
@@ -5061,13 +5055,6 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                         fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
                         color = scheme.onSurface)
                     if (card.manage) {
-                        // 修复轮 I-3：管理员改共享条目今天必 428（原生没有 Cookie 通道接
-                        // 二次验证票），这条实话要在动手前说，别等失败那句英文令牌冒出来。
-                        if (reauthBlocked) {
-                            Text("共享模型的这项改动需要管理员二次验证，手机本版没接，" +
-                                "请到网页管理台改（这条改动只有网页那条路今天走得通）。",
-                                fontSize = 12.sp, color = scheme.error, maxLines = 3)
-                        }
                         FenverTextField(value = capDraft, onValueChange = { capDraft = it },
                             placeholder = "模型上限（K token）：1..10000，越界由服务端钳住",
                             keyboardType = KeyboardType.Number,
@@ -5094,11 +5081,8 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                                 fontSize = 11.5.sp, color = text3Color())
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            // 修复轮 I-3：`!reauthBlocked` 这一枚是这一格唯一"按下去只会拿到
-                            // 428"的钮，禁用它并在上面写清为什么；草稿输入框照旧能填
-                            // （它们不发请求，最小改动只收这颗必失败的按钮）。
                             ModelMiniPill(if (card.saving) "保存中…" else "保存能力",
-                                enabled = rec != null && !card.saving && !reauthBlocked,
+                                enabled = rec != null && !card.saving,
                                 disabledHint = capsHint) {
                                 val patch = buildJsonObject {
                                     val k = capDraft.trim().toIntOrNull()
@@ -5130,8 +5114,9 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                 }
             } else {
                 // 只读要说清谁能改、以及"你自己那一栏照样归你改"——不然是白挂一个禁用的控件
-                Text("这一条是共享模型：思考能力与模型上限由管理员维护，你这里只能读。" +
-                    "上面那栏的本会话预算仍然归你改——那是这台设备自己的设置，不动别人的配置。",
+                Text(if (item.shared)
+                        "共享模型配置只读；你仍可选择该模型并调整本机预算与思考偏好。"
+                    else "当前模型能力配置不可编辑；本机预算与思考偏好仍可调整。",
                     fontSize = 11.5.sp, color = text3Color(), maxLines = 4)
             }
 
@@ -5147,8 +5132,7 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
     }
 }
 
-/* .attach-tile：32px 图标方块（bg-hover 底、圆角 10）+ 标签。图标位收 composable，
- * 附件面板与输入栏用同一族自绘线性图标（第 5 轮）。 */
+/* 附件面板使用统一图标及标签。 */
 @Composable
 private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
@@ -5166,9 +5150,7 @@ private fun AttachTile(ico: @Composable () -> Unit, label: String, onClick: () -
     }
 }
 
-/* ---------------- 第 11 轮：输入框恢复系统默认文字工具条 ----------------
- * 第 9 轮的空壳工具条整块退役——用户点名「要和deepseek一模一样」：键盘起着时
- * 长按输入框要在光标旁出复制/粘贴/全选。键盘没起的窗口里输入位是占位条（闸门
- * 分支），单点不挂框、不冒菜单；长按归语音。两头各走各的，不再需要扣壳。 */
+/* ---------------- 文本工具条 ----------------
+ * 键盘显示时使用光标附近文本选择工具条；语音门控接管长按时不挂载文本框。 */
 
 

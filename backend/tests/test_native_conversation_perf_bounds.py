@@ -10,7 +10,7 @@ def test_thumbnail_cache_is_byte_bounded_and_decode_stays_off_main():
     cache = host.split("val thumbnailCache = remember(navigationStore)", 1)[1].split("DisposableEffect(thumbnailCache)", 1)[0]
     assert "ATTACHMENT_PREVIEW_CACHE_BYTES" in cache
     assert "override fun sizeOf" in cache and "value.allocationByteCount" in cache
-    preview = presentation.split("private fun AttPreview(", 1)[1].split("private fun decodeAttachmentPreview", 1)[0]
+    preview = presentation.split("internal fun AttPreview(", 1)[1].split("private fun decodeAttachmentPreview", 1)[0]
     assert "withContext(Dispatchers.Default)" in preview
     assert "decodeAttachmentPreview(bytes)" in preview
     assert "b != null && current() && scope.current()" in preview
@@ -59,3 +59,28 @@ def test_drag_hot_path_avoids_boundary_read_but_start_end_still_validate():
     assert "latestValidate()" in start and "latestValidate()" in end
     assert "motion.move(" in move
     assert not any(token in move for token in ("Prefs.", "latestValidate()", "publishBoundary()", "Api."))
+
+
+def test_identity_list_memo_rechecks_persisted_raw_and_never_keeps_legacy_tokens():
+    prefs = (UI.parent / "Prefs.kt").read_text()
+    cache = (UI.parent / "PreferenceReadPerformance.kt").read_text()
+    reads = prefs.split("fun readIdentities(): List<Identity>", 1)[1].split(
+        "private fun saveIdentities", 1)[0]
+    # Every read must still inspect SharedPreferences, including cold/auth paths.
+    assert 'sp.getString("identities", null)' in reads
+    assert "identityListCache.read(raw)" in reads
+    assert "identityListCache.clear()" in reads
+    writes = prefs.split("private fun saveIdentities", 1)[1].split("var currentId:", 1)[0]
+    assert "identityListCache.clear()" in writes
+    assert 'sp.edit().putString("identities", json.encodeToString(list)).apply()' in writes
+    identity_memo = cache.split("internal fun identityPreferenceCache(", 1)[1]
+    assert "decoded.all { it.token.isEmpty() }" in identity_memo
+    assert "current == json.encodeToString(decoded)" in identity_memo
+    assert "Collections.unmodifiableList" in identity_memo
+    # Scope authority still resolves the actual persisted selector; no cached
+    # owner, generation or token is substituted for live Prefs.
+    current = prefs.split("fun currentEntry()", 1)[1].split("private fun patchCurrent", 1)[0]
+    assert "val selected = currentId" in current
+    assert "list.find { it.userId == selected }" in current
+    assert "currentId = hit.userId" in current
+    assert "RenewalIdentity(currentId, baseUrl, identityGeneration)" in prefs

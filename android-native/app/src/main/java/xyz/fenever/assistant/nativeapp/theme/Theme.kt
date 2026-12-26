@@ -50,6 +50,8 @@ object FenverTokens {
     val Text = Color(0xFFF0F5F2)
     val Text2 = Color(0xFFB3C7BE)
     val Text3 = Color(0xFF9AAFA6)
+    // Existing palette role reused for enabled interactive outlines only.
+    val ControlOutline = Text3
     val Accent = Color(0xFF5CC79B)
     val AccentPressed = Color(0xFF74D9B2)
     val AccentSoft = Color(0xFF32493E)      // 官网 --brand-soft，实色表面

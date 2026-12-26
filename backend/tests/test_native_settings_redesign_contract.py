@@ -14,7 +14,7 @@ def test_settings_groups_keep_related_actions_and_destinations():
     actions = {
         "模型与对话": ("ModelPickRow(", 'onOpenPage("providers")', 'onOpenPage("persona")', "setSmartFollowUp("),
         "数据与存储": ("startExport(Prefs.lastSessionId)", 'onOpenPage("memory")', "confirmClearCache = true", '"/site/privacy.html"'),
-        "任务与日程": ('onOpenPage("tasks")', 'onOpenPage("schedule")', 'onOpenPage("reminders")'),
+        "任务与日程": ('onOpenPage("tasks")', 'onOpenPage("automations")', 'onOpenPage("schedule")', 'onOpenPage("reminders")'),
         "应用偏好": ("Prefs.hapticsEnabled", "openSystemNotificationSettings(appCtx)"),
         "关于": ("Updater.attemptDownload", 'onOpenPage("feedback")', "onOpenUrl(ABOUT_REPO_URL)", "ABOUT_LICENSE"),
     }
@@ -22,22 +22,24 @@ def test_settings_groups_keep_related_actions_and_destinations():
         assert "SetCard {" in groups[group]
         assert all(action in groups[group] for action in expected)
     assert set(re.findall(r'onOpenPage\("([^"]+)"\)', ROOT)) == {
-        "account-details", "providers", "persona", "memory", "tasks", "schedule", "reminders", "feedback"
+        "account-details", "providers", "persona", "memory", "tasks", "automations", "schedule", "reminders", "feedback"
     }
     for duplicate in ('onOpenPage("accounts")', 'onRequireAuth("recover")', 'onRequireAuth("register")',
                       "AccountLogoutRow(", "FenverIcon.ServiceAddress"):
         assert duplicate not in ROOT
     assert ROOT.count('onOpenPage("feedback")') == 1
+    assert ROOT.count('onOpenPage("automations")') == 1
+    assert '"automations" ->' in SETTINGS
     assert "if (accountCurrent()) onOpenUrl(accountIdentity.server.trimEnd('/') + \"/site/privacy.html\")" in ROOT
     privacy = Path(__file__).resolve().parents[2] / "backend/app/web/site/privacy.html"
     # The native entry uses the configured service's real, existing page.
     assert privacy.is_file()
 
 
-def test_profile_and_drawer_continue_to_enter_the_real_settings_page():
+def test_profile_and_drawer_enter_distinct_pages_of_same_settings_host():
     chat = (UI / "ChatUi.kt").read_text(encoding="utf-8")
     assert 'fun openSettingsCenter(page: String = "", fromDrawer: Boolean = false)' in chat
-    assert "onOpenAccount = { openSettingsCenter() }" in chat
+    assert "onOpenAccount = { openSettingsCenter(DIRECT_ACCOUNT_DETAILS) }" in chat
     assert "onSettings = { openSettingsCenter(fromDrawer = true) }" in chat
     assert "setSettingsPage(page)" in chat
     assert "SettingsSheet(" in chat and "SettingsList(onOpenPage" in SETTINGS

@@ -25,15 +25,38 @@ def current_task():
     return _current.get()
 
 
-def before_tool():
-    """在交出执行权前落盘。若工具响应丢失，不能仅凭旧进度推断它没有执行。"""
+class TaskStopRequested(ProgressWriteError):
+    """A durable stop won before the next invocation was handed off."""
+
+
+def _check_stop(task):
+    # Owner cancellation and worker hand-off serialize on TaskStore._lock.
+    # A stop after hand-off cannot revoke an already in-flight external call.
+    if task.request_id and (task.stop_requested or task.cancelled):
+        raise TaskStopRequested("任务已请求停止，不再开始新的模型或工具调用。")
+
+
+def before_model():
+    """Stop at a model-round boundary, without interrupting an in-flight call."""
     task = _current.get()
-    if task is not None and task.phase == "step":
-        from app.agents.task_store import checkpoint
-        try:
-            checkpoint(task, phase="tool")
-        except Exception as exc:
-            raise ProgressWriteError("无法保存进度，已阻止本次工具调用。") from exc
+    if task is not None:
+        from app.agents.task_store import _lock
+        with _lock:
+            _check_stop(task)
+
+
+def before_tool():
+    """Persist hand-off and reject a stop before *every* new tool invocation."""
+    task = _current.get()
+    if task is not None:
+        from app.agents.task_store import _lock, checkpoint
+        with _lock:
+            _check_stop(task)
+            if task.phase == "step":
+                try:
+                    checkpoint(task, phase="tool")
+                except Exception as exc:
+                    raise ProgressWriteError("无法保存进度，已阻止本次工具调用。") from exc
 
 
 def record_model_call(provider, billed):

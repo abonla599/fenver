@@ -10,15 +10,17 @@ import re
 import subprocess
 import sys
 
+import pytest
+
 BACKEND_APP = pathlib.Path(__file__).resolve().parents[1] / "app"
 REQUIREMENTS = pathlib.Path(__file__).resolve().parents[1] / "requirements.txt"
 LOCK = pathlib.Path(__file__).resolve().parents[1] / "requirements.lock"
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 LOCK_CHECKER = REPO_ROOT / "tools" / "check_requirements_lock.py"
 
-# 导入名与发行包名不一致的情况
+# 导入名与发行包名不一致的情况（dateutil 的直接依赖早已按 python-dateutil 锁定）。
 IMPORT_TO_DIST = {"fitz": "pymupdf", "yaml": "pyyaml", "PIL": "pillow", "cv2": "opencv-python",
-                  "dotenv": "python-dotenv"}
+                  "dotenv": "python-dotenv", "dateutil": "python-dateutil"}
 
 # 可选依赖：缺失时代码自己捕获 ImportError 并降级，所以刻意不进必装清单
 # （sentence-transformers 会把几百 MB 模型拖进冻结版，而云端嵌入是默认路径）
@@ -145,49 +147,100 @@ def test_the_manifest_is_parsed_from_its_first_line():
     assert first_name in names, f"清单第一行 {first_line!r} 没被解析出包名，那第一项就检不到"
 
 
-def test_installed_versions_satisfy_the_declared_ranges():
-    """跑这条测试的解释器，装的包必须落在清单钉的区间里。
-
-    这条锁的由来是 2026-09-21 的一次 CI 红：conftest 写了
-    `TestClient(app, client=("127.0.0.1", 54321))`，而 `client=` 这个关键字是
-    starlette 0.46 才有的；清单钉的是 `starlette>=0.37.2,<0.41.0`，CI 从零按清单装，
-    于是凡是用到 client 夹具的用例全部 TypeError。本地那次"全绿"跑的是另一个解释器
-    （装着 starlette 1.0.0），同一行代码两边结论相反——而 CI 那侧才是真的。
-    区间不匹配只说明一件事：这个解释器不是 CI 那一份，它给出的绿不作数。
-    """
+def _installed_version_problems(manifest_text, version_lookup, *, environment=None):
+    """Every direct requirement applicable to the tested environment is mandatory."""
     from importlib import metadata
-
     from packaging.requirements import InvalidRequirement, Requirement
     from packaging.specifiers import InvalidSpecifier
 
     drift = []
     checked = 0
-    for line in REQUIREMENTS.read_text(encoding="utf-8-sig").splitlines():
+    for line in manifest_text.splitlines():
         line = line.split("#", 1)[0].strip()
         if not line or line.startswith("-") or "@" in line:
             continue
         try:
             req = Requirement(line)
         except InvalidRequirement:
-            continue                     # 交不上打包器的行由上面那几条锁管
+            continue                     # 交不上打包器的行由锁检查器管
         if not req.specifier:
             continue
+        if req.marker is not None and not req.marker.evaluate(
+                environment={**(environment or {}), "extra": ""}):
+            continue                     # 只豁免当前平台确实不适用的声明
         try:
-            installed = metadata.version(req.name)
+            installed = version_lookup(req.name)
         except metadata.PackageNotFoundError:
-            continue                     # 没装就不判：可选依赖与平台专属包都在这类
+            drift.append(f"{req.name} 未安装（清单要求 {req.specifier}）")
+            continue
         checked += 1
         try:
             if not req.specifier.contains(installed, prereleases=True):
                 drift.append(f"{req.name}=={installed}（清单要 {req.specifier}）")
         except InvalidSpecifier:
             continue
-    assert checked >= 20, f"区间检查只落到 {checked} 个包上，这条锁多半在空转"
-    assert not drift, (
-        "这些包装的版本不在清单区间里，本机结论与 CI 不是一回事：" + "; ".join(drift)
-        + "\n用 `venv\\Scripts\\python.exe -m pytest backend/tests/ -q` 跑（那份与 CI 对齐），"
-          "或者 `pip install -r backend/requirements.txt` 把当前解释器拉回来。")
+    return checked, drift
 
+
+def test_installed_versions_satisfy_the_declared_ranges():
+    """适用的每条清单依赖必须已安装且版本符合；缺包也不能给本机假绿。
+
+    源代码运行环境按 manifest 安装；冻结包不运行这一套开发测试。某个功能在
+    代码里可以选用可选导入，不代表已声明在 manifest 的依赖可以缺席。
+    """
+    from importlib import metadata
+
+    checked, drift = _installed_version_problems(
+        REQUIREMENTS.read_text(encoding="utf-8-sig"), metadata.version)
+    assert not drift, (
+        "这些依赖缺失或已装版本不符合清单，本机结论与 CI 不是一回事：" + "; ".join(drift)
+        + "\n用 `venv\\Scripts\\python.exe -m pytest backend/tests/ -q` 跑"
+        "（那份与 CI 对齐），或者按锁恢复当前解释器。")
+    assert checked >= 20, f"区间检查只落到 {checked} 个包上，这条锁多半在空转"
+
+
+def test_missing_single_direct_requirement_is_not_silently_ignored():
+    """仅模拟一条实际必装声明缺席，不卸载本机或改动真实清单。"""
+    from importlib import metadata
+
+    def missing_modelscope(name):
+        if name.lower() == "modelscope":
+            raise metadata.PackageNotFoundError(name)
+        return metadata.version(name)
+
+    checked, problems = _installed_version_problems(
+        REQUIREMENTS.read_text(encoding="utf-8-sig"), missing_modelscope)
+    assert checked >= 20
+    assert any("modelscope 未安装" in problem for problem in problems)
+
+
+def test_platform_marker_selects_applicable_installed_dependencies():
+    from importlib import metadata
+
+    manifest = '''
+common==1.0
+windows-only==2.0 ; sys_platform == "win32"
+linux-only==3.0 ; sys_platform == "linux"
+requested-extra[feature]==4.0
+'''
+    versions = {"common": "1.0", "requested-extra": "4.0", "linux-only": "0.0"}
+    looked_up = []
+
+    def lookup(name):
+        looked_up.append(name)
+        if name not in versions:
+            raise metadata.PackageNotFoundError(name)
+        return versions[name]
+
+    checked, problems = _installed_version_problems(manifest, lookup,
+                                                   environment={"sys_platform": "win32"})
+    assert checked == 2 and len(problems) == 1 and "windows-only 未安装" in problems[0]
+    assert "linux-only" not in looked_up
+    looked_up.clear()
+    checked, problems = _installed_version_problems(manifest, lookup,
+                                                   environment={"sys_platform": "linux"})
+    assert checked == 3 and len(problems) == 1 and "linux-only==0.0" in problems[0]
+    assert "windows-only" not in looked_up
 
 def _run_lock_checker(manifest, lock):
     """跑 CI 里那同一个检查器（不在这里另抄一份近似逻辑）。"""
@@ -250,3 +303,44 @@ def test_the_lock_check_goes_red_when_the_manifest_or_lock_drifts(tmp_path):
     assert proc.returncode == 1 and "哈希" in proc.stderr, (
         "锁里丢了一条哈希，检查器却放行——`pip install --require-hashes` 在那一条上"
         "等于没开。实得 rc=" + str(proc.returncode) + "，stderr=" + proc.stderr[:300])
+
+
+def test_real_unconditional_lock_entry_cannot_be_restricted_to_one_platform(tmp_path):
+    """The real lock must not be accepted after excluding a supported OS."""
+    text = LOCK.read_text(encoding="utf-8-sig")
+    entry = re.search(r"^transformers==[^\s;]+(?=\s+\\$)", text, re.MULTILINE)
+    assert entry, "候选依赖锁未找到用于反例的无条件 transformers 声明"
+    restricted = tmp_path / "requirements.lock"
+    restricted.write_text(text[:entry.end()] + ' ; sys_platform == "win32"' + text[entry.end():],
+                          encoding="utf-8")
+    proc = _run_lock_checker(REQUIREMENTS, restricted)
+    assert proc.returncode == 1
+    assert "transformers" in proc.stderr and "Linux x86_64" in proc.stderr
+    assert "Linux aarch64" in proc.stderr
+
+
+@pytest.mark.parametrize(("manifest_suffix", "lock_suffix", "expected"), [
+    ("", ' ; sys_platform == "win32"', False),
+    (' ; sys_platform == "win32"', ' ; sys_platform == "win32"', True),
+    (' ; sys_platform == "win32"', "", True),  # transitive use can broaden lock
+    ("", ' ; sys_platform == "win32" or sys_platform == "linux"', True),
+    ("", ' ; python_version >= "3.12"', True),
+    (' ; sys_platform == "linux"', ' ; platform_machine == "x86_64"', False),
+    (' ; sys_platform == "win32"', ' ; sys_platform == "win32" and python_version == "3.12"', True),
+    (' ; python_full_version < "3.12.8"', ' ; python_full_version < "3.12.8"', True),
+    ("", ' ; python_full_version < "3.12.8"', False),  # dynamic patch restriction
+])
+def test_lock_marker_coverage_on_supported_platforms(tmp_path, manifest_suffix, lock_suffix, expected):
+    # uv may expand requested extras into separate resolved rows instead of
+    # preserving the extras spelling on the package's own lock row.
+    manifest = tmp_path / "requirements.txt"
+    manifest.write_text("example[feature]==1.0" + manifest_suffix + "\n", encoding="utf-8")
+    lock = tmp_path / "requirements.lock"
+    lock.write_text(
+        "# uv pip compile --universal --python-version 3.12 --generate-hashes\n"
+        + "example==1.0" + lock_suffix + " \\\n    --hash=sha256:" + "0" * 64 + "\n",
+        encoding="utf-8")
+    proc = _run_lock_checker(manifest, lock)
+    assert (proc.returncode == 0) is expected, proc.stdout + proc.stderr
+    if not expected:
+        assert "环境标记" in proc.stderr

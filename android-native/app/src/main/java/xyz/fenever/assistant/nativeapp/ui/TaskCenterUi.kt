@@ -1,15 +1,17 @@
 package xyz.fenever.assistant.nativeapp.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -17,6 +19,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -38,7 +42,8 @@ private val taskFilters = listOf("" to "全部", "waiting_user" to "待回复", 
 
 /** 只保存界面的读取位置。页面离开后取消刷新，已经提交的任务由服务端继续执行。 */
 @Composable
-internal fun TaskCenterPage(onRequireAuth: (String) -> Unit) {
+internal fun TaskCenterPage(onRequireAuth: (String) -> Unit, onScrollTop: () -> Unit = {},
+                            taskSessionId: String? = null, onSupplement: ((String) -> Unit)? = null) {
     val owner = Prefs.currentEntry()?.userId.orEmpty()
     if (owner.isBlank()) {
         Text("请先登录，再查看任务。")
@@ -46,17 +51,19 @@ internal fun TaskCenterPage(onRequireAuth: (String) -> Unit) {
     }
     val identity = Prefs.requestIdentity()
     if (identity.owner != owner) return
-    key(identity) { TaskCenterContent(identity, onRequireAuth) }
+    key(identity, taskSessionId) { TaskCenterContent(identity, onRequireAuth, onScrollTop, taskSessionId, onSupplement) }
 }
 
 @Composable
-private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String) -> Unit) {
+private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String) -> Unit,
+                              onScrollTop: () -> Unit, taskSessionId: String?,
+                              onSupplement: ((String) -> Unit)?) {
     val scope = rememberCoroutineScope()
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val reads = remember(identity, lifecycle) { TaskCenterReadCycle() }
     val tasks = remember(identity) { Api.tasks(identity) }
     val repository = remember(tasks) {
-        TaskCenterReadRepository(identity.owner, tasks::taskPage, tasks::getTask)
+        TaskCenterReadRepository(identity.owner, tasks::taskPage, tasks::getTask, tasks::taskActivityPage)
     }
     var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
     // STOP -> START may coalesce into the same foreground value before a frame.
@@ -78,12 +85,16 @@ private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String)
         }
     }
     var status by remember { mutableStateOf("") }
+    var activitySort by remember { mutableStateOf("status") }
+    var sortMenu by remember { mutableStateOf(false) }
+    var intakeOpen by remember { mutableStateOf(false) }
     var offset by remember { mutableIntStateOf(0) }
     var selected by remember { mutableStateOf("") }
     var page by remember { mutableStateOf<TaskCenter.Page?>(null) }
     var detail by remember { mutableStateOf<TaskCenter.Detail?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf("") }
+    var readStale by remember { mutableStateOf(false) }
     var pending by remember { mutableStateOf(emptySet<String>()) }
     var goal by remember { mutableStateOf("") }
     val creation = remember(identity) { TaskCreationDraft() }
@@ -116,62 +127,82 @@ private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String)
         selected = id
         page = null
         detail = null
+        readStale = false
         error = ""
         refresh++
     }
 
-    fun readQuery(): TaskReadQuery? = if (foreground) TaskReadQuery(status, offset, selected, refresh) else null
+    fun readQuery(): TaskReadQuery? = if (foreground) TaskReadQuery(status, offset, selected, refresh, activitySort) else null
 
     // 选择、筛选、刷新、前后台切换都会取消上次读取。写请求独立于读取生命周期。
     LaunchedEffect(foreground, lifecycleEpoch, status, offset, selected, refresh, reads) {
         val query = readQuery() ?: return@LaunchedEffect
         val ticket = reads.begin(query) ?: return@LaunchedEffect
         fun readCurrent() = reads.current(ticket, readQuery(), ::current)
-        try {
-            while (readCurrent()) {
+        while (readCurrent()) {
+            try {
                 val rows = repository.page(query, ::readCurrent) ?: return@LaunchedEffect
                 if (!readCurrent()) return@LaunchedEffect
                 val back = TaskCenterReadPolicy.previousOffset(rows, query.offset)
                 if (back != null) {
-                    changePage(query.status, back)
+                    changePage(query.status, back, query.selected)
                     return@LaunchedEffect
                 }
                 page = rows
-                val id = TaskCenterReadPolicy.selectedId(rows, query, detail?.row?.id.orEmpty())
+                // Opening an activity is explicit; never replace its detail with a neighboring task.
+                val id = query.selected
                 if (detail?.row?.id != id) detail = null
                 if (id.isNotEmpty()) {
                     val latest = repository.detail(id, ::readCurrent) ?: return@LaunchedEffect
                     if (!readCurrent()) return@LaunchedEffect
                     detail = latest
                 }
-                val interval = TaskCenterReadPolicy.refreshInterval(rows, detail) ?: break
+                if (readStale) error = ""
+                readStale = false
+                // Other clients can start or resume work while an otherwise
+                // settled list is open. Bound idle refresh to once/30s.
+                val interval = TaskCenterReadPolicy.refreshInterval(rows, detail)
+                    ?: if (id.isEmpty()) 30_000L else break
                 delay(interval)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (!readCurrent()) return@LaunchedEffect
+                if (e is ApiException && (e.status == 401 || e.status == 404 || e.status == 405)) {
+                    if (e.status == 404) selected = ""
+                    detail = null
+                    page = null
+                    report(e)
+                    return@LaunchedEffect
+                }
+                // Preserve already verified rows/results, but don't authorize
+                // writes from a stale detail snapshot.
+                readStale = true
+                report(e)
+                delay(30_000L)
             }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!readCurrent()) return@LaunchedEffect
-            if (e is ApiException && e.status == 404) selected = ""
-            detail = null
-            report(e)
         }
     }
 
     fun create() {
         val target = goal.trim()
         if (creating || target.isEmpty() || !current()) return
-        val request = creation.prepare(target, Prefs.currentEntry()?.providerId.orEmpty())
+        val request = creation.prepare(target, Prefs.currentEntry()?.providerId.orEmpty(), taskSessionId)
         val before = selected
         creating = true
         error = ""
         scope.launch {
             try {
                 if (!current()) return@launch
-                val id = TaskCenter.acceptedId(tasks.startTask(request.goal, request.requestId, request.provider))
+                val id = TaskCenter.acceptedId(tasks.startTask(request.goal, request.requestId, request.provider, request.sessionId))
                 if (!current()) return@launch
                 goal = ""
                 creation.clear()
-                if (selected == before) changePage("", 0, id) else refresh++
+                intakeOpen = false
+                if (selected == before) {
+                    changePage("", 0, id)
+                    onScrollTop()
+                } else refresh++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -185,9 +216,10 @@ private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String)
     fun submit(task: TaskCenter.Detail, answering: Boolean = false, operation: suspend () -> String) {
         val id = task.row.id
         if (!current() || id in pending) return
+        if (readStale) { refresh++; return }
         fun sameTarget(): Boolean {
             val latest = detail
-            return latest === task || (answering && task.sameAnswerQuestion(latest))
+            return !readStale && (latest === task || (answering && task.sameAnswerQuestion(latest)))
         }
         if (!sameTarget()) {
             error = "任务状态已更新，请核对后重试。"
@@ -217,108 +249,225 @@ private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String)
         }
     }
 
-    Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        // Intake is one work surface; the queue below remains independent of the form.
-        FenverCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                FenverTextField(goal, { input ->
-                    if (!creating && current()) {
-                        goal = input.take(32000)
-                        creation.edit(goal)
-                    }
-                }, "想让助手分几步做什么？", singleLine = false, minHeight = 96.dp,
-                    enabled = !creating, modifier = Modifier.fillMaxWidth())
-                Text("离开后继续执行，会消耗模型额度", style = MaterialTheme.typography.bodySmall,
-                    color = scheme.onSurfaceVariant)
-                FenverButton(if (creating) "提交中…" else "后台执行", ::create,
-                    enabled = !creating && goal.isNotBlank(), modifier = Modifier.fillMaxWidth())
+    fun closeDetail() {
+        selected = ""
+        detail = null
+        error = ""
+        refresh++
+        onScrollTop()
+    }
+
+    BackHandler(enabled = selected.isNotEmpty()) { closeDetail() }
+
+    // Browsing a task or closing it only changes reads. It never stops the
+    // server-side worker; stop remains the explicit confirmed detail action.
+    Column(Modifier.fillMaxWidth().imePadding(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (selected.isNotEmpty()) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = ::closeDetail,
+                    modifier = Modifier.size(48.dp).semantics { contentDescription = "返回活动列表" }) {
+                    FenverIcon(FenverIcon.ChevronLeft, scheme.onSurface)
+                }
+                Text("活动详情", style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f))
+                ActivityRefresh { error = ""; refresh++ }
             }
-        }
-        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            for ((value, label) in taskFilters) {
-                val count = page?.waiting ?: 0
-                val title = if (value == "waiting_user" && count > 0) "$label $count" else label
-                FenverButton(title, { changePage(value, 0) },
-                    if (value == status) FenverButtonKind.Secondary else FenverButtonKind.Ghost)
+            if (error.isNotBlank()) Text(error, color = scheme.error, style = MaterialTheme.typography.bodySmall)
+            if (readStale && detail != null) Text("状态暂未刷新，显示上次核实结果。", color = scheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall)
+            val task = detail
+            if (task == null && error.isBlank()) TaskLoadingRows()
+            if (task != null) key(task.row.id) {
+                TaskDetailCard(task, task.row.id in pending || readStale,
+                    onStop = { submit(task) { tasks.stopTask(task.row.id) } },
+                    onResume = { submit(task) { tasks.resumeTask(task.row.id, task.checkpoint) } },
+                    onDecision = { allow ->
+                        if (task.canDecide) submit(task) {
+                            tasks.decideTask(task.row.id, task.card.waitingSince, allow)
+                        }
+                    },
+                    onAnswer = { text ->
+                        submit(task, answering = true) { tasks.answerTask(task.card.goal, task.row.id, text,
+                            task.card.waitingSince, task.row.background) }
+                    },
+                    onSupplement = onSupplement?.takeIf {
+                        task.canSupplement && taskSessionId == task.steeringSessionId
+                    }?.let { callback ->
+                        { if (current() && !readStale && detail === task && task.row.id !in pending) callback(task.row.id) }
+                    })
             }
-        }
-        if (error.isNotBlank()) Text(error, color = scheme.error, style = MaterialTheme.typography.bodySmall)
-        val rows = page
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val count = if (rows == null) (if (error.isBlank()) "读取中…" else "")
-                else if (rows.rows.isEmpty()) "这里暂时没有任务"
-                else "${offset + 1}–${offset + rows.rows.size} / ${rows.total}"
-            Text(count, style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f))
-            FenverButton("刷新", { error = ""; refresh++ }, FenverButtonKind.Ghost,
-                modifier = Modifier.width(80.dp))
-        }
-        if (rows != null) {
-            key(offset, status) {
-                Column(Modifier.fillMaxWidth().heightIn(max = 272.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (row in rows.rows) {
-                        val chosen = detail?.row?.id == row.id
-                        val shape = RoundedCornerShape(14.dp)
-                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                            .clip(shape)
-                            .background(if (chosen) scheme.surfaceVariant else scheme.background, shape)
-                            .border(1.dp, if (chosen) scheme.primary else scheme.outline, shape)
-                            .clickable {
-                                if (!chosen) {
-                                    selected = row.id
-                                    detail = null
-                                    error = ""
-                                    refresh++
-                                }
-                            }.padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Box(Modifier.width(4.dp).height(24.dp)
-                                .background(if (chosen || row.waiting || row.running) scheme.primary
-                                    else scheme.outline, RoundedCornerShape(4.dp)))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(row.goal, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
-                                Text(listOf(row.label, row.progress).filter { it.isNotEmpty() }.joinToString(" · "),
-                                    color = if (chosen) scheme.primary else scheme.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodySmall)
-                            }
+        } else {
+            // Keep creation reachable without taking up the first screen of
+            // the activity list. Hiding the form doesn't discard its draft.
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                FenverButton(if (intakeOpen) "收起新建" else "新建任务",
+                    { intakeOpen = !intakeOpen }, FenverButtonKind.Secondary,
+                    enabled = !creating, modifier = Modifier.weight(1f))
+                Box {
+                    FenverButton("排序", { sortMenu = true }, FenverButtonKind.Ghost,
+                        modifier = Modifier.width(68.dp))
+                    DropdownMenu(expanded = sortMenu, onDismissRequest = { sortMenu = false }) {
+                        listOf("status" to "状态", "updated" to "最近更新").forEach { (value, title) ->
+                            DropdownMenuItem(text = { Text(title) },
+                                leadingIcon = {
+                                    if (activitySort == value) FenverIcon(FenverIcon.Check, scheme.primary)
+                                    else Spacer(Modifier.size(20.dp))
+                                },
+                                onClick = {
+                                    sortMenu = false
+                                    if (activitySort != value) {
+                                        activitySort = value
+                                        changePage(status, 0)
+                                        onScrollTop()
+                                    }
+                                })
                         }
                     }
                 }
+                ActivityRefresh { error = ""; refresh++ }
             }
-            if (rows.total > TaskCenter.PAGE_SIZE) Row(Modifier.fillMaxWidth()) {
-                FenverButton("上一页", { changePage(status, offset - TaskCenter.PAGE_SIZE) },
-                    FenverButtonKind.Ghost, enabled = offset > 0, modifier = Modifier.weight(1f))
-                FenverButton("下一页", { changePage(status, offset + TaskCenter.PAGE_SIZE) },
-                    FenverButtonKind.Ghost, enabled = offset + rows.rows.size < rows.total,
-                    modifier = Modifier.weight(1f))
+            if (intakeOpen) FenverCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(20.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FenverTextField(goal, { input ->
+                        if (!creating && current()) {
+                            goal = input.take(32000)
+                            creation.edit(goal)
+                        }
+                    }, "想让助手分几步做什么？", singleLine = false, minHeight = 96.dp,
+                        enabled = !creating, modifier = Modifier.fillMaxWidth())
+                    Text("离开后继续执行，会消耗模型额度", style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant)
+                    FenverButton(if (creating) "提交中…" else "后台执行", ::create,
+                        enabled = !creating && goal.isNotBlank(), modifier = Modifier.fillMaxWidth())
+                }
             }
-        }
-        val task = detail
-        if (task != null) key(task.row.id) {
-            TaskDetailCard(task, task.row.id in pending,
-                onStop = { submit(task) { tasks.stopTask(task.row.id) } },
-                onResume = { submit(task) { tasks.resumeTask(task.row.id, task.checkpoint) } },
-                onDecision = { allow ->
-                    if (task.canDecide) submit(task) {
-                        tasks.decideTask(task.row.id, task.card.waitingSince, allow)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                for ((value, label) in taskFilters) {
+                    val count = page?.waiting ?: 0
+                    val title = if (value == "waiting_user" && count > 0) "$label $count" else label
+                    FenverButton(title, { changePage(value, 0); onScrollTop() },
+                        if (value == status) FenverButtonKind.Secondary else FenverButtonKind.Ghost)
+                }
+            }
+            if (error.isNotBlank()) Text(error, color = scheme.error, style = MaterialTheme.typography.bodySmall)
+            val rows = page
+            if (readStale && rows != null) Text("状态暂未刷新，显示上次核实结果。",
+                color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            if (rows == null) {
+                if (error.isBlank()) TaskLoadingRows()
+            } else {
+                if (!rows.activitySortApplied)
+                    Text("当前服务端不支持此排序，保留原有顺序。", style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant)
+                else if (activitySort == "updated" && rows.rows.any { it.updatedAt.isBlank() })
+                    Text("旧记录缺少更新时间，按创建时间排列。", style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant)
+                if (rows.rows.isEmpty()) Text("这里暂时没有任务", color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 20.dp))
+                key(offset, status, activitySort) {
+                    var previousSection = ""
+                    for (row in rows.rows) {
+                        if (activitySort == "status" && rows.activitySortApplied) {
+                            val section = row.activitySection()
+                            if (section != previousSection) {
+                                Text(section, color = scheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.padding(top = 12.dp, bottom = 4.dp))
+                                previousSection = section
+                            }
+                        }
+                        TaskActivityRow(row, activitySort == "updated") {
+                            selected = row.id
+                            detail = null
+                            error = ""
+                            refresh++
+                            onScrollTop()
+                        }
                     }
-                },
-                onAnswer = { text ->
-                    submit(task, answering = true) { tasks.answerTask(task.card.goal, task.row.id, text,
-                        task.card.waitingSince, task.row.background) }
-                })
+                }
+                if (rows.total > TaskCenter.PAGE_SIZE) Row(Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    FenverButton("上一页", { changePage(status, offset - TaskCenter.PAGE_SIZE); onScrollTop() },
+                        FenverButtonKind.Ghost, enabled = offset > 0, modifier = Modifier.weight(1f))
+                    Text("${offset + 1}–${offset + rows.rows.size} / ${rows.total}",
+                        style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+                    FenverButton("下一页", { changePage(status, offset + TaskCenter.PAGE_SIZE); onScrollTop() },
+                        FenverButtonKind.Ghost, enabled = offset + rows.rows.size < rows.total,
+                        modifier = Modifier.weight(1f))
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun ActivityRefresh(onClick: () -> Unit) {
+    IconButton(onClick, modifier = Modifier.size(48.dp).semantics { contentDescription = "刷新活动" }) {
+        FenverIcon(FenverIcon.Refresh, MaterialTheme.colorScheme.onSurface)
+    }
+}
+
+@Composable
+private fun TaskLoadingRows() {
+    val scheme = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().semantics { contentDescription = "读取中" },
+        verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        repeat(4) {
+            Row(Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(36.dp).background(scheme.surfaceVariant, RoundedCornerShape(10.dp)))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.fillMaxWidth(.65f).height(12.dp)
+                        .background(scheme.surfaceVariant, RoundedCornerShape(6.dp)))
+                    Box(Modifier.fillMaxWidth(.9f).height(10.dp)
+                        .background(scheme.surfaceVariant, RoundedCornerShape(5.dp)))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TaskActivityRow(row: TaskCenter.Row, showTime: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val group = row.activitySection()
+    val icon = when {
+        row.approval || row.waiting -> FenverIcon.Schedule
+        group == "已完成" -> FenverIcon.StepDone
+        group == "未完成" -> FenverIcon.StepFailed
+        row.running || row.stopping -> FenverIcon.StepBusy
+        else -> FenverIcon.Info
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
+        .clip(RoundedCornerShape(12.dp)).clickable(onClick = onClick)
+        .padding(horizontal = 6.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(row.goal, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
+            val parts = mutableListOf(row.label, row.progress)
+            if (showTime && row.updatedAt.isNotBlank()) parts.add(row.updatedAt.replace('T', ' ').take(16))
+            else if (showTime && row.createdAt.isNotBlank()) parts.add("创建 " + row.createdAt.replace('T', ' ').take(16))
+            if (row.summary.isNotBlank()) Text(row.summary, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodyMedium, color = scheme.onSurfaceVariant)
+            Text(parts.filter { it.isNotBlank() }.joinToString(" · "),
+                color = scheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.bodySmall)
+        }
+        Box(Modifier.size(36.dp).background(scheme.surfaceVariant, RoundedCornerShape(10.dp)),
+            contentAlignment = Alignment.Center) {
+            FenverIcon(icon, if (row.waiting || row.running) scheme.primary else scheme.onSurfaceVariant)
+        }
+        FenverIcon(FenverIcon.ChevronRight, scheme.onSurfaceVariant, Modifier.size(16.dp))
     }
 }
 
 @Composable
 private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () -> Unit,
                            onResume: () -> Unit, onDecision: (Boolean) -> Unit,
-                           onAnswer: (String) -> Unit) {
+                           onAnswer: (String) -> Unit, onSupplement: (() -> Unit)? = null) {
     val scheme = MaterialTheme.colorScheme
     var confirmStop by remember(task.card.waitingSince) { mutableStateOf(false) }
     var confirmAllow by remember(task.card.waitingSince, task.approvalPlan) { mutableStateOf(false) }
@@ -394,6 +543,8 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
             Text("只重试未完成的部分，可能产生新的模型用量。", style = MaterialTheme.typography.bodySmall)
             FenverButton("从断点继续", onResume, enabled = !busy)
         }
+        if (task.canSupplement && onSupplement != null)
+            FenverButton("补充任务", onSupplement, FenverButtonKind.Secondary, enabled = !busy)
         if (task.canStop) FenverButton("停止任务", { confirmStop = true }, FenverButtonKind.Ghost,
             enabled = !busy)
     }

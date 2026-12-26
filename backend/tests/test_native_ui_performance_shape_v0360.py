@@ -1,4 +1,4 @@
-"""v0.36.0 性能改造的源码形状锁（只锁本任务真正落地的几项）。
+"""原生界面性能约束的源码检查。
 
 射程：
 1. MainActivity 启动不在主线程扫 APK，且启动路径没有 runBlocking；首帧 setContent
@@ -7,8 +7,8 @@
 3. AttPreview 的图片解码离开主线程；
 4. 设置弹层关闭窗口动画。
 
-这些判据只证明形状，不证明帧率——帧率归 spec 8.5 的真机测量。设置状态缓存与
-IME inset 收口不在本任务内，这里不下断言，免得把没做的事锁成"已完成"。
+这些检查验证源码结构，不证明实际帧率；帧率需通过设备测量。
+这里不检查设置状态缓存与 IME inset。
 """
 from pathlib import Path
 
@@ -54,7 +54,7 @@ def test_chat_boot_fans_out_and_rich_text_parses_once_per_text():
 
 
 def test_attachment_decode_leaves_the_main_thread():
-    body = _body(_t("ui/ConversationPresentation.kt"), "private fun AttPreview")
+    body = _body(_t("ui/ConversationPresentation.kt"), "internal fun AttPreview")
     assert "withContext(Dispatchers.Default" in body, \
         "AttPreview 的图片解码又占主线程了"
 

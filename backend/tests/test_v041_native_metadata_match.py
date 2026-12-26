@@ -11,15 +11,16 @@ def test_metadata_reconciliation_is_scoped_and_ordered():
     assert "if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||" in body
     assert "detail.session_id != sid) return false" in body
     assert "val snapshot = messages.filter { !it.transient }" in body
-    assert body.index("detail.session_id != sid) return false") < body.index("reconcileMessageMetadata(snapshot, messages, detail.messages)")
+    assert body.index("detail.session_id != sid) return false") < body.index("reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)")
     assert "MetadataReconciliation.Stale -> return false" in body
-    assert body.index("detail.session_id != sid) return false") < body.index("projectCanonicalHistory(detail.messages)")
+    assert body.index("detail.session_id != sid) return false") < body.index("reconcileCanonicalReplyHistory(snapshot, messages, detail.messages, taskResultScope,")
     assert "if (canonicalReplyScope != null) {" in body
     assert PROJECTION.index("if (current.filter { !it.transient } != snapshot)") < PROJECTION.index("val match = matchMessageMetadata(")
-    assert PROJECTION.index("if (match == null)") < PROJECTION.index("val metadata = stored.zip(snapshot)")
+    assert PROJECTION.index("if (match == null) return conflict()") < PROJECTION.index("val metadata = matchedStored.zip(snapshot)")
     assert "local.localId to if (match[index]) remote else null" in PROJECTION
-    assert "local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction, replyTo = remote?.reply_to)" in PROJECTION
-    assert "is MetadataReconciliation.Matched -> messages = projection.rows" in body
+    assert "local.copy(messageRef = remote?.message_ref, reaction = remote?.reaction," in PROJECTION
+    assert "replyTo = remote?.reply_to, replyUserRef = remote?.reply_user_ref," in PROJECTION
+    assert "if (messages != projection.rows) messages = projection.rows" in body
 
 
 def test_stale_refs_and_reply_draft_are_invalidated_until_reopen():
@@ -29,9 +30,9 @@ def test_stale_refs_and_reply_draft_are_invalidated_until_reopen():
     conflict = body.split("is MetadataReconciliation.Conflict -> {", 1)[1].split("is MetadataReconciliation.Matched", 1)[0]
     assert "metadataRefreshBlocked = true" in conflict
     assert "messages = projection.rows" in conflict
-    invalidation = PROJECTION.split("if (match == null) {", 1)[1].split("val metadata =", 1)[0]
-    assert "MetadataReconciliation.Conflict(current.map" in invalidation
-    assert "if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null)" in invalidation
+    invalidation = PROJECTION.split("internal fun invalidateCanonicalMessageMetadata(", 1)[1].split("internal fun reconcileCanonicalReplyHistory(", 1)[0]
+    assert "MetadataReconciliation.Conflict(invalidateCanonicalMessageMetadata(current))" in PROJECTION
+    assert "if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null, replyUserRef = null, createdAtMillis = null)" in invalidation
     assert "composerVm.reply.clearCurrent(currentQuoteOrigin())" in conflict
     assert "return false" in conflict
 
@@ -42,7 +43,7 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     persist = UI.split("suspend fun persist(", 1)[1].split("suspend fun refreshMessageMetadata(", 1)[0]
     assert persist.index("if (!messageScope.current() || !allowHistoryWrite()) return false") < persist.index("Api.replaceMessages(")
     send = UI.split("fun sendNow(", 1)[1].split("fun maybeRelay(", 1)[0]
-    assert send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("if (busy)")
+    assert send.index("if (!sameRequest() || !allowHistoryWrite())") < send.index("if (busy || waitingBehind)")
     assert send.index("if (!stillPreparing()) return@launch", send.index("ensureSession(")) < send.index("composer.accepted(draftCapture, intent.text, intent.attachments)", send.index("ensureSession("))
     assert "!historyWritesBlocked()" in send
     assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
@@ -63,10 +64,9 @@ def test_reopen_unlocks_after_success_without_clearing_composer_and_keeps_queue(
     failed = nav.split("catch (e: Exception)", 1)[1].split("if (detail.sessionId", 1)[0]
     assert "historyAwaitingLoad = null" not in failed
     assert "input =" not in reopen and "pending =" not in reopen
-    queue = UI.split("fun sendQueuedNow(confirmation: QueueConfirmation)", 1)[1].split("afterStreamEnd = {", 1)[0]
-    assert queue.index("if (!allowHistoryWrite())") < queue.index("relayQueueVm.claim(item, origin, head = false)")
-    relay = UI.split("fun maybeRelay(", 1)[1].split("fun sendQueuedNow(", 1)[0]
-    assert relay.index("!allowHistoryWrite()", relay.index("delay(300)")) < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
+    assert "sendQueuedNow(" not in UI and "head = false" not in UI
+    relay = UI.split("fun maybeRelay(", 1)[1].split("// Only the exact finished turn", 1)[0]
+    assert relay.index("!allowHistoryWrite()", relay.index("scope.launchRelayHandoff {")) < relay.index("relayQueueVm.claim(item, QueueOrigin(relayIdentity, navigation.capture(), key), head = true)")
     forced = UI.split("afterStreamEnd = {", 1)[1].split("/* ---------------- 按住说话", 1)[0]
     assert "resolveRelayTerminal(sid, epoch, verifiedTerminal, operation," in forced
     assert "navigationCurrent = { origin -> navigation.current(origin.ticket, ::identityCurrent) }" in forced

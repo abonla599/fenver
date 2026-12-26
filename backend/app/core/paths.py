@@ -31,13 +31,8 @@ def _source_repo_root() -> str:
 def data_root() -> str:
     r"""会话、长期记忆、附件、模型服务配置共同挂在它下面。
 
-    `DATA_ROOT` 环境变量优先。这条口子是 2026-10-08 为**测试**加的，不是给生产用的：
-    本仓的开发机同时就是生产机（`dist\run_backend\` 跑着线上服务），而 v0.33 的数据根
-    独占锁（`app/core/data_root.py`，E1）按数据根判冲突。于是凡是"起整个 app 跑一遍
-    lifespan"的测试都会撞上线上那份 `.data-root.lock`，`uvicorn` 起不来，本地全量复跑
-    从此不可能绿——而 CI 永远是绿的，因为 CI 机器上没有那个进程。锁本身没错，
-    **错的是测试借用生产的数据根**：一份数据根只许一个持有者，这是锁的全部意义。
-    所以 `tests/conftest.py` 把 `DATA_ROOT` 指到临时目录，让测试锁自己的那一份。
+    `DATA_ROOT` 环境变量优先。一份数据根仅允许一个服务进程持有独占锁；
+    完整应用测试必须通过 `tests/conftest.py` 使用独立临时数据根，不得借用实际服务的数据根。
     """
     override = os.environ.get("DATA_ROOT")
     if override:
@@ -58,13 +53,9 @@ def data_file(env_var: str, filename: str) -> str:
     UPLOAD_DIR 各自都能指走，唯独这两条指不走），也不在 `data/`
     那棵树下。第二点的后果是版本控制层面的：`.gitignore` 里写的是 `feedback.json`、
     `preference.txt` 这两个**精确文件名**，而按人分账后偏好摘要叫
-    `preference-<uid>.txt`——换个名字就漏进仓库。本仓已经因运行数据被跟踪付出过一次
-    代价（chroma_db/ 与 .env 曾入库，API Key 因此公开），所以"漏一个名字就裸奔"
-    这个形状本身就是要拆掉的东西。
+    `preference-<uid>.txt`——换个名字就漏进仓库。因此运行时数据必须统一保存在被版本控制排除的数据目录，避免按单文件名忽略带来的泄露风险。
 
-    第三档（项目根那份）只为兼容而留：本机管理员多年的 feedback.json/preference.txt
-    就写在项目根，新的那一份还不存在时必须继续读老的，否则历史反馈与偏好摘要凭空
-    蒸发。它不参与写入决策——一旦 data/ 下出现同名文件就以它为准，两处并存不会有
+    第三档（项目根）仅用于旧数据兼容：新的数据文件不存在时继续读取旧文件，避免丢失已有数据。它不参与写入决策——一旦 data/ 下出现同名文件就以它为准，两处并存不会有
     "读 A 写 B"的错位。
     """
     override = os.getenv(env_var, "").strip()
@@ -125,24 +116,23 @@ DATA_PATH_ENV_VARS = {
     "附件": "UPLOAD_DIR",
     "长期记忆向量库": "CHROMA_DB_PATH",
     "任务清单": "TASKS_DB_PATH",
-    # v0.35 A2：一次性审批票据表。里面是"谁批了哪个工具、参数与执行结果"，
+    # 一次性审批票据表。里面是"谁批了哪个工具、参数与执行结果"，
     # 表键是摘要不是明文（core/approval.py），但它仍是运行时数据，一份都不许入库。
     "审批票据": "APPROVALS_DB_PATH",
     "用量账本": "USAGE_DB_PATH",
     "日程": "SCHEDULE_DB_PATH",
+    "定时计划": "SCHEDULED_ACTIONS_DB_PATH",
     "反馈原文": "FEEDBACK_FILE",
     "意见反馈": "USER_FEEDBACK_FILE",
     "偏好摘要": "PREFERENCE_FILE",
     "运行时配置": "CONFIG_DB_PATH",
     "审计流水": "AUDIT_LOG_PATH",
-    # v0.36.3 安全监控：有界安全事件日志（脱敏、自动压缩）。与审计流水一样只增，
+    # 安全监控：有界安全事件日志（脱敏、自动压缩）。与审计流水一样只增，
     # 但它是"攻击面"视角的账，不是管理动作账，所以单独一份、可单独指走。
     "安全日志": "SECURITY_LOG_PATH",
     "搜索源密钥": "SEARCH_KEYS_DB_PATH",
     "搜索用量账本": "SEARCH_USAGE_DB_PATH",
-    # v0.34.3 补墙（#114）：发版物料的两只口子此前不在任何隔离清单里。它们与上面
-    # 那批同属"可变、可被环境变量指走"的运行时落点——清单是"告诉所有手机有新版本"
-    # 的那句公开宣告，包缓存是本机正在代管的字节——漏了指走时测试会写到线上 data/。
+    # 发布清单与安装包缓存均为可变运行时数据，必须支持环境变量隔离。
     # 放进这张表而不是另起一份：隔离锁、/health 的落点数、启动摘要、文档覆盖锁
     # 全从这一处派生，加口子只改这里一处。
     "发布清单": "RELEASE_MANIFEST_PATH",
@@ -175,6 +165,7 @@ def resolve_all_data_paths() -> list:
     # 安全日志在函数内懒导入：security_log 自己 import 了 paths，放模块顶部会成环。
     from app.core import security_log
     from app.core.schedule import _default_path as schedule_path
+    from app.core.scheduled_actions import path as scheduled_actions_path
     from app.core.usage import _default_path as usage_path
     from app.core.search_keys import path as search_keys_path
     from app.core.search_usage import _default_path as search_usage_path
@@ -191,6 +182,7 @@ def resolve_all_data_paths() -> list:
         "审批票据": approvals_path(),
         "用量账本": usage_path(),
         "日程": schedule_path(),
+        "定时计划": scheduled_actions_path(),
         "反馈原文": FEEDBACK_FILE,
         "意见反馈": USER_FEEDBACK_FILE,
         "偏好摘要": PREFERENCE_FILE,

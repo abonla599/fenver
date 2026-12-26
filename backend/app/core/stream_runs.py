@@ -1,4 +1,4 @@
-"""流式对话的进程内"运行簿"：run_id、序号、续播缓冲与真取消（v0.25 R3）。
+"""流式对话的进程内"运行簿"：run_id、序号、续播缓冲与真取消。
 
 为什么要有这个模块：SSE 流以前只有 start/content/done/error 四种光帧，没有
 序号也没有续播凭据——断线之后客户端唯一能做的事就是把整轮重发一遍
@@ -11,7 +11,7 @@
   也还在跑。这正是"可续播"的前提：**读者离开不再顺手掐死生产**——若一断就停，
   续播就必须重新叫上游，等于又收一次钱。因此"停止生成"从本版起是一个显式动作
   （POST /v1/chat/stream/{run_id}/cancel），不再是"关页面"的副作用。
-- 但"关页面不再顺手掐死"不等于"关页面可以无限跑"（v0.25 R3b 补的钱闸）：
+- 但"关页面不再顺手掐死"不等于"关页面可以无限跑"（补的钱闸）：
   第一个付费轮之后，每要起飞新一轮都必须有活读者挂在电上（attach_reader/
   detach_reader 由 sse_frames 进出，续播的重连也算读者回来）。1→0 起算宽限
   （config_store.stream_no_reader_grace_seconds，默认 120 秒），窗口里没人回来，
@@ -26,7 +26,7 @@
   续播请求要的位置已经被裁掉（有空洞）= cannot_resume。慢的在线读者追不上
   缓冲时，也会在同一连接里收到一帧 cannot_resume 后被关闭——同样是"别重发，
   去会话里取"。
-- 读时合帧（v0.39 性能 A 包）：sse_frames 在**出口**把相邻的纯 content 帧
+- 读时合帧：sse_frames 在**出口**把相邻的纯 content 帧
   拼成一帧再发（合并帧 seq 取被合并的最后一帧）。缓冲里仍然是一帧一帧——
   合帧不改 append、不改 run.events、不动上面任何一条预算；省下的只是网络写
   与客户端回调次数。代价是首帧延迟最多多 COALESCE_SECONDS（30ms）：批尾是
@@ -34,7 +34,7 @@
 - 终态 run 的保留窗 FINISHED_RETAIN_SECONDS（默认 10 分钟）过后被清扫；
   清扫挂在新 run 创建时，没有定时器。
 
-取消与任务面（R1）不许裂成两种"cancelled"：这里 run.status 用的字面值就是
+取消与任务面不许裂成两种"cancelled"：这里 run.status 用的字面值就是
 TaskStatus.CANCELLED 的 "cancelled"；两面的语义同一句话——**已经花掉的钱照账、
 已经产出的部分照落，下一个付费步骤不再发生**。差别只在停的位置：任务在当前子
 任务完成后停，流式在下一个 chunk 边界停（并且尽力当场关掉上游连接，让那个
@@ -58,8 +58,9 @@ FINISHED_RETAIN_SECONDS = 600.0
 
 # 读时合帧窗口（秒）：一批的末尾还是 content 且 run 未终时，读者在出口多等
 # 这一小段，让生产线程把下一两个字也推进缓冲，好并进同一帧发走。只等一次、
-# 有上界——它买的是"SSE 帧数与客户端回调次数塌缩一个量级"，卖的是首帧最多
-# 30ms 的额外延迟。测试可临时调宽它来证明窗口真的在等（逐字见
+# 有上界——它买的是"SSE 帧数与客户端回调次数塌缩一个量级"，卖的是后续帧最多
+# 30ms 的额外延迟。正常新连接的首个正文不额外等待（已到达的相邻正文仍合并），
+# 之后保留相同窗口。测试可临时调宽它来证明后续窗口真的在等（逐字见
 # tests/test_v0390_stream_coalesce.py 判据 6）。
 COALESCE_SECONDS = 0.03
 
@@ -101,7 +102,7 @@ class StreamRun:
         self.cancel_event = threading.Event()       # 取消标志：生产侧逐块检查
         self._upstream = None                       # 正在读的 openai Stream（尽力关闭用）
         self._message_saved = False
-        # —— R3b 读者在场面（护在同一个 cond 上，不引第二把锁）——
+        # —— 读者连接状态（护在同一个 cond 上，不引第二把锁）——
         self._readers = 0                           # 正握着 SSE 连接的读者数
         self.no_reader_since = None                 # 1→0 的时刻（monotonic）；有读者即 None
         self.stop_cause = None                      # 停的成因（"no_reader"）；None=没人标注过
@@ -140,7 +141,7 @@ class StreamRun:
             self._message_saved = True
             return True
 
-    # ---------- 读者侧（R3b） ----------
+    # ---------- 读者侧 ----------
 
     def attach_reader(self) -> None:
         """一条 SSE 连接进场：计数 +1，并把 1→0 的宽限计时器**停表**。
@@ -219,7 +220,7 @@ class StreamRun:
         self.cancel_event.set()
         self.abort_upstream()
         with self.cond:
-            # R3b：显式取消要能立刻叫醒正挂在 wait_for_reader 里的生产线程——
+            # ：显式取消要能立刻叫醒正挂在 wait_for_reader 里的生产线程——
             # "停止"仍是即时动作，不吃宽限窗。
             self.cond.notify_all()
             return "warning" if self.finished else "cancelled"
@@ -324,15 +325,20 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
     与改造前"生成器自己拉着模型读"占用相同；结构上多出来的只有生产线程。
     读者因客户端断开被 close 时，cond.wait 随线程栈一起退出，run 不受影响。
 
-    R3b：这条生成器就是"活读者"的定义——进场 attach、以任何方式离场 detach
+    ：这条生成器就是"活读者"的定义——进场 attach、以任何方式离场 detach
     （正常耗尽、显式 close、断开引发的 GeneratorExit 都走同一个 finally）。
     首帧 yield 之前完成 attach，因此握连接的语义与判据里"实际持有连接的
     SSE 生成器"逐字对应；续播同样经这里，重连即停宽限计时器。
 
-    v0.39 读时合帧：出口把批内相邻的纯 content 帧拼成一帧（_merge_content），
-    合并帧 seq 取末帧——游标语义不变，缓冲与 append 一个字都不动。批尾是
+    读时合帧：出口把批内相邻的纯 content 帧拼成一帧（_merge_content），
+    合并帧 seq 取末帧——游标语义不变，缓冲与 append 一个字都不动。正常新连接
+    从真实 start 开始，首个可见正文不额外等窗口（已到达的帧仍可合并）。之后批尾是
     content 且未终态时多等一次 COALESCE_SECONDS（30ms）再读，只等这一次。
+    带续播游标/无 start 的旧协议仍沿用原合帧窗口。
     """
+    fresh_reader = cursor == 0
+    start_seen = False
+    content_seen = False
     run.attach_reader()
     try:
         while True:
@@ -352,7 +358,10 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
                 # COALESCE_SECONDS 让相邻正文进缓冲，然后重读。只等这一次、有上界；
                 # 非 content 收尾、已终态、空批都不走这条路。窗口后必须重新判
                 # gap/finished/last——等的这段时间里缓冲可能已被裁、run 可能已终。
-                if (not gap and batch and not finished
+                first_normal_content = (fresh_reader and not content_seen and (
+                    start_seen or any(e["seq"] == 1 and e["payload"].get("type") == "start"
+                                      for e in batch)))
+                if (not gap and batch and not finished and not first_normal_content
                         and _mergeable_content(batch[-1]["payload"])):
                     run.cond.wait(COALESCE_SECONDS)
                     gap = bool(run.events) and run.events[0]["seq"] > cursor + 1
@@ -367,7 +376,7 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
                     "run_id": run.run_id,
                     "message": "服务端缓冲已装不下你断点之后的全部事件：不要重发原文，"
                                "结果会写进会话历史，刷新会话取回"}) + "\n\n")
-                # R3b-3：cannot_resume 是旧客户端（api.js 只认 content/done/error）
+                # cannot_resume 是旧客户端（api.js 只认 content/done/error）
                 # 看不懂的类型——若以此收尾，旧客户端按"没有 done"判 retryable，
                 # 会把整轮重发回 /v1/chat 再付一次钱。补一条同为连接级（不占缓冲
                 # 序号）的 done 终帧：停的信息放进新字段，旧解析器只取它认的骨架。
@@ -381,13 +390,19 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
             for e in _merge_content(batch):
                 yield _frame(run.run_id, e["seq"], e["payload"])
                 cursor = e["seq"]
+                if fresh_reader and not content_seen:
+                    kind = e["payload"].get("type")
+                    if kind == "start" and cursor == 1:
+                        start_seen = True
+                    elif kind == "content":
+                        content_seen = True
             if finished and cursor >= last:
                 return
     finally:
         run.detach_reader()
 
 
-# ---------- 跨属主补帧的隐私边界（v0.29.1） ----------
+# ---------- 跨属主补帧的隐私边界 ----------
 
 # 带用户内容的帧必须在**引入它的那一笔**里一起进这个名单：这个名单是按类型名逐条命中的，
 # 不在名单里的帧跨属主补帧时逐字节透出，而"没人记得登记"和"故意公开"在出口上看不出来。
@@ -403,8 +418,8 @@ def scrub_private_trace(frames: Generator[str, None, None]) -> Generator[str, No
     """把"只属于发起者"的过程留痕从补帧里摘掉，其余逐字节原样透出。
 
     为什么要有这一层：续播那条路允许 admin 跨属主接上别人的 run（main.py 的
-    resume 分支，注释写的"与任务面同权同形"）。v0.25 时代那条缓冲里只有正文，
-    跨属主接上去看到的是回答；v0.29 把思考文本、工具入参与执行结果、搜索命中
+    resume 分支，注释写的"与任务面同权同形"）。那条缓冲里只有正文，
+    跨属主接上去看到的是回答；把思考文本、工具入参与执行结果、搜索命中
     也写进了**同一个**缓冲，于是同一条通道开始送模型对用户输入的复述和用户的
     私有参数。这不是既有权限：管理端从来不读任何人的会话内容（/admin 界面不调
     任何 /v1/sessions，逐条路由见 tests/test_cross_owner_replay_scrubs_trace_v0291.py），
@@ -429,6 +444,10 @@ def scrub_private_trace(frames: Generator[str, None, None]) -> Generator[str, No
             ftype = payload.get("type")
             if ftype in PRIVATE_TRACE_FRAME_TYPES:
                 continue
+            if ftype == stream_events.FRAME_START and "user_message_ref" in payload:
+                payload.pop("user_message_ref")
+                yield head + sep + json.dumps(payload) + end + tail
+                continue
             if ftype == stream_events.FRAME_DONE and "trace" in payload:
                 payload.pop("trace")
                 yield head + sep + json.dumps(payload) + end + tail
@@ -436,5 +455,5 @@ def scrub_private_trace(frames: Generator[str, None, None]) -> Generator[str, No
             yield chunk
     finally:
         # 外层被 close（读者断开）时必须把内层一起关掉：sse_frames 的 detach_reader
-        # 挂在它的 finally 上，R3b 的"没有活读者"计时就系在这一关，晚一步是白等宽限。
+        # 挂在它的 finally 上，"没有活读者"计时就系在这一关，晚一步是白等宽限。
         frames.close()

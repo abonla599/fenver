@@ -10,7 +10,10 @@ def test_attachment_transport_and_picker_bind_original_scope():
     transport = (NATIVE / "AttachmentTransport.kt").read_text()
     assert "ExternalInputSlot<AttachmentLaunch>()" in chat
     assert "ticket.scope.renewal?.identity == attachmentIdentity && ticket.scope.current()" in chat
-    assert "AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer), imageHint)" in chat
+    assert "AttachmentLaunch(navigation.capture(), Api.messageScope(identityId, navigationServer)," in chat
+    assert "imageHint, composer.active.state.editorLease)" in chat
+    assert "composer.ownsActiveEditor(ticket.editorLease)" in chat
+    assert "val editorLease: Any," in intake
     assert "val ticket = pickerSlot.consume()" in chat and "val ticket = cameraSlot.consume()" in chat
     assert "ActivityResultContracts.GetMultipleContents()" in chat
     assert "if (ticket != null && attachmentCurrent(ticket) && uris.isNotEmpty())" in chat
@@ -85,7 +88,10 @@ def test_attachment_draft_owner_and_transport_cap_match_server_contract():
 
 def test_attachment_entry_clicks_require_rendered_conversation_before_picker_launch():
     chat = (NATIVE / "ui/ChatUi.kt").read_text()
-    assert "fun composerRenderCurrent() = composer.isActive(bucketAtRender) &&\n                        quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()" in chat
+    guard = chat.split("fun composerRenderCurrent() =", 1)[1].split("val rowsAtRender", 1)[0]
+    assert "bucketAtRender.state.ownsEditor(editorLeaseAtRender)" in guard
+    assert "composer.isActive(bucketAtRender)" in guard
+    assert "quoteOriginAtRender == currentQuoteOrigin() && hostCurrent()" in guard
     assert "if (composerRenderCurrent()) { attachOpen = !attachOpen; modelMenuOpen = false }" in chat
     for launch in ('beginAttachment(cameraSlot) { camera.launch(null) }',
                    'beginAttachment(pickerSlot, imageHint = true) { picker.launch("image/*") }',

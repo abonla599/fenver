@@ -55,6 +55,24 @@ class TaskCenterReadsTest {
         assertEquals(3000L, TaskCenterReadPolicy.refreshInterval(result, null))
     }
 
+    @Test fun activitySortIsBoundToReadQueryAndServerRoundTrip() {
+        val requests = mutableListOf<Triple<Int, String, String>>()
+        val repo = TaskCenterReadRepository("u", { _, _ -> error("legacy path") },
+            { error("unexpected detail") },
+            { offset, filter, sort ->
+                requests += Triple(offset, filter, sort)
+                """{"tasks":[${row("done")},${row("wait", "waiting_user")}],"total":2,"waiting_total":1,"activity_sort":"updated"}"""
+            })
+        val selected = query.copy(activitySort = "updated")
+        val result = Run { repo.page(selected) { true } }.value()!!
+        assertEquals(listOf(Triple(0, "", "updated")), requests)
+        assertTrue(result.activitySortApplied)
+        assertEquals(listOf("done", "wait"), result.rows.map { it.id })
+        val cycle = TaskCenterReadCycle()
+        val ticket = cycle.begin(selected)!!
+        assertFalse(cycle.current(ticket, selected.copy(activitySort = "status")) { true })
+    }
+
     @Test fun modernServerPageRemainsAuthoritativeAndOwnerRowsStayFiltered() {
         val repo = TaskCenterReadRepository("u", { _, _ ->
             modern(43, row("wait", "waiting_user"), row("private", owner = "other"))

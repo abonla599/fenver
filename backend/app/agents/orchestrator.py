@@ -15,12 +15,13 @@ from .task_store import (IllegalTaskTransition, Task, TaskStatus, can_transition
 # `auth_router._client_ip`），而这里的理由更硬：判"这条任务在不在等人"与写它的那一跳
 # 必须在**同一把**锁里，另起一把只是把窗口从一处搬到两处。
 from .task_store import _lock as _store_lock
-# `_EXECUTING` 这个名字留给既有消费方（A3 的并发用例直接往这张表里塞 id）：它现在是
+# `_EXECUTING` 这个名字留给既有消费方（并发用例直接往这张表里塞 id）：它现在是
 # task_store 里那一张表的**别名**，不是第二份。生产代码判占位请走公共函数。
 from .task_store import _EXECUTING as _EXECUTING  # noqa: F401
 from .planner import Planner
 from .executor import Executor
 from .task_agent import TaskNeedsUser
+from . import task_followups
 from .task_approval import ApprovalNeeded, TaskApproval
 from ..core.llm_client import get_llm_response
 from ..core.provider_continuity import bind_provider, capture_saved_provider
@@ -36,8 +37,8 @@ from .tool_breakpoint import (
     trusted_failed_breakpoint,
 )
 
-# ⭐⭐ 本进程里"已经有人在跑"的任务清单（独立审查员复现出来的那一格，见 A3 测试文件
-# 末尾那族用例）。工单 #34 起这张表搬进了 `task_store`（公共 API：`claim_execution` /
+#  本进程里"已经有人在跑"的任务清单（相关执行权测试覆盖此约束
+# 末尾那族用例）。起这张表搬进了 `task_store`（公共 API：`claim_execution` /
 # `release_execution` / `is_executing`），因为它不再只归编排器看：`/v1/tasks/{id}/cancel`
 # 必须问同一张表，否则一条取消能在答案正被接回去的那一秒落下来，把用户刚递进去的
 # 验证码/收货地址连同任务一起丢掉。上面引的那个 `_EXECUTING` 只是同一张表的兼容别名。
@@ -47,14 +48,14 @@ from .tool_breakpoint import (
 #      续跑它是**设计如此**，跳转表那条 `running → running` 自环就是为它开的
 #      （`task_store.ALLOWED_TRANSITIONS` 上方那段跳转表注释）；
 #   ② 本进程另一条请求**正跑在这一秒**：再进来的人做什么都是错的。
-# 审查员复现出来的正是 ② 被当成 ①：第一条答案把任务从 waiting_user 翻成 RUNNING，
+# 需要避免的是 ② 被当成 ①：第一条答案把任务从 waiting_user 翻成 RUNNING，
 # 第二条因此看不见 waiting_user，掉进那句通用的"恢复任务 … 进度: 0/1"，把整条子任务
-# 从第 1 步重跑——第 1~3 步（查店、加购、发验证码）又烧一遍，那正是 A3 承诺省掉的
+# 从第 1 步重跑——第 1~3 步（查店、加购、发验证码）又烧一遍，应避免
 # 那一笔钱，而两个响应还互相矛盾（一个说还在等人，一个说办完了）。
 # 把 ① 与 ② 分开的唯一诚实信息是"这条任务在我这个进程里有没有人占着"，那就是一张
 # 进程内的表，不是状态字段：字段会随 tasks.json 落盘，一次崩溃就留下一个永远"有人在跑"
 # 的假案（谁也叫不动它），而这张表跟着进程一起清空。边界（只在本进程内有效）与
-# 为什么换包脚本单进程起得来，见 `task_store` 里那张表自己的注释。
+# 为什么换包脚本接口进程起得来，见 `task_store` 里那张表自己的注释。
 
 
 def _trusted_failed_breakpoint(task: Task) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -91,19 +92,19 @@ class Orchestrator:
             provider_id: 发起人在端点里解析出的模型服务。建任务时随 Task 落盘；
                 恢复已有任务时认**任务自己记的那条**——续跑别人的当下默认，
                 等于让下一次调用花在一个没点头的人身上
-            user_answer: ⭐ v0.35 A3。用户给回的那句话（验证码、收货地址……）。
+            user_answer:  。用户给回的那句话（验证码、收货地址……）。
                 **只**在恢复一条"工具挂在断点上等人"的任务时有意义：给了才接、
                 不给就不接（原样回 waiting_user，绝不自动继续）。不带这一格的老调用
-                与改动前逐字同形——它们碰不到这条新路，因为现网里在此之前没有任何
+                与改动前逐字同形——它们碰不到这条新路，因为旧记录不一定包含
                 一条任务是 waiting_user（`wait_for_user` 在生产代码里零调用点，
                 这一版是第一个把它用起来的人）。
-                ⭐ 同一枚停点**只许一个答案接走**（v0.35 A3 收口，见 `_claim_execution`）：
+                 同一枚停点**只许一个答案接走**（收口，见 `_claim_execution`）：
                 两条答案一起进来时，赢的那条从断点接上，输的那条拿到
                 `{"accepted": False, "reason": …}` 与任务此刻真实的状态——它不重跑子任务、
                 不叫模型、不花一分钱，也不许看到另一条路给出的那个终态。
             expected_waiting_since: 详情返回的等待时刻原文。指定后只接受该次等待的回答，
                 不允许回退到新建任务。未携带时沿用旧客户端的行为。
-            charge_upstream: ⭐ 工单 #38。这一次"真的要开工"时给调用方的一次记账机会
+            charge_upstream:  。这一次"真的要开工"时给调用方的一次记账机会
                 （`POST /v1/agent/orchestrate` 传进来的是 `throttle_paid_upstream`）。
                 只在**会花上游钱**的那一刻调用，至多一次：
                   ① 新建任务：在 `planner.plan()` 之前（规划本身就是一次付费调用）；
@@ -121,7 +122,7 @@ class Orchestrator:
         """
         task = None
         plan_binding = None
-        # ⭐ 工单 #38：一次 run 至多记一笔。两个记账点（规划前 / 认领后）共用这一个
+        #  一次 run 至多记一笔。两个记账点（规划前 / 认领后）共用这一个
         # 开关：新建任务走完 ① 之后还会经过 ②，没有它就会双扣。
         _charged = {"done": False}
 
@@ -131,11 +132,11 @@ class Orchestrator:
             _charged["done"] = True
             charge_upstream()
 
-        # ⭐ v0.35 A3：(断点, 答案)。只有从 waiting_user 带着答案回来才非空。
+        #  (断点, 答案)。只有从 waiting_user 带着答案回来才非空。
         # 放在局部而不是 self 上：`orchestrator` 在 main.py 是**进程级单例**，
         # 挂在实例上就是两个用户的请求互相踩脚。
         pending_resume = None
-        # ⭐ 工单 #33：这一趟是在**哪一个状态**上读到断点的（waiting_user 或 failed）。
+        #  这一趟是在**哪一个状态**上读到断点的（waiting_user 或 failed）。
         # 认领那一步只认这一个值，不认"反正两种都是断点态"——见 _claim_execution 的文档。
         breakpoint_status: Optional[TaskStatus] = None
 
@@ -161,18 +162,18 @@ class Orchestrator:
             # 不该让半途续跑的调用改花在一个没点头的人/配置上
             provider_id = task.provider_id or provider_id
 
-            # ⭐ 检查是否已被取消
+            #  检查是否已被取消
             if task.cancelled or task.status == TaskStatus.CANCELLED:
                 return {
                     "task_id": task.task_id,
                     "status": "cancelled",
                     "goal": task.goal,
-                    # ⭐ 工单 #33（A4 卡片要的那一格）：cancelled 这一态在 `status` 上分不出
-                    # "用户自己取消的"与"停在断点上挂太久被作废的"，而这两件事对用户说的
+                    #  cancelled 这一态在 `status` 上分不出
+                    # "用户自己取消的"与"停在断点上挂太久被作废的"，而这两件事对用户可见的
                     # 是两句不同的话（后者手里那枚断点是**被系统**没掉的）。以前只有
-                    # `error` 里一句中文能读，审查员量到的形状就是 `{"status":"cancelled",
+                    # `error` 里一句中文能读，例如历史形状 `{"status":"cancelled",
                     # "reason":null,"accepted":null}`。这一格是**只增**的键、且与墙上时钟
-                    # 无关，所以 A3 那条"非属主与不存在逐字节相同"的判据不受影响。
+                    # 无关，所以 "非属主与不存在逐字节相同"的判据不受影响。
                     "end_reason": getattr(task, "end_reason", None),
                     "message": "任务已被取消"
                 }
@@ -189,7 +190,7 @@ class Orchestrator:
                     "results": task.results
                 }
 
-            # ⭐⭐ 工单 #33：failed 这一支以前只有一句 print 就掉进下面的通用续跑，
+            #  failed 这一支以前只有一句 print 就掉进下面的通用续跑，
             # 于是"带着一枚可信断点失败"的任务被从第 1 步重烧一遍。现在先问游标可信不可信：
             #   可信 + 有答案 → 从断点接（与 waiting_user 那一族同一套判据、同一个认领）；
             #   可信 + 没答案 → 一句实话，什么都不跑（与 waiting_user 那一格同一个方向）；
@@ -209,15 +210,15 @@ class Orchestrator:
                 print(f"[Orchestrator] 任务 {task_id} 带着可信的工具断点续跑："
                       f"第 {task.current_subtask + 1} 步的那个工具（不重跑已付费的步骤）")
             elif task.status == TaskStatus.WAITING_USER:
-                # ⭐ v0.35 A5：先问"挂得太久了吗"，再问"有没有答案"。顺序是有意的：
+                #  先问"挂得太久了吗"，再问"有没有答案"。顺序是有意的：
                 # 默认窗口 0 = 永不做废，这一格直接往下走（今天的形状一字不变）；运维
                 # 配了正数才可能在这里停下。停下的下场是 cancelled + 游标清空，
                 # **不是** failed——为什么，见 task_store.expire_parked_task 里那一段
-                # （failed 留着 failed → running 那条出边，正是工单 #33 的重复付费门）。
+                # （failed 留着 failed → running 那条出边，正是的重复付费门）。
                 expired = self._expire_if_timed_out(task)
                 if expired is not None:
                     return expired
-                # ⭐ v0.35 A1：等到了人 → 从游标那一步接。这一支单独成句是有原因的：
+                #  等到了人 → 从游标那一步接。这一支单独成句是有原因的：
                 # 掉进下面那句 else 的话，日志里"被重启打断后续跑"与"挂起等输入后
                 # 续跑"混成同一行，而两种恢复的原因完全不同。游标本体**不进日志**
                 # ——里面可能装着用户刚填的验证码，同"目标原文不落地"那份纪律一条线。
@@ -228,7 +229,7 @@ class Orchestrator:
                 else:
                     answer = (user_answer or "").strip()
                     if not answer:
-                        # ⭐ v0.35 A3 fail-closed 的那一格：**没有答案就什么都不做**。
+                        #  fail-closed 的那一格：**没有答案就什么都不做**。
                         # 状态一格都不改（不假跳 RUNNING）、不调工具、不叫模型。
                         # 这一格改的是既有形状：以前这条分支会往下走、把整条子任务
                         # 从头再跑一遍——那是再烧一次钱，且等于替用户把答案编了。
@@ -244,9 +245,9 @@ class Orchestrator:
                             "subtask_index": task.current_subtask,
                             "total_subtasks": len(task.subtasks),
                             "can_resume": True,
-                            # ⭐ v0.35 A5：窗口多长 / 哪一刻作废（`waiting_expires_at`
+                            #  窗口多长 / 哪一刻作废（`waiting_expires_at`
                             # 为 None = 运维没开作废窗口，永不做废——默认形态）。这两格是
-                            # **政策**不是"现在"：本端点的响应被 A3 那条"非属主与不存在
+                            # **政策**不是"现在"：本端点的响应被 "非属主与不存在
                             # 给出逐字节相同的同一句话"判着，"挂了多久"因此只归 GET 详情。
                             **waiting_timeout_info(task, elapsed=False),
                             "message": (f"任务停在第 {task.current_subtask + 1} 步等用户"
@@ -273,10 +274,10 @@ class Orchestrator:
         else:
             # 创建新任务。计划这一步也是真金白银的调用：出网按发起人的池子走
             # （user_id/provider_id 往下传），配不成人话错误由端点层兜在
-            # ProviderError→400 之前（v0.25 R1）。规划这一步坏掉时**没有任务**
+            # ProviderError→400 之前。规划这一步坏掉时**没有任务**
             # 可标 failed——原先它会裸着抛出端点变 500，这里收成一个带 scrub
             # 的失败形状。
-            # ⭐ 工单 #38：这一格是"会花钱"的第一处，记账必须在 `plan()` 之前。
+            #  这一格是"会花钱"的第一处，记账必须在 `plan()` 之前。
             # 放在 try 外面是有意的——回调抛的是 429，不能被下面那句"规划失败"的
             # 兜底折成 200 + status=failed：那样用户看到的是"任务坏了"，而真相是
             # "这一趟根本没被允许花钱"。
@@ -298,17 +299,17 @@ class Orchestrator:
             task_store[task.task_id] = task
             print(f"[Orchestrator] 计划生成完毕，共 {len(plan)} 个子任务")
 
-        # --- 1.9 ⭐ v0.35 A5：顺手把"挂太久"的停点收一收（惰性清扫，没有定时器）---
+        # --- 1.9  顺手把"挂太久"的停点收一收（惰性清扫，没有定时器）---
         # 排在归属判完、认领之前：`skip_task_ids` 要的是**这一趟真的在处理的这一条**
         # （别人家的 task_id 不该被当成"本趟的那一条"而跳过清扫）。
         self._sweep_timed_out_parks(task.task_id)
 
         # --- 2. 原子认领这一趟执行（顺带把状态翻成 running）---
-        # ⭐ v0.35 A1：走状态机而不是字段赋值。到这里合法的上一状态只有 pending /
+        #  走状态机而不是字段赋值。到这里合法的上一状态只有 pending /
         # running（被打断后续跑）/ failed（断点重跑，上面那句 print 就是它）/
         # waiting_user（等到了人，从游标记的那一步接）。表外的跳转直接抛，
         # 不再让"半个状态"悄悄写进盘。
-        # ⭐ 这一跳从原来的裸 `task.set_status(...)` 挪进了 `_claim_execution`：
+        #  这一跳从原来的裸 `task.set_status(...)` 挪进了 `_claim_execution`：
         # "读到 waiting_user"与"翻成 running"之间原来没有任何东西挡着，两条答案因此
         # 都能读到你都能动手，或者后到的那条读不到你、掉进通用续跑那一路把前三步重跑。
         # 判与跳现在同锁同批，见那份方法的注释。
@@ -319,7 +320,7 @@ class Orchestrator:
             # （那条游标可能已经被别人消费过了，再递一次就是第二次副作用）。
             breakpoint_status=breakpoint_status,
             expected_waiting_since=expected_waiting_since,
-            # ⭐ 工单 #38：恢复/续跑这一族没有"规划前"那一处，钱在**认领成功之后**记。
+            #  恢复/续跑这一族没有"规划前"那一处，钱在**认领成功之后**记。
             charge=_charge_once)
         if refused is not None:
             return refused          # 一个字节都没改、一次调用都没发、一分钱都没花
@@ -342,7 +343,7 @@ class Orchestrator:
                     raise ValueError("没有得到可执行的计划，请重试或把目标写得更具体。")
                 checkpoint(task, subtasks=plan, phase="step")
 
-            # --- 2.5 ⭐ v0.35 A3：从工具断点接上（只在带着用户答案回来时发生）---
+            # --- 2.5  从工具断点接上（只在带着用户答案回来时发生）---
             # 答案只递给**同一个工具、同一份参数快照**：参数取游标里服务端记的那一份，
             # 这里不重新采纳调用方回传的任何东西（与审批那条同一条纪律）。"能不能接、
             # 怎么算不合法"的判据一处在执行器（`_resume_refusal`），这里不复制第二份。
@@ -371,7 +372,7 @@ class Orchestrator:
                 # 打断它的是"替用户编一个答案"，不是
                 # "如实说这一步没成"。
                 #
-                # ⭐ 工单 #33 第三句 + 工单 #37 收口：这一包断点**真的递进工具了**才就地
+                #  + 这一包断点**真的递进工具了**才就地
                 # 记一笔"已消费"。判据不是"这一句返回了"（#33 旧写法，会把被闸门挡下的续跑
                 # 也一起烧掉），也不是"这一句成功了"，而是执行器给出的那格来自世界的
                 # `outcome.tool_ran`——`func(**kwargs)` 到底被调用没有。被闸门挡下 = 答案从没
@@ -379,7 +380,7 @@ class Orchestrator:
                 #
                 # 从"把包递给 execute_tool_detailed"到"工具真的跑了"之间的下场，与各自的
                 # consumed 取值（完整表见 `_consume_breakpoint` 的文档）：
-                #   审批拒 / 审批待确认   tool_ran=False → 不消费（工单 #37：答案没进工具）
+                #   审批拒 / 审批待确认   tool_ran=False → 不消费（答案没进工具）
                 #   频控挡下（case5）     tool_ran=False → 不消费
                 #   缺身份 needs_user     tool_ran=False → 不消费
                 #   断点形状不对          tool_ran=False → 不消费
@@ -399,7 +400,7 @@ class Orchestrator:
 
             # --- 3. 逐步执行子任务 ---
             while task.current_subtask < len(task.subtasks):
-                # ⭐⭐⭐ 每个子任务执行前检查取消标志 ⭐⭐⭐
+                #  每个子任务执行前检查取消标志
                 if task.cancelled or task.stop_requested:
                     task.mark_cancelled()
                     print(f"[Orchestrator] 任务 {task.task_id} 在第 {task.current_subtask} 步被取消")
@@ -424,17 +425,16 @@ class Orchestrator:
                 # user_id 往下传：子任务里的工具要知道是谁在调（needs_user 那类不给身份就拒绝）
                 # provider_id 认任务自己那一条：整趟任务的钱都记在发起人的账上
                 #
-                # ⭐ v0.35 A3：这一层是**唯一**接得住 TaskNeedsUser 的地方，因为只有这里
+                #  这一层是**唯一**接得住 TaskNeedsUser 的地方，因为只有这里
                 # 手里有 Task。接住的两种下场见 _park_suspension；无论哪一种都不许落到
-                # 下面那句兜底 `except Exception → failed` 里去——那正是提案 §二 第一行
-                # 写的"问了就是整轮失败"。
+                # 下面的兜底 `except Exception → failed`，否则等待输入会被错误标成失败。
                 try:
                     # 只有真带着一包续跑结果时才把 `resumed_tool` 递下去：这一层被
                     # 测试与将来的调用方用鸭子签名替过（`def boom(task, user_id,
                     # provider_id)`），无条件多一个关键字参数会当场 TypeError，
-                    # 而症状是"任务跑坏了"，不是"某个道具没跟上"。v0.25 归属契约里
+                    # 而症状是"任务跑坏了"，不是"某个道具没跟上"。归属契约里
                     # 那条 test_failure_message_is_scrubbed_before_it_leaves 就是抓到
-                    # 这一点的现成回归锁（本票第一次就是这么红的）。
+                    # 这一点的现成回归锁。
                     _seed = {"resumed_tool": resumed_tool} if resumed_tool else {}
                     result = self.executor.execute_task(subtask, user_id=task.user_id,
                                                         provider_id=task.provider_id,
@@ -468,13 +468,21 @@ class Orchestrator:
             # 构造汇总提示词
             summary_prompt = self._build_summary_prompt(task)
 
+            # The last checkpoint closes admission before this snapshot.
+            # Every previously accepted update is visible in the final summary,
+            # even if it arrived in the last in-flight subtask model request.
+            followups = task_followups.snapshot(task, task.user_id, task.provider_id)
+            summary_messages = [
+                {"role": "system", "content": "你是一个善于总结的助手，请将以下子任务的执行结果整合成一个完整、清晰的回答。"},
+                {"role": "user", "content": summary_prompt}
+            ]
+            context = task_followups.context_message(followups)
+            if context:
+                summary_messages.append(context)
             # 调用LLM生成最终答案
             final_answer = get_llm_response(
                 model=self.model,
-                messages=[
-                    {"role": "system", "content": "你是一个善于总结的助手，请将以下子任务的执行结果整合成一个完整、清晰的回答。"},
-                    {"role": "user", "content": summary_prompt}
-                ],
+                messages=summary_messages,
                 provider_id=task.provider_id,
                 user_id=task.user_id,
             )
@@ -484,8 +492,16 @@ class Orchestrator:
             if task.request_id and (not isinstance(final_answer, str) or not final_answer.strip()):
                 raise ValueError("模型没有返回有效的最终汇总，请重试汇总。")
 
+            task_followups.acknowledge(task, followups)
+
             # 保存最终答案
             with _store_lock:
+                # A stop during the final in-flight model call is still a
+                # stop: do not publish that summary as a successful result.
+                if task.stop_requested or task.cancelled:
+                    if task.status is not TaskStatus.CANCELLED:
+                        task.mark_cancelled()
+                    return {"task_id": task.task_id, "status": "cancelled"}
                 task.set_status(TaskStatus.COMPLETED, final_answer=final_answer)
 
             print(f"[Orchestrator] 任务 {task.task_id} 完成！")
@@ -515,8 +531,8 @@ class Orchestrator:
                 return {"task_id": task.task_id, "status": "cancelled"}
             print(f"[Orchestrator] 任务执行出错: {error_msg}")
 
-            # ⭐ 这一句原来不是一个方法，而是两行裸写：`task.error = error_msg` +
-            # `task.set_status(TaskStatus.FAILED)`。后一行就是审查员那枚 500 的抛点
+            #  这一句原来不是一个方法，而是两行裸写：`task.error = error_msg` +
+            # `task.set_status(TaskStatus.FAILED)`。后一行可能抛出异常
             # ——`except` 块里再抛一次 `IllegalTaskTransition`，外面
             # 没有第二层 try，它直接飘出 run()、飘出 /v1/agent/orchestrate。任务已经
             # 被并发的那一路跑完、或被 /v1/tasks/{id}/cancel 取消之后，终态不出边，
@@ -527,11 +543,11 @@ class Orchestrator:
                 "task_id": task.task_id,
                 "status": reported,
                 "goal": task.goal,
-                # ⭐ 工单 #33（A4 卡片要的判别器）：定论原因是**状态机那一跳**给的，不是
+                #  定论原因是**状态机那一跳**给的，不是
                 # 这句中文。跳转被拒时它报的是任务此刻真的那一态的原因（可能是
                 # cancelled_by_user），与 `status` 同源、同一个值，不许漂。
                 "end_reason": getattr(task, "end_reason", None),
-                # 报出去的那句 error 与盘上那一条同一个值（v0.25 那条
+                # 报出去的那句 error 与盘上那一条同一个值（那条
                 # test_failure_message_is_scrubbed_before_it_leaves 钉的就是这个等式）：
                 # 跳转被拒时 task.error 没被改，这里也就不能凭空多出一格。
                 "error": task.error,
@@ -562,13 +578,13 @@ class Orchestrator:
         """原子地占住这条任务的执行权。占到回 `None`；占不到回的就是要给调用方的那一格。
 
         判"有没有人占着"、判"这一趟是不是来接工具断点的"、以及那一跳
-        `→ running`，全在 `task_store` 那把锁里一次做完——这正是审查员要的那一句
+        `→ running`，全在 `task_store` 那把锁里一次做完——保证
         "claim the cursor atomically"。为什么必须连那一跳一起做：只加上锁而不把状态
         一起翻，第二条请求照样能在锁外读到 waiting_user、照样各自算出一份
         `pending_resume`。
 
         `claims_breakpoint=True` 的那一路多一条判据：**断点只许被一个答案接走**。
-        这一趟在锁外读到"停在断点上"（`waiting_user`，或工单 #33 之后那条
+        这一趟在锁外读到"停在断点上"（`waiting_user`，或那条
         `failed` + 可信游标）、进锁时却发现状态**不是它读到的那一个**（并发的那一条刚
         接走 / 已经跑完 / 被取消 / 已经被别人接过去又跑坏了），那就不能顺着下面那句通用的
         "恢复任务"把整条子任务从第 1 步重跑——那笔钱与那枚重复的验证码就是这一格要挡的
@@ -580,13 +596,13 @@ class Orchestrator:
         "被打断过、可以由人接着跑"本来就是跳转表给 running → running 那条自环留的口子
         （`task_store.ALLOWED_TRANSITIONS` 的 `running → running` 自环注释），这一格
         不改它，只把"另一条请求正跑着"这一种从里面分出去。
-        ⭐ `failed` 不在 `claims_breakpoint=False` 那几路里了：改动前它会走进这一路、
-        然后从第 1 步重烧（工单 #33）；现在它在 `run` 里就被
+         `failed` 不在 `claims_breakpoint=False` 那几路里了：改动前它会走进这一路、
+        然后从第 1 步重烧；现在它在 `run` 里就被
         `_trusted_failed_breakpoint` 分成"可信 → 带答案走 claims_breakpoint=True"与
         "不可信 → 一句实话拒掉"，两条都不再从这里进通用续跑。
         不带答案停在工具断点上的那一路更早就 return 了（`run` 里那一格），压根不进这里。
 
-        ⭐ 工单 #38：`charge` 是"这一趟真要开工"那一枚付费额度的记账回调，**认领成功
+         `charge` 是"这一趟真要开工"那一枚付费额度的记账回调，**认领成功
         之后**才调，且就在 `→ running` 之前。位置就是判据：
         - 认领失败的那几条路（already_in_flight / breakpoint_taken / transition_refused）
           都是 `accepted:false`——一次工具都没跑、一次模型都没叫，凭什么扣用户的付费
@@ -623,7 +639,7 @@ class Orchestrator:
                     _, code = _trusted_failed_breakpoint(task)
                     if code != "resumable":
                         return self._refuse_rerun(task, code)
-            # 公共占位 API（工单 #34）：判占位与占位本身都在 task_store 那把锁里，
+            # 公共占位 API：判占位与占位本身都在 task_store 那把锁里，
             # 而外层这一把是同一个 RLock——判断点、占位、`→ running` 仍是同一批。
             if not claim_execution(task.task_id):
                 return self._answer_not_accepted(task, "already_in_flight")
@@ -638,7 +654,7 @@ class Orchestrator:
             try:
                 task.set_status(TaskStatus.RUNNING)
             except Exception as e:
-                # 跳转被拒（终态在这一瞬间被 /cancel 抢先落下来——工单 #34 之后取消
+                # 跳转被拒（终态在这一瞬间被 /cancel 抢先落下来——取消
                 # 也要先看这张表，所以这条是纵深防御）或落盘坏了（OSError）：
                 # 占位当场还回去，并把话回给调用方而不是抛出去。抛的症状是 500，
                 # 而这件事实本可以是一句"这条任务此刻是什么"。
@@ -655,7 +671,7 @@ class Orchestrator:
                              detail: Optional[BaseException] = None) -> Dict[str, Any]:
         """落败者拿到的那一格：一句实话。不跑任何东西、不花一分钱。
 
-        ⭐ v0.35 A5 之后，这一族里前三种落败是"**任务一格未改**"，而 `waiting_timeout`
+         ，这一族里前三种落败是"**任务一格未改**"，而 `waiting_timeout`
         是唯一的例外：它在回话之前已经把状态与游标同批作废了（那一跳的判据与为什么
         是 cancelled 不是 failed，见 `task_store.expire_parked_task`）。两种都遵守同一句
         更强的纪律——**没有任何一次付费动作**，而且报出去的状态都是任务此刻真的状态。
@@ -668,14 +684,14 @@ class Orchestrator:
           说自己办完了"那种自相矛盾的形状。
         - `reason` 给机器读：`already_in_flight`（本进程已有一趟正在跑它）/
           `breakpoint_taken`（断点已被另一枚答案接走）/ `transition_refused`
-          （进锁之后状态机不收这一跳）/ `waiting_timeout`（v0.35 A5：停点挂太久已被
+          （进锁之后状态机不收这一跳）/ `waiting_timeout`（停点挂太久已被
           作废，游标清空所以这个答案不可能再接回去）。
         - 如果此刻确实还停在一个问题上（游标认得出是工具断点），把 `question` 原样
           带上——落败的人该知道自己要不要重答；重答要等那一趟跑完、看新的问题，
           而不是拿同一个答案再砸一次。
         - 钱与预算：这一路一次工具都没调、一次模型都没叫、护栏与频控一本都不动，
           所以它既没花钱，也**没拿到**任何免费的重试额度；**付费上游那一本账也一次
-          不记**（工单 #38：`throttle_paid_upstream` 从这一版起由 `run` 的
+          不记**（`throttle_paid_upstream` 从这一版起由 `run` 的
           `charge_upstream` 回调在"真要开工"时才调，被拒的续跑走不到那一行）。
           以前这里写的是"已经花掉的那一枚令牌照旧不还"，那让一条 retry 循环能把
           用户自己的聊天额度吃光——这正是 #38 要修的那一笔。拦"刷"的是另一本
@@ -696,7 +712,7 @@ class Orchestrator:
             "transition_refused": (
                 f"这一趟没能开工：状态机不收 → running 那一跳，任务此刻是 {status}。"
                 "什么都没跑、也没再花钱。"),
-            # ⭐ v0.35 A5：挂太久的那一格。话要说清三件事：超时**不是**失败（作废落的是
+            #  挂太久的那一格。话要说清三件事：超时**不是**失败（作废落的是
             # cancelled）、断点已经不可挽回（游标清空了，同一个答案再砸也没用）、
             # 以及已经跑过的那几步一次都没重跑。
             "waiting_timeout": (
@@ -708,7 +724,7 @@ class Orchestrator:
         if detail is not None:
             message += f"（{type(detail).__name__}: {scrub_secrets(str(detail))}）"
         # 那句"任务一格未改"对前三种落败是真的（判完就return，谁都没动过任务），而
-        # v0.35 A5 的 `waiting_timeout` 是唯一一个**先作废再回话**的：状态与游标在刚才
+        # 的 `waiting_timeout` 是唯一一个**先作废再回话**的：状态与游标在刚才
         # 那一跳里一起改了。日志不许在这一格说假话，所以按 reason 分岔——而不是把
         # "改了"藏起来，也不是给超时另写一份响应形状（那两处都会漂）。
         untouched = ("任务一格未改" if reason != "waiting_timeout"
@@ -728,14 +744,14 @@ class Orchestrator:
         }
         if suspension is not None:
             # 只在"此刻真的还停在一个认得出的工具断点上"时把那句问题带回去（判据就是
-            # A1 的不变式 can_resume ⟺ waiting_user，加游标种类认得出）。症状对得上：
+            # 不变式 can_resume ⟺ waiting_user，加游标种类认得出）。症状对得上：
             # 赢家又差了一个答案（验证码之后要收货地址），输家手里握着的是旧答案——
             # 不给它新问题，它就只能拿旧的一遍遍砸。问题原文不写日志，只回这一格。
             body["question"] = suspension["question"]
         return body
 
     def _consume_breakpoint(self, task: Task) -> None:
-        """把这一枚工具断点标成**已经接回去过**（工单 #33 第三句；工单 #37 收窄了调用条件）。
+        """把这一枚工具断点标成**已经接回去过**（；收窄了调用条件）。
 
         为什么必须有这一格：`_trusted_failed_breakpoint` 判的是"游标可不可信"，而一枚
         已经被递过答案的断点在形状上**依然**完全可信（同 kind、同 tool_name、同
@@ -743,10 +759,10 @@ class Orchestrator:
         工具——订单再提交一次、验证码再发一次。那是比重复付费更难发现的一类钱：付了两遍
         不说，外部世界还多了第二次副作用。
 
-        ⭐ 工单 #37——**调用条件**收窄了：本方法只在续跑**真的把答案递进了工具**
+         ——**调用条件**收窄了：本方法只在续跑**真的把答案递进了工具**
         （`outcome.tool_ran` 为真，即 `func(**kwargs)` 被调用过）时，才由 `run` 里那一处
         调用它。改动前它无条件落笔，于是"被闸门拒掉的续跑"（频控/审批/缺身份/断点形状不对
-        ——工具一次都没被执行）也被标成 consumed，审查员量到的 case5 就是这么来的：用户答了、
+        ——工具一次都没被执行）也被标成 consumed，例如用户已回答、
         闸门说不、断点当场烧了，接下来只能重新开始。从"递给 execute_tool_detailed"到"工具真的
         跑了"之间的六种下场，各自的 consumed 取值：
 
@@ -770,8 +786,8 @@ class Orchestrator:
 
         只在游标**还是这一枚**断点时落这一笔（`kind` 认得出、且没标过）：如果那一趟已经
         停在了新的断点上（`_park_suspension` 写过一份新游标），把新的标成"已消费"等于
-        把用户刚要回答的那个问题判死。`consumed` 这个键住在那张**自由的** dict 里（A1 留
-        它的理由就是"要往里加键不该每加一个就回来改 to_dict"），本票一个字不动存储骨架。
+        把用户刚要回答的那个问题判死。`consumed` 这个键住在那张**自由的** dict 里（原设计留
+        它的理由就是"要往里加键不该每加一个就回来改 to_dict"），保持存储结构兼容。
         """
         with _store_lock:
             cursor = consumed_cursor(task)
@@ -784,7 +800,7 @@ class Orchestrator:
 
     def _refuse_rerun(self, task: Task, code: str,
                       suspension: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        """工单 #33 的那一句实话：这一趟**什么都不跑**，并且说清为什么不跑。
+        """的那一句实话：这一趟**什么都不跑**，并且说清为什么不跑。
 
         与 `_answer_not_accepted` 同一族纪律（没叫模型、没调工具、盘上一格未动、报出去的
         状态就是任务此刻真的状态），两问不一样：那一份说的是"这一枚断点没抢到"（并发），
@@ -795,8 +811,8 @@ class Orchestrator:
         `_trusted_failed_breakpoint` 那份文档一一对应；`answer_required` 是唯一的
         "再答一次就行"，其余都要求一次刻意的重新开始（`fresh_start_required`）。
 
-        ⚠️ 给 A4 的一句话，别说反：`answer_required` 这一格里 `can_resume` 报的是
-        **False**，因为 A1 的不变式是"`can_resume` 为真 ⟺ 此刻状态是 `waiting_user``"
+        `answer_required` 这一格里 `can_resume` 报的是
+        **False**，因为 不变式是"`can_resume` 为真 ⟺ 此刻状态是 `waiting_user``"
         （`task_store.Task.set_status` 里 `can_resume = target is TaskStatus.WAITING_USER`
         那一格），而这条任务是 `failed`。**能不能带答案来接**读的是
         `reason == "answer_required"` 与 `fresh_start_required is False` 那两格，不是
@@ -805,7 +821,7 @@ class Orchestrator:
         两个答案。
 
         ⚠️ 不许在这里加任何"挂了多久"那种墙上时钟读数：`/v1/agent/orchestrate` 的响应被
-        A3 那条"非属主与不存在的 id 拿到逐字节相同的同一句话"判着（见
+        "非属主与不存在的 id 拿到逐字节相同的同一句话"判着（见
         `tests/test_v0350_a3_suspendable_tool_protocol.py`），窗口与到期时刻那两格走的
         也是既有那条 `waiting_timeout_info(..., elapsed=False)`。本方法一把都不用。
         """
@@ -894,7 +910,7 @@ class Orchestrator:
                 return TaskStatus.FAILED.value
             except IllegalTaskTransition as jump:
                 # 上面那一问与这一跳之间的窗口：另一条线程抢先把终态落了进来
-                # （工单 #34 之后 `/cancel` 也走同一把锁、且先看执行权，所以这一格
+                # （`/cancel` 也走同一把锁、且先看执行权，所以这一格
                 # 现在是纵深防御；直接改 store 的测试与将来的写入方仍走得到）。
                 # 同一句纪律——半个跳转不许留下，刚写的那一格 error 也吐回去。
                 task.error = previous_error
@@ -908,7 +924,7 @@ class Orchestrator:
         """惰性清扫：把挂太久的停点作废。返回值没有意义——它不许影响这一趟任务。
 
         为什么挂在 `run` 里（第 1.9 步，认领之前）而不是挂在定时器上：本仓不起后台线程
-        也不起定时器（判据见 A3 测试文件末尾那条 AST 锁），既有先例是
+        也不起定时器（判据见 对应 AST 测试），既有先例是
         `approval._sweep_locked` 的"每个入口都扫"与 `stream_runs` 的"清扫挂在新 run
         创建时"。这一格的入口就是 `/v1/agent/orchestrate`（同步 def，写盘本来就在线程池里）。
 
@@ -917,7 +933,7 @@ class Orchestrator:
         那一句；被清扫抢先的话，调用方只会拿到通用的"任务已被取消"（同一件事实，
         前者更准，而客户端要的正是那句可判的话）。
 
-        ⭐ 默认窗口 0 时 `sweep_timed_out_parks` 头一句就返回，**一次遍历都不做、
+         默认窗口 0 时 `sweep_timed_out_parks` 头一句就返回，**一次遍历都不做、
         一个字节都不写**——所以"没配这一格的部署"与改动前逐字同形。
 
         整段裹在 try 里是有意的：清扫是家务，不是这一趟请求的一部分。它坏了（落盘
@@ -943,7 +959,7 @@ class Orchestrator:
 
         两处不许含糊的地方：
         - 「超时不是失败」：作废落的是 `cancelled`，`failed` 在这一族里一次都没出现
-          （为什么，见 `task_store.expire_parked_task` 里工单 #33 那一段）。
+          （为什么，见 `task_store.expire_parked_task` 里那一段）。
         - 作废写不下去时（终态被并发抢先 / OSError）回 None：任务照旧挂在断点上，
           宁可让它继续等人，也不把"还没作废"说成"已作废"。
         """
@@ -964,7 +980,7 @@ class Orchestrator:
         `can_resume` 那一格与状态跳转同批写）。
         把一次**没人接得住**的挂起写成 waiting_user，等于让 GET /v1/tasks 对用户许诺
         "给个答案就能续"，而那个答案递进去只会被执行器拒掉——任务就永远挂在里面，
-        比一句"这一步没做成"更坑人。failed 带原因才是实话（提案 §四 判据 4 反向的那一半：
+        比一句"这一步没做成"更坑人。failed 带原因才是实话（
         状态机不许说出兑现不了的话）。
 
         两处调用：TaskAgent 抛上来的那一次、以及带答案续跑后**又**差一个答案的那一次。
@@ -992,7 +1008,7 @@ class Orchestrator:
                 "status": "failed",
                 "goal": task.goal,
                 "error": task.error,
-                # ⭐ 工单 #33：这一格也是"定论"，判别器同一个来源（状态机那一跳给的值）。
+                #  这一格也是"定论"，判别器同一个来源（状态机那一跳给的值）。
                 "end_reason": getattr(task, "end_reason", None),
                 "question": question,
                 "can_resume": False,
@@ -1011,9 +1027,9 @@ class Orchestrator:
             "subtask_index": subtask_index,
             "total_subtasks": len(task.subtasks),
             "can_resume": True,
-            # ⭐ v0.35 A5：挂起的那一刻就把"窗口多长、哪一刻作废"说出去
+            #  挂起的那一刻就把"窗口多长、哪一刻作废"说出去
             # （`waiting_expires_at` 为 None = 运维没开作废窗口，永不做废——默认形态）。
-            # UI 那半边的超时倒计时读的就是这一格，本票只提供数据不提供渲染；
+            # UI 那半边的超时倒计时读的就是这一格，这里只提供数据；
             # "挂了多久"不在这里报，理由见上面 run() 里那一格（同一句"逐字节相同"的判据）。
             **waiting_timeout_info(task, elapsed=False),
             "results": task.results,
@@ -1058,5 +1074,5 @@ class Orchestrator:
             "final_answer": task.final_answer,
             "error": task.error,
             "created_at": task.created_at,
-            "cancelled": task.cancelled  # ⭐ 新增
+            "cancelled": task.cancelled  #  新增
         }

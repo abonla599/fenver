@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CHAT = (ROOT / 'android-native/app/src/main/java/xyz/fenever/assistant/nativeapp/ui/ChatUi.kt').read_text(encoding='utf-8')
 SERVER = (ROOT / 'backend/app/main.py').read_text(encoding='utf-8')
 TERMINAL = CHAT.split('    fun streamInto(', 1)[1].split('    /** One existing PREPARING', 1)[0]
-READ_FIRST = TERMINAL.split('} else if (canonicalTextAppend', 1)[1].split('} else if (persist(messages, settledScope)', 1)[0]
+READ_FIRST = TERMINAL.split('} else if (canonicalTextAppend', 1)[1].split('} else if (localUserRowId != null) {', 1)[0]
 
 
 def test_only_fresh_text_sends_opt_in_to_ordinary_server_append():
@@ -31,8 +31,14 @@ def test_only_fresh_text_sends_opt_in_to_ordinary_server_append():
 
 def test_server_completes_after_saving_the_user_and_assistant():
     stream = SERVER.split('def launch_stream_run', 1)[1].split('@app.post("/v1/chat/stream")', 1)[0]
-    assert stream.index('"user", user_text') < stream.index('"assistant",')
-    assert stream.index('"assistant",') < stream.index('"status": "completed"')
+    user_save = stream.index('user_message_ref = sessions_store.add_chat_user_message(')
+    receipt = stream.index('user_message_ref=user_message_ref')
+    claim = stream.index('if run.session_id and run.claim_message_save():')
+    assistant_save = stream.index('sessions_store.add_chat_assistant_message(', claim)
+    assert user_save < receipt < claim < assistant_save < stream.index('"status": "completed"')
+    assistant_call = stream[assistant_save:stream.index(')', assistant_save) + 1]
+    assert 'full_text, run.message_id' in ' '.join(assistant_call.split())
+    assert 'user_message_ref=user_message_ref' in assistant_call
     prepare = SERVER.split('def _prepare_chat(', 1)[1].split('def _require_session_owner', 1)[0]
     assert 'f"[附件] {names}"' in prepare  # attachment text differs from local bare draft
 

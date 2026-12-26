@@ -33,6 +33,24 @@ class MessageHistoryProjectionTest {
         assertNull(legacy.messageRef)
     }
 
+    @Test fun timeOnlyComesFromExactCanonicalReferenceAndClearsOnConflictOrMissingTime() {
+        val stamp = "2026-12-25T15:03:04+00:00"
+        val remote = StoredMessage("user", "a", message_ref = "ref", created_at = stamp)
+        val millis = parseCanonicalMessageTime(stamp)!!
+        assertEquals(millis, projectCanonicalHistory(listOf(remote)).single().createdAtMillis)
+        assertNull(projectCanonicalHistory(listOf(remote.copy(message_ref = null))).single().createdAtMillis)
+        assertNull(projectCanonicalHistory(listOf(remote.copy(created_at = "invalid"))).single().createdAtMillis)
+        val original = UiMsg("user", "a")
+        val matched = reconcileMessageMetadata(listOf(original), listOf(original), listOf(remote)) as MetadataReconciliation.Matched
+        val row = matched.rows.single()
+        assertEquals(millis, row.createdAtMillis)
+        assertEquals(original.localId, row.localId)
+        val legacy = reconcileMessageMetadata(listOf(row), listOf(row), listOf(remote.copy(created_at = null))) as MetadataReconciliation.Matched
+        assertNull(legacy.rows.single().createdAtMillis)
+        val conflict = reconcileMessageMetadata(listOf(row), listOf(row), listOf(remote.copy(message_ref = "other"))) as MetadataReconciliation.Conflict
+        assertNull(conflict.rows.single().createdAtMillis)
+    }
+
     @Test fun ordinaryRefreshRejectsEditOrAppendDuringRead() {
         val original = UiMsg("user", "a")
         val stored = listOf(StoredMessage("user", "a", message_ref = "r"))
@@ -81,4 +99,34 @@ class MessageHistoryProjectionTest {
         assertEquals(listOf(a, b, c.copy(reaction = null)), matched.rows)
         assertEquals(rows.map { it.localId }, matched.rows.map { it.localId })
     }
+
+    @Test fun localUserReceiptReconcilesExactRowWithoutDuplicateOrFalseRef() {
+        val ref = "00000000-0000-4000-8000-000000000001"
+        val local = UiMsg("user", "same", localSend =
+            LocalSendPresentation("queue-1", canonicalRefRequired = true).observeStart(ref))
+        val sibling = UiMsg("user", "same", messageRef = "known")
+        val snapshot = listOf(sibling, local)
+        val stored = listOf(StoredMessage("user", "same", message_ref = "known"),
+            StoredMessage("user", "same", message_ref = ref))
+        val matched = reconcileMessageMetadata(snapshot, snapshot, stored) as MetadataReconciliation.Matched
+        assertEquals(2, matched.rows.size)
+        assertEquals(local.localId, matched.rows.last().localId)
+        assertEquals("queue-1", matched.rows.last().localSend?.queueIntentId)
+        assertEquals(LocalSendPhase.CANONICAL, matched.rows.last().localSend?.phase)
+        assertEquals(ref, matched.rows.last().messageRef)
+        assertTrue(reconcileMessageMetadata(snapshot, snapshot,
+            listOf(stored[0], stored[1].copy(message_ref = "different"))) is MetadataReconciliation.Conflict)
+        // The receipt never becomes the actionable ref before canonical matching.
+        assertNull(local.messageRef)
+    }
+
+    @Test fun legacyCanonicalReadCanConfirmWithoutPretendingAnEarlyReceipt() {
+        val local = UiMsg("user", "legacy", localSend = LocalSendPresentation("legacy-queue"))
+        val stored = listOf(StoredMessage("user", "legacy"))
+        val matched = reconcileMessageMetadata(listOf(local), listOf(local), stored) as MetadataReconciliation.Matched
+        assertNull(matched.rows.single().messageRef)
+        assertEquals(LocalSendPhase.CANONICAL, matched.rows.single().localSend?.phase)
+        assertEquals("legacy-queue", matched.rows.single().localSend?.queueIntentId)
+    }
+
 }

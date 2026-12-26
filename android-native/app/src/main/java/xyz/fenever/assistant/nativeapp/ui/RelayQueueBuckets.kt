@@ -14,7 +14,10 @@ internal class RelayQueueBuckets<T>(
     fun resume(key: String) { paused[key] = false }
     fun enqueue(key: String, item: T): Boolean {
         val items = items(key)
-        if (items.size >= 20 || items.sumOf(chars) + chars(item) > 20_000) return false
+        // A queued intent has one identity within its conversation. Repeated
+        // callbacks must not put the same intent into dispatch order twice.
+        if (items.any { id(it) == id(item) } ||
+            items.size >= 20 || items.sumOf { chars(it).toLong() } + chars(item) > 20_000) return false
         queues[key] = items + item
         return true
     }
@@ -51,6 +54,9 @@ internal class RelayQueueBuckets<T>(
         val before = items(key)
         if (before.none { id(it) == itemId }) return false
         val after = before.map { if (id(it) == itemId) update(it) else it }
+        // Editing changes the payload, never the identity used by exact claims
+        // and reorder snapshots. Do not allow an edit to alias a different item.
+        if (before.indices.any { id(before[it]) != id(after[it]) }) return false
         // Keep the same text budget as enqueue. A failed preflight may restore
         // an extra item to a full queue; allow edits that reduce that backlog
         // but never let editing increase an already over-limit bucket.

@@ -49,18 +49,21 @@ class ProviderRecordLoaderTest {
             put("mine", JsonArray(mine))
         }
 
-    @Test fun fullRecordsRetainMineOverrideAndEveryFieldAndCapturedGeneration() = runBlocking {
+    @Test fun fullRecordsRetainOnlyUnambiguousPersonalFieldsAndCapturedGeneration() = runBlocking {
         val f = Fixture()
         val global = record("shared", "global", true)
         val mine = record("mine", "personal")
-        val newer = record("shared", "personal override")
+        val collision = record("shared", "conflicting personal row")
+        val malformed = buildJsonObject { put("id", "unknown"); put("shared", "false") }
         val data = buildJsonObject {
             put("shared", JsonArray(listOf(global, record("", "missing id"), JsonPrimitive("ignored"))))
-            put("mine", JsonArray(listOf(mine, newer)))
+            put("mine", JsonArray(listOf(mine, collision, malformed,
+                record("shared-in-mine", "shared", true),
+                record("duplicate", "one"), record("duplicate", "two"))))
         }
         f.load { data }
         assertEquals(listOf(RenewalIdentity("owner", "https://one.invalid", 2)), f.requests)
-        assertEquals(mapOf("shared" to newer, "mine" to mine), f.records)
+        assertEquals(mapOf("mine" to mine), f.records)
         assertTrue(f.authority.provenFor(f.mount))
         assertEquals(1, f.publications)
         assertEquals(0, f.invalidations)
@@ -82,10 +85,10 @@ class ProviderRecordLoaderTest {
 
     @Test fun sameScopeFailurePreservesProvenCacheButNewRoleInvalidatesBeforeRead() = runBlocking {
         val f = Fixture()
-        val previous = record("admin", "prior", true)
-        f.load { response(shared = listOf(previous)) }
+        val previous = record("personal", "prior")
+        f.load { response(mine = listOf(previous)) }
         f.load { error("offline") }
-        assertEquals(mapOf("admin" to previous), f.records)
+        assertEquals(mapOf("personal" to previous), f.records)
         assertTrue(f.authority.provenFor(f.mount))
         assertEquals(0, f.invalidations)
         f.active = f.mount.copy(admin = false)

@@ -1,4 +1,4 @@
-"""#281：每条真实 /v1 路由应有明确的数据可见性类别。
+"""每条真实 /v1 路由应有明确的数据可见性类别。
 
 注册表闭合是评审门槛，不是对端点业务逻辑的静态安全证明。角色守卫另外核对；
 真实属主、陌生人、管理员和已知例外由下面的哨兵测试及各领域行为测试兜住。
@@ -31,14 +31,24 @@ PUT /v1/sessions/{session_id}/messages/{message_ref}/reaction
 POST /v1/sessions/{session_id}/export-ticket
 GET /v1/schedule
 PUT /v1/schedule
+POST /v1/automations/proposals
+GET /v1/automations/proposals
+POST /v1/automations/proposals/{proposal_id}/confirm
+GET /v1/automations
+GET /v1/automations/capabilities
+GET /v1/automations/{automation_id}
+POST /v1/automations/{automation_id}/state
+POST /v1/automations/{automation_id}/edit
 POST /v1/uploads
 GET /v1/uploads/{upload_id}/file
 DELETE /v1/uploads/{upload_id}
 POST /v1/feedback
+POST /v1/feedback/scoped
 POST /v1/agent/run
 POST /v1/agent/orchestrate
 POST /v1/tasks
 POST /v1/tasks/{task_id}/resume
+POST /v1/tasks/{task_id}/followups
 POST /v1/memory/add
 POST /v1/memory/search
 DELETE /v1/memory/delete

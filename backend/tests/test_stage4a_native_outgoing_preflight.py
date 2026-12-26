@@ -11,7 +11,7 @@ STATE = (DIR / "StreamTurnLifecycle.kt").read_text()
 def assert_preflight_contract(chat, state):
     send = chat.split("fun sendNow(", 1)[1].split("/* 接力（网页 maybeRelay", 1)[0]
     assert "val origin = turnScope()" in send and "val originNavigation = voiceSource?.navigation ?: navigation.capture()" in send
-    assert send.index("if (preparingSend)") < send.index("if (busy) {")
+    assert send.index("if (preparingSend)") < send.index("if (busy || waitingBehind) {")
     assert "val intent = OutgoingIntent.capture(t, queuedItem?.attachments ?: pending, reply?.message_ref)" in send
     assert send.index("OutgoingIntent.capture(") < send.index("outgoingPreflight.reserve(") < send.index("scope.launch(start = CoroutineStart.UNDISPATCHED)")
     assert "val draftAtClick = draftCapture.value" in send and "val historyAtClick = messages" in send
@@ -22,11 +22,14 @@ def assert_preflight_contract(chat, state):
     assert "messages != historyAtClick || currentProvider()?.id != provider.id" in send
     assert "if (queuedItem == null && (composer.hasUnready || !intent.attachments.all { it in pending }))" in send
     accepted = send.split("onAccepted = {", 1)[1].split("finally {", 1)[0]
-    assert "UiMsg(\"user\", intent.text, attachments = intent.attachments)" in accepted
+    assert 'val acceptedUserRow = UiMsg("user", intent.text, attachments = intent.attachments,' in send
+    assert "replyTo = reply" in send
+    assert "messages = messages + acceptedUserRow" in accepted
     assert "composer.accepted(draftCapture, intent.text, intent.attachments)" in accepted
     assert "val draftCapture = composer.capture()" in send
     assert "if (queuedItem == null)" in accepted
-    assert "replyLease?.let(composerVm.reply::clear)" in accepted and "awaitingReplySync = true" in accepted
+    assert "replyLease?.let(composerVm.reply::clear)" not in accepted and "awaitingReplySync = true" in accepted
+    assert "else {\n                        runCatching { stashIme() }" in accepted
     assert "finally" in send and "outgoingPreflight.abandonPreparation(it)" in send
     assert "if (!accepted) {" in send and "retainUnsentQueue()" in send
     assert "relayQueueVm.restore(claim)" in send
@@ -38,25 +41,24 @@ def assert_preflight_contract(chat, state):
     assert "val operation = preparation ?: outgoingPreflight.reserve(" in stream
     assert "val ownJob = checkNotNull(coroutineContext[Job])" in stream
     assert "fun mine() = navigation.current(navigationAtSend, ::identityCurrent)" in stream
-    assert "outboundMsgs(pid.orEmpty()), atts, sidAtSend," in stream
+    assert "val outbound = appendAttachmentOnlyAcceptedUser(outboundMsgs(pid.orEmpty()), freshUser)" in stream
+    assert "Api.chatPayload(pid, pid, outbound, atts, sidAtSend," in stream
     # Only blank draft may be created/rebound by send; navigation still validates both awaits.
     ensure = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
     assert "if (onCreatedForSend != null && sessionId.isNotEmpty())" in ensure
     assert ensure.index("navigation.current(ticket, ::identityCurrent)") < ensure.index("onCreatedForSend(created.session_id)") < ensure.index("sessionId = created.session_id")
-    relay = chat.split("fun maybeRelay(", 1)[1].split("/* 立即插话", 1)[0]
+    relay = chat.split("fun maybeRelay(", 1)[1].split("// Only the exact finished turn", 1)[0]
     assert "busy || preparingSend" in relay
     assert "sendNow(item.text, reply = null, queuedDispatch = claim)" in relay
-    # Queue dispatch must never borrow the live composer attachments. Only a
-    # deliberate edit handoff may restore them, and only into an empty, current
-    # composer after the exact pending item is removed from its original queue.
-    edit = chat.split("onEdit = { item ->", 1)[1].split("onReorder =", 1)[0]
-    assert "pending = item.attachments" not in chat.replace(edit, "", 1)
-    assert "pending = fn.item.attachments" not in chat
-    assert "queueCurrent() && composerRenderCurrent()" in edit
-    assert "input.text.isNotEmpty() || composer.rows.isNotEmpty()" in edit
-    assert "currentReply() != null || preparingSend || voice.listening || voice.finalizing" in edit
-    assert edit.index("queueCurrent() && composerRenderCurrent()") < edit.index("relayQueue.take(qKey, item)")
-    assert edit.index("preparingSend") < edit.index("relayQueue.take(qKey, item)") < edit.index("pending = item.attachments")
+    # Inline edit can mutate text only on the exact still-pending item.
+    # It cannot borrow/replace composer attachments or dispatch a request.
+    edit = chat.split("onEdit = { text ->", 1)[1].split("onDelete =", 1)[0]
+    assert "fun exactPending() = pendingCurrent() && item in relayQueue.items(pendingKey)" in chat
+    assert "if (!exactPending()" in edit
+    assert edit.index("if (!exactPending()") < edit.index("relayQueue.edit(pendingKey, item.id)")
+    assert "it.copy(text = text," in edit
+    assert "pending =" not in edit and "input =" not in edit
+    assert "attachments =" not in edit and "taskFollowup =" not in edit
     assert "sendNow(" not in edit
     assert "sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)" in chat
     assert "OutgoingIntent(text, attachments.toList(), replyRef)" in state
@@ -76,11 +78,11 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("relayQueueVm.restore(claim)", "relayQueue.retain(queueKeyOf(sessionId), claim.item)"),
         ("outgoingPreflight.beginOpening(operation, turnScope())", "true"),
         ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
-        ("outboundMsgs(pid.orEmpty()), atts, sidAtSend,", "outboundMsgs(pid.orEmpty()), atts, sessionId,"),
+        ("Api.chatPayload(pid, pid, outbound, atts, sidAtSend,", "Api.chatPayload(pid, pid, outbound, atts, sessionId,"),
         ("sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
-        ("if (queueCurrent() && composerRenderCurrent()) {", "if (queueCurrent()) {"),
-        ("input.text.isNotEmpty() || composer.rows.isNotEmpty()", "false"),
-        ("pending = item.attachments", "pending = item.attachments; sendNow(item.text)"),
+        ("if (!exactPending() ||", "if (false ||"),
+        ("fun exactPending() = pendingCurrent() && item in relayQueue.items(pendingKey)", "fun exactPending() = true"),
+        ("else relayQueue.edit(pendingKey, item.id)", "else { pending = item.attachments; sendNow(item.text) }; relayQueue.edit(pendingKey, item.id)"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):
@@ -117,7 +119,7 @@ def assert_generation_scope(chat):
     assert any(call.group(1).strip() == "scopedRead = settledScope" for call in metadata_calls)
     assert all(
         settled_start < call.start() < settled_end
-        and re.fullmatch(r"(?:scopedRead\s*=\s*)?settledScope", call.group(1).strip())
+        and re.fullmatch(r"(?:scopedRead\s*=\s*settledScope(?:,\s*acceptedTurn\s*=\s*proof)?|settledScope,\s*expectedReplyRef\s*=\s*replyRef,\s*expectedReplyUserRef\s*=\s*replyUserReceipt)", call.group(1).strip())
         for call in metadata_calls
     )
     assert stream.index("if (sameIdentity())", stream.index("normal = suggestionHistoryReady")) < stream.index("afterStreamEnd(sidAtSend")

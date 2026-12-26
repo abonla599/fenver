@@ -21,9 +21,9 @@ import kotlin.math.cos
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/* Fenver 原创图标语言（v0.36.1 图标批）。
+/* Fenver 图标语言。
  *
- * 这一族不是"再换一套现成图标库"，而是一套有自家记号的线性语言，全部 Canvas 直绘：
+ * 统一图标使用 Canvas 绘制：
  *   · 24×24 格网，内容区 20×20（四周留 2 个设计单位）；
  *   · 描边 1.8 设计单位（绘制时乘 k=画布宽/24 缩放），圆头圆角；
  *   · 签名一：闭合外框的右上角切 2.6 单位 45° 斜角（bevelFrame）——整套"框族"
@@ -35,7 +35,7 @@ import kotlin.math.sqrt
  *   · 除状态点（声纹起点、呼吸三点、忙碌转圈、脏标记那颗点、i 那点、闪光灯、
  *     键帽点、太阳、警示感叹那颗点）外一律不填充。
  * 默认 20dp；16dp（行尾附属）与更大尺寸只在调用方确实需要时用。
- * 旧 IconXxx 函数名全部保留为薄包装：既有契约读的是名字，几何只有下面一份。 */
+ * 兼容包装只转发，几何由统一绘制入口负责。 */
 
 internal const val GRID = 24f          // 格网边长（设计单位）；内容区 20×20 由逐枚坐标自守四周 2 单位留白
 internal const val STROKE = 1.8f       // 描边宽度（设计单位）
@@ -46,7 +46,7 @@ internal const val DOTR = 0.95f        // 状态点半径
 
 /** 图标语义的唯一枚举：同一语义在所有页面用同一枚。 */
 enum class FenverIcon {
-    Camera, Mic, Keyboard, Plus, ArrowUp, ArrowDown, Stop, Image, File,
+    Camera, Mic, Keyboard, Plus, ArrowUp, ArrowDown, Stop, Pause, Play, Image, File,
     ChevronDown, ChevronRight, ChevronLeft, ChevronDoubleLeft, ChevronDoubleRight,
     VoiceWave, Menu, TraceEye, StepDone, StepFailed, StepBusy, ThinkingDots,
     Close, Check, ThumbUp, ThumbDown, Trash, Edit,
@@ -81,6 +81,8 @@ private fun DrawScope.drawFenverIcon(kind: FenverIcon, tint: Color,
         FenverIcon.ArrowUp -> drawArrowUp(tint, k, sw)
         FenverIcon.ArrowDown -> drawArrowDown(tint, k, sw)
         FenverIcon.Stop -> drawStop(tint, k, sw)
+        FenverIcon.Pause -> drawPause(tint, k, sw)
+        FenverIcon.Play -> drawPlay(tint, k, sw)
         FenverIcon.Image -> drawImage(tint, k, sw)
         FenverIcon.File -> drawFile(tint, k, sw)
         FenverIcon.ChevronDown -> drawChevronDown(tint, k, sw)
@@ -243,6 +245,15 @@ private fun DrawScope.drawArrowDown(tint: Color, k: Float, sw: Float) {
     seg(tint, sw, k, 12f to 4.6f, apex)
     poly(tint, sw, k, foldPoint(apex, l, -1f), l, apex, r, foldPoint(apex, r, 1f))
 }
+
+/** Pause/resume use conventional media controls, without a bevel. */
+private fun DrawScope.drawPause(tint: Color, k: Float, sw: Float) {
+    seg(tint, sw * 1.35f, k, 9f to 6f, 9f to 18f)
+    seg(tint, sw * 1.35f, k, 15f to 6f, 15f to 18f)
+}
+
+private fun DrawScope.drawPlay(tint: Color, k: Float, sw: Float) =
+    polyC(tint, sw, k, 8f to 5.5f, 18.5f to 12f, 8f to 18.5f)
 
 /** Stop is the recognizable playback-control square, deliberately exempt
  * from the brand's bevel treatment. Equal sides and radii at all four corners. */
@@ -609,9 +620,8 @@ private fun DrawScope.drawWarning(tint: Color, k: Float, sw: Float) {
     dot(tint, k, 12f, 16.6f)
 }
 
-/* ---------------- 旧函数名薄包装 ----------------
- * 这些名字被 v0.23.4 / v0.23.11 / v0.23.12 / v0.28.0 / v0.30.0 的图标契约钉着；
- * 包装只做转发，几何在上面唯一一份里，不再复制。 */
+/* ---------------- 兼容包装 ----------------
+ * 包装只转发到统一绘制入口。 */
 
 @Composable
 fun IconCamera(tint: Color, modifier: Modifier = Modifier.size(20.dp)) =

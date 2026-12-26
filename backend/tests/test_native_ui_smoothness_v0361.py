@@ -1,4 +1,4 @@
-"""v0.36.1「首帧卡顿 + 切会话竞态」的源码形状锁。
+"""「首帧卡顿 + 切会话竞态」的源码形状锁。
 
 射程（对应规划员定位并核实过的根因，一条根因至少一把锁）：
 1. SettingsUi：模型 SettingsCache 按 owner 隔离，记忆与日程独立按 owner/origin/generation；memoryCount/scheduleVal/cacheBytes
@@ -279,7 +279,10 @@ def test_unknown_result_never_guesses_latest_assistant_or_persists_history():
     c = _chat()
     assert "suspend fun pullFromHistory(" not in c
     stream = _block(c, "fun streamInto(")
-    unknown = _block(stream, "if (needHistory && mine())")
+    assert "val retainedBeforeNetwork = needHistory && !sawServerFrame && queuedDispatch != null &&" in stream
+    assert "sameIdentity() && relayQueueVm.restoreBeforeNetwork(queuedDispatch)" in stream
+    assert "if (retainedBeforeNetwork && mine())" in stream
+    unknown = _block(stream, "if (needHistory && !retainedBeforeNetwork && mine())")
     assert "metadataRefreshBlocked = true" in unknown
     assert "relayQueue.pause(queueKeyOf(sidAtSend))" in unknown
     assert "messages =" not in unknown
@@ -320,7 +323,7 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
         "断线重连的状态行不再对号：A 的重连文案会占掉 B 的状态行"
     assert body.count("if (mine()) {") >= 3, \
         "终局/本地取消/异常三支消息落点不再逐支对号（只锁一处不满足本批判据）"
-    assert "if (needHistory && mine()) {" in body, \
+    assert "if (needHistory && !retainedBeforeNetwork && mine()) {" in body, \
         "取回历史没先对号：会拿着 B 的会话 id 去「取回 A 的这一轮」"
     assert "else if (persist(messages, settledScope) && mine())" in body, \
         "persist 落点没有 epoch+sid 比对：孤儿流会把屏上活列表（可能是 B 的）PUT 错会话"
@@ -332,11 +335,16 @@ def test_run_stream_landing_sites_are_all_epoch_guarded():
 
 
 def test_handler_landing_after_suspend_is_epoch_guarded():
-    """同批扫描其他流式入口：编辑保存/删除/重新生成/反馈都是「入口有 live 闸、
+    """扫描其他流式入口：编辑保存/删除/重新生成/反馈都是「入口有 live 闸、
     但落地在挂起之后」的形状——live 只证发起那一刻，persist/回包在途切了会话，
     落地照样串。钉每个挂起后落点前都有 epoch+sid 比对。"""
     c = _chat()
-    body = _block(c, "val live = card.sid == sessionId")
+    # Focus-state lambdas can occur between the live-card declaration and its history list.
+    # Anchor the actual list body so every original per-action guard assertion remains in scope.
+    anchor = "verticalArrangement = Arrangement.spacedBy(22.dp)) {"
+    assert c.count(anchor) == 1
+    assert c.index("val live = card.sid == sessionId") < c.index(anchor)
+    body = _block(c, anchor)
     assert "live && drawerCurrent() && actionEpoch == sessionEpoch" in body
     assert "card.sid == sessionId" in body
     assert body.count("applyHistoryMutation(") >= 3
@@ -348,11 +356,12 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
     mutation = _block(c, "suspend fun applyHistoryMutation(")
     assert mutation.index("if (!persist(next, runScope)) return false") < mutation.index("if (!stillHere() || !outgoingPreflight.canPublish", mutation.index("persist(next, runScope)")) < mutation.index("publish()")
     assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
-    fb = _block(c, "fun sendFeedback(index: Int, rating: Int) {")
-    assert "val epochAtRequest = sessionEpoch" in fb and "val sidAtRequest = sessionId" in fb, \
-        "反馈发起时没扣双守卫：按 index 落地可能改的是切过来会话的第 index 行"
-    assert fb.count("if (!stillHere()) return@on") >= 2, \
-        "反馈的成功/失败回包落地不再逐支对号"
+    fb = _block(c, "fun sendFeedback(rendered: UiMsg, rating: Int) {")
+    assert "navigation.capture()" in fb and "captureModelFeedback(" in fb
+    assert "target.current(messages, Prefs.requestIdentity(), navigation.capture())" in fb
+    assert fb.count("if (!stillHere()) return@launch") >= 2
+    assert "applyModelFeedbackReceipt(" in fb and "messages.mapIndexed" not in fb
+
 
 
 def test_settings_cache_writes_are_owner_checked():

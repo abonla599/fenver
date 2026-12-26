@@ -58,6 +58,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
@@ -82,7 +83,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
@@ -121,7 +121,7 @@ import java.io.File
  * 行序、文案、值槽、›/⇅/↗ 后缀、按钮集合与 app.js 的渲染函数逐处对齐：
  * - 一级：syncSetIdentity/renderModelSelect+chatNote/syncPersonaChip/
  *   exportCurrent/loadRemindersVal/renderAboutRows/applyTheme/connInfo/logoutCurrent
- *   （syncCtxRow 那一行 v0.39.x Task 10 起不在这里了：预算与上限搬到「选择模型」的模型卡，
+ *   （syncCtxRow 那一行 不在这里了：预算与上限搬到「选择模型」的模型卡，
  *   设置页再放一份就是两个真相）
  * - accounts=renderAccounts　providers=loadProviders+providerRow+provForm
  * - persona/memory=loadMemories　reminders=renderReminders+reminderStatusCard
@@ -134,13 +134,13 @@ import java.io.File
  *  MainActivity 看到这一枚旗标就把 ChatScreen 整个重挂（等价网页 location.reload）。 */
 internal var reenterRequested = false
 
-/* v0.36.1 进程级设置缓存：设置弹层每次打开都重新进组合，remember 的初值从空起算，
+/* 进程级设置缓存：设置弹层每次打开都重新进组合，remember 的初值从空起算，
  * 首帧必然先画一帧等待态（"正在读取…/计算中…"）再跳成真值——这就是"打开设置卡一下"
  * 的观感来源。这里把上一次成功读到的值按 owner 存一份，重进直接用它起算，后台照常
  * 刷新；换身份（owner 变了）整份失效，绝不把上一个人的条数/清单画给下一个人。
  * 缓存只当首帧初值用，不是第二真相：刷新成功即覆盖，失败留着旧值但错误照说。
  *
- * v0.36.1 审查批三条：
+ * 约束：
  * ① 属主校验——在途刷新协程被换身份取消之前，若已完成网络等待、只剩同步尾巴，
  *   尾巴可能在 adopt() 清空之后落一笔旧 owner 的缓存。凡按 owner 隔离的写入
  *   一律走下面带 who 的 setter：落笔前比对当前 owner，不一致就丢。
@@ -170,7 +170,7 @@ private val providerCache = ScopedProviderCatalog<ProvRow, Preset>()
 private val providerRepository = ProviderReadRepository { Api.myProviders() }
 private val modelsRepository = ProviderReadRepository { Api.models() }
 
-// Depends on the Stage3 noncredential identity/generation accessor, not a bearer token.
+// Depends on the noncredential identity/generation accessor, not a bearer token.
 private fun currentMemoryScope(): MemoryScopeKey? = Prefs.requestIdentity().takeIf { it.owner.isNotBlank() }?.let {
     MemoryScopeKey(it.owner, it.server, it.generation)
 }
@@ -183,10 +183,10 @@ private val memoryReads = MemoryReadRepository<JsonElement>(
 private val SET_PAGES = mapOf(
     "providers" to "模型服务", "accounts" to "账户", "account-details" to "账号资料", "persona" to "角色设定",
     "memory" to "长期记忆", "reminders" to "提醒", "schedule" to "日程",
-    "feedback" to "反馈", "tasks" to "任务中心",
+    "feedback" to "反馈", "tasks" to "任务中心", "automations" to "定时任务",
 )
 
-/* v0.24 T4.1（D16 保留项）：「关于」页对外的三句话在这里只写一遍，网页侧
+/* ：「关于」页对外的三句话在这里只写一遍，网页侧
  * backend/app/web/static/index.html 的「关于」组写的是同一串字面量——
  * 逐字同值由 backend/tests/test_about_page_contract.py 判。
  * 为什么值得为三行字立一条锁：手机上说一套、浏览器里说另一套，谁都不会报错，
@@ -202,6 +202,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                   accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
                   variantRouteToken: Any, variantRouteCurrent: () -> Boolean,
                   accountAvatar: AvatarController, onEditAccountAvatar: () -> Unit,
+                  taskSessionId: String? = null, onSupplementTask: ((String) -> Unit)? = null,
+                  scheduledTarget: xyz.fenever.assistant.nativeapp.ScheduledAutomationTarget? = null,
+                  onOpenRelatedAutomationChat: ((String) -> Unit)? = null,
                   onRefreshAccountAvatar: () -> Unit,
                   onOpenPage: (String?) -> Unit,
                   onRequireAuth: (String) -> Unit, onOpenUrl: (String) -> Unit,
@@ -223,7 +226,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     var note by remember { mutableStateOf("") }                     // 网页的 setStatus 落点
     var noteErr by remember { mutableStateOf(false) }
     // 弹层每次打开都会重新进组合，若从空列表起算，第一帧必然先画「读取中」再跳成
-    // 真实模型（真机反馈：设置页会闪一下）。ChatScreen 冷启动已经拉过 /v1/models，
+    // 真实模型（避免设置页重复加载导致闪动）。ChatScreen 冷启动已经拉过 /v1/models，
     // 这里直接用它当首帧，后台刷新照旧。
     val providerScope = currentProviderScope()
     providerCache.adopt(providerScope)
@@ -233,9 +236,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     var serverDefault by remember(providerScope) { mutableStateOf<String?>(null) }
     val modelReads = remember(providerScope) { ProviderReadCycle(providerScope) }
     DisposableEffect(modelReads) { onDispose { modelReads.dispose() } }
-    // v0.36.1：先把缓存认领到当前身份（换人整份作废），再用它当首帧初值——
+    // 先把缓存认领到当前身份（换人整份作废），再用它当首帧初值——
     // 命中缓存时这一帧直接是旧真值，后台刷新只负责把它变得更准，不再有空窗。
-    // v0.36.1 审查批：这一次组合对应的属主。凡是要往 SettingsCache 落笔的协程/回调
+    // 这一次组合对应的属主。凡是要往 SettingsCache 落笔的协程/回调
     // 都扣下它，写前经 setter 比对——换身份后在途刷新的同步尾巴不许写进新人的缓存。
     val memoryScope = currentMemoryScope()
     memoryCache.adopt(memoryScope)
@@ -247,14 +250,14 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     var scheduleVal by remember(scheduleScope) { mutableStateOf(cachedScheduleValue(scheduleScope)) }
 
     /* 每页各存一份滚动位置：主列表滑到靠下 → 点进任意子页 → 返回，不再弹回顶部
-       （真机反馈：以前返回后得从头重新滑到靠下才能继续操作）。弹层切页时整体不离开
+       （避免返回时丢失滚动位置）。弹层切页时整体不离开
        组合，这份 map 随它存活；页名做 key，主列表是 ""，各子页互不串位。 */
     val scrollByPage = remember { mutableStateMapOf<String, ScrollState>() }
     val pageScroll = scrollByPage.getOrPut(page) { ScrollState(0) }
 
     fun setStatus(t: String, err: Boolean = false) { note = t; noteErr = err }
     /* 首拉有没有回来过：缓存为空时 providers 也是空的，那不等于"服务端没有模型"。
-     * v0.28.2 真机反馈 2 的第二半——把"还没读到"说成「服务端还没有可用的模型」，
+     * 把"还没读到"说成「服务端还没有可用的模型」，
      * 人会去添加重复的模型服务；读取中就说读取中。有缓存时直接算已加载。 */
     var modelsLoaded by remember(providerScope) { mutableStateOf(warmValid) }
     fun reloadProviders(notifyParent: Boolean = true) {
@@ -302,15 +305,15 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
     }
     LaunchedEffect(modelReads) { reloadProviders(false) }
     LaunchedEffect(Unit) {
-        /* v0.34.2：这里不再拉 /health 的 build 往「版本」那一行拼。以前这一行是
-         * 「壳 v0.34.0 · 服务端 v0.34.1」两个号码并排，而 build 那截本身就是
+        /* 这里不再拉 /health 的 build 往「版本」那一行拼。以前这一行是
+         * 「壳 · 服务端 」两个号码并排，而 build 那截本身就是
          * `git describe` 出来的 vX.Y.Z——在一部手机上，它长得和一个"我能装的版本"
          * 一模一样，但它装不到手机上（能装的只有壳，且由「版本」行里那颗「发现新版本」按钮报）。
-         * 用户 2026-10 的口径：「只显示可运行的最新版本，不要两个相加什么的」。
+         * 版本行仅显示已安装及可安装版本，避免混合不相干的服务端构建号。
          * /health 的 build 字段本身没动（换包验收与 tools\pre_tag_gate.py 都读它），
-         * 管理台「构建」带标签显示它；浏览器里的「关于」不再摆任何号码。 */
+         * 此处不显示服务端构建号。 */
 
-        /* 2026-11：进入设置页静默问一次"有没有新版本"。
+        /* 进入设置页静默检查更新。
          * 它是这一屏的一次性副作用（LaunchedEffect(Unit) 只在首次组合时跑一次），
          * 不是按钮、不置任何"检查中"状态——所以这一行永远不会闪"正在检查"。
          * 问不到就什么都不发生；重进设置由 Updater 那边的 30 分钟闸挡住，不重复打网络。
@@ -318,7 +321,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
         Updater.offer()
     }
 
-    // 用户要求：设置页顶到最上面 —— 弹层高度不再封顶 600dp，直接铺满整屏
+    // 设置页顶到最上面 —— 弹层高度不再封顶 600dp，直接铺满整屏
     Column(Modifier.fillMaxWidth().fillMaxHeight()
         .padding(bottom = 18.dp)) {
         SetBar(page, onOpenPage)
@@ -335,8 +338,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                 .padding(horizontal = 16.dp, vertical = 12.dp)) {
                 when (page) {
                     "providers" -> key(providerScope) {
-                        ProvidersPage(providerScope, onChanged = { reloadProviders() },
-                            onAdopted = { reenterRequested = true; onLoggedOut() })
+                        ProvidersPage(providerScope, onChanged = { reloadProviders() })
                     }
                     "account-details" -> AccountDetailsPage(accountIdentity, accountHostCurrent,
                         accountAvatar, onEditAccountAvatar, onRefreshAccountAvatar,
@@ -351,13 +353,20 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                             if (currentMemoryScope() == memoryScope) memoryCount = it
                         }, onNote = { setStatus(it, true) })
                     }
-                    "tasks" -> TaskCenterPage(onRequireAuth)
+                    "tasks" -> TaskCenterPage(onRequireAuth, onScrollTop = {
+                        scope.launch { pageScroll.scrollTo(0) }
+                    }, taskSessionId = taskSessionId, onSupplement = onSupplementTask)
+                    "automations" -> ScheduledActionsPage(accountIdentity, scheduledTarget,
+                        onScrollTop = { scope.launch { pageScroll.scrollTo(0) } },
+                        hostCurrent = { variantRouteCurrent() && accountHostCurrent() },
+                        onRequireAuth = onRequireAuth, onOpenRelatedChat = onOpenRelatedAutomationChat, createSessionId = taskSessionId)
                     "schedule" -> SchedulePage(onNote = { t, err -> setStatus(t, err) },
                         onRequireAuth = onRequireAuth,
                         onValChanged = {
                             if (currentScheduleScope() == scheduleScope) scheduleVal = it
                         })
-                    "feedback" -> FeedbackPage(onNote = { t, err -> setStatus(t, err) },
+                    "feedback" -> FeedbackPage(accountIdentity, { variantRouteCurrent() && accountHostCurrent() },
+                        onNote = { t, err -> setStatus(t, err) },
                         onClose = { onOpenPage("") })
                     "reminders" -> key(accountIdentity) {
                         RemindersPage(accountIdentity, accountHostCurrent, onNote = { t, err -> setStatus(t, err) })
@@ -389,7 +398,7 @@ private fun SetBar(page: String, onOpenPage: (String?) -> Unit) {
             actions = {
                 FenverTopBarAction(onClick = { onOpenPage(null) }) {
                     FenverIcon(FenverIcon.Close, MaterialTheme.colorScheme.onSurfaceVariant,
-                        Modifier.size(20.dp))
+                        Modifier.size(20.dp).semantics { contentDescription = "关闭设置" })
                 }
             })
     }
@@ -445,7 +454,7 @@ private fun SetGroup(title: String) {
 }
 
 /** 网页 .pane-note（13px / --text-2 / 下留白 14px）的原生化，与 SetGroup 同样的左边距。
- *  v0.24 T4.1 起「关于」用它念那句定位语——那一句在网页里就是组标题下面的一条注脚，
+ *  起「关于」用它念那句定位语——那一句在网页里就是组标题下面的一条注脚，
  *  不是卡片里的一行：它要说的是"这一组在讲什么"，而不是"这里有个能点的东西"。 */
 @Composable
 private fun SetNote(text: String, inset: Dp = 16.dp) {
@@ -454,7 +463,7 @@ private fun SetNote(text: String, inset: Dp = 16.dp) {
 }
 
 /** 设置行：52dp、16dp 内距、FenverRow 承载；danger 只有退出登录一处，需红字单独排。
- *  v0.36.1 图标批：行首/行尾从 Unicode 字形换成 FenverIcon——同一语义在所有页面用同一枚，
+ *  图标约定：行首/行尾从 Unicode 字形换成 FenverIcon——同一语义在所有页面用同一枚，
  *  trailing=null 表示该行没有行尾附属（原 trailing=""）。 */
 @Composable
 private fun SetRow(ico: FenverIcon, label: String,
@@ -515,7 +524,7 @@ private fun SetValText(text: String) {
 }
 
 /** .set-mini：胶囊小按钮（去设置/取消/切换账号/删除账号）。del=true 描红。
- *  v0.36.1 图标批：原来写进文案前缀的字形（✎ ⚡ ★ ◎ ×）换成 icon 槽里的 FenverIcon，
+ *  图标约定：原来写进文案前缀的字形（✎ ⚡ ★ ◎ ×）换成 icon 槽里的 FenverIcon，
  *  胶囊文字只留语素本身。 */
 @Composable
 private fun SetMini(text: String, icon: FenverIcon? = null,
@@ -580,7 +589,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     val defaultActions = remember(providerScope) { ProviderReadCycle(providerScope) }
     DisposableEffect(defaultActions) { onDispose { defaultActions.dispose() } }
 
-    // ---------- 导出（T2.5）：一次点击汇到 startExport ----------
+    // ---------- 导出：一次点击汇到 startExport ----------
     // 落点是 App 私有外部目录（M-8 第 5 条）：公共 Downloads 里的整段对话对
     // 其他应用可读，私有目录不需要存储权限，也不再走授权框那条分支。
     val exportIdentity = Prefs.requestIdentity()
@@ -622,8 +631,8 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
             }.onSuccess { (dest, queued) ->
                 if (!intent.current(Prefs.requestIdentity())) return@onSuccess
                 // 入队只代表系统下载器接下了任务，不代表已经落盘；落盘结果由
-                // ExportTracker 在失败时兜底。真机实测 MIUI 下载器会在入队后
-                // 以 590 失败——这里若报"已导出"，用户会去找一个不存在的文件。
+                // ExportTracker 在失败时兜底。系统下载器可能在入队后失败，
+                // 此处不能将入队报告为已导出。
                 onNote(if (queued) "已开始导出到应用私有目录 $dest"
                        else "已导出到应用私有目录 $dest", false)
             }.onFailure {
@@ -639,10 +648,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     val me = synchronized(Prefs) {
         if (accountCurrent()) Prefs.readIdentities().firstOrNull { it.userId == accountIdentity.owner } else null
     }
-    val admin = me?.role == "admin"
     val name = me?.username ?: ""
     val usable = providers.filter { it.usable }
-    // v0.28.2：清单还没回来就说"在读了"——「服务端还没有可用的模型」会把一次慢加载
+    // 清单还没回来就说"在读了"——「服务端还没有可用的模型」会把一次慢加载
     // 说成一件不存在的事实，人会照着这句话去添加重复的模型服务。
     val chatNote = when {
         usable.isNotEmpty() -> "${usable.size} 个模型可用"
@@ -677,7 +685,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         Prefs.setFollowUpModelEnabled(suggestionOwner, suggestionServer, enabled)
         smartFollowUp = Prefs.followUpModelEnabled(suggestionOwner, suggestionServer)
     }
-    // v0.36.1：缓存大小是磁盘扫描的结果，同一进程里没必要每次开设置都重算一遍再让人
+    // 缓存大小是磁盘扫描的结果，同一进程里没必要每次开设置都重算一遍再让人
     // 等"计算中…"——初值吃上一次算好的，后台重量一次覆盖它；只有进程内头一次才算没数。
     var cacheBytes by remember { mutableStateOf(SettingsCache.cacheBytes) }
     var confirmClearCache by remember { mutableStateOf(false) }
@@ -728,8 +736,8 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         ModelPickRow(providers, current, identityTick, modelsLoading) { id, p ->
             if (!defaultActions.mounted(currentProviderScope())) return@ModelPickRow
             if (!p.usable) {
-                onNote(if (admin) "这个模型还没配密钥，先去「设置 → 模型服务」补上"
-                else "这个模型还没配密钥，找管理员处理", true)
+                onNote(if (p.shared) "这个共享模型尚不可用，请联系服务提供方。"
+                    else "这个个人模型尚不可用，请在「设置 → 模型服务」检查配置。", true)
                 return@ModelPickRow
             }
             val (ticket, credential) = synchronized(Prefs) {
@@ -753,7 +761,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         SetRow(FenverIcon.ModelService, "模型服务", divider = false, valSlot = { SetValText(chatNote) }) {
             onOpenPage("providers")
         }
-        // v0.39.x Task 10：模型上限与本会话预算都不再是这一页的输入项（模型卡是它们唯一的
+        // 模型上限与本会话预算都不再是这一页的输入项（模型卡是它们唯一的
         // 入口）。这一行只是指路，不放第二个控件——两处都能改就两处都可能不一样。
         SetNote("模型上限与思考能力在「选择模型」里管理；这里只留连接配置。")
         SetRow(FenverIcon.Edit, "角色设定", valSlot = {
@@ -769,15 +777,15 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     SetGroup("数据与存储")
     SetCard {
         SetRow(FenverIcon.Export, "导出本次对话", divider = true) {
-            // v0.23 T2.4：逐条对齐网页 exportCurrent（app.js:2672）——空会话守卫 →
+            // 逐条对齐网页 exportCurrent（app.js:2672）——空会话守卫 →
             // 签票 → 兑换。网页把 location.href 指过去、文件名由 Content-Disposition
             // 说话；原生没有这层浏览器，文件名自己按同源规则算（ExportName），
-            // 字节流交给 DownloadManager 落 App 私有外部目录（M-8 第 5 条），
+            // 字节流交给 DownloadManager 落 App 私有外部目录，
             // 完成通知是系统下载队列的。
             // 曾经这里是 onOpenUrl(票据)：把一次性兑换权递给外部浏览器，既拿不到
-            // 落盘通知也多一个能看见 URL 的人，按 R2-AC-3 判负，别再改回去。
+            // 落盘通知，并会扩大一次性 URL 的可见范围。
             //
-            // v0.23 T2.5 补上三条异常路径（R2-AC-2/3）：空会话文案沿用 T2.4（与网页
+            // 补上三条异常路径（异常路径）：空会话文案沿用 （与网页
             // 逐字同值）；签票/取标题阶段的断网给专属文案，不是"未知错误"。
             // 票据过期（DownloadManager 侧的秒失败/迟到失败）由 ExportTracker 轮询
             // 识别后自动重签一次，仍失败才发通知报错。
@@ -800,6 +808,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
     SetGroup("任务与日程")
     SetCard {
         SetRow(FenverIcon.StepDone, "任务中心", divider = true) { onOpenPage("tasks") }
+        SetRow(FenverIcon.Schedule, "定时任务", divider = true) { onOpenPage("automations") }
         SetRow(FenverIcon.Schedule, "日程", divider = true, valSlot = { SetValText(scheduleVal) }) {
             onOpenPage("schedule")
         }
@@ -835,12 +844,11 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         // 服务端号装不到手机上，通道号回滚后可能比已装版更旧。判据见
         // backend/tests/test_v0342_single_version_row_contract.py（那个锁现在切的是"新按钮挂载之前"）。
         //
-        // 2026-11 用户改的口径（原话）：「当如果有新版本的时候，然后这个按钮才会弹出来，
-        // 如果没有新版本的话，就没有检查更新这个按钮，就只是显示版本号」——
+        // 只有新版本可用时才挂载更新按钮。
         // 所以这里不再有「检查更新」这颗常驻胶囊，也没有"检查中"这个中间态：
         // 有新版本才多挂一颗「发现新版本 vX.Y」（版本号只出现在这一颗带标签的按钮里，
         // 全页唯一一处报可安装的是哪一版），点它一步进下载（Updater.attemptDownload）。
-        // 没新版本：这一行就只有一个号，连「已是最新版本」的顶部提示都不弹（用户点名不要这噪音）。
+        // 没新版本：这一行就只有一个号，连「已是最新版本」的顶部提示都不弹（避免冗余提示）。
         // 检查在下面那条 LaunchedEffect 里静默发生，失败不显示——所以这里没有任何检查态。
         SetRow(FenverIcon.Info, "版本", plain = true, trailing = null, valSlot = {
             SetValText(shellVer)
@@ -860,7 +868,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         // 上面那颗「发现新版本」全程不跳外部，下面那行「开源仓库」却是要把人送到 GitHub
         // 上去的——它问的是"这个项目本身在哪、能不能拿去看"，↗ 后缀（网页 .set-go
         // 同一条）就是"点下去会离开本应用"的意思，别换成 ›。
-        // 「意见反馈」v0.27 起不再跳 GitHub：改成应用内一页（› 前缀），填完直达
+        // 「意见反馈」不再跳 GitHub：改成应用内一页（› 前缀），填完直达
         // 管理员的「反馈」收集页，每条带回独立编号。
         SetRow(FenverIcon.Mail, "意见反馈", valSlot = { SetValText("提交问题与建议") }) {
             onOpenPage("feedback")
@@ -961,7 +969,7 @@ private fun ModelPickRow(providers: List<ModelInfo>, current: ModelInfo?,
     }
 }
 
-/* v0.39.x Task 10：这里原来住着 CtxRow（上下文长度滑杆）与它的读数件 CtxValue。
+/* 这里原来住着 CtxRow（上下文长度滑杆）与它的读数件 CtxValue。
    它们与网页 #ctxRange 同源，读写的是 Prefs 那张按模型存的 map——与本 App 的模型卡、
    上下文账本是同一份真相。三个入口能改同一个值，漂移只是时间问题，所以入口撤到
    「选择模型」那一处（ChatUi 的 ModelCard 与 ContextPanel），Prefs 里那两个函数原样
@@ -994,7 +1002,7 @@ private fun openSystemNotificationSettings(ctx: android.content.Context): Boolea
     }
 }.isSuccess
 
-/* v0.23 T1.8 起这里不再有"顺手的一份版本比较"（原 isNewerVersion 已删）：
+/* 这里不再有"顺手的一份版本比较"（原 isNewerVersion 已删）：
  * 版号判"有没有更新"的真相只有共享的 ReleasePlan.compare 一份——
  * 跨语言第二实现一定漂，漂的样子不是报错，是有的设备劝人下载有的不劝。 */
 
@@ -1119,6 +1127,24 @@ private fun AccountLogoutRow(accountIdentity: RenewalIdentity, accountHostCurren
     }
 }
 
+/** Account-only compact pills. The visual remains small, but the distinct
+ * target name and a full 48dp hit area belong to the outer button. */
+@Composable
+private fun AccountMiniAction(text: String, description: String, danger: Boolean = false,
+                              onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    val ink = if (danger) scheme.error else scheme.onSurfaceVariant
+    Box(Modifier.heightIn(min = 48.dp).widthIn(min = 48.dp)
+        .clip(CircleShape).clickable(role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = description },
+        contentAlignment = Alignment.Center) {
+        Box(Modifier.border(1.dp, ink, CircleShape).padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Text(text, fontSize = 12.5.sp, color = ink,
+                modifier = Modifier.clearAndSetSemantics {})
+        }
+    }
+}
+
 @Composable
 private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -> Boolean,
                          onTick: () -> Unit,
@@ -1127,6 +1153,7 @@ private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -
     val scope = rememberCoroutineScope()
     val accountActions = remember(identity) { AccountPageAuthority(identity) }
     DisposableEffect(accountActions) { onDispose { accountActions.dispose() } }
+    var confirming by remember(identity) { mutableStateOf<AccountRemovalConfirmation?>(null) }
     fun current() = hostCurrent() && accountActions.current(Prefs.requestIdentity())
     fun targetCurrent(target: LocalAccountRef): Boolean = current() &&
         accountActions.matches(Prefs.requestIdentity(), target,
@@ -1141,33 +1168,28 @@ private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -
         list.forEachIndexed { i, x ->
             val isHere = x.userId == here
             val target = LocalAccountRef(x.userId, x.addedAt)
+            val displayName = x.username.ifBlank { x.userId }
+            // Row position differentiates even stale locally duplicated display names.
+            val accessibleAccount = "$displayName（第${i + 1}项）"
             FenverRow(
-                title = x.username.ifBlank { x.userId },
+                title = displayName,
                 leading = if (isHere) ({ Box(Modifier.width(2.dp).height(18.dp)
                     .background(MaterialTheme.colorScheme.primary, CircleShape)) }) else null,
                 trailing = {
                     if (isHere) SetValText("当前")
                     else Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        SetMini("切换账号") {
+                        AccountMiniAction("切换", "切换账号：$accessibleAccount") {
                             synchronized(Prefs) {
                                 if (targetCurrent(target) && Prefs.switchTo(target.userId)) onSwitched()
                             }
                         }
-                        SetMini("删除账号", del = true) {
-                            // 先拿到令牌再去掉本机条目：服务端那枚也撤掉，别留看不见的活凭据。
-                            // logout 的既有语义会连带清掉这个人的 device_secrets（其他设备到点重输口令）。
-                            val dead = synchronized(Prefs) {
-                                if (!targetCurrent(target)) return@SetMini
-                                val tok = Prefs.tokenFor(target.userId)
-                                Prefs.dropIdentity(target.userId)
-                                onTick()
-                                tok
-                            }
-                            if (dead.isNotEmpty()) scope.launch {
-                                if (!current()) return@launch
-                                try { Api.logout(dead, identity) }
-                                catch (ce: CancellationException) { throw ce }
-                                catch (_: Exception) { /* local removal complete, never replay */ }
+                        AccountMiniAction("移除", "移除本机账号：$accessibleAccount", danger = true) {
+                            synchronized(Prefs) {
+                                if (confirming == null && current()) {
+                                    confirming = accountActions.requestRemoval(Prefs.requestIdentity(), target,
+                                        Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) },
+                                        accessibleAccount)
+                                }
                             }
                         }
                     }
@@ -1176,7 +1198,44 @@ private fun AccountsPage(tick: Int, identity: RenewalIdentity, hostCurrent: () -
             )
         }
     }
-
+    confirming?.let { ticket ->
+        fun dismiss() {
+            accountActions.dismissRemoval(ticket)
+            if (confirming === ticket) confirming = null
+        }
+        AlertDialog(onDismissRequest = ::dismiss,
+            title = { Text("移除本机账号？") },
+            text = { Text("${ticket.displayName}\n不会删除服务器账号。若撤销登录成功，该账号其他设备可能需重新登录。") },
+            dismissButton = { TextButton(onClick = ::dismiss) { Text("取消") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (confirming !== ticket) return@TextButton
+                    confirming = null
+                    val target = ticket.target
+                    // Consume the exact confirmation and check the current host,
+                    // target row and generation before touching any credential.
+                    val dead = synchronized(Prefs) {
+                        if (!current() || !accountActions.claimRemoval(Prefs.requestIdentity(), ticket,
+                                Prefs.readIdentities().map { LocalAccountRef(it.userId, it.addedAt) })) {
+                            accountActions.dismissRemoval(ticket)
+                            return@TextButton
+                        }
+                        val tok = Prefs.tokenFor(target.userId)
+                        Prefs.dropIdentity(target.userId)
+                        onTick()
+                        tok
+                    }
+                    // Preserve the existing one-shot scoped best-effort revoke:
+                    // only the captured old token is sent, never a replacement.
+                    if (dead.isNotEmpty()) scope.launch {
+                        if (!current()) return@launch
+                        try { Api.logout(dead, identity) }
+                        catch (ce: CancellationException) { throw ce }
+                        catch (_: Exception) { /* local removal complete, never replay */ }
+                    }
+                }) { Text("移除", color = MaterialTheme.colorScheme.error) }
+            })
+    }
 }
 
 /* ---------------- 角色设定页（personaInput + 保存/清除） ---------------- */
@@ -1216,7 +1275,7 @@ private fun PersonaPage(onNote: (String) -> Unit, onClose: () -> Unit) {
     }
 }
 
-/* ---------------- 意见反馈页（v0.27：应用内提交 → 管理员「反馈」收集页） ---------------- */
+/* ---------------- 意见反馈页（应用内提交 → 反馈处理） ---------------- */
 
 /** 一张已选中的反馈截图：Uri 留着上传时读字节，Bitmap 现在就解码好画缩略图。 */
 private data class FbImg(val uri: Uri, val bmp: Bitmap)
@@ -1227,67 +1286,107 @@ private const val FB_TEXT_MAX = 300
 private const val FB_IMAGE_MAX = 4
 
 @Composable
-private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit) {
+private fun FeedbackPage(identity: RenewalIdentity, hostCurrent: () -> Boolean,
+                         onNote: (String, Boolean) -> Unit, onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     val ctx = LocalContext.current
     val haptic = rememberSetHaptic()
+    val lease = remember(identity) { FeedbackImageLease(identity) }
+    val pickerSlot = remember(lease) { ExternalInputSlot<Any>() }
+    DisposableEffect(lease, pickerSlot) { onDispose { pickerSlot.dispose(); lease.dispose() } }
+    fun ioCurrent() = lease.current(Prefs.requestIdentity())
+    fun current() = hostCurrent() && ioCurrent()
 
-    var text by remember { mutableStateOf("") }
-    var email by remember { mutableStateOf("") }
-    var imgs by remember { mutableStateOf(listOf<FbImg>()) }
-    var submitting by remember { mutableStateOf(false) }
-    var doneId by remember { mutableStateOf<String?>(null) }   // 成功回执里的独立编号
+    var text by remember(identity) { mutableStateOf("") }
+    var email by remember(identity) { mutableStateOf("") }
+    var imgs by remember(identity) { mutableStateOf(listOf<FbImg>()) }
+    var reading by remember(identity) { mutableStateOf(false) }
+    var submitting by remember(identity) { mutableStateOf(false) }
+    var doneId by remember(identity) { mutableStateOf<String?>(null) }
 
-    // 一次选多张：系统图片选择器（Photo Picker，activity-compose 1.9 起可用）。
-    // maxItems 建时给满 4；合进来时再按剩余额度截断——已选 N 张就只补到 4。
+    fun originalBytes(uri: Uri, stillCurrent: () -> Boolean): ByteArray {
+        if (!stillCurrent()) throw CancellationException("feedback selection retired")
+        if (uri.scheme != "content") error("图片来源无效")
+        return ctx.contentResolver.openInputStream(uri)?.use { readFeedbackImageBytes(it, stillCurrent) }
+            ?: error("读取图片失败")
+    }
     val picker = rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia(FB_IMAGE_MAX)
     ) { uris ->
-        if (uris.isEmpty()) return@rememberLauncherForActivityResult
-        val room = FB_IMAGE_MAX - imgs.size
-        val taken = uris.take(room)
-        val decoded = ArrayList<FbImg>(taken.size)
-        for (u in taken) {
-            val b = ctx.contentResolver.openInputStream(u)?.use {
-                BitmapFactory.decodeStream(it)
-            }
-            if (b != null) decoded.add(FbImg(u, b))   // 解不开的（非图/损坏）静默跳过
+        if (pickerSlot.consume() == null || !current()) return@rememberLauncherForActivityResult
+        if (uris.isEmpty()) { reading = false; return@rememberLauncherForActivityResult }
+        val taken = uris.take((FB_IMAGE_MAX - imgs.size).coerceAtLeast(0))
+        scope.launch {
+            try {
+                val (decoded, failures) = feedbackImageIo(::ioCurrent) {
+                    val decoded = ArrayList<FbImg>(taken.size)
+                    var failures = 0
+                    for (uri in taken) {
+                        try {
+                            val bytes = originalBytes(uri, ::ioCurrent)
+                            if (feedbackImageMime(bytes) == null) error("不支持的图片格式")
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                            val sample = attachmentPreviewSample(bounds.outWidth, bounds.outHeight)
+                                ?: error("图片尺寸无效")
+                            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                                BitmapFactory.Options().apply { inSampleSize = sample; inPreferredConfig = Bitmap.Config.ARGB_8888 })
+                                ?: error("图片无法读取")
+                            if (bitmap.width !in 1..ATTACHMENT_PREVIEW_MAX_EDGE ||
+                                bitmap.height !in 1..ATTACHMENT_PREVIEW_MAX_EDGE ||
+                                bitmap.allocationByteCount > ATTACHMENT_PREVIEW_MAX_BYTES) {
+                                bitmap.recycle(); error("图片尺寸无效")
+                            }
+                            decoded.add(FbImg(uri, bitmap))
+                        } catch (e: CancellationException) { throw e }
+                        catch (_: OutOfMemoryError) { failures++ }
+                        catch (_: Exception) { failures++ }
+                    }
+                    decoded to failures
+                }
+                if (current()) {
+                    imgs = (imgs + decoded).take(FB_IMAGE_MAX)
+                    if (failures > 0) onNote("有 $failures 张图片无法读取或超过 10 MB，请重新选择。", true)
+                }
+            } finally { if (current()) reading = false }
         }
-        if (decoded.isEmpty()) onNote("这几张图打不开，换一张试试", true)
-        else imgs = imgs + decoded
     }
 
     fun submit() {
         val body = text.trim()
         if (body.isEmpty()) { onNote("先说说你遇到的问题或建议", true); return }
-        if (submitting) return
+        if (!current() || submitting || reading) return
+        val picked = imgs.toList()
+        val address = email
         submitting = true
         scope.launch {
-            runCatching {
-                // 先图后信：每张走 /v1/uploads 换成 upload id，再连同正文提交。
-                val ids = ArrayList<String>(imgs.size)
-                for (f in imgs) {
-                    val bytes = ctx.contentResolver.openInputStream(f.uri)?.use { it.readBytes() }
-                        ?: throw Exception("读取图片失败")
-                    var name = "image.jpg"
-                    ctx.contentResolver.query(f.uri,
-                        arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
-                        ?.use { c -> if (c.moveToFirst()) name = c.getString(0) ?: name }
-                    val mime = ctx.contentResolver.getType(f.uri) ?: "image/jpeg"
-                    ids.add(Api.upload(bytes, name, mime).id)
+            try {
+                val credential = feedbackImageIo(::ioCurrent) { Api.messageScope(identity.owner, identity.server) }
+                if (!current() || credential.renewal?.identity != identity || !credential.current()) return@launch
+                val ids = ArrayList<String>(picked.size)
+                for (f in picked) {
+                    val payload = feedbackImageIo({ ioCurrent() && credential.identityCurrent() }) {
+                        val bytes = originalBytes(f.uri) { ioCurrent() && credential.identityCurrent() }
+                        val mime = feedbackImageMime(bytes) ?: error("不支持的图片格式")
+                        val name = ctx.contentResolver.query(f.uri,
+                            arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)
+                            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+                        AttachmentPayload(bytes, feedbackImageName(name, mime), mime)
+                    }
+                    if (!current() || !credential.current()) return@launch
+                    ids.add(Api.upload(payload.bytes, payload.name, payload.mime, credential, ::ioCurrent).id)
                 }
-                Api.submitUserFeedback(body, email, ids)
-            }.onSuccess { r ->
-                submitting = false
-                doneId = r.id
-            }.onFailure { e ->
-                submitting = false
-                onNote(when {
+                if (!current() || !credential.current()) return@launch
+                val result = Api.submitUserFeedback(body, address, ids, credential, ::ioCurrent)
+                if (current()) doneId = result.id
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                if (current()) onNote(when {
                     e is ApiException && e.status == 401 ->
-                        "登录状态失效：请到「设置 → 账户」重新登录后再提交"
+                        "登录状态失效：请重新登录后再提交"
                     else -> "提交失败：" + (e.message ?: "未知错误")
                 }, true)
-            }
+            } finally { if (current()) submitting = false }
         }
     }
 
@@ -1335,7 +1434,7 @@ private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit)
         imgs.forEachIndexed { i, f ->
             Box(Modifier.size(72.dp).clip(RoundedCornerShape(10.dp))
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))) {
-                Image(f.bmp.asImageBitmap(), contentDescription = null,
+                Image(remember(f.bmp) { f.bmp.asImageBitmap() }, contentDescription = null,
                     modifier = Modifier.matchParentSize())
                 // 右上角 × 删掉这一张（不删服务端附件，只是不带上）
                 Box(Modifier.align(Alignment.TopEnd)
@@ -1343,7 +1442,7 @@ private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit)
                     .background(Color(0x99000000), CircleShape)
                     .clickable {
                         haptic()
-                        imgs = imgs.filterIndexed { j, _ -> j != i }
+                        if (!submitting && current()) imgs = imgs.filterIndexed { j, _ -> j != i }
                     },
                     contentAlignment = Alignment.Center) {
                     FenverIcon(FenverIcon.Close, Color.White, Modifier.size(11.dp))
@@ -1355,12 +1454,18 @@ private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit)
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
                 .background(MaterialTheme.colorScheme.surfaceVariant)
                 .clickable {
+                    if (!current() || submitting || reading) return@clickable
+                    val ticket = Any()
+                    if (!pickerSlot.begin(ticket)) return@clickable
+                    reading = true
                     haptic()
-                    picker.launch(
-                        androidx.activity.result.PickVisualMediaRequest(
-                            androidx.activity.result.contract.ActivityResultContracts
-                                .PickVisualMedia.ImageOnly)
-                    )
+                    try {
+                        picker.launch(androidx.activity.result.PickVisualMediaRequest(
+                            androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    } catch (_: Exception) {
+                        pickerSlot.cancel(ticket); reading = false
+                        if (current()) onNote("无法打开图片选择器", true)
+                    }
                 },
                 contentAlignment = Alignment.Center) {
                 FenverIcon(FenverIcon.Plus, text3Color(), Modifier.size(24.dp))
@@ -1377,9 +1482,9 @@ private fun FeedbackPage(onNote: (String, Boolean) -> Unit, onClose: () -> Unit)
     Spacer(Modifier.height(16.dp))
 
     // —— 提交（整宽主按钮）——
-    val canSubmit = !submitting && text.trim().isNotEmpty()
+    val canSubmit = !submitting && !reading && text.trim().isNotEmpty()
     FenverButton(
-        text = if (submitting) "提交中…" else "提交",
+        text = when { submitting -> "提交中…"; reading -> "读取图片…"; else -> "提交" },
         onClick = { submit() },
         enabled = canSubmit,
         modifier = Modifier.fillMaxWidth(),
@@ -1481,7 +1586,7 @@ private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) ->
         Text(err, fontSize = 13.sp, color = MaterialTheme.colorScheme.error,
             modifier = Modifier.padding(vertical = 6.dp))
     }
-    // v0.36.1 + 审查批 loaded 位：
+    // +  loaded 位：
     // - 没加载过（loading && 空 && 无错）：显示"正在读取记忆…"。
     // - 加载过且为空（!loading && 空 && 无错）：显示空态，不再闪"正在读取"。
     // - 首次失败（err 非空 && !loaded）：错误文案保留在上面的 Text(err) 行里。
@@ -1574,34 +1679,36 @@ private fun memoryListErrorText(e: Throwable): String {
 
 /* ---------------- 模型服务页（loadProviders + providerRow + provForm） ---------------- */
 
-/* 模型服务页的一行（连接配置）。v0.39.x Task 10 起不再带 ctxK：上限的输入项撤到了
+/* 模型服务页的一行（连接配置）。不再带 ctxK：上限的输入项撤到了
    模型卡，这一页连读数都不留，免得看着像"这里也能改"。Preset 那边仍留着预置上限，
    理由见 presetCtxK 那段（新建时那一份只走一次）。 */
 private data class ProvRow(val id: String, val label: String, val baseUrl: String,
                            val model: String, val keyMasked: String, val hasKey: Boolean,
-                           val vision: Boolean, val isDefault: Boolean)
+                           val vision: Boolean, val isDefault: Boolean, val source: ConsumerProviderRef)
 
-private fun parseProv(el: JsonElement?): ProvRow? {
+private fun parseProv(el: JsonElement?, personal: Boolean): ProvRow? {
     val o = el as? JsonObject ?: return null
-    fun str(k: String) = o[k]?.jsonPrimitive?.contentOrNull ?: ""
-    return ProvRow(id = str("id"), label = str("label"), baseUrl = str("base_url"),
-        model = str("model"), keyMasked = str("api_key_masked"),
-        hasKey = o["has_key"]?.jsonPrimitive?.booleanOrNull ?: false,
-        vision = o["supports_vision"]?.jsonPrimitive?.booleanOrNull ?: false,
-        isDefault = o["is_default"]?.jsonPrimitive?.booleanOrNull ?: false)
+    fun str(k: String) = (o[k] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val source = consumerProviderRef(o)
+    val own = personal && source.shared == false
+    return ProvRow(id = source.id, label = str("label"),
+        baseUrl = if (own) str("base_url") else "",
+        model = str("model"), keyMasked = if (own) str("api_key_masked") else "",
+        hasKey = (o["has_key"] as? JsonPrimitive)?.booleanOrNull ?: false,
+        vision = (o["supports_vision"] as? JsonPrimitive)?.booleanOrNull ?: false,
+        isDefault = (o["is_default"] as? JsonPrimitive)?.booleanOrNull ?: false, source = source)
 }
 
 private data class Preset(val label: String, val baseUrl: String, val model: String,
                           val ctxK: Int?, val vision: Boolean)
 
 @Composable
-private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Unit, onAdopted: () -> Unit = onChanged) {
+private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Unit) {
     if (providerScope == null) {
         Text("请先登录，再查看模型服务。")
         return
     }
     val scope = rememberCoroutineScope()
-    val admin = providerScope.admin
     val reads = remember(providerScope) { ProviderReadCycle(providerScope) }
     val formIntents = remember(providerScope) { ProviderFormIntents() }
     DisposableEffect(reads, formIntents) { onDispose { reads.dispose(); formIntents.dispose() } }
@@ -1615,17 +1722,20 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     var err by remember { mutableStateOf("") }
     var defaultIntent by remember { mutableIntStateOf(0) }
     fun mounted() = reads.mounted(currentProviderScope())
-    // 表单：editingId 空串 → 新建；formScope="admin"/"mine" 决定走哪面
+    fun ownsProvider(id: String): Boolean =
+        id in consumerOwnedProviderIds(catalog.mine.map { it.source }, catalog.shared.map { it.source })
+    fun visibleProvider(id: String): Boolean =
+        id.isNotBlank() && (catalog.mine.any { it.id == id } || catalog.shared.any { it.id == id })
+    // 表单仅编辑当前账户的个人模型；空 editingId 表示新建。
     var formOpen by remember { mutableStateOf(false) }
     var editingId by remember { mutableStateOf("") }
-    var formScope by remember { mutableStateOf("mine") }
     var fLabel by remember { mutableStateOf("") }
     var fBase by remember { mutableStateOf("") }
     var fKey by remember { mutableStateOf("") }
     var fModel by remember { mutableStateOf("") }
-    /* v0.39.x Task 10：这一页不再有「上下文上限」输入框（fCtxK 已撤，上限归模型卡）。
+    /* 这一页不再有「上下文上限」输入框（fCtxK 已撤，上限归模型卡）。
        presetCtxK 不是漏撤的第二个输入框，也不是能改上限的口子：它是**预置自带的那个数**。
-       网页 Task 9 的 I-2 教训——表单不发这一格时，「选 DeepSeek 预置新建」的 1000K 会被
+       网页 的 兼容约束——表单不发这一格时，「选 DeepSeek 预置新建」的 1000K 会被
        服务端缺省洗成 64K（_pending 的保留只保护更新路径，新建没带就是 64）。所以这一格
        只在新建时随草稿走一次，编辑态一律不发（编辑由模型卡 + 服务端保留单源持有）。
        界面上没有任何地方能改它：它只能被"点一颗预置"赋值，开单/换单即清零。 */
@@ -1633,11 +1743,9 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     var fVision by remember { mutableStateOf(false) }
     var keyPh by remember { mutableStateOf("填入 API Key") }
     var result by remember { mutableStateOf("") }
-    data class DeleteCandidate(val row: ProvRow, val adminTarget: Boolean)
+    data class DeleteCandidate(val row: ProvRow)
     var confirmDel by remember { mutableStateOf<DeleteCandidate?>(null) }
     var deleteBusy by remember { mutableStateOf(false) }
-    var tokenInput by remember { mutableStateOf("") }
-    var tokenBusy by remember { mutableStateOf(false) }
 
     fun reload() {
         val currentScope = currentProviderScope()
@@ -1650,9 +1758,11 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
             try {
                 val data = providerRepository.read(ticket, ::current) ?: return@launch
                 val sharedParsed = ((data["shared"] as? JsonArray) ?: JsonArray(emptyList()))
-                    .mapNotNull(::parseProv)
-                val mineParsed = ((data["mine"] as? JsonArray) ?: JsonArray(emptyList()))
-                    .mapNotNull(::parseProv)
+                    .mapNotNull { parseProv(it, personal = false) }
+                val mineRows = ((data["mine"] as? JsonArray) ?: JsonArray(emptyList()))
+                    .mapNotNull { parseProv(it, personal = true) }
+                val ownIds = consumerOwnedProviderIds(mineRows.map { it.source }, sharedParsed.map { it.source })
+                val mineParsed = mineRows.filter { it.id in ownIds }
                 val defaultParsed = data["default"]?.jsonPrimitive?.contentOrNull
                 val presetsParsed = buildList {
                     (data["presets"] as? JsonObject)?.forEach { (_, v) ->
@@ -1687,11 +1797,10 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
     }
     fun testBox(t: String) { result = t }
     fun changedForm() { formIntents.changed(); result = "" }
-    fun openForm(p: ProvRow?, scopeName: String) {
-        if (!mounted() || (scopeName == "admin" && !admin)) return
+    fun openForm(p: ProvRow?) {
+        if (!mounted() || (p != null && !ownsProvider(p.id))) return
         changedForm()
         editingId = p?.id ?: ""
-        formScope = scopeName
         fLabel = p?.label ?: ""; fBase = p?.baseUrl ?: ""
         fModel = p?.model ?: ""
         // 编辑态不复显上限（这一页改不了它），预置上限也清零：上一单的数不许跟着发
@@ -1706,53 +1815,52 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         val ok = r["ok"]?.jsonPrimitive?.booleanOrNull ?: false
         return (if (ok) "✅ " else "❌ ") + (r["detail"]?.jsonPrimitive?.contentOrNull ?: "")
     }
-    fun runTest(id: String, adminFirst: Boolean) {
-        if (!mounted() || (adminFirst && !admin)) return
+    fun runTest(id: String) {
+        if (!mounted() || !ownsProvider(id)) return
         val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
         val ticket = formIntents.beginTest() ?: return
         testBox("测试中…")
         scope.launch {
-            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket)
+            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket) && ownsProvider(id)
             if (!current()) return@launch
             try {
-                val r = if (adminFirst) Api.testProvider(id, credential) else Api.testMyProvider(id, credential)
+                val r = Api.testMyProvider(id, credential)
                 if (current()) testBox(resultText(r))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (current()) testBox("❌ " + (e.message ?: "")) }
         }
     }
     fun runDraftTest() {
-        val adminTarget = formScope == "admin"
-        if (!mounted() || (adminTarget && !admin)) return
+        val id = editingId
+        if (!mounted() || (id.isNotEmpty() && !ownsProvider(id))) return
         val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
         val body = draft()
         val ticket = formIntents.beginTest() ?: return
         testBox("测试中…")
         scope.launch {
-            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket)
+            fun current() = mounted() && credential.current() && formIntents.currentResult(ticket) &&
+                (id.isEmpty() || ownsProvider(id))
             if (!current()) return@launch
             try {
-                val r = if (adminTarget) Api.testProviderDraft(body, credential) else Api.testMyProviderDraft(body, credential)
+                val r = Api.testMyProviderDraft(body, credential)
                 if (current()) testBox(resultText(r))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (current()) testBox("❌ " + (e.message ?: "")) }
         }
     }
     fun saveDraft() {
-        val adminTarget = formScope == "admin"
-        if (!mounted() || (adminTarget && !admin)) return
-        val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
         val id = editingId
+        if (!mounted() || (id.isNotEmpty() && !ownsProvider(id))) return
+        val credential = captureProviderDefault(providerScope) ?: run { testBox("❌ 请重新登录"); return }
         val body = draft()
         val ticket = formIntents.beginSave() ?: return
         scope.launch {
             try {
                 if (!mounted() || !credential.current() || !formIntents.currentSave(ticket)) return@launch
                 if (id.isNotEmpty()) {
-                    if (adminTarget) Api.updateProvider(id, body, credential)
-                    else Api.updateMyProvider(id, body, credential)
-                } else if (adminTarget) Api.addProvider(body, credential)
-                else Api.addMyProvider(body, credential)
+                    if (!ownsProvider(id)) return@launch
+                    Api.updateMyProvider(id, body, credential)
+                } else Api.addMyProvider(body, credential)
                 if (!mounted() || !credential.current()) return@launch
                 if (formIntents.currentSave(ticket)) {
                     formOpen = false; editingId = ""; fKey = ""
@@ -1767,16 +1875,16 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         }
     }
     fun setMyDefault(id: String) {
-        if (!mounted()) return
+        if (!mounted() || !visibleProvider(id)) return
         val intent = ++defaultIntent
         val credential = captureProviderDefault(providerScope)
         scope.launch {
-            if (!mounted() || intent != defaultIntent) return@launch
+            if (!mounted() || intent != defaultIntent || !visibleProvider(id)) return@launch
             try { if (credential != null && credential.current()) Api.setMyDefaultProvider(id, credential) }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { /* Preserve the manual local fallback. */ }
             synchronized(Prefs) {
-                if (!mounted() || intent != defaultIntent) return@launch
+                if (!mounted() || intent != defaultIntent || !visibleProvider(id)) return@launch
                 Prefs.defaultProviderId = id
             }
             reload(); onChanged()
@@ -1793,48 +1901,31 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         Text("正在读取模型服务…", fontSize = 13.sp, color = text3Color(),
             modifier = Modifier.padding(bottom = 12.dp))
     }
-    // —— 共享模型（管理员维护）——
-    Text("共享模型（管理员维护）", fontSize = 12.5.sp, color = text3Color(),
+    // 共享模型只允许个人默认选择；配置和已存凭据不进入个人编辑。
+    Text("共享模型", fontSize = 12.5.sp, color = text3Color(),
         modifier = Modifier.padding(bottom = 8.dp))
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        shared.forEach { p ->
-            ProvRowCard(p, scope = if (admin) "admin" else "shared",
-                myDefault = myDefault,
-                onEdit = { openForm(p, "admin") },
-                onTest = { id -> runTest(id, admin) },
-                onMyDefault = { id -> setMyDefault(id) },
-                onSiteDefault = if (admin) ({ id ->
-                    val credential = captureProviderDefault(providerScope)
-                    scope.launch {
-                        if (!mounted()) return@launch
-                        try { if (credential != null && credential.current()) Api.setDefaultProvider(id, credential) }
-                        catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { /* Keep the existing refresh-on-failure behavior. */ }
-                        if (mounted()) { reload(); onChanged() }
-                    }
-                }) else null,
-                onDelete = { row -> if (mounted() && admin && !deleteBusy) confirmDel = DeleteCandidate(row, true) })
+        shared.filter { it.id.isNotBlank() }.forEach { p ->
+            ProvRowCard(p, personal = false, myDefault = myDefault,
+                onMyDefault = { id -> setMyDefault(id) })
         }
     }
-    if (admin) {
-        Spacer(Modifier.height(8.dp))
-        SetMiniPrimary("添加共享模型服务", icon = FenverIcon.Plus) { openForm(null, "admin") }
-    }
-    // —— 我的模型 ——
     Text("我的模型（自带 API Key）", fontSize = 12.5.sp, color = text3Color(),
         modifier = Modifier.padding(top = 22.dp, bottom = 8.dp))
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         mine.forEach { p ->
-            ProvRowCard(p, scope = "mine", myDefault = myDefault,
-                onEdit = { openForm(p, "mine") },
-                onTest = { id -> runTest(id, false) },
+            ProvRowCard(p, personal = ownsProvider(p.id), myDefault = myDefault,
+                onEdit = { openForm(p) },
+                onTest = { id -> runTest(id) },
                 onMyDefault = { id -> setMyDefault(id) },
-                onSiteDefault = null,
-                onDelete = { row -> if (mounted() && !deleteBusy) confirmDel = DeleteCandidate(row, false) })
+                onDelete = { row ->
+                    if (mounted() && ownsProvider(row.id) && !deleteBusy)
+                        confirmDel = DeleteCandidate(row)
+                })
         }
     }
     Spacer(Modifier.height(8.dp))
-    SetMiniPrimary("添加我的模型", icon = FenverIcon.Plus) { openForm(null, "mine") }
+    SetMiniPrimary("添加我的模型", icon = FenverIcon.Plus) { openForm(null) }
 
     // —— 表单（.prov-form：虚线框，preset 胶囊行在最上）——
     if (formOpen) {
@@ -1876,7 +1967,7 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
             Field("Base URL", "https://api.deepseek.com/v1", fBase, { changedForm(); fBase = it })
             Field("API Key", keyPh, fKey, { changedForm(); fKey = it }, password = true)
             Field("模型名", "deepseek-flash / qwen-vl-max", fModel, { changedForm(); fModel = it })
-            // v0.39.x Task 10：这里原来是 Field("上下文上限（K token）"…)——上限的输入项
+            // 这里原来是 Field("上下文上限（K token）"…)——上限的输入项
             // 撤到模型卡（两处都能改 = 两个真相），这一页只留连接配置。
             Text("模型上限与思考能力在「选择模型」里管理；这一页只放连接配置。",
                 fontSize = 12.sp, color = text3Color(),
@@ -1902,69 +1993,20 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
         }
     }
 
-    // —— 手工令牌：管理员专属行（index.html #tokenInput + saveTokenBtn）——
-    if (admin) {
-        Spacer(Modifier.height(16.dp))
-        FormRow("访问令牌", tokenInput, { tokenInput = it }, "保存") {
-            if (tokenBusy || !mounted() || !admin) return@FormRow
-            val t = tokenInput.trim()
-            if (t.isEmpty()) { testBox("令牌那一格还是空的"); return@FormRow }
-            val origin = RenewalIdentity(providerScope.owner, providerScope.server, providerScope.generation)
-            val intent = ProviderAdoptionIntent(providerScope)
-            fun currentAdoption() = mounted() && intent.current(currentProviderScope()) &&
-                Prefs.requestIdentity() == origin
-            tokenBusy = true
-            scope.launch {
-                try {
-                    if (!currentAdoption()) return@launch
-                    val info = Api.adopt(t, origin)
-                    val (evicted, adopted) = synchronized(Prefs) {
-                        if (!currentAdoption()) return@launch
-                        require(info.user_id.isNotBlank()) { "身份响应不完整" }
-                        val dead = Prefs.addIdentity(AuthResult(token = t, user_id = info.user_id,
-                            username = info.username, role = info.role))
-                        dead to currentProviderScope()
-                    }
-                    tokenInput = ""; result = ""
-                    onAdopted()
-                    if (adopted != null && evicted.isNotEmpty()) withContext(NonCancellable) {
-                        val accepted = RenewalIdentity(adopted.owner, adopted.server, adopted.generation)
-                        for (dead in evicted) {
-                            if (!intent.cleanupAllowed(adopted, currentProviderScope())) break
-                            try { Api.logout(dead, accepted) }
-                            catch (ce: CancellationException) { throw ce }
-                            catch (_: Exception) { /* one best-effort attempt; no replay */ }
-                        }
-                    }
-                } catch (ce: CancellationException) { throw ce }
-                catch (e: Exception) {
-                    if (currentAdoption()) testBox("这枚凭据没被认：" + (e.message ?: ""))
-                } finally { if (currentAdoption()) tokenBusy = false }
-            }
-        }
-        if (result.isNotEmpty()) {
-            Text(result, fontSize = 13.sp,
-                color = if (result.startsWith("❌")) MaterialTheme.colorScheme.error
-                else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 4.dp))
-        }
-    }
-
     confirmDel?.let { candidate ->
         AlertDialog(onDismissRequest = { if (confirmDel === candidate) confirmDel = null },
             title = { Text("删除「${candidate.row.label}」？") },
             confirmButton = {
                 TextButton(onClick = {
-                    if (!mounted() || deleteBusy || confirmDel !== candidate || (candidate.adminTarget && !admin)) return@TextButton
+                    if (!mounted() || deleteBusy || confirmDel !== candidate || !ownsProvider(candidate.row.id)) return@TextButton
                     val credential = captureProviderDefault(providerScope)
                     confirmDel = null
                     if (credential == null) { testBox("❌ 请重新登录"); return@TextButton }
                     deleteBusy = true
                     scope.launch {
                         try {
-                            if (!mounted() || !credential.current()) return@launch
-                            if (candidate.adminTarget) Api.deleteProvider(candidate.row.id, credential)
-                            else Api.deleteMyProvider(candidate.row.id, credential)
+                            if (!mounted() || !credential.current() || !ownsProvider(candidate.row.id)) return@launch
+                            Api.deleteMyProvider(candidate.row.id, credential)
                         } catch (e: CancellationException) { throw e }
                         catch (_: Exception) { /* refresh on failure */ }
                         finally { deleteBusy = false }
@@ -1977,14 +2019,14 @@ private fun ProvidersPage(providerScope: ProviderScopeKey?, onChanged: () -> Uni
 }
 
 @Composable
-private fun ProvRowCard(p: ProvRow, scope: String, myDefault: String?,
-                        onEdit: () -> Unit, onTest: (String) -> Unit,
+private fun ProvRowCard(p: ProvRow, personal: Boolean, myDefault: String?,
                         onMyDefault: (String) -> Unit,
-                        onSiteDefault: ((String) -> Unit)?,
-                        onDelete: (ProvRow) -> Unit) {
+                        onEdit: (() -> Unit)? = null,
+                        onTest: ((String) -> Unit)? = null,
+                        onDelete: ((ProvRow) -> Unit)? = null) {
     val scheme = MaterialTheme.colorScheme
     var suffix = ""
-    if (p.isDefault && scope != "mine") suffix += "（全站默认）"
+    if (p.isDefault && !personal) suffix += "（服务默认）"
     if (myDefault == p.id) suffix += "（我的默认）"
     FenverSurface(
         modifier = Modifier.fillMaxWidth(),
@@ -1998,7 +2040,8 @@ private fun ProvRowCard(p: ProvRow, scope: String, myDefault: String?,
                 Column(Modifier.weight(1f)) {
                     Text(p.label + suffix, fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold,
                         color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text("${p.model} · ${p.baseUrl} · ${p.keyMasked.ifBlank { "未填密钥" }}",
+                    Text(if (personal) "${p.model} · ${p.baseUrl} · ${p.keyMasked.ifBlank { "未填密钥" }}"
+                        else "${p.model} · 共享服务",
                         fontSize = 12.sp, color = text3Color(), maxLines = 1,
                         overflow = TextOverflow.Ellipsis)
                 }
@@ -2012,15 +2055,10 @@ private fun ProvRowCard(p: ProvRow, scope: String, myDefault: String?,
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                if (scope != "shared") {
-                    SetMini("编辑", icon = FenverIcon.Edit) { onEdit() }
-                    SetMini("测试连通", icon = FenverIcon.Bolt) { onTest(p.id) }
-                }
+                if (personal && onEdit != null) SetMini("编辑", icon = FenverIcon.Edit) { onEdit() }
+                if (personal && onTest != null) SetMini("测试连通", icon = FenverIcon.Bolt) { onTest(p.id) }
                 if (p.hasKey) SetMini("我的默认", icon = FenverIcon.Star) { onMyDefault(p.id) }
-                if (onSiteDefault != null) {
-                    SetMini("全站默认", icon = FenverIcon.SiteDefault) { onSiteDefault(p.id) }
-                }
-                if (scope != "shared") SetMini("删除", icon = FenverIcon.Close, del = true) { onDelete(p) }
+                if (personal && onDelete != null) SetMini("删除", icon = FenverIcon.Close, del = true) { onDelete(p) }
             }
         }
     }
@@ -2325,7 +2363,7 @@ private fun fmtFiredHistory(firedAt: Long, missed: Long): String {
     return if (parts.isEmpty()) "到点还没响过" else parts.joinToString(" · ")
 }
 
-/* 点击即败的专属文案（T2.5，R2-AC-2「断网」那一格）。
+/* 点击即败的专属文案（，R2-AC-2「断网」那一格）。
    只分两类：够不着服务（IOException 一族）说网络话；服务端给了明确回答的
    把 detail 原样念出来——与网页 setStatus("导出失败：" + e.message) 同一口径。 */
 private fun exportClickFailure(e: Throwable): String = when {

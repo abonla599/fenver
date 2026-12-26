@@ -81,6 +81,55 @@ public class TaskCenterTest {
         assertThrows(IllegalArgumentException.class, () -> TaskCenter.detail(WAITING, "v", "task-1"));
     }
 
+    @Test public void activitySortPreservesModernServerOrderAndLegacyScope() {
+        String completed = "{\"user_id\":\"u\",\"task_id\":\"done\",\"status\":\"completed\","
+                + "\"created_at\":\"2026-12-01T00:00:00\",\"updated_at\":\"2026-12-03T00:00:00\"}";
+        String waiting = "{\"user_id\":\"u\",\"task_id\":\"wait\",\"status\":\"waiting_user\","
+                + "\"created_at\":\"2026-12-02T00:00:00\"}";
+        String interrupted = "{\"user_id\":\"u\",\"task_id\":\"interrupted\",\"status\":\"running\","
+                + "\"interrupted_by_restart\":true}";
+        String unknown = "{\"user_id\":\"u\",\"task_id\":\"unknown\",\"status\":\"future\"}";
+        String privateRow = waiting.replace("\"u\"", "\"other\"");
+        String list = completed + "," + waiting + "," + interrupted + "," + unknown + "," + privateRow;
+        TaskCenter.Page modern = TaskCenter.page("{\"tasks\":[" + list + "],\"total\":4,"
+                + "\"waiting_total\":1,\"activity_sort\":\"updated\"}", "u", "", 0, "updated");
+        assertTrue(modern.activitySortApplied);
+        assertEquals("done", modern.rows.get(0).id);
+        assertEquals("已完成", modern.rows.get(0).activitySection());
+        assertEquals("处理中", modern.rows.get(1).activitySection());
+        assertEquals("未完成", modern.rows.get(2).activitySection());
+        assertEquals("其他", modern.rows.get(3).activitySection());
+        assertEquals("2026-12-03T00:00:00", modern.rows.get(0).updatedAt);
+        assertEquals("", modern.rows.get(1).updatedAt);
+        assertEquals(4, modern.rows.size());
+
+        TaskCenter.Page legacy = TaskCenter.page("{\"tasks\":[" + list + "]}", "u", "", 0, "status");
+        assertTrue(legacy.activitySortApplied);
+        assertEquals("wait", legacy.rows.get(0).id);
+        assertEquals("done", legacy.rows.get(1).id);
+        TaskCenter.Page oldPaged = TaskCenter.page("{\"tasks\":[" + list + "],\"total\":4,\"waiting_total\":1}",
+                "u", "", 0, "updated");
+        assertFalse(oldPaged.activitySortApplied);
+        assertEquals("wait", oldPaged.rows.get(0).id);
+    }
+
+    @Test public void supplementIsOnlyOfferedForExplicitBoundRunningCapability() {
+        String active = OWNER + "\"status\":\"running\",\"background\":true,"
+                + "\"steering\":{\"accepts_input\":true,\"session_id\":\"s\",\"provider_id\":\"p\",\"attempt_id\":\"a\"}}";
+        assertTrue(TaskCenter.detail(active, "u", "task-1").canSupplement);
+        assertEquals("s", TaskCenter.detail(active, "u", "task-1").steeringSessionId);
+        assertFalse(TaskCenter.detail(active.replace("\"accepts_input\":true", "\"accepts_input\":false"),
+                "u", "task-1").canSupplement);
+        assertFalse(TaskCenter.detail(active.replace("\"session_id\":\"s\"", "\"session_id\":\"\""),
+                "u", "task-1").canSupplement);
+        assertFalse(TaskCenter.detail(active.replace("\"running\"", "\"waiting_user\""),
+                "u", "task-1").canSupplement);
+        assertFalse(TaskCenter.detail(active.replace("\"background\":true", "\"background\":false"),
+                "u", "task-1").canSupplement);
+        assertFalse(TaskCenter.detail(active.replace("\"background\":true", "\"background\":true,\"stop_requested\":true"),
+                "u", "task-1").canSupplement);
+    }
+
     @Test public void questionIsScopedAndPageTotalsArePreserved() {
         String raw = "{\"tasks\":[" + WAITING + "],\"total\":43,\"waiting_total\":7}";
         TaskCenter.Page page = TaskCenter.page(raw, "u");

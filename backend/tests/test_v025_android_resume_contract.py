@@ -1,7 +1,6 @@
-"""v0.25 安卓（Kotlin 壳）泳道：断线不烧钱的行为契约（T2.4 / T2.5 / T2.8）。
+"""安卓续播行为契约：断线不重复发起模型请求。
 
-后端在 task/v025-r3b-no-reader-billing 把协议定稿了，网页在
-task/v025-web-resume-20261001 把同一件事做完了：每帧带 `id: <run_id>:<seq>`，
+服务端与客户端使用统一续播协议：每帧带 `id: <run_id>:<seq>`，
 续播走 `Last-Event-ID`，续不上回 410，"停止"有 POST /v1/chat/stream/{run_id}/cancel，
 被停的流以旧解析器认得的 done 收尾（停的信息进 done 的新字段 status/stopped_reason/
 resumable）。**这一节钉的是安卓这一侧必须跟上同一套协议**，而不是停在老行为。
@@ -9,15 +8,14 @@ resumable）。**这一节钉的是安卓这一侧必须跟上同一套协议**�
 老 Api.kt 的 parseFrame 只认 start/content/done/error，收到看不懂的新帧 `else -> null`
 静默丢；老 ChatUi.kt 的 streamInto 在流非正常结束时 `val retryable = ...`，随即
 `Api.chat(payload)` 整段重发回 /v1/chat——用户断线或退后台就是**再付一次钱、再落一条
-一样的助手消息**。用户的原始诉求就一句：「不要让用户关闭页面也烧钱」。
+一样的助手消息**。客户端断线不应重复发起模型请求。
 
-本机没有 Android SDK（gradle/ANDROID_HOME 都缺），跑不了 :app:testDebugUnitTest，
-所以这里全是"读源文本"的形状锁（先例见 test_netminder_contract.py、test_native_android_discipline.py
+本模块使用源码结构检查（先例见 test_netminder_contract.py、test_native_android_discipline.py
 的 _strip_java_comments），钉的是"客户端必须走的这条路"而非运行流本身；真正的控制流
 （退避逐次变大、410 转取历史、cancelled/cannot_resume 等随后的 done）编译与实机由
 build-native-apk.yml 的 assembleDebug 兜编译、其余仍需真机。
 
-判据都对着当前 Kotlin 是红的：实现把它们拆掉/补上之后才该绿。
+判据应与当前 Kotlin 续播实现一致。
 """
 import re
 from pathlib import Path
@@ -156,15 +154,15 @@ def test_native_reconnect_reopens_the_stream_with_last_event_id():
 def test_native_stream_open_still_posts_the_payload_body():
     """openStream 必须把 payload 以 POST 体发出去——少一步 .post()，OkHttp 就默认 GET。
 
-    现网实伤（2026-10-02，v0.25.0 壳）：续播改造把开流抽成 openStream 时只拼了 URL 和
-    Last-Event-ID 头，忘了挂 body，OkHttp 对无方法的 Builder 默认发 GET /v1/chat/stream；
+    回归情形：若 openStream 只拼 URL 和 Last-Event-ID 头且未挂 body，
+    OkHttp 对无方法的 Builder 默认发 GET /v1/chat/stream；
     该路由只收 POST，FastAPI 回 405 "Method Not Allowed"，用户每一轮对话当场失败。
     网页端 open() 是 method:"POST" + body，续播也照发 body（服务端凭 Last-Event-ID 头
     识别续播，只补缓冲帧、不叫模型）。上一条测试只钉了头名，没钉方法——这条把方法钉上。
     """
     api = _kt_code(API_KT)
     transport = _kt_code(API_KT.with_name("ScopedStreamTransport.kt"))
-    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)" in api
+    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, requestAttempt, scope::current)" in api
     assert "payload.toRequestBody(" in transport and ".post(oneShot)" in transport
     assert "override fun isOneShot() = true" in transport
     assert "origin.trimEnd('/') + \"/v1/chat/stream\"" in transport

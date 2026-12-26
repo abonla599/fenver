@@ -257,6 +257,7 @@ class MCPStdioClient:
         self._stray_streak = 0
         self._first_line = True
         self._writer_stop = threading.Event()
+        self._writer_inflight = False   # guarded by _state_lock
         self._write_q: "queue.Queue[bytes]" = queue.Queue(maxsize=WRITE_QUEUE_MAX)
         self._threads: List[threading.Thread] = []
         self._stderr_ring: Deque[str] = deque(maxlen=STDERR_RING)
@@ -467,16 +468,26 @@ class MCPStdioClient:
             self._ready = False
             pending = self._pending
             self._pending = None
+            # Serialize writer hand-off with close. Once _closed is set no
+            # new payload can claim the buffered stdin lock.
+            self._writer_stop.set()
+            writing = self._writer_inflight
         if pending is not None:
             pending.error = MCPError("MCP stdio 客户端已关闭", retryable=True)
             pending.event.set()
-        self._writer_stop.set()
         proc = self._proc
         if proc is not None:
-            stdin = getattr(proc, "stdin", None)
-            if stdin is not None:
-                with contextlib.suppress(Exception):
-                    stdin.close()
+            if writing:
+                # BufferedWriter.close can wait forever on an unread pipe
+                # while write/flush holds its lock. Terminate only this owned
+                # subprocess/tree first; never wait on that buffer as a
+                # prerequisite to the existing bounded wait/kill path.
+                self._terminate()
+            else:
+                stdin = getattr(proc, "stdin", None)
+                if stdin is not None:
+                    with contextlib.suppress(Exception):
+                        stdin.close()
             try:
                 proc.wait(timeout=CLOSE_GRACE_SECONDS)
             except Exception:
@@ -490,11 +501,18 @@ class MCPStdioClient:
             with contextlib.suppress(Exception):
                 thread.join(timeout=2.0)
         if proc is not None:
-            for attr in ("stdout", "stderr", "stdin"):
-                stream = getattr(proc, attr, None)
-                if stream is not None:
-                    with contextlib.suppress(Exception):
-                        stream.close()
+            # An unconfirmed OS termination or inherited pipe can still keep
+            # a daemon worker blocked. Do not reintroduce an unbounded buffer
+            # close after the bounded joins. The dead/closed client is never
+            # available for new calls; normal exits close all handles.
+            if any(thread.is_alive() for thread in self._threads):
+                logger.warning("MCP stdio close: pipe worker did not exit")
+            else:
+                for attr in ("stdout", "stderr", "stdin"):
+                    stream = getattr(proc, attr, None)
+                    if stream is not None:
+                        with contextlib.suppress(Exception):
+                            stream.close()
 
     def __enter__(self) -> "MCPStdioClient":
         return self
@@ -944,6 +962,10 @@ class MCPStdioClient:
                 payload = self._write_q.get(timeout=0.1)
             except queue.Empty:
                 continue
+            with self._state_lock:
+                if self._closed or self._writer_stop.is_set():
+                    return
+                self._writer_inflight = True
             try:
                 stdin.write(payload)
                 stdin.flush()
@@ -955,6 +977,9 @@ class MCPStdioClient:
                 )
                 self._terminate()
                 return
+            finally:
+                with self._state_lock:
+                    self._writer_inflight = False
 
     def _stderr_main(self) -> None:
         stream = getattr(self._proc, "stderr", None)

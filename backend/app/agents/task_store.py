@@ -1,14 +1,11 @@
 """任务状态存储：一个 JSON 文件 + 一把锁 + 原子替换。
 
-文件头以前写着"当前使用内存字典存储，后续可升级为 Redis 或数据库"——那份内存字典
-意味着任何一次重启都把任务清空，而 `/v1/tasks/{id}` 会理直气壮地回 404。规划书阶段一
-的判据是"关掉服务器再开起来，昨天的任务还在，且属于正确的人"，所以这一步不引 Redis、
-不加队列：与 sessions/providers 同一份写法就够了，将来真要换存储，换的是这个文件。
+使用原子持久化确保重启后任务可恢复并归属正确账号；存储接口与会话、提供方存储保持一致。
 
 任务入库、状态跳转和每个完成的子任务都显式落盘。后台任务还保存本次执行编号和阶段，
 让服务重启后能区分“可以继续计算”和“工具可能已产生外部影响”。不保存用户的回答。
 
-v0.35 A5 在这份存储里加的是**读侧的秒数**与一条作废跳转（文件中部那一族
+在这份存储里加的是**读侧的秒数**与一条作废跳转（文件中部那一族
 `is_waiting_timed_out` / `expire_parked_task` / `sweep_timed_out_parks`）：默认窗口
 0 = 永不作废，所以默认形态下这份文件**一次多余的盘都不写**；运维把窗口设成正数
 之后，作废走的仍是 `set_status` → `save` 这条既有路（同锁、同批、同一份原子替换），
@@ -23,12 +20,17 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import List, Optional
 
+from app.agents.task_followups import load_context
 from app.core.atomic_write import write_json_atomic
 from app.core.paths import data_root
 
 
+RESULT_PUBLICATION_OUTCOMES = frozenset(("published", "session_missing", "conflict",
+                                         "too_large", "capacity"))
+
+
 def _now() -> datetime:
-    """墙上时钟的**唯一**出口（v0.35 A5）。
+    """墙上时钟的**唯一**出口。
 
     为什么要有这一格：`waiting_since` 记的是时刻，而"挂多久了""到点了没"都是拿它与
     "现在"作差。判"超时"这件事要能被测试确定地推进（挂 5 分钟、挂 30 天），而不能靠
@@ -36,7 +38,7 @@ def _now() -> datetime:
     挂一个 `now` 参数更省：调用方一路都要带着那个 `now` 走，漏一处就测不到。
 
     诚实的边界：这一格用的是 `datetime.now()`（**本地墙上时钟**），不是单调时钟——
-    与 A1 写进 `waiting_since` 的那一份同一个域。运维把系统时钟往回拨，一条已经挂了
+    与写进 `waiting_since` 的那一份同一个域。运维把系统时钟往回拨，一条已经挂了
     很久的停点会算出负数或更小的秒数；负数在下面**一律不判过期**（`is_waiting_timed_out`），
     方向是"少销毁一次"，不是"多销毁一次"。要换单调域就得连 `waiting_since` 的盘上格式
     一起换（那是跨重启的判据，不属于这一格）。
@@ -48,18 +50,18 @@ class TaskStatus(str, Enum):
     """任务状态枚举"""
     PENDING = "pending"          # 待执行
     RUNNING = "running"          # 执行中
-    # ⭐ v0.35 A1：本轮跑到某一步停下来、要等人给一个答案。**这是本版新增的唯一一个
-    # 状态字面量**，而且是刻意只有一个：提案 §四 v0.35 那行列的 `needs_input` 与
+    #  本轮跑到某一步停下来、要等人给一个答案。**这是唯一的
+    # 状态字面量**，而且是刻意只有一个： 那行列的 `needs_input` 与
     # `resumable` 都没有落地——`resumable` 这个词在本仓已经有两个别的含义
     # （`core/stream_runs.py` 里的 `resumable()` 函数与 JSON 字段 `resumable`，
     # 以及安卓壳 `Api.kt` 里那个不是一回事的 Boolean），再拿它当
     # 状态名等于让下一个读代码的人猜是哪一面。"能不能续跑"在这份存储里是**布尔字段**
-    # `can_resume`，不是状态。"超时不响应"也不是新状态：提案 §四写的是 needs_input，
+    # `can_resume`，不是状态。"超时不响应"也不是新状态： needs_input，
     # 而它的语义（挂起保活、不是失败）就是 waiting_user 本身，用一个状态说一句话。
     WAITING_USER = "waiting_user"
     COMPLETED = "completed"      # 已完成
     FAILED = "failed"            # 执行失败
-    CANCELLED = "cancelled"      # ⭐ 新增：已取消
+    CANCELLED = "cancelled"      #  新增：已取消
 
 
 class IllegalTaskTransition(ValueError):
@@ -71,7 +73,7 @@ class IllegalTaskTransition(ValueError):
     """
 
 
-# ⭐ v0.35 A1：合法跳转的**唯一一份**定义。判据不散进各调用方的记忆里
+#  合法跳转的**唯一一份**定义。判据不散进各调用方的记忆里
 # （approval.py 的 is_granted 讲的正是同一个教训：闸门要挂在数据上，不是挂在人身上）。
 #
 #   pending      → running / cancelled
@@ -81,7 +83,7 @@ class IllegalTaskTransition(ValueError):
 #   failed       → running                                      # 断点重跑，既有语义
 #   cancelled    →（无出口，终态）
 #
-# ⭐ 工单 #33 在这张表上**一条边都没动**，但有一句要说清，因为下一个读表的人一定会问：
+#  在这张表上**一条边都没动**，但有一句要说清，因为下一个读表的人一定会问：
 # `failed → running` 这条既有边在旧同步接口由谁走。答案是"只有拿着**可信工具断点**的那一趟续跑"
 # （`orchestrator._trusted_failed_breakpoint` 判完才走，判据见那份方法）。表答的是
 # "能不能跳"，从来不该被读成"可以从第 1 步重烧"——改动前 FAILED 分支正是把这两问混成了
@@ -99,7 +101,7 @@ class IllegalTaskTransition(ValueError):
 #   （见 restore() 里的 interrupted_by_restart），禁掉它等于让每次续跑先炸一次。
 # - 终态不出边。注意这份表答的是"能不能跳"，**不是** `/v1/tasks/{id}/cancel` 那句
 #   "要不要取消"（取消端点经 `cancel_task` 把 failed 也算作无需取消的终态，两问不同，
-#   不合并；那一格还多一道执行权的闸，见工单 #34）。
+#   不合并；取消另有执行权校验）。
 ALLOWED_TRANSITIONS = {
     TaskStatus.PENDING: frozenset({TaskStatus.RUNNING, TaskStatus.CANCELLED}),
     TaskStatus.RUNNING: frozenset({TaskStatus.RUNNING, TaskStatus.WAITING_USER,
@@ -112,11 +114,11 @@ ALLOWED_TRANSITIONS = {
     TaskStatus.CANCELLED: frozenset(),
 }
 
-# ⭐⭐ 工单 #33：一条任务**为什么**定论了 —— 机器可读的判别器。
+#  一条任务**为什么**定论了 —— 机器可读的判别器。
 #
-# 为什么要有它（不是洁癖）：v0.35 A4 那张卡片要分清三种下场——「失败了」「停在断点上
+# 为什么要有它（不是洁癖）：那张卡片要分清三种下场——「失败了」「停在断点上
 # 等人、结果挂太久被作废」「用户自己取消的」。这三件事在盘上原本只有一句中文能表达：
-# `error` 里的措辞。审查员量到的现状就是 `{"status":"cancelled","reason":null,
+# `error` 里的措辞。例如历史形状 `{"status":"cancelled","reason":null,
 # "accepted":null}` —— 状态一格分不清是哪种取消，而"读一句中文再猜"正是本仓反复在拆的
 # 形状（客户端要为每种措辞写一份 matcher，改一个字就漏一种）。
 #
@@ -161,7 +163,7 @@ class Task:
     `legacy` 是启动回填的印记：归属维度上线之前躺在盘上的条目，恢复时被认给
     部署者主账号——列表里它们是历史，不是谁的现在。
 
-    ⭐ v0.35 A1 三件套（`waiting_user` 的配套，全部随 to_dict 落盘）：
+     三件套（`waiting_user` 的配套，全部随 to_dict 落盘）：
     - `resume_cursor`：断点位置与已收集参数（`wait_for_user()` 写它）。挂起之所以有用，
       全靠这一份"跑到哪儿停住、手里已经有什么"；只有状态没有游标的话，续跑的人只能
       从头再烧一次钱。
@@ -184,10 +186,12 @@ class Task:
         self.results = []                               # 每个子任务的执行结果
         self.status = TaskStatus.PENDING                # 当前状态
         self.created_at = datetime.now().isoformat()    # 创建时间
+        # Only writes made by this version establish an update timestamp.
+        self.updated_at = None
         self.final_answer = None                        # 最终汇总答案
         self.error = None                               # 错误信息（如果失败）
-        self.cancelled = False                          # ⭐ 新增：取消标志
-        # ⭐ v0.24 R3：重启前挂着没跑完的任务，恢复后带这个标注。列表可查、
+        self.cancelled = False                          #  新增：取消标志
+        #  重启前挂着没跑完的任务，恢复后带这个标注。列表可查、
         # 绝不自动续跑——编排上下文（模型、中间结果）早没了，假装续跑比明说
         # "被打断过"更坑人。
         self.interrupted_by_restart = False
@@ -197,18 +201,25 @@ class Task:
         self.phase = None
         self.stop_requested = False
         self.task_usage = {}
-        # ⭐ v0.35 A1：waiting_user 的配套三件（默认值就是"老库迁移"的答案——
-        # 现网那份 tasks.json 里没有任何一条有这些键，缺省必须正好是"没在等人"）
+        self.steering_session_id = None
+        self.steering_attempt_epoch = None
+        self.steering_attempt_tick = None
+        self.followups = []
+        self.steering_invalid = False
+        self.result_publication = None
+        self.result_message_ref = None
+        #  waiting_user 的配套三件（默认值就是"老库迁移"的答案——
+        # 旧任务记录可能不包含这些字段，缺省必须正好是"没在等人"）
         self.resume_cursor = None                       # 断点位置 + 已收集参数
         self.can_resume = False                         # 布尔字段，不是状态
         self.waiting_since = None                       # 进入等待的时刻
-        # ⭐ 工单 #33：这条任务**为什么**定论了（failed / cancelled_by_timeout /
+        #  这条任务**为什么**定论了（failed / cancelled_by_timeout /
         # cancelled_by_user）。None = 还没定论，或那一态本身答得出原因（completed）。
         # 由 `set_status` 跟着那一跳同批写，见 `END_REASONS` 那一段。
         self.end_reason = None
 
-    def mark_cancelled(self) -> None:                   # ⭐ 新增方法
-        """标记任务为已取消。走状态机（v0.35 A1）：终态上的"再取消一次"现在会抛。
+    def mark_cancelled(self) -> None:                   #  新增方法
+        """标记任务为已取消。走状态机：终态上的"再取消一次"现在会抛。
 
         两个调用点本来就不在终态上调它（`/cancel` 端点先经 `cancel_task` 那道
         **同锁**的终态 + 执行权判据，`orchestrator` 是在 RUNNING 的循环里读
@@ -216,7 +227,7 @@ class Task:
         所以这不是行为变化，是把"只有非终态能被取消"这句一直存在的口头约定变成
         代码里的判据。
 
-        ⚠️ 工单 #34：本方法**不看执行权**——直接调它取消一条正在被接答案的任务，
+        ⚠️ 本方法**不看执行权**——直接调它取消一条正在被接答案的任务，
         正是这张票要挡的丢答案形状。凡是从任务面外部发起的取消，走 `cancel_task`。
         """
         self.set_status(TaskStatus.CANCELLED, cancelled=True)
@@ -267,12 +278,12 @@ class Task:
         self.can_resume = target is TaskStatus.WAITING_USER
         if not self.can_resume:
             self.waiting_since = None
-        # ⭐ 工单 #33：定论原因由**这一跳**决定，不由调用方记得填决定（与上面那两格同一个
+        #  定论原因由**这一跳**决定，不由调用方记得填决定（与上面那两格同一个
         # 位置、同一个理由）。三种情形：
         # - 进 failed / cancelled → 取调用方给的那一个（超时作废传 cancelled_by_timeout），
         #   没给就落这一态默认的那句（取消 = 人按的钮）。
         # - 离开终态（failed → running 的可信断点续跑）→ **清掉**。一条正在跑的任务还带着
-        #   "failed"，A4 的卡片就会把"跑起来了"念成"又失败了"。
+        #   "failed"，任务详情就会把"跑起来了"念成"又失败了"。
         # - 进 completed → 也是清掉：那一态没有"为什么结束"可问。
         self.end_reason = None
         if target in (TaskStatus.FAILED, TaskStatus.CANCELLED):
@@ -288,8 +299,8 @@ class Task:
     def wait_for_user(self, question: str, cursor: dict = None) -> TaskStatus:
         """挂起等用户：running → waiting_user，并把断点与已收集参数一起落盘。
 
-        游标是一张自由 dict，不是新表：v0.35 之后那条"可挂起的工具执行协议"
-        （提案 §四 v0.35 第三条）要往里加键（第几步工具、call_id、已拿到的参数），
+        游标是一张自由 dict，不是新表：那条"可挂起的工具执行协议"
+        （ 第三条）要往里加键（第几步工具、call_id、已拿到的参数），
         不该每加一个键就回来改 to_dict/from_dict——那两个函数是本存储的承重墙。
         三个键由这里兜住，保证任何一条 waiting_user 记录都答得出"断在哪"：
         `subtask_index`（第几个子任务）、`subtask_total`、`question`（在等什么）。
@@ -316,17 +327,17 @@ class Task:
             "created_at": self.created_at, "final_answer": self.final_answer,
             "error": self.error, "cancelled": bool(self.cancelled),
             "interrupted_by_restart": bool(self.interrupted_by_restart),
-            # ⭐ v0.35 A1：挂起三件套。can_resume 存**布尔**而不是"读侧看状态猜"——
+            #  挂起三件套。can_resume 存**布尔**而不是"读侧看状态猜"——
             # 列表/详情/续跑判断要的是一句现成的话，让它去比 status 字面量等于把
             # 不变式复制进第二个文件，那是本仓反复在拆的形状。
             "resume_cursor": self.resume_cursor,
             "can_resume": bool(self.can_resume),
             "waiting_since": self.waiting_since,
         }
-        # ⭐ 工单 #33 的判别器：**只在真的定论过的时候才多这一格**。
-        # 为什么不是无条件写：A1 那条迁移锁（`test_v0350_a1_task_state.py` 里"键集与
-        # A1 交付的那一份逐字相同"那条）钉的是
-        # "一条老记录读回来再写盘，键集与 A1 交付的那一份逐字相同"——未定论的记录多出一格
+        #  **只在真的定论过的时候才多这一格**。
+        # 为什么不是无条件写：兼容性测试（`test_v0350_a1_task_state.py` 里"键集与
+        # 既有记录逐字相同"那条）钉的是
+        # "一条老记录读回来再写盘，键集与 既有记录逐字相同"——未定论的记录多出一格
         # `end_reason: null` 就是把那句判据改掉，而那条锁守的正是"下一次落盘不许丢历史数据"。
         # 缺键 = 没有原因，本来就是这条记录的真话（`from_dict` 那侧读不到就回 None，
         # 与 resume_cursor/waiting_since 同一口径）。
@@ -334,8 +345,20 @@ class Task:
             record.update(request_id=self.request_id, attempt_id=self.attempt_id,
                           phase=self.phase, stop_requested=self.stop_requested,
                           task_usage=dict(self.task_usage))
+        if self.steering_session_id:
+            record.update(steering_session_id=self.steering_session_id,
+                          steering_attempt_epoch=self.steering_attempt_epoch,
+                          steering_attempt_tick=self.steering_attempt_tick,
+                          followups=[dict(row) for row in self.followups])
+        if self.steering_invalid:
+            record["steering_invalid"] = True
+        if self.result_publication:
+            record.update(result_publication=self.result_publication,
+                          result_message_ref=self.result_message_ref)
         if self.end_reason is not None:
             record["end_reason"] = self.end_reason
+        if self.updated_at is not None:
+            record["updated_at"] = self.updated_at
         return record
 
     @staticmethod
@@ -348,11 +371,20 @@ class Task:
                       "final_answer", "error"):
             if field in data:
                 setattr(task, field, data[field])
+        updated = data.get("updated_at")
+        if isinstance(updated, str):
+            try:
+                # This store writes naive wall-clock ISO datetimes.
+                parsed = datetime.fromisoformat(updated)
+                if parsed.tzinfo is None and "T" in updated:
+                    task.updated_at = parsed.isoformat()
+            except ValueError:
+                pass
         task.legacy = bool(data.get("legacy", False))
         task.status = TaskStatus(data.get("status", TaskStatus.PENDING))
         task.cancelled = bool(data.get("cancelled", False))
         task.interrupted_by_restart = bool(data.get("interrupted_by_restart", False))
-        # ⭐ v0.35 A1 迁移：这三件是**新键**，现网那份 tasks.json 里一条都没有。缺键不是
+        #  迁移：这三件是**字段**，旧任务记录可能缺失。缺键不是
         # 错误，走 __init__ 的默认（None/False/None，语义是"没在等任何人"）；形状不对
         # 才是错误，单独说一句再按缺省跑——与 config_store.credit_benchmark() 的逐键
         # 消毒同纪律：坏的那一键退回默认，同一条记录里其余的好键不许被它带走。
@@ -363,6 +395,21 @@ class Task:
             task.stop_requested = data.get("stop_requested") is True
             if isinstance(data.get("task_usage"), dict):
                 task.task_usage = data["task_usage"]
+        task.steering_session_id, task.followups, task.steering_invalid = load_context(data)
+        epoch, tick = data.get("steering_attempt_epoch"), data.get("steering_attempt_tick")
+        if (task.steering_session_id and isinstance(epoch, str) and len(epoch) == 32
+                and type(tick) is int and tick >= 0):
+            task.steering_attempt_epoch, task.steering_attempt_tick = epoch, tick
+        publication, result_ref = data.get("result_publication"), data.get("result_message_ref")
+        if publication is not None or result_ref is not None:
+            if (task.steering_session_id and task.status is TaskStatus.COMPLETED
+                    and isinstance(publication, str) and publication in RESULT_PUBLICATION_OUTCOMES
+                    and ((publication == "published" and result_ref == SessionStore.task_result_ref(
+                            task.steering_session_id, task.user_id, task.task_id))
+                         or (publication != "published" and result_ref is None))):
+                task.result_publication, task.result_message_ref = publication, result_ref
+            else:
+                task.result_publication = "conflict"
         cursor = data.get("resume_cursor", None)
         if cursor is not None and not isinstance(cursor, dict):
             print(f"⚠️ 任务 {task.task_id} 的 resume_cursor 不是一张 dict"
@@ -370,7 +417,7 @@ class Task:
             cursor = None
         task.resume_cursor = cursor
         task.waiting_since = data.get("waiting_since", None)
-        # ⭐ 工单 #33：定论原因同样按"缺键 = 没有原因、坏键 = 不认"处理，**绝不猜**。
+        #  定论原因同样按"缺键 = 没有原因、坏键 = 不认"处理，**绝不猜**。
         # 认不出的一格只让这一格退回 None，不许把整条记录带走（上面那三件同一个纪律）。
         end_reason = data.get("end_reason", None)
         if end_reason is not None and (
@@ -421,10 +468,13 @@ class _TaskStore(dict):
         # _flush 再进一次不成问题。
         with _lock:
             old = self.get(key)
+            previous_update = value.updated_at
+            value.updated_at = _now().isoformat()
             super().__setitem__(key, value)
             try:
                 _flush()
             except Exception:
+                value.updated_at = previous_update
                 if old is None:
                     super().__delitem__(key)
                 else:
@@ -473,7 +523,7 @@ def checkpoint(task: Task, **fields) -> None:
             raise
 
 
-# ---------- ⭐⭐ 工单 #34：执行权是公共状态，/cancel 与编排器看同一张表 ----------
+# ----------  执行权是公共状态，/cancel 与编排器看同一张表 ----------
 #
 # 这张表原先住在 `orchestrator` 模块里（`_EXECUTING`），只有编排器看得见。后果是：
 # 一条 `waiting_user` 任务正在把用户刚递进来的答案接回去时，另一个标签页 / 管理员
@@ -489,7 +539,7 @@ def checkpoint(task: Task, **fields) -> None:
 # "此刻在飞"）。
 #
 # 边界：这张表管的是**本进程**。多 worker 各持一份，跨进程的同一枚停点还抢得动
-# （现网是 `run_backend.py` 那句不带 workers 的 `uvicorn.run`，单进程）；真要多进程，
+# （执行权由单进程锁保护）；多进程部署必须采用跨进程互斥，
 # 得换一把跨进程的锁（文件锁或 sqlite），不在这一格里，已作为 follow-up 上报。
 _EXECUTING: set = set()
 
@@ -520,30 +570,26 @@ def release_execution(task_id: str) -> None:
         _EXECUTING.discard(task_id)
 
 
-# ---------- ⭐ v0.35 A5：超时是"还在挂"，不是失败 ----------
+# ----------  超时是"还在挂"，不是失败 ----------
 #
-# 提案 §四 v0.35 那一行写的是「超时语义：用户不响应**不是失败**，是 `needs_input`
-# （挂起保活）」，验收判据 1 写的是「跑到第 3 步需要验证码的任务能挂起 5 分钟，
-# 用户输入后从第 4 步继续，全上下文不丢」。A3 交付了"挂得起也接得回"（它的测试文件
-# 开头就把"5 分钟"那一半交还给本票），所以 A5 只管**时间**那一半。两处措辞按 A1
-# 已经落地的形状读，两条都不按字面抄：
+# 用户等待输入不是失败；保存游标与上下文，允许在有效窗口内继续。
 #
-# - `needs_input` 没有落地，这一格也不新加字面量：本版仍然只有一个等待态
+# - `needs_input` 没有落地，这一格也不新加字面量：仅有一个等待态
 #   `waiting_user`（见 TaskStatus 上面那段），"挂起保活"说的就是这个状态本身。
 # - 「超时」在这里指**这条任务自己挂了多久**（`waiting_since` 到现在的秒数），
 #   **不是**流式那条路上"没有读者的宽限期"。后者是
 #   `config_store.stream_no_reader_grace_seconds`（默认 120 秒），管的是「没有活读者
-#   就不起飞新一轮」那道钱闸，A5 一个字不动它（判据锁在
+#   就不起飞新一轮」那道钱闸，继续保持不变（判据锁在
 #   `tests/test_v025_r3b_no_reader_billing.py`）。两条路回答的其实是同一个问题
 #   ——「没人等的时候要不要继续花钱」——而答案刻意不对称：流式那边**正有**模型调用
 #   在飞，所以到点要停手；任务这边挂在断点上时一个调用都没在飞、一分钱都没在花，
 #   所以到点既不停手也不改状态，**停着本身就是零开销**。把这条不对称抹平
 #   （"超时就把挂起的任务判 failed"）省不下一分钱，只会让用户回来发现断点没了、
-#   只能从第 1 步再烧一遍——那正是提案 §二 第一行写的"问了就是整轮失败"。
+#   只能从第 1 步再烧一遍——那正是"问了就是整轮失败"。
 #
 # 一条诚实的边界（与 `orchestrator._EXECUTING` 那段同一个形状）：这一族的判据是
 # **本进程内存里的那张表**。多 worker 各持一份 tasks.json 的内存视图，作废与续跑
-# 都只在自己那一进程内串行；现网是单进程（`run_backend.py` 里那句 `uvicorn.run`
+# 都只在自己那一进程内串行；部署必须遵守单进程约束（`run_backend.py` 中的 `uvicorn.run`
 # 不带 workers），跨进程的同一枚停点还归不了一。已作为 follow-up 上报，不属于这一格。
 
 
@@ -580,7 +626,7 @@ def _window_seconds(timeout_seconds=None) -> float:
         try:
             timeout_seconds = task_waiting_user_timeout_seconds()
         except (TypeError, ValueError, OverflowError) as exc:
-            # 读数口径自己抛（现网出现过的形状：盘上一个 400 位整数，`float()` 抛
+            # 读数口径自己抛（异常数据形状：超大整数，`float()` 抛
             # OverflowError）：折回 0（关）并说出来，绝不带着半截值往下走。覆盖的就是
             # 数值转换这三类；别的异常照旧往上抛，那是真 bug，不该被这里伪装成"没配窗口"。
             print(f"⚠️ 停点作废窗口读数失败（{type(exc).__name__}: {exc}），按不作废跑")
@@ -705,8 +751,8 @@ def expire_parked_task(task: "Task", now: datetime = None, timeout_seconds=None,
     坏掉）里任务**一格都没改**，还是那条能续的 waiting_user——销毁失败不许顺带把
     "还没作废"说成"已作废"。
 
-    ⭐ 为什么是 `cancelled` 而不是 `failed`——这一条就是本票与工单 #33 的接缝：
-    `failed` 在 A1 的跳转表里有一条出边 `failed → running`（断点重跑，既有语义，见
+     为什么是 `cancelled` 而不是 `failed`——这一条就是的接缝：
+    `failed` 在 状态跳转表里有一条出边 `failed → running`（断点重跑，既有语义，见
     `ALLOWED_TRANSITIONS[TaskStatus.FAILED]` 那一行）。一条 `failed` 却还带着
     `kind=="tool_suspension"` 游标的记录因此谁都能再把它从第 1 步点着跑一遍——查店、
     加购、再发一次验证码，那正是 #33 说的重复付费形状（`orchestrator.run` 的 FAILED
@@ -716,7 +762,7 @@ def expire_parked_task(task: "Task", now: datetime = None, timeout_seconds=None,
     （`resume_cursor=None`），于是即便将来有人在 cancelled 上开出口，手里也没有一份
     "看起来还能接"的断点。两道一起才是 fail-closed。
 
-    与 A1 三条既有纪律不冲突：走 `set_status`（判、跳、落盘同锁同批，见那个方法自己的
+    与 兼容规则不冲突：走 `set_status`（判、跳、落盘同锁同批，见那个方法自己的
     文档）、`can_resume` 由不变式跟着翻成 False、`waiting_since` 由同一句清掉，
     **跳转表一格未动**（`waiting_user → cancelled` 本来就在表里）。
     """
@@ -732,14 +778,14 @@ def expire_parked_task(task: "Task", now: datetime = None, timeout_seconds=None,
         # set_status 的落盘在**改完内存之后**（先 `self.status = target`，最后才 save），
         # 所以 OSError 抛出来时内存已经是 cancelled + 游标清空的那一份了。不还原的话
         # 症状是"盘上还在等、内存里没游标"——调用方接着往下走会读不到断点，掉进
-        # 通用续跑那一路把第 1~3 步重烧一遍（工单 #33 那一笔钱）。与
+        # 通用续跑那一路把第 1~3 步重烧一遍（那一笔钱）。与
         # `orchestrator._record_failure` 里"跳一半失败要把 error 吐回去"同一条纪律：
         # 先抄这几格，写不回去就原样还回去。
         snapshot = (task.status, task.resume_cursor, task.cancelled, task.error,
                     task.waiting_since, task.can_resume, task.end_reason)
         try:
-            # end_reason 随这一跳同批落盘（工单 #33 的判别器）：超时作废与用户自己取消
-            # 在 `status` 上是同一个 cancelled，以前只有上面那句中文分得开——A4 的卡片
+            # end_reason 随这一跳同批落盘：超时作废与用户自己取消
+            # 在 `status` 上是同一个 cancelled，以前只有上面那句中文分得开——任务详情
             # 要的正是"不用读中文"的那一格。默认值是 cancelled_by_user，所以这里必须
             # 显式给它，否则超时会被说成"用户取消的"。
             task.set_status(TaskStatus.CANCELLED,
@@ -806,16 +852,16 @@ def waiting_timeout_info(task: "Task", now: datetime = None,
     I/O——那正是 `tests/test_event_loop_not_blocked.py` 文件头那次线上 524 的形状。
     清扫因此只挂在同步 def 的 `/v1/agent/orchestrate` 上，读侧只把此刻算得出来说出来。
 
-    `elapsed=False` 那一档给**编排器**用，理由是本仓一条既有判据：A3 的
+    `elapsed=False` 那一档给**编排器**用，理由是本仓一条既有判据：既有
     `test_a_stranger_answering_a_parked_task_gets_the_same_answer_as_a_missing_id`
     要求"非属主"与"不存在的 id"两次拿到**逐字节相同**的一句话。挂了多久这一格是拿
     `now` 作差出来的，同一条任务隔一毫秒读两次就不一样——它进了那个响应，那句"同一
-    句话"就永远对不齐（本票第一次就是这么把 A3 弄红的，改的是这里而不是那条测试）。
+    句话"就永远对不齐。
     所以：**编排器的响应只报政策（窗口 + 到期时刻），"现在过了多久"归 GET 详情**。
 
-    三个键按 A1 的口径都是**只增**：读不到就给 None，老客户端一个比特都不用改。
+    三个键按 兼容规则都是**只增**：读不到就给 None，老客户端一个比特都不用改。
     `waiting_expires_at` 给 None 就是"永不做废"，这正是默认形态——UI 那半边（超时
-    倒计时，提案 §四 第四条）要渲染的也就是这一格。
+    倒计时，）要渲染的也就是这一格。
     """
     reference = _now() if now is None else now
     window = _window_seconds(None)
@@ -862,7 +908,7 @@ def restore(path: str = None) -> int:
                 print(f"⚠️ 任务存储读不了且无法备份（{e}）")
             return 0
         items = (data or {}).get("tasks") or {}
-        # ⭐ v0.25 R1：归属维度之前写下的条目没有 user_id。判据是"缺或不等于有"
+        #  归属维度之前写下的条目没有 user_id。判据是"缺或不等于有"
         # 而不是 "user_id" not in record（与会话/附件回填同一口径）：手工写成 null
         # 也算没迁完，放过去会让它永远等于谁的都不像。认领给部署者主账号并打
         # legacy 标——老数据不许崩，老用户也不该开页看到一片空。
@@ -886,14 +932,14 @@ def restore(path: str = None) -> int:
                 dict.__setitem__(task_store, tid, task)
             except Exception as e:                       # 一条坏记录不许带走其余的
                 print(f"⚠️ 跳过一条读不懂的任务记录（{tid}）：{e}")
-        # ⭐ R3：重启前还 PENDING/RUNNING 的任务，恢复即标注"被重启打断"，
+        #  ：重启前还 PENDING/RUNNING 的任务，恢复即标注"被重启打断"，
         # 并把标注写回一次盘——不然内存里标了、盘上还是 RUNNING，下次重启
         # 又冒出一批"进行中"的僵尸。列表可查、不自动续跑。
         #
-        # ⭐ v0.35 A1：**waiting_user 不在这一族里，这是这一版的全部意义**。
+        #  **waiting_user 不在这一族里，状态保持独立**。
         # pending/running 被打断时上下文（模型中间态、工具回路）确实没了，说"被打断"
         # 是实话；而 waiting_user 的定义就是"停在一步上等人，停点已经随 resume_cursor
-        # 落盘"，重启不许把它说成失败——提案 §四 v0.35 判据 2 要的就是这一条。
+        # 落盘"，重启不许把它说成失败—— 判据 2 要的就是这一条。
         # 所以这里既不加它进 interrupted，也不给它另造一个"复活"标：can_resume
         # 由 from_dict 按不变式认回来，续跑的人从游标接。
         interrupted = 0
@@ -901,9 +947,12 @@ def restore(path: str = None) -> int:
             if t.status in (TaskStatus.PENDING, TaskStatus.RUNNING):
                 if t.stop_requested:
                     t.set_status(TaskStatus.CANCELLED, persist=False, cancelled=True)
-                else:
+                    t.updated_at = _now().isoformat()
+                    interrupted += 1
+                elif not t.interrupted_by_restart:
                     t.interrupted_by_restart = True
-                interrupted += 1
+                    t.updated_at = _now().isoformat()
+                    interrupted += 1
         if interrupted or backfilled:
             _write_unlocked()
         if backfilled:
@@ -941,11 +990,11 @@ def cancel_task(task: "Task") -> str:
     - ``"terminal"``：它已经在终态（completed / failed / cancelled），无需取消——
       与改动前 `/cancel` 那句"已处于终态"名单**同一个口径**（failed 也算终态），
       只是判据从端点挪进了这把锁；
-    - ``"stopping"``：后台任务将在当前步骤完成时停下，不中断已经交给工具的回答；
-    - ``"executing"``：同步执行、接收回答或汇总期间（工单 #34）。这一格**一格不改**，
+    - ``"stopping"``：后台任务将在下一安全调用边界停下，不中断已经交给工具的回答；
+    - ``"executing"``：同步执行、接收回答或汇总期间。这一格**一格不改**，
       调用方回 409。
 
-    ⭐ 为什么必须同锁：改动前的顺序是"端点判终态 → `mark_cancelled()`"，两步之间
+     为什么必须同锁：改动前的顺序是"端点判终态 → `mark_cancelled()`"，两步之间
     编排器可以刚好认领（→ running）并开始把用户的答案递进工具；于是取消照样落下去，
     编排循环在下一步读到 `task.cancelled` 就收工——刚递进去的验证码/收货地址随任务
     一起被丢掉，而且不退钱。同锁之后只剩两种顺序，两种都有实话：

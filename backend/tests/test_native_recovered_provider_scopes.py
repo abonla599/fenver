@@ -14,9 +14,10 @@ def test_model_form_tests_and_writes_capture_origin_before_launch():
     assert "formIntents.beginSave()" in page and "formIntents.finishSave(ticket)" in page
     assert "confirmDel !== candidate" in page and "Api.deleteMyProvider(candidate.row.id, credential)" in page
     assert "Api.setMyDefaultProvider(id, credential)" in page
-    for path in ("/v1/me/providers", "/v1/providers"):
-        assert f'messageRequest("{path}/test", rec.toString(), "POST", scope)' in API
-        assert f'messageRequest("{path}/" + enc(id), rec.toString(), "PUT", scope)' in API
+    assert 'messageRequest("/v1/me/providers/test", rec.toString(), "POST", scope)' in API
+    assert 'messageRequest("/v1/me/providers/" + enc(id), rec.toString(), "PUT", scope)' in API
+    assert '"/v1/providers' not in API
+    assert "ownsProvider(id)" in page
 
 def test_model_card_uses_proven_latest_record_and_immediate_local_choice():
     load = CHAT.split("suspend fun loadProviderRecordsNow()", 1)[1].split("fun loadProviderRecords()", 1)[0]
@@ -36,7 +37,8 @@ def test_model_card_uses_proven_latest_record_and_immediate_local_choice():
     assert "if (hostCurrent() && modelRecords.publish(ticket, currentProviderScope())) onPublished(out)" in src
     assert "if (it is CancellationException) throw it" in src
     save = CHAT.split("fun saveModelCapabilities(", 1)[1].split("fun currentCatalog(", 1)[0]
-    assert "modelRecords.provenFor(active)" in save and "if (item.shared) return" in save
+    assert "modelRecords.provenFor(active)" in save and "consumerCanEditModel(item.shared, item.can_edit)" in save
+    assert "consumerMatchesOwnModelRecord(" in save and "Api.updateProvider(" not in save
     assert save.index("val body =") < save.index("scope.launch")
     assert "Api.updateMyProvider(id, body, credential)" in save
     assert save.index("invalidateProviderRecords()") < save.index("loadProviderRecordsNow()")
@@ -45,11 +47,11 @@ def test_model_card_uses_proven_latest_record_and_immediate_local_choice():
     assert "intent != modelDefaultIntent" in pick and "Api.setMyDefaultProvider(id, credential)" in pick
 
 
-def test_adoption_only_commits_original_admin_mount():
-    block = SETTINGS.split('FormRow("访问令牌"', 1)[1].split("confirmDel?.let", 1)[0]
-    assert block.index("val origin = RenewalIdentity") < block.index("scope.launch")
-    assert "Api.adopt(t, origin)" in block and "tokenBusy || !mounted() || !admin" in block
-    commit = block.split("synchronized(Prefs)", 1)[1].split("onAdopted()", 1)[0]
-    assert commit.index("if (!currentAdoption()) return@launch") < commit.index("Prefs.addIdentity(")
-    assert "intent.cleanupAllowed(adopted, currentProviderScope())" in block
-    assert "Api.logout(dead, accepted)" in block
+def test_consumer_model_settings_have_no_manual_token_adoption_path():
+    assert 'FormRow("访问令牌"' not in SETTINGS
+    assert "Api.adopt(" not in SETTINGS
+    assert '"/v1/auth/adopt"' not in API
+    assert "ProviderAdoptionIntent" not in (PKG / "ui/ProviderSettingsState.kt").read_text()
+    # Normal account login, registration, recovery and scoped logout remain.
+    for path in ("/v1/auth/login", "/v1/auth/register", "/v1/auth/reset", "/v1/auth/logout"):
+        assert f'"{path}"' in API

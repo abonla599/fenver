@@ -13,8 +13,12 @@ def test_one_rendering_owner_for_settled_and_live_message_bubbles():
     assert PRESENTATION.count("internal fun MessageRow(") == 1
     assert PRESENTATION.count("internal fun StreamingBubble(") == 1
     assert PRESENTATION.count("private fun WorkspaceResponse(") == 1
-    assert "itemsIndexed(card.msgs, key = { _, m -> m.messageId ?: \"local-${m.localId}\" }" in HOST
-    assert "MessageRow(" in HOST and "active = live && !voice.listening," in HOST
+    assert "itemsIndexed(card.msgs, key = { _, m ->" in HOST
+    assert "chatMessageRenderKey(m.localId, m.localSend?.queueIntentId)" in HOST
+    key = (ROOT / "OutgoingMessagePresentation.kt").read_text().split("internal fun chatMessageRenderKey(", 1)[1].split("internal enum class PendingChatPhase", 1)[0]
+    assert 'queueIntentId?.let { "intent-$it" } ?: "local-$localId"' in key
+    assert "messageId" not in key
+    assert "MessageRow(" in HOST and "active = live && !voice.listening && focusMessage == null," in HOST
     assert "if (live && streamVisible) item {" in HOST
     assert "StreamingBubble(streamText.orEmpty(), streamTrace, streamTraceOpen," in HOST
     assert "remember(m.localId, active) { mutableStateOf(false) }" in PRESENTATION

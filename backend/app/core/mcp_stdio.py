@@ -388,6 +388,10 @@ class StdioSupervisor:
         self._reload_lock = threading.Lock()
         self._shutdown = threading.Event()
         self._runtimes: Dict[str, _Runtime] = {}
+        # Removed workers retain their generation fence until real exit.
+        # The public configuration row can disappear without permitting a
+        # second child for the same id while the old spawn is still in flight.
+        self._retiring: Dict[str, _Runtime] = {}
         self._global_enabled = False
         self._started = False
         # T5：桥接层监听回调。只在锁外调用（见 ``_notify_ready`` /
@@ -408,17 +412,24 @@ class StdioSupervisor:
         return self.status()
 
     def shutdown(self) -> None:
-        """置停、收尸、join 线程。幂等；之后 ``status()`` 里没有 running server。"""
+        """置停、收尸、限时 join。未退出的旧代保留 stopping，不谎报 disabled。"""
         with self._reload_lock:
             self._shutdown.set()
             with self._lock:
-                runtimes = list(self._runtimes.values())
+                runtimes = list(self._runtimes.values()) + list(self._retiring.values())
             for runtime in runtimes:
                 self._stop_runtime(runtime)
             with self._lock:
                 for runtime in runtimes:
-                    runtime.state = STATE_DISABLED
-                    runtime.thread = None
+                    if runtime.thread is not None and runtime.thread.is_alive():
+                        runtime.state = STATE_STOPPING
+                    else:
+                        runtime.state = STATE_DISABLED
+                        runtime.thread = None
+                self._retiring = {
+                    sid: runtime for sid, runtime in self._retiring.items()
+                    if runtime.thread is not None and runtime.thread.is_alive()
+                }
             for runtime in runtimes:
                 # _stop_runtime 已经通知过的会被 _disabled_notified 收敛掉；
                 # 这里补的是"线程卡住、状态没走到 disabled"的那几条。
@@ -604,6 +615,11 @@ class StdioSupervisor:
 
         with self._lock:
             self._global_enabled = global_enabled
+            # Only reap genuinely exited workers, never a timed-out join.
+            self._retiring = {
+                sid: runtime for sid, runtime in self._retiring.items()
+                if runtime.thread is not None and runtime.thread.is_alive()
+            }
             existing = dict(self._runtimes)
 
         # 先停：被删的、全局关的、条目内容变了的。
@@ -622,6 +638,8 @@ class StdioSupervisor:
             with self._lock:
                 if runtime.server_id not in desired:
                     self._runtimes.pop(runtime.server_id, None)
+                    if runtime.thread is not None and runtime.thread.is_alive():
+                        self._retiring[runtime.server_id] = runtime
 
         # 再落新配置并决定哪些要起线程。
         planned: List[_Runtime] = []
@@ -630,7 +648,9 @@ class StdioSupervisor:
             for server_id, (entry, reason) in desired.items():
                 runtime = self._runtimes.get(server_id)
                 if runtime is None:
-                    runtime = _Runtime(server_id, entry)
+                    runtime = self._retiring.pop(server_id, None)
+                    if runtime is None:
+                        runtime = _Runtime(server_id, entry)
                     self._runtimes[server_id] = runtime
                 runtime.entry = dict(entry)
                 if not reason:
@@ -677,6 +697,8 @@ class StdioSupervisor:
     # ------------------------------------------------------------------ 线程起停
 
     def _ensure_running(self, runtime: _Runtime) -> None:
+        refused = False
+        thread = None
         with self._lock:
             if self._shutdown.is_set():
                 return
@@ -692,17 +714,33 @@ class StdioSupervisor:
                 return
             if runtime.state == STATE_CONFIG_ERROR:
                 return
-            stop_event = threading.Event()
-            runtime.stop_event = stop_event
-            runtime.state = STATE_STARTING
-            thread = threading.Thread(
-                target=self._worker,
-                args=(runtime, stop_event),
-                name="mcp-stdio-sup-%s" % runtime.server_id,
-                daemon=True,
-            )
-            runtime.thread = thread
-        thread.start()
+            # Retiring workers still consume the existing server capacity.
+            live = {
+                id(other.thread)
+                for other in list(self._runtimes.values()) + list(self._retiring.values())
+                if other.thread is not None and other.thread.is_alive()
+            }
+            if len(live) >= MAX_SERVERS:
+                runtime.state = STATE_CONFIG_ERROR
+                runtime.last_error = MAX_SERVERS_REASON
+                refused = not runtime.refused_audited
+                runtime.refused_audited = True
+            else:
+                stop_event = threading.Event()
+                runtime.stop_event = stop_event
+                runtime.state = STATE_STARTING
+                thread = threading.Thread(
+                    target=self._worker,
+                    args=(runtime, stop_event),
+                    name="mcp-stdio-sup-%s" % runtime.server_id,
+                    daemon=True,
+                )
+                runtime.thread = thread
+        if refused:
+            self._audit("mcp.stdio.refused", runtime,
+                        {"id": runtime.server_id, "reason": MAX_SERVERS_REASON})
+        if thread is not None:
+            thread.start()
 
     def _stop_runtime(self, runtime: _Runtime) -> None:
         """置停并收尸；可在任意线程调用（不持 ``_lock`` 做 join）。
@@ -710,9 +748,10 @@ class StdioSupervisor:
         旧代线程卡在收尸里超过 join 超时时**不**清 ``runtime.thread``：还活着就保留
         引用、状态停在 ``stopping``，让 reload 的 ``_ensure_running`` 拒绝再起新代。
         """
-        stop_event = runtime.stop_event
-        stop_event.set()
-        self._set_state(runtime, STATE_STOPPING)
+        with self._lock:
+            stop_event = runtime.stop_event
+            stop_event.set()
+            runtime.state = STATE_STOPPING
         uptime = self._uptime(runtime)
         self._teardown_process(runtime, reason="killed", uptime=uptime)
         thread = runtime.thread
@@ -871,10 +910,18 @@ class StdioSupervisor:
             return
 
         with self._lock:
-            runtime.tools = list(tools)
-            runtime.state = STATE_READY
-            runtime.last_error = ""
-            pid = runtime.pid
+            stopped = (stop_event.is_set() or self._shutdown.is_set()
+                       or runtime.stop_event is not stop_event
+                       or runtime.client is not client or runtime.wrapper is not wrapper
+                       or runtime.pid is None)
+            if not stopped:
+                runtime.tools = list(tools)
+                runtime.state = STATE_READY
+                runtime.last_error = ""
+                pid = runtime.pid
+        if stopped:
+            self._teardown_process(runtime, reason="killed", uptime=self._uptime(runtime))
+            return
         # B1：ready 只是"握手成功"，不算稳定成功——这里**不**清失败计数、不
         # record_success。清零只发生在 ``_mark_stable``（稳定满 stable_seconds）。
         self._audit(

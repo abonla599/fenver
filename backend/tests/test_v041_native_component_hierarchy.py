@@ -65,7 +65,14 @@ def test_buttons_and_fields_keep_parameters_real_input_and_focus_error_feedback(
     assert "ink.copy(alpha = if (enabled) 1f else 0.5f)" in button
     assert "onClick = onClick" in button and "enabled = enabled" in button
     assert "heightIn(min = 48.dp)" in button and "role = Role.Button" in button
-    assert "border =" not in button
+    # Keep the button-only contrast improvement: only enabled secondary
+    # controls receive the existing shared outline token; primary/ghost and
+    # disabled controls remain borderless. Do not derive another palette.
+    assert re.search(r"border = if \(?enabled && kind == FenverButtonKind.Secondary\)\s*"
+                     r"BorderStroke\(1.dp, FenverTokens.ControlOutline\) else null", button)
+    assert button.count("border =") == 1
+    assert "val ControlOutline = Text3" in THEME
+    assert contrast(rgb("Text3"), rgb("Surface2")) >= 3.0
     field = part("fun FenverTextField(", "fun FenverTopBar(")
     assert "isError -> scheme.error" in field and "enabled && focused -> scheme.primary" in field
     assert "else -> Color.Transparent" in field

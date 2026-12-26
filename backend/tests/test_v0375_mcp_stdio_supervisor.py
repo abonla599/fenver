@@ -1631,3 +1631,110 @@ def test_the_zombie_shape_lock_roster_is_pinned_and_bound_to_the_detector():
         "_POLL_BOUND_INDEX 里这些下标支在语料里一份代表都没有：%s——规则级覆盖钉看不见"
         "子分支，这一支等于没牙（#268 牙六补的就是 `_wait_state` 这一支）" % dead_branches)
 
+
+
+def test_removed_generation_cannot_overlap_readded_same_identity(tmp_path, monkeypatch):
+    """Real child spawned but not handed to runtime must fence re-add."""
+    from app.core import mcp_stdio as mod
+
+    sid = "s_readd"
+    config = _Config(True, [_entry(sid, "ok")])
+    entered = threading.Event()
+    release = threading.Event()
+    wrappers = []
+    real_spawn = mod.spawn_stdio
+
+    def paused_spawn(entry, mcp_root):
+        wrapper = real_spawn(entry, mcp_root)
+        wrappers.append(wrapper)
+        if len(wrappers) == 1:
+            entered.set()
+            assert release.wait(PARK_BOUND)
+        return wrapper
+
+    monkeypatch.setattr(mod, "spawn_stdio", paused_spawn)
+    monkeypatch.setattr(mod, "STOP_JOIN_TIMEOUT", 0.1)
+    supervisor = _make(config, tmp_path)
+    old_thread = None
+    try:
+        supervisor.start()
+        assert entered.wait(SETTLE_BOUND), "real synthetic child never spawned"
+        old_thread = supervisor._runtimes[sid].thread
+        assert old_thread.is_alive() and wrappers[0].poll() is None
+
+        config.servers = []
+        supervisor.reload()
+        assert sid not in _ids(supervisor)
+        assert old_thread.is_alive() and wrappers[0].poll() is None
+
+        config.servers = [_entry(sid, "ok", extra_args=["readded"])]
+        supervisor.reload()
+        # Thread identity is the deterministic fence, not a sleep.
+        assert supervisor._runtimes[sid].thread is old_thread
+        assert _row(supervisor, sid)["state"] == STATE_STOPPING
+        assert supervisor.client_for(sid) is None and len(wrappers) == 1
+
+        release.set()
+        old_thread.join(SETTLE_BOUND)
+        assert not old_thread.is_alive()
+        assert wrappers[0].poll() is not None
+        supervisor.reload()
+        assert _wait_state(supervisor, sid, STATE_READY, timeout=SPAWN_BOUND)
+        assert len(wrappers) == 2 and wrappers[1].poll() is None
+    finally:
+        release.set()
+        if old_thread is not None:
+            old_thread.join(SETTLE_BOUND)
+        supervisor.shutdown()
+        for wrapper in wrappers:
+            if wrapper.poll() is None:
+                wrapper.terminate_tree()
+
+
+def test_removed_worker_still_consumes_capacity_until_exit(tmp_path, monkeypatch):
+    """Deleting a stuck generation cannot bypass the existing server limit."""
+    from app.core import mcp_stdio as mod
+
+    config = _Config(True, [_entry("old", "ok")])
+    entered, release = threading.Event(), threading.Event()
+    wrappers = []
+    real_spawn = mod.spawn_stdio
+
+    def paused_spawn(entry, mcp_root):
+        wrapper = real_spawn(entry, mcp_root)
+        wrappers.append(wrapper)
+        if len(wrappers) == 1:
+            entered.set()
+            assert release.wait(PARK_BOUND)
+        return wrapper
+
+    monkeypatch.setattr(mod, "spawn_stdio", paused_spawn)
+    monkeypatch.setattr(mod, "STOP_JOIN_TIMEOUT", 0.1)
+    monkeypatch.setattr(mod, "MAX_SERVERS", 1)
+    supervisor = _make(config, tmp_path)
+    old_thread = None
+    try:
+        supervisor.start()
+        assert entered.wait(SETTLE_BOUND)
+        old_thread = supervisor._runtimes["old"].thread
+        config.servers = [_entry("replacement", "ok")]
+        supervisor.reload()
+        assert "old" not in _ids(supervisor)
+        new = _row(supervisor, "replacement")
+        assert new["state"] == STATE_CONFIG_ERROR and new["last_error"] == "max_servers"
+        assert supervisor._runtimes["replacement"].thread is None
+        assert supervisor.client_for("replacement") is None
+        release.set()
+        old_thread.join(SETTLE_BOUND)
+        assert not old_thread.is_alive() and wrappers[0].poll() is not None
+        supervisor.reload()
+        assert _wait_state(supervisor, "replacement", STATE_READY, SPAWN_BOUND)
+        assert len(wrappers) == 2
+    finally:
+        release.set()
+        if old_thread is not None:
+            old_thread.join(SETTLE_BOUND)
+        supervisor.shutdown()
+        for wrapper in wrappers:
+            if wrapper.poll() is None:
+                wrapper.terminate_tree()

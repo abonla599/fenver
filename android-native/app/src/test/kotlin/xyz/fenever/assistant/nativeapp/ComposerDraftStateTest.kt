@@ -4,7 +4,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ComposerDraftStateTest {
-    data class Draft(val text: String, val selection: Int = 0)
+    data class Draft(val text: String, val selection: Int = 0, val composition: Int? = null)
     data class Attach(val id: String)
     private class Host {
         var input = Draft("")
@@ -23,6 +23,46 @@ class ComposerDraftStateTest {
         h.state.accepted(click, "fixture", listOf(Attach("a")))
         assertEquals(Draft(""), h.draft)
         assertEquals(listOf(Attach("b")), h.attachments)
+    }
+    @Test fun selectionCompositionAndIdenticalCallbacksCannotRetainAlreadySentText() {
+        val h = Host()
+        h.draft = Draft("qapausehold", 11, 5)
+        val click = h.state.capture()
+        h.draft = click.value
+        h.draft = Draft("qapausehold", 0, null)
+        assertFalse(h.state.current(click)) // voice/recovery remain exact.
+        h.state.accepted(click, "qapausehold", emptyList())
+        assertEquals(Draft(""), h.draft)
+    }
+    @Test fun staleEditorCannotRepublishAcceptedDraftAndNewEditorCanType() {
+        val h = Host()
+        h.draft = Draft("qapausehold")
+        val click = h.state.capture()
+        val oldEditor = h.state.editorLease
+        assertTrue(h.state.ownsEditor(oldEditor))
+        h.state.accepted(click, "qapausehold", emptyList())
+        // The live callback uses ownsEditor before assigning input.
+        if (h.state.ownsEditor(oldEditor)) h.draft = click.value
+        assertEquals(Draft(""), h.draft)
+        val newEditor = h.state.editorLease
+        assertTrue(h.state.ownsEditor(newEditor))
+        if (h.state.ownsEditor(newEditor)) h.draft = Draft("qapausenext")
+        assertEquals(Draft("qapausenext"), h.draft)
+        h.state.accepted(click, "qapausehold", emptyList())
+        assertEquals(Draft("qapausenext"), h.draft)
+    }
+    @Test fun newTextDuringPreparationAndMismatchedSendRetainEditorAndDraft() {
+        val h = Host()
+        h.draft = Draft("qapausehold")
+        val click = h.state.capture()
+        val editor = h.state.editorLease
+        h.draft = Draft("qapausenext")
+        h.state.accepted(click, "qapausehold", emptyList())
+        assertEquals(Draft("qapausenext"), h.draft)
+        assertTrue(h.state.ownsEditor(editor))
+        h.state.accepted(h.state.capture(), "different outgoing text", emptyList())
+        assertEquals(Draft("qapausenext"), h.draft)
+        assertTrue(h.state.ownsEditor(editor))
     }
     @Test fun editedThenIdenticalDraftIsNotTheSameIntent() {
         val h = Host()

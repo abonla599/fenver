@@ -468,13 +468,13 @@ def test_the_on_event_seam_and_the_unknown_arm_are_still_there_and_untouched():
 
 
 def test_the_app_side_event_handler_still_routes_only_through_the_existing_seam():
-    """app.js 交给 streamChat 的 onEvent 仍只做两件事：审批帧画卡片、其余并进 trace。
+    """app.js 交给 streamChat 的 onEvent 仍只允许审批帧、同轮真实 start 回执、其余并进 trace。
 
     任务这一页不挂在这条缝上（卡片状态只认 GET）。这里钉它，是因为"往 onEvent 里塞一个
     waiting_user 分支"是本票最容易顺手做错的一步——那会把一份随进程没的缓冲当成真相，
     而症状正是"重启之后卡片没了"。
 
-    判据是白名单而不是黑名单：这条缝认的帧名必须**恰好**是审批那一枚。但射程只到
+    判据是白名单而不是黑名单：只允许审批和用于终态只读对账的 start 回执，绝不在这里驱动任务面。但射程只到
     字面形状——只认 `onEvent` 体里直接写出来的 `evt.type === "…"` 比较，以及
     `TASK_FACE_FUNCS` 里列名函数的直接调用 `name(`。`switch (evt.type)`、`evt["type"]`、
     解构 `{ type }`、转给 helper、别名 / `forEach` 传递、表外新增的函数都不在射程；
@@ -487,8 +487,14 @@ def test_the_app_side_event_handler_still_routes_only_through_the_existing_seam(
     assert 'evt.type === "approval_request"' in body and "paintApproval(node, holder)" in body
     assert "accumulateTrace(holder, evt)" in body
     recognised = set(re.findall(r'evt\.type\s*===\s*"([A-Za-z_]+)"', body))
-    assert recognised == {"approval_request"}, \
-        f"onEvent 多认了帧：{sorted(recognised - {'approval_request'})}"
+    allowed = {"approval_request", "start"}
+    assert recognised == allowed, f"onEvent 帧合同漂移：{sorted(recognised ^ allowed)}"
+    # The start frame only binds receipt and the originating stream. It cannot
+    # approve tasks or mutate history; the final settlement uses a scoped GET.
+    assert "if (!streamStillCurrent()) return;" in body
+    assert "evt.user_message_ref" in body and "receiptConflict = true" in body
+    assert "else receipt = next" in body
+    assert "replaceMessages(" not in body and "persistCurrent(" not in body
     assert "taskCenter." not in body
     for name in TASK_FACE_FUNCS + TASK_API_FUNCS:
         assert not re.search(rf"\b{name}\s*\(", body), f"onEvent 调到了任务面：{name}"

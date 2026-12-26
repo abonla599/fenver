@@ -20,13 +20,16 @@ public final class TaskCenter {
     }
 
     public static final class Row {
-        public final String id, goal, status, label, progress;
+        public final String id, goal, status, label, progress, createdAt, updatedAt, summary;
         public final boolean running, waiting, interrupted, stopping, background, approval;
 
         private Row(Map<?, ?> record) {
             id = text(record, "task_id");
             goal = text(record, "goal");
             status = text(record, "status");
+            createdAt = text(record, "created_at");
+            updatedAt = text(record, "updated_at");
+            summary = text(record, "activity_summary");
             interrupted = Boolean.TRUE.equals(record.get("interrupted_by_restart"));
             stopping = Boolean.TRUE.equals(record.get("stop_requested"));
             background = Boolean.TRUE.equals(record.get("background"));
@@ -39,14 +42,37 @@ public final class TaskCenter {
             label = interrupted ? "已中断" : stopping ? "正在停止"
                     : approval ? "等待授权" : TaskCard.statusText(status);
         }
+
+        private int activityRank() {
+            if (interrupted || "failed".equals(status) || "cancelled".equals(status)) return 3;
+            if ("completed".equals(status)) return 2;
+            if (waiting) return 0;
+            if (running) return 1;
+            return 4;
+        }
+
+        public String activitySection() {
+            switch (activityRank()) {
+                case 0:
+                case 1: return "处理中";
+                case 2: return "已完成";
+                case 3: return "未完成";
+                default: return "其他";
+            }
+        }
+
+        private String activityOrderTime() {
+            return updatedAt.isEmpty() ? createdAt : updatedAt;
+        }
     }
 
     public static final class Page {
         public final List<Row> rows;
         public final int total, waiting;
         public final long refreshMs;
+        public final boolean activitySortApplied;
 
-        private Page(Map<?, ?> root, String owner, String filter, int offset) {
+        private Page(Map<?, ?> root, String owner, String filter, int offset, String activitySort) {
             List<Row> mine = new ArrayList<>();
             int replies = 0;
             boolean active = false;
@@ -64,8 +90,18 @@ public final class TaskCenter {
             }
             // Old servers ignore query status/offset/limit and may return an admin
             // list. Only owner-scoped rows can contribute to local filtering/counts.
-            mine.sort((a, b) -> Boolean.compare(b.waiting, a.waiting));
             boolean paged = root.containsKey("waiting_total");
+            boolean supported = "status".equals(activitySort) || "updated".equals(activitySort);
+            activitySortApplied = supported && (!paged || activitySort.equals(text(root, "activity_sort")));
+            if (!activitySortApplied) {
+                mine.sort((a, b) -> Boolean.compare(b.waiting, a.waiting));
+            } else if (!paged) {
+                // Only a legacy full list may be locally sorted; a modern
+                // sorted response is globally ordered before server pagination.
+                mine.sort((a, b) -> b.activityOrderTime().compareTo(a.activityOrderTime()));
+                if ("status".equals(activitySort))
+                    mine.sort((a, b) -> Integer.compare(a.activityRank(), b.activityRank()));
+            }
             if (paged) {
                 rows = Collections.unmodifiableList(mine);
                 total = count(root.get("total"));
@@ -97,8 +133,8 @@ public final class TaskCenter {
         public final TaskCard.View card;
         public final List<String> steps, results;
         public final int done;
-        public final String checkpoint, outcome, issue, usage, statusLine;
-        public final boolean canStop, canDecide;
+        public final String checkpoint, outcome, issue, usage, statusLine, steeringSessionId;
+        public final boolean canStop, canDecide, canSupplement;
         public final String approvalPlan;
         public final long approvalDeadline;
 
@@ -116,6 +152,16 @@ public final class TaskCenter {
             approvalPlan = text(approval, "plan_summary");
             Object expires = approval.get("expires_at");
             approvalDeadline = expires instanceof Number ? (long) (((Number) expires).doubleValue() * 1000) : 0L;
+            Map<?, ?> steering = record.get("steering") instanceof Map
+                    ? (Map<?, ?>) record.get("steering") : Collections.emptyMap();
+            steeringSessionId = text(steering, "session_id");
+            // This is only a display capability. The actual followup operation
+            // re-reads the owner-scoped task and validates the exact target.
+            canSupplement = row.background && row.running && !row.stopping
+                    && Boolean.TRUE.equals(steering.get("accepts_input"))
+                    && !steeringSessionId.isEmpty()
+                    && !text(steering, "provider_id").isEmpty()
+                    && !text(steering, "attempt_id").isEmpty();
             canDecide = row.background && row.approval && Boolean.TRUE.equals(approval.get("pending"))
                     && !card.waitingSince.isEmpty() && !approvalPlan.isEmpty() && approvalDeadline > 0;
             steps = texts(record.get("subtasks"));
@@ -149,8 +195,12 @@ public final class TaskCenter {
     }
 
     public static Page page(String raw, String owner, String filter, int offset) {
+        return page(raw, owner, filter, offset, "");
+    }
+
+    public static Page page(String raw, String owner, String filter, int offset, String activitySort) {
         return new Page(object(raw), owner == null ? "" : owner,
-                filter == null ? "" : filter, offset);
+                filter == null ? "" : filter, offset, activitySort == null ? "" : activitySort);
     }
 
     public static Detail detail(String raw, String owner, String taskId) {

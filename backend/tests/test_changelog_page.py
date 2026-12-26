@@ -389,6 +389,182 @@ def test_code84_pre_sign_exception_is_strictly_limited_to_candidate_ci():
         assert not _pending_code84_candidate(**(args | difference)), difference
 
 
+_CODE84_STAGE2_REF = "refs/heads/test/natural-chat-interaction-stage2"
+_CODE84_STAGE2_QA_REF = "refs/heads/test/cloud-natural-chat-interaction-stage2-qa"
+_CODE84_STAGE2_BASE = "ab7163f8105f5a86f5bc313cee8b1504466d202f"
+# Product subtree identities are independent of this test file, so they can
+# pin the reviewed source without referring circularly to its own commit.
+_CODE84_STAGE2_PRODUCT_OBJECTS = {
+    "android-native": "2c082af8f01947f9623d9cd88368a54c4ec4b6c5",
+    "backend/app": "479924314cc4438e024a62baf2f455af28040717",
+    ".env.example": "e476b808afae5fb207382bdc2e298fcb5351a142",
+}
+_CODE84_STAGE2_QA_FILES = frozenset({
+    ".github/workflows/cloud-emulator-smoke.yml",
+    "tools/cloud-emulator-qa/queue_fixture.py",
+    "tools/cloud-emulator-qa/queue_smoke.py",
+    "tools/cloud-emulator-qa/run_queue_lane.sh",
+    "tools/cloud-emulator-qa/staging_gate_smoke.py",
+})
+
+
+def _stage2_qa_paths_match(paths):
+    return len(paths) == len(_CODE84_STAGE2_QA_FILES) and set(paths) == _CODE84_STAGE2_QA_FILES
+
+
+def _stage2_git(*args):
+    return subprocess.check_output(
+        ["git", "-C", str(REPO_ROOT), *args], timeout=30, stderr=subprocess.DEVNULL)
+
+
+def _stage2_is_ancestor(ancestor, descendant):
+    return subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "merge-base", "--is-ancestor", ancestor, descendant],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+    ).returncode == 0
+
+
+def _stage2_product_objects_match(commit):
+    return all(
+        _stage2_git("rev-parse", f"{commit}:{path}").decode("ascii").strip() == sha
+        for path, sha in _CODE84_STAGE2_PRODUCT_OBJECTS.items()
+    )
+
+
+def _stage2_preview_source_verified(ref, head):
+    """Require the reviewed product objects and a QA-only overlay, if present."""
+    try:
+        if ref == _CODE84_STAGE2_REF:
+            product = head
+        elif ref == _CODE84_STAGE2_QA_REF:
+            # The full-history CI checkout must contain the actual product ref;
+            # a locally fabricated ancestor from another branch is insufficient.
+            product = _stage2_git(
+                "rev-parse", "refs/remotes/origin/test/natural-chat-interaction-stage2"
+            ).decode("ascii").strip()
+            if product == head or not _stage2_is_ancestor(product, head):
+                return False
+            changed = _stage2_git("diff", "--name-only", "-z", product, head).decode("utf-8")
+            paths = changed.rstrip("\0").split("\0") if changed else []
+            if not _stage2_qa_paths_match(paths):
+                return False
+            # The QA files must all remain regular blobs, not missing or links.
+            for path in paths:
+                entry = _stage2_git("ls-tree", head, "--", path).decode("utf-8")
+                if not entry.startswith(("100644 blob ", "100755 blob ")):
+                    return False
+        else:
+            return False
+
+        if not _stage2_is_ancestor(_CODE84_STAGE2_BASE, product):
+            return False
+        chain = _stage2_git("rev-list", "--first-parent", "--reverse",
+                            f"{_CODE84_STAGE2_BASE}..{product}").decode("ascii").splitlines()
+        if not chain:
+            return False
+        first_parents = _stage2_git("rev-list", "--parents", "-n", "1", chain[0]).decode("ascii").split()
+        if first_parents != [chain[0], _CODE84_STAGE2_BASE]:
+            return False
+        return _stage2_product_objects_match(product) and _stage2_product_objects_match(head)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+
+
+def _pending_code84_stage2_preview(releases, manifest, declared, code, ref,
+                                   repository, event, github_actions, pin_present,
+                                   verified_previous_seed, verified_preview_source):
+    """Isolated test branches may describe a candidate, never a current download."""
+    android = [r for r in releases if not r.get("server_only")]
+    versions = [r["version"] for r in android]
+    return (
+        github_actions == "true"
+        and repository == "abonla599/fenver"
+        and event == "push"
+        and ref in (_CODE84_STAGE2_REF, _CODE84_STAGE2_QA_REF)
+        and declared == "0.44.0" and code == "84"
+        and manifest == "0.43.0"
+        and versions[:2] == ["0.44.0", "0.43.0"]
+        and versions.count("0.44.0") == 1
+        and str(android[0].get("intro", "")).startswith("候选说明（尚未发布）：")
+        and not pin_present
+        and verified_previous_seed
+        and verified_preview_source
+    )
+
+
+def _real_pending_code84_stage2_preview(releases, manifest):
+    ref = os.environ.get("GITHUB_REF")
+    if (os.environ.get("GITHUB_ACTIONS") != "true"
+            or os.environ.get("GITHUB_REPOSITORY") != "abonla599/fenver"
+            or os.environ.get("GITHUB_EVENT_NAME") != "push"
+            or ref not in (_CODE84_STAGE2_REF, _CODE84_STAGE2_QA_REF)):
+        return False
+    gradle = (REPO_ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
+    codes = re.findall(r'^\s*versionCode\s+(\d+)\s*$', gradle, re.M)
+    if len(codes) != 1:
+        return False
+    try:
+        head = _stage2_git("rev-parse", "HEAD").decode("ascii").strip()
+        if head != os.environ.get("GITHUB_SHA") or not _stage2_preview_source_verified(ref, head):
+            return False
+        tag = _stage2_git("rev-parse", "refs/tags/v0.43.0^{commit}").decode("ascii").strip()
+        seed = _stage2_git("show", "refs/tags/v0.43.0:backend/app/web/site/version.json")
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return False
+    verified_previous_seed = (
+        tag == "8ba03053d55176348e61c8a7b1979f7fbc5c3d53"
+        and seed == MANIFEST.read_bytes()
+    )
+    return _pending_code84_stage2_preview(
+        releases, manifest, _gradle_version_name(), codes[0], ref,
+        os.environ.get("GITHUB_REPOSITORY"), os.environ.get("GITHUB_EVENT_NAME"),
+        os.environ.get("GITHUB_ACTIONS"),
+        (REPO_ROOT / "tools/v044-code84-candidate-artifact.json").exists(),
+        verified_previous_seed, True,
+    )
+
+
+def test_stage2_preview_requires_honest_note_and_does_not_expand_formal_gate():
+    releases = [
+        {"version": "0.44.0", "server_only": False,
+         "intro": "候选说明（尚未发布）：交互测试。"},
+        {"version": "0.43.0", "server_only": False, "intro": "已发布。"},
+    ]
+    args = dict(releases=releases, manifest="0.43.0", declared="0.44.0",
+                code="84", ref=_CODE84_STAGE2_REF, repository="abonla599/fenver",
+                event="push", github_actions="true", pin_present=False,
+                verified_previous_seed=True, verified_preview_source=True)
+    for ref in (_CODE84_STAGE2_REF, _CODE84_STAGE2_QA_REF):
+        assert _pending_code84_stage2_preview(**(args | {"ref": ref}))
+        assert not _pending_code84_candidate(**{
+            k: v for k, v in (args | {"ref": ref}).items() if k != "verified_preview_source"})
+    for difference in (
+        {"ref": "refs/heads/main"}, {"ref": "refs/tags/v0.44.0"},
+        {"ref": "refs/heads/develop"},
+        {"ref": "refs/heads/release-prep/v0440-final-code84-candidate"},
+        {"ref": "refs/heads/test/natural-chat-compact-stage1"},
+        {"ref": "refs/heads/test/other"},
+        {"repository": "other/fenver"}, {"event": "pull_request"},
+        {"github_actions": "false"}, {"declared": "0.45.0"},
+        {"code": "85"}, {"manifest": "0.41.0"}, {"pin_present": True},
+        {"verified_previous_seed": False}, {"verified_preview_source": False},
+        {"releases": []}, {"releases": releases[:1]}, {"releases": releases[1:]},
+        {"releases": [releases[0], releases[0], releases[1]]},
+        {"releases": [releases[0] | {"intro": "已发布。"}, releases[1]]},
+        {"releases": [releases[0] | {"server_only": True}, releases[1]]},
+    ):
+        assert not _pending_code84_stage2_preview(**(args | difference)), difference
+
+
+def test_stage2_qa_overlay_requires_exact_paths_without_product_modifications():
+    paths = sorted(_CODE84_STAGE2_QA_FILES)
+    assert _stage2_qa_paths_match(paths)
+    assert not _stage2_qa_paths_match(paths[:-1])
+    assert not _stage2_qa_paths_match(paths + [paths[0]])
+    assert not _stage2_qa_paths_match(paths[:-1] + ["android-native/app/build.gradle"])
+    assert not _stage2_qa_paths_match(paths + ["backend/app/main.py"])
+
+
 def test_the_headline_version_is_one_people_can_actually_install():
     """Regression contract: the headline version is one people can actually install."""
 
@@ -397,7 +573,8 @@ def test_the_headline_version_is_one_people_can_actually_install():
     manifest = _manifest_installable()
     assert head, "更新日志里一条可安装的条目都没有：页面那句「最新版本」将无处可取"
     assert (head == manifest or _real_pending_code83_candidate(_artifact_releases(), manifest)
-            or _real_pending_code84_candidate(_artifact_releases(), manifest)), (
+            or _real_pending_code84_candidate(_artifact_releases(), manifest)
+            or _real_pending_code84_stage2_preview(_artifact_releases(), manifest)), (
         f"更新日志播的最新可安装版本是 v{head}，而清单里能下载的包是 v{manifest}——"
         "要么有一版服务端单独发版的说明漏了 scope 标记（它被当成可安装的那一版播出去了），"
         "要么最新那条可安装的说明/清单被删改过。用户点「下载安卓版」拿到的一定要是"
@@ -763,7 +940,8 @@ def test_the_headline_lock_bites_when_the_newest_installable_note_disappears(tmp
     real_manifest = _manifest_installable()
     assert (_installable_head(real_releases) == real_manifest
             or _real_pending_code83_candidate(real_releases, real_manifest)
-            or _real_pending_code84_candidate(real_releases, real_manifest))
+            or _real_pending_code84_candidate(real_releases, real_manifest)
+            or _real_pending_code84_stage2_preview(real_releases, real_manifest))
 
 
 def test_the_not_behind_lock_bites_when_the_android_line_falls_behind(tmp_path):
@@ -925,6 +1103,20 @@ def test_the_generated_artifact_is_a_project_file_not_a_runtime_asset():
                           "backend/app/web/site/changelog.json"],
                          capture_output=True, timeout=60)
     assert res.returncode != 0, "changelog.json 被 .gitignore 挡住了：CI 那次 checkout 里不会有它"
+
+
+def test_code84_stage2_preview_renders_pending_record_not_current_download():
+    releases = _artifact_releases()
+    manifest = _manifest_installable()
+    if os.environ.get("GITHUB_REF") not in (_CODE84_STAGE2_REF, _CODE84_STAGE2_QA_REF):
+        return
+    assert _real_pending_code84_stage2_preview(releases, manifest)
+    out = _render_page(PAGE.read_text(encoding="utf-8"), releases)
+    assert manifest == "0.43.0"
+    assert "v0.44.0（候选说明，尚未发布）" in out["headline"]
+    assert "实际下载以当前发布通道为准" in out["headline"]
+    item = next(row for row in out["listKids"] if row.startswith("article|v0.44.0|"))
+    assert "候选说明 · 尚未发布" in item
 
 
 def test_candidate_log_is_not_a_claim_about_current_download():

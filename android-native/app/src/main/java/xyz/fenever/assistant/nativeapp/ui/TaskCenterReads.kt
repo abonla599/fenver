@@ -9,6 +9,7 @@ internal data class TaskReadQuery(
     val offset: Int,
     val selected: String,
     val refresh: Int,
+    val activitySort: String = "",
 )
 
 internal class TaskReadTicket(val query: TaskReadQuery)
@@ -19,12 +20,16 @@ internal class TaskCenterReadRepository(
     private val owner: String,
     private val pageRaw: suspend (Int, String) -> String,
     private val detailRaw: suspend (String) -> String,
+    private val activityPageRaw: (suspend (Int, String, String) -> String)? = null,
 ) {
     suspend fun page(query: TaskReadQuery, current: () -> Boolean): TaskCenter.Page? {
         if (!current()) return null
-        val raw = pageRaw(query.offset, query.status)
+        val sortedPage = activityPageRaw
+        val raw = if (sortedPage != null && query.activitySort.isNotEmpty())
+            sortedPage(query.offset, query.status, query.activitySort)
+        else pageRaw(query.offset, query.status)
         if (!current()) return null
-        return TaskCenter.page(raw, owner, query.status, query.offset)
+        return TaskCenter.page(raw, owner, query.status, query.offset, query.activitySort)
     }
 
     suspend fun detail(id: String, current: () -> Boolean): TaskCenter.Detail? {

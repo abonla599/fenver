@@ -141,6 +141,38 @@ class ScopedStreamTransportTest {
         }
     }
 
+    @Test fun positivelyUnopenedConnectionCanBeSealedButLostResponseCannot() {
+        val unreachable = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+        val origin = "http://127.0.0.1:${unreachable.localPort}"
+        unreachable.close()
+        val unopened = StreamRequestAttempt()
+        assertThrows(java.io.IOException::class.java) {
+            transport.open("{}", null, origin, "fixture-a", unopened) { true }.close()
+        }
+        assertTrue(unopened.sealUnsent())
+        assertFalse(unopened.enterNetwork())
+        Loopback({ "" }).use { server ->
+            val attempted = StreamRequestAttempt()
+            assertThrows(java.io.IOException::class.java) {
+                transport.open("{}", null, server.origin, "fixture-a", attempted) { true }.close()
+            }
+            assertEquals(1, server.received.size)
+            assertFalse(attempted.sealUnsent())
+        }
+    }
+
+    @Test fun staleScopeCannotClaimWireEvidence() {
+        Loopback({ response("200 OK") }).use { server ->
+            val unopened = StreamRequestAttempt()
+            assertThrows(TaskWriteScopeChanged::class.java) {
+                transport.open("{}", null, server.origin, "fixture-a", unopened) { false }.close()
+            }
+            assertTrue(unopened.sealUnsent())
+            assertFalse(unopened.enterNetwork())
+            assertTrue(server.received.isEmpty())
+        }
+    }
+
     @Test fun staleBeforeDispatchIsRejectedWithoutNetwork() {
         Loopback({ response("200 OK") }).use { server ->
             assertThrows(TaskWriteScopeChanged::class.java) {

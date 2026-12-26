@@ -82,9 +82,7 @@ def test_data_root_env_override_wins_and_moves_the_lock(tmp_path, monkeypatch):
 def test_test_session_never_borrows_the_production_data_root():
     """负向锁：测试会话**必须**跑在隔离数据根上，谁把 conftest 那行删掉谁红。
 
-    这台机器同时是生产机。少了这条隔离，症状不是"测试挂了"这么轻——是测试进程
-    与线上服务抢同一份数据根，抢赢的那次会把线上持有的锁判成陈旧锁删掉，
-    两个进程同写十几份 JSON，而两边都返回 200。v0.33 的 E1 防的就是这件事。
+    测试数据根必须与实际服务数据根隔离，防止并发进程误写同一份持久化文件。
     """
     from app.core.data_root import LOCK_NAME
     root = Path(data_root()).resolve()
@@ -226,16 +224,15 @@ def test_resolve_all_data_paths_covers_every_store(monkeypatch, tmp_path):
                  "模型服务配置": "providers.json", "附件": "uploads",
                  "长期记忆向量库": "chroma_db", "任务清单": "tasks.json",
                  "用量账本": "usage.json", "日程": "schedule.json",
+                 "定时计划": "scheduled_actions.json",
                  "运行时配置": "config.json", "审计流水": "audit.jsonl",
-                 # v0.36.3 安全监控：有界安全事件日志（脱敏、自动压缩）
+                 # 安全监控：有界安全事件日志（脱敏、自动压缩）
                  "安全日志": "security_log.jsonl",
                  "搜索源密钥": "search_keys.json", "搜索用量账本": "search_usage.json",
-                 # v0.35 A2：审批票据表落盘，这份清单跟着长——这条锁的意义就是
+                 # 审批票据表落盘，这份清单跟着长——这条锁的意义就是
                  # "加一份存储而忘了补这里，红的是这一条"（判据原文见上面那段注释）。
                  "审批票据": "approvals.json",
-                 # v0.34.3 补墙（#114）：发版物料的两只口子。它们此前谁都没登记，
-                 # 于是测试的隔离锁看不见它们，真落点（线上那句公开宣告与正在代管
-                 # 的字节）就在射程内。文件名只用于造假路径，判的是环境变量优先级。
+                 # 发布清单与安装包缓存也必须通过环境变量隔离。
                  "发布清单": "version.json",
                  "安装包缓存": "apk"}
     # 反馈、意见反馈与偏好是导入期算好的模块常量，指不走运行时环境变量（conftest 在
@@ -259,7 +256,7 @@ def test_resolve_all_data_paths_covers_every_store(monkeypatch, tmp_path):
 
 
 def test_both_hand_written_lists_name_every_store():
-    """`.env.example` 与部署指南里那两份"能指走的数据"清单，不许漏掉任何一份存储。
+    """`.env.example` 与对应部署文档的存储清单必须覆盖全部运行时存储。
 
     清单的**唯一来源**是 DATA_PATH_ENV_VARS（启动日志按它打），那两份是抄给人看的。
     抄的东西会腐烂：这一轮加日程时，两处都已经缺了 任务清单 与 用量账本 两项——
@@ -268,12 +265,18 @@ def test_both_hand_written_lists_name_every_store():
     from app.core.paths import DATA_PATH_ENV_VARS
 
     root = Path(__file__).resolve().parents[2]
-    sources = {"../.env.example": root / ".env.example",
-               "安装部署指南": root / "docs" / "安装部署指南.md"}
-    for name, path in sources.items():
+    variables = set(DATA_PATH_ENV_VARS.values())
+    scheduled_vars = {"SCHEDULED_ACTIONS_DB_PATH"}
+    assert scheduled_vars <= variables
+    sources = (
+        (root / ".env.example", variables),
+        (root / "docs" / "安装部署指南.md", variables - scheduled_vars),
+        (root / "docs" / "scheduled-actions.md", scheduled_vars),
+    )
+    for path, expected in sources:
         text = path.read_text(encoding="utf-8")
-        missing = [var for var in DATA_PATH_ENV_VARS.values() if var not in text]
-        assert not missing, f"{name} 里没有这些存储的环境变量：{missing}"
+        missing = sorted(var for var in expected if var not in text)
+        assert not missing, f"{path.name} 里没有这些存储的环境变量：{missing}"
 
 
 def test_guide_manual_swap_recipe_clears_the_same_six_names_as_the_scripts():

@@ -187,7 +187,7 @@ def test_metadata_gets_travel_on_the_fast_lane_with_one_retry():
     assert "readTimeout(5, TimeUnit.MINUTES)" in long_client, "流式的 5 分钟档被一起改掉了"
     assert "private fun request(" not in api, "废弃的活身份请求构造器不应复活"
     assert "private val streamTransport = ScopedStreamTransport(client)" in api
-    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, scope::current)" in api
+    assert "streamTransport.open(payload, lastEventId, scope.server, scope.token, requestAttempt, scope::current)" in api
     stream = _code(NATIVE / "ScopedStreamTransport.kt")
     assert "client = baseClient.newBuilder()" in stream
     assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in stream

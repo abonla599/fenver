@@ -32,6 +32,7 @@ mkstemp 修好了"文件撕裂"，但没修"两进程各自持有过期快照再
 import json
 import os
 import tempfile
+import time
 
 
 def write_json_atomic(path: str, payload) -> None:
@@ -58,7 +59,18 @@ def write_json_atomic(path: str, payload) -> None:
             # replace 原子不等于落盘：flush 到 OS、fsync 到磁盘，之后才 replace。
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        # Windows readers (including backup/diagnostic tools) can briefly deny
+        # replacement of an otherwise valid file. Retain the fsynced temp and
+        # retry exactly that same rename; do not regenerate or merge snapshots.
+        # Permanent permission failures and non-Windows errors still fail closed.
+        for retry_delay in (0.02, 0.05, 0.10, 0.20, None):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError as exc:
+                if retry_delay is None or os.name != "nt" or getattr(exc, "winerror", None) not in (5, 32, 33):
+                    raise
+                time.sleep(retry_delay)
     except BaseException:
         # 失败时不留半个临时文件。原先固定名的写法失败后会留下一个 path + ".tmp"
         # 残骸，下一次写入会拿它当自己的目标——那个残骸可能正好是上一次写坏的。
