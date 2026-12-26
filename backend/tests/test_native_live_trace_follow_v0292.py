@@ -114,6 +114,16 @@ def test_the_follow_effect_wakes_up_when_the_panel_grows():
         "跟随环没有同一道近底闸门：上翻阅读会被思考帧拽回底部"
 
 
+def test_settle_scroll_waits_for_reconciliation_and_new_layout():
+    code = _code()
+    keys = [part.strip() for part in _settle_effect_keys(code).split(",")]
+    assert "busy" in keys  # terminal frames can precede reconciliation release
+    start = re.search(r"LaunchedEffect\(messages\.size[^)]*\)\s*\{", code).end()
+    settle = code[start:code.index("LaunchedEffect(streamActive)", start)]
+    assert settle.index("withFrameNanos { }") < settle.index("val first = listState.layoutInfo")
+    assert "listState.isScrollInProgress" in settle
+
+
 def test_the_trace_char_signal_is_a_real_derivation_not_a_constant():
     """那个变化量必须是从 streamTrace 现算出来的，不许是颗永远不变的常量。"""
     code = _code()

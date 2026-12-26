@@ -857,7 +857,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     // 流式期间仅近底才跟随，阅读旧消息不被打断。目标为 LazyList 滚动边界而非旧高度，保证落定后延迟挂载的操作行也可见。落定效果的 key 仅使用流式活跃与过程变化摘要，不在组合期逐 token 读取正文；流式滚动由独立节流循环处理。
-    LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars) {
+    LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars, busy) {
+        // The canonical read can release busy after the terminal row and
+        // streamActive have already changed. Wait for that release and the
+        // next layout before resolving the actual tail; don't fight a drag.
+        if (streamText != null || busy || listState.isScrollInProgress) return@LaunchedEffect
+        withFrameNanos { }
+        if (listState.isScrollInProgress) return@LaunchedEffect
         val first = listState.layoutInfo
         val total = first.totalItemsCount
         if (total == 0) return@LaunchedEffect
