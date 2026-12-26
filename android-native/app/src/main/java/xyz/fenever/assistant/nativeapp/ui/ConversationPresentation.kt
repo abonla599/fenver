@@ -115,6 +115,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
                        onStartEdit: () -> Unit, onCancelEdit: () -> Unit,
                        onSaveEdit: (String) -> Unit,
                        reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
+                       onSupplementExisting: (() -> Unit)? = null,
                        onCopy: (Boolean) -> Unit, onDelete: () -> Unit,
                        onRegen: () -> Unit, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                        onFeedback: (Int) -> Unit,
@@ -247,6 +248,9 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
             feedbackAvailable, feedbackEnabled,
             onReply = { menuOpen = false; onReply() },
+            onSupplementExisting = onSupplementExisting?.let { action ->
+                { menuOpen = false; action() }
+            },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
             onClose = { menuOpen = false },
             onSelect = { menuOpen = false; selectionOpen = true },
@@ -279,6 +283,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
                                  isLastAssistant: Boolean, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
+                                 onSupplementExisting: (() -> Unit)?,
                                  onClose: () -> Unit, onSelect: () -> Unit,
                                  onCopy: () -> Unit, onEdit: () -> Unit,
                                  onDelete: () -> Unit, onRegen: () -> Unit,
@@ -306,6 +311,9 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                 border = BorderStroke(1.dp, scheme.outline)) {
                 Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
                     MessageMenuAction("回复", enabled = supported && !streaming, onClick = onReply)
+                    onSupplementExisting?.let { action ->
+                        MessageMenuAction("补充到任务", enabled = supported, onClick = action)
+                    }
                     if (m.content.isNotEmpty()) {
                         MessageMenuAction("复制", onClick = onCopy)
                         MessageMenuAction("选择文本", onClick = onSelect)

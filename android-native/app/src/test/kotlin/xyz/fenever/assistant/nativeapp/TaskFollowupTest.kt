@@ -186,4 +186,40 @@ class TaskFollowupTest {
             assertEquals(1, writes)
         }
     }
+
+    @Test fun retrospectivePickerDoesNotWriteAndRejectsAmbiguousOrForeignRows() = runBlocking {
+        val row = detail().replaceFirst("{", "{\"goal\":\"write a report\",")
+        val sameIdWrongOwner = detail(principal = "other").replaceFirst("{", "{\"goal\":\"unrelated\",")
+        val validOther = detail(id = otherTask).replaceFirst("{", "{\"goal\":\"other task\",")
+        val nonmatching = detail(id = nextAttempt, sid = otherSession).replaceFirst("{", "{\"goal\":\"different chat\",")
+        val stopped = detail(id = run, status = "completed").replaceFirst("{", "{\"goal\":\"finished\",")
+        val wire = """{"tasks":[$row,$sameIdWrongOwner,$validOther,$nonmatching,$stopped]}"""
+        var reads = 0
+        val api = TaskApi(owner, read = { path, captured ->
+            assertEquals("/v1/tasks?mine=true&status=running", path)
+            assertEquals(owner, captured)
+            reads++
+            wire
+        }, write = { _, _, _ -> error("discovery cannot write") })
+        val choices = TaskFollowupRepository(api).choices(session, "provider") { true }!!
+        assertEquals(listOf(otherTask), choices.map { it.target.taskId })
+        assertEquals("other task", choices.single().goal)
+        assertEquals(1, reads)
+        assertEquals(emptyList<TaskFollowupChoice>(),
+            TaskFollowupWire.choices("""{"tasks":[{"task_id":"$task"}]}""", owner, session, "provider"))
+        assertNull(TaskFollowupRepository(api).choices(session, "provider") { false })
+        assertEquals(1, reads)
+    }
+
+    @Test fun retrospectiveIntentSharesExactIdAndRechecksSelectionAfterRead() = runBlocking {
+        val direct = explicitPersistedTaskFollowup(target, ref)!!
+        assertEquals(intent(), direct)
+        assertNull(explicitPersistedTaskFollowup(target, "not a server reference"))
+        var writes = 0
+        var live = true
+        val api = TaskApi(owner, read = { _, _ -> live = false; detail() },
+            write = { _, _, _ -> writes++; error("stale modal") })
+        assertEquals(TaskFollowupOutcome.Stale, TaskFollowupRepository(api).deliver(direct) { live })
+        assertEquals(0, writes)
+    }
 }

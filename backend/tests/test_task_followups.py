@@ -215,14 +215,31 @@ def test_explicit_selection_with_multiple_running_tasks_autoforward_refused(
     try:
         details = [read(client, owner, tid) for tid in (first, second)]
         link = details[0]["steering"]
-        ref = sessions.add_chat_user_message(sid, uid, "one new requirement",
-                                              source_provider_id=link["provider_id"])
+        # The post-send picker starts from a genuine persisted chat row. Opening
+        # the picker is read-only, even when two tasks share this conversation.
+        ref, _ = _chat(client, owner, sid, link["provider_id"], "one new requirement", monkeypatch)
+        picker = client.get("/v1/tasks?mine=true&status=running", headers=owner)
+        assert picker.status_code == 200
+        candidates = [row for row in picker.json()["tasks"] if row["user_id"] == uid
+                      and row.get("steering", {}).get("session_id") == sid
+                      and row["steering"]["provider_id"] == link["provider_id"]
+                      and row["steering"]["accepts_input"]]
+        assert {row["task_id"] for row in candidates} == {first, second}
+        assert all(not read(client, owner, tid)["steering"]["followups"] for tid in (first, second))
+        assert not release.is_set()
         url = f"/v1/tasks/{first}/followups"
         body = _body(details[0], ref, association="auto")
         assert client.post(url, headers=owner, json=body).status_code == 409
         assert client.post(url, headers=owner, json={**body, "association": "explicit"}).status_code == 202
         assert len(read(client, owner, first)["steering"]["followups"]) == 1
         assert read(client, owner, second)["steering"]["followups"] == []
+        # Explicitly connecting the already delivered message never creates a
+        # second conversation turn or starts/cancels a different task.
+        replay = client.post(url, headers=owner, json={**body, "association": "explicit"})
+        assert replay.status_code == 202 and replay.json()["replayed"]
+        chat = client.get("/v1/sessions/" + sid, headers=owner).json()["messages"]
+        assert sum(row["message_ref"] == ref for row in chat) == 1
+        assert all(read(client, owner, tid)["status"] == "running" for tid in (first, second))
     finally:
         release.set()
         task_center.pool.shutdown()

@@ -22,6 +22,8 @@ internal data class TaskFollowupTarget(
 
 internal enum class TaskFollowupAssociation(val wire: String) { EXPLICIT("explicit"), AUTO("auto") }
 
+internal data class TaskFollowupChoice(val target: TaskFollowupTarget, val goal: String)
+
 internal data class TaskFollowupRoute(
     val target: TaskFollowupTarget, val association: TaskFollowupAssociation,
 )
@@ -44,6 +46,17 @@ internal sealed interface TaskFollowupOutcome {
     data object Stale : TaskFollowupOutcome
 }
 
+/** Identical task/message intent IDs for pre-send and post-send selection. */
+internal fun explicitPersistedTaskFollowup(target: TaskFollowupTarget, messageRef: String): TaskFollowupIntent? {
+    val ref = canonicalUuid(messageRef) ?: return null
+    val id = followupRequestId(target, ref)
+    return TaskFollowupIntent(target, ref, id, TaskFollowupAssociation.EXPLICIT)
+}
+
+private fun followupRequestId(target: TaskFollowupTarget, ref: String) = UUID.nameUUIDFromBytes(
+    ("fenver-task-followup-v1:" + target.taskId + ":" + ref).toByteArray(Charsets.UTF_8)
+).toString()
+
 private fun canonicalUuid(value: String?): String? {
     val id = value ?: return null
     return id.takeIf { runCatching { UUID.fromString(it).toString() == it }.getOrDefault(false) }
@@ -59,9 +72,7 @@ internal class TaskFollowupStartLatch(private val route: TaskFollowupRoute) {
         observed = true
         if (canonicalUuid(runId) == null) return null
         val ref = canonicalUuid(userMessageRef) ?: return null
-        val id = UUID.nameUUIDFromBytes(
-            ("fenver-task-followup-v1:" + route.target.taskId + ":" + ref).toByteArray(Charsets.UTF_8)
-        ).toString()
+        val id = followupRequestId(route.target, ref)
         return TaskFollowupIntent(route.target, ref, id, route.association)
     }
 }
@@ -106,6 +117,20 @@ internal object TaskFollowupWire {
         return TaskFollowupReceipt(status, raw.flag("replayed") ?: return null)
     }
 
+    /** A list response is display-only. Duplicate task IDs are ambiguous even
+     * when only one duplicate appears accepting; never pick either occurrence. */
+    fun choices(raw: String, identity: RenewalIdentity, session: String, provider: String): List<TaskFollowupChoice> {
+        val rows = (obj(raw)?.get("tasks") as? JsonArray)?.mapNotNull { it as? JsonObject }
+            ?: return emptyList()
+        val counts = rows.mapNotNull { it.text("task_id") }.groupingBy { it }.eachCount()
+        return rows.mapNotNull { row ->
+            val target = target(row, identity, requireAccepting = true) ?: return@mapNotNull null
+            if (counts[target.taskId] != 1 || !target.matches(identity, session, provider)) return@mapNotNull null
+            val goal = row.text("goal")?.trim()?.takeIf { it.isNotBlank() }?.take(120) ?: return@mapNotNull null
+            TaskFollowupChoice(target, goal)
+        }
+    }
+
     fun receipt(raw: String, intent: TaskFollowupIntent): TaskFollowupReceipt? =
         obj(raw)?.let { receipt(it, intent) }
 
@@ -125,6 +150,14 @@ internal object TaskFollowupWire {
  * No semantic guessing or background candidate polling. The user explicitly
  * selects the task; ordinary chat remains independent. */
 internal class TaskFollowupRepository(private val api: TaskApi) {
+    suspend fun choices(sessionId: String, providerId: String,
+                        current: () -> Boolean): List<TaskFollowupChoice>? {
+        if (!current() || canonicalUuid(sessionId) == null || providerId.isBlank()) return null
+        val raw = api.runningTaskLinks()
+        if (!current()) return null
+        return TaskFollowupWire.choices(raw, api.identity, sessionId, providerId)
+    }
+
     suspend fun select(taskId: String, sessionId: String, providerId: String,
                        current: () -> Boolean): TaskFollowupTarget? {
         if (!current() || canonicalUuid(taskId) == null || canonicalUuid(sessionId) == null ||

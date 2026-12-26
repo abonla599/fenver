@@ -23,6 +23,9 @@ internal class TaskApi(
     // Old servers only return an unpaginated list. TaskCard filters that list by owner.
     suspend fun listTasks(): String = read("/v1/tasks", identity)
 
+    // On-demand, owner-filtered discovery, never a background poll or a write.
+    suspend fun runningTaskLinks(): String = read("/v1/tasks?mine=true&status=running", identity)
+
     suspend fun taskPage(offset: Int, status: String): String {
         val filter = if (status.isEmpty()) "" else "&status=" + encode(status)
         return read("/v1/tasks?mine=true&limit=${TaskCenter.PAGE_SIZE}&offset=$offset$filter", identity)

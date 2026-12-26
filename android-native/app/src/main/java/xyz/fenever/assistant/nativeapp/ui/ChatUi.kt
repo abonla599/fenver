@@ -205,6 +205,7 @@ import xyz.fenever.assistant.nativeapp.TaskFollowupRepository
 import xyz.fenever.assistant.nativeapp.TaskFollowupStartLatch
 import xyz.fenever.assistant.nativeapp.TaskFollowupOutcome
 import xyz.fenever.assistant.nativeapp.TaskFollowupStatus
+import xyz.fenever.assistant.nativeapp.explicitPersistedTaskFollowup
 import xyz.fenever.assistant.core.TaskCard
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
 import xyz.fenever.assistant.nativeapp.theme.FenverTokens
@@ -406,6 +407,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     var taskFollowupNotice by remember(navigationStore, sessionId, sessionEpoch) {
         mutableStateOf<TaskFollowupNotice?>(null)
+    }
+    var existingMessageSupplement by remember(navigationStore, sessionId, sessionEpoch) {
+        mutableStateOf<ExistingMessageSupplementRoute?>(null)
     }
     /* 用量、校准及整理随身份隔离；usage 以会话与模型为键，整理按会话记前缀丢弃量，发送与读数共用表，历史消息自身不修改。 */
     val lastUsageByKey = remember(identityId) { mutableStateMapOf<String, Usage>() }
@@ -731,6 +735,37 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     fun drawerCurrent() = hostCurrent() && catalogIdentity == Prefs.requestIdentity()
+    // Retrospective supplementation does not send, edit or append a conversation row.
+    // Selecting a menu opens only a read-only picker. Selecting its task is the
+    // explicit write action, and no mutable global scope is read after suspension.
+    fun existingSupplementCurrent(route: ExistingMessageSupplementRoute) =
+        existingMessageSupplement === route && foreground && drawerCurrent() &&
+            route.identity == Prefs.requestIdentity() &&
+            navigation.current(route.origin, ::identityCurrent) &&
+            currentProvider()?.id == route.providerId && settingsRoute == null && !modelMenuOpen &&
+            !historyWritesBlocked() && route.source.current(messages)
+
+    fun openExistingSupplement(row: UiMsg) {
+        val source = ExistingMessageSupplementSource.capture(row) ?: return
+        val provider = currentProvider()?.id ?: return
+        if (!foreground || !drawerCurrent() || sessionId.isBlank() ||
+            historyWritesBlocked() || !source.current(messages) || existingMessageSupplement != null) return
+        val route = ExistingMessageSupplementRoute(navigation.capture(), Prefs.requestIdentity(), provider, source)
+        existingMessageSupplement = route
+        scope.launch {
+            val choices = try {
+                taskFollowupRepository.choices(route.origin.sessionId, route.providerId) {
+                    existingSupplementCurrent(route)
+                }
+            } catch (ce: CancellationException) { throw ce }
+            catch (_: Exception) { null }
+            if (!existingSupplementCurrent(route)) return@launch
+            if (choices == null) {
+                existingMessageSupplement = null
+                setStatus("任务暂不可用，请稍后再试", true)
+            } else route.choices = choices
+        }
+    }
     // Dedicated server proposals are keyed to the canonical assistant ID.
     // A stale session's cards cannot create tasks or leak into the new chat.
     val scheduledOrigin = navigation.capture()
@@ -3097,6 +3132,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         }
                                     },
                                     reactionPending = m.messageRef?.let { reactionsPending[it] == true } ?: false,
+                                    onSupplementExisting = if (live && !sessionLoading &&
+                                        ExistingMessageSupplementSource.capture(m) != null) {
+                                        { if (currentRow() && !voice.listening) openExistingSupplement(m) }
+                                    } else null,
                                     onReply = {
                                         if (currentRow() && !busy && !preparingSend && !streamVisible && !awaitingReplySync && !m.transient &&
                                             messages[index].messageRef == m.messageRef) {
@@ -3814,6 +3853,46 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .padding(horizontal = 36.dp, vertical = 10.dp))
             }
         }
+    }
+
+    // No new composer controls or background polling. The picker exists only
+    // after an explicit long-press action on a canonical user message.
+    existingMessageSupplement?.let { route ->
+        val valid = existingSupplementCurrent(route)
+        LaunchedEffect(route, valid) {
+            if (!valid && existingMessageSupplement === route) existingMessageSupplement = null
+        }
+        if (valid) ExistingMessageSupplementDialog(route,
+            onClose = {
+                if (existingMessageSupplement === route && !route.sending) existingMessageSupplement = null
+            },
+            onChoose = { choice ->
+                if (existingSupplementCurrent(route) && !route.sending &&
+                    route.choices?.contains(choice) == true &&
+                    choice.target.matches(route.identity, route.origin.sessionId, route.providerId)) {
+                    val intent = explicitPersistedTaskFollowup(choice.target, route.source.ref)
+                    if (intent != null) {
+                        route.sending = true // Claim synchronously before any suspended read/write.
+                        scope.launch {
+                            val outcome = taskFollowupRepository.deliver(intent) {
+                                existingSupplementCurrent(route)
+                            }
+                            if (existingSupplementCurrent(route)) {
+                                existingMessageSupplement = null
+                                when (outcome) {
+                                    is TaskFollowupOutcome.Confirmed -> setStatus(
+                                        if (outcome.receipt.status == TaskFollowupStatus.INCLUDED)
+                                            "任务已读取这条补充" else "已补充到任务")
+                                    TaskFollowupOutcome.NotSent -> setStatus("任务状态已变化，补充未送达", true)
+                                    TaskFollowupOutcome.Unconfirmed ->
+                                        setStatus("补充结果未确认，请查看任务进度", true)
+                                    TaskFollowupOutcome.Stale -> Unit
+                                }
+                            }
+                        }
+                    }
+                }
+            })
     }
 
     // This private modal owns no chat draft, attachment, network, or send authority.

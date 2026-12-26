@@ -23,7 +23,8 @@ def test_only_a_durable_start_receipt_can_trigger_independent_followup():
     latch = ROUTE.split("internal class TaskFollowupStartLatch", 1)[1].split("internal object TaskFollowupWire", 1)[0]
     assert latch.index("if (observed) return null") < latch.index("observed = true")
     assert "canonicalUuid(userMessageRef) ?: return null" in latch
-    assert "UUID.nameUUIDFromBytes(" in latch
+    assert "followupRequestId(route.target, ref)" in latch
+    assert "UUID.nameUUIDFromBytes(" in ROUTE.split("private fun followupRequestId", 1)[1].split("private fun canonicalUuid", 1)[0]
 
 
 def test_only_explicit_selection_routes_text_without_candidate_poll_or_automatic_write():
@@ -64,3 +65,29 @@ def test_selected_supplement_is_one_payload_in_queue_and_has_only_truthful_notic
     assert 'if (explicitSupplement)' in start
     assert "TaskFollowupOutcome.Confirmed" in start and "TaskFollowupOutcome.Unconfirmed" in start
     assert 'UiMsg("assistant"' not in start
+
+
+def test_post_send_task_picker_reads_only_then_uses_same_exact_receipt_write():
+    picker = CHAT.split("fun openExistingSupplement(", 1)[1].split("// Dedicated server proposals", 1)[0]
+    assert "source.current(messages)" in picker
+    assert "taskFollowupRepository.choices" in picker
+    assert "deliver(" not in picker and "sendNow(" not in picker
+    authority = CHAT.split("fun existingSupplementCurrent(", 1)[1].split("fun openExistingSupplement", 1)[0]
+    for scope in ("foreground", "drawerCurrent()", "Prefs.requestIdentity()",
+                  "navigation.current(route.origin, ::identityCurrent)",
+                  "currentProvider()?.id == route.providerId", "route.source.current(messages)"):
+        assert scope in authority
+    dialog = CHAT.split("existingMessageSupplement?.let { route ->", 1)[1].split("// This private modal", 1)[0]
+    assert "route.choices?.contains(choice) == true" in dialog
+    assert "choice.target.matches(route.identity, route.origin.sessionId, route.providerId)" in dialog
+    assert dialog.index("route.sending = true") < dialog.index("taskFollowupRepository.deliver(intent)")
+    assert "explicitPersistedTaskFollowup(choice.target, route.source.ref)" in dialog
+    assert "existingSupplementCurrent(route)" in dialog
+    assert "sendNow(" not in dialog and "stopNow(" not in dialog and "messages =" not in dialog
+    assert 'read("/v1/tasks?mine=true&status=running", identity)' in TASK_API
+    source = (UI / "ui/ExistingMessageSupplement.kt").read_text()
+    assert "rows.count { it.messageRef == ref } == 1" in source
+    assert "canonicalReceiptRef(ref)" in source and "LocalSendPhase.CANONICAL" in source
+    menu = (UI / "ui/ConversationPresentation.kt").read_text()
+    assert 'MessageMenuAction("补充到任务", enabled = supported, onClick = action)' in menu
+    assert "onSupplementExisting?.let" in menu
