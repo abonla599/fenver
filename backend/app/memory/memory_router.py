@@ -56,11 +56,11 @@ class FakeMemoryStore:
             "content": content,
             "metadata": {"weight": 1.0, **(metadata or {}), "user_id": user_id}
         }
-        print(f"📝 [FakeMemoryStore] 添加记忆: user_id={user_id}, content={content[:30]}..., 当前总数={len(self.memories)}")
+        print("📝 [FakeMemoryStore] 添加记忆（1 条）")
         return mem_id
 
     def search(self, user_id: str, query: str, top_k: int = 5) -> list:
-        print(f"🔍 [FakeMemoryStore] 搜索记忆: user_id={user_id}, query={query}, 当前总记忆数={len(self.memories)}")
+        print("🔍 [FakeMemoryStore] 搜索记忆")
         
         # 1. 优先精确子串匹配
         exact_matches = []
@@ -224,7 +224,7 @@ def _client_detail(text: str) -> str:
 
     底层报错会带着上游返回的原话进到这里，而 401 之类的回复里往往印着 api key 的
     前后缀、base_url、甚至请求头。这些正是"错误要说清楚"这个目标不需要、而攻击者
-    很想要的东西。所以完整的原文只往 stdout 走一行日志（运维看那里），响应体里
+    很想要的东西。所以日志只记录操作及异常类型，不重复输出可能含用户正文的错误原文；响应体里
     只留 scrub_secrets 过一遍、再截到 200 字的版本——可读性和不泄密在这里不打架。
     """
     return scrub_secrets(str(text))[:200]
@@ -249,10 +249,9 @@ def _unavailable(stage: str, error: str):
 
     归属过滤后 0 条是一个诚实的回答（那条记忆不是你的），而底层写失败被
     折算成 0 条则会把故障藏进正常回复里——用户会以为记忆还在，实际已经丢了。
-    "说清楚"指的是说清楚**出了什么事**，不是把上游的原封错误流抄给客户：完整
-    文本进日志，响应体走 _client_detail。
+    "说清楚"指的是说清楚**出了什么事**，不是把上游的原封错误流抄给客户：不向日志输出原始错误正文，响应体仍走 _client_detail。
     """
-    print(f"❌ 记忆{stage}失败: {error}")
+    print(f"❌ 记忆{stage}失败；请检查存储服务状态")
     raise HTTPException(status_code=503, detail=f"记忆{stage}失败：{_client_detail(error)}")
 
 

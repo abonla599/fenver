@@ -378,3 +378,24 @@ def test_fake_and_real_backends_honor_the_same_contract(tmp_path, monkeypatch):
         "假/真后端契约出现分叉：\n" + "\n".join(
             f"  {f[0]}: fake={f[1:]} real={r[1:]}"
             for f, r in zip(fake_steps, real_steps) if f != r))
+
+
+def test_real_chroma_memory_roundtrip_does_not_log_private_text(mem_real, capsys):
+    """Real owner-scoped route + Chroma with deterministic embeddings, no network."""
+    (client, ha, hb), manager = mem_real
+    marker = "合成记忆日志哨兵不应出现在日志"
+    query = "合成查询日志哨兵"
+    capsys.readouterr()
+    result = client.post("/v1/memory/add", json={"content": marker, "summarize": False}, headers=ha)
+    assert result.status_code == 200
+    ref = result.json()["memory_id"]
+    own = client.get("/v1/memory/list?limit=20", headers=ha).json()["memories"]
+    assert any(row["content"] == marker for row in own)
+    other = client.get("/v1/memory/list?limit=20", headers=hb).json()["memories"]
+    assert all(row["content"] != marker for row in other)
+    search = client.post("/v1/memory/search", json={"query": query, "top_k": 5}, headers=ha)
+    assert search.status_code == 200
+    assert any(row["content"] == marker for row in search.json()["results"])
+    assert manager.collection.get(ids=[ref])["documents"] == [marker]
+    out = capsys.readouterr()
+    assert marker not in out.out + out.err and query not in out.out + out.err

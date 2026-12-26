@@ -168,7 +168,7 @@ class ChatPipeline:
                     self._append_system(
                         messages, "以下是用户相关的历史信息（可能有用）：\n" + "\n".join(lines))
         except Exception as e:
-            print(f"记忆检索失败（不影响主流程）: {e}")
+            print(f"记忆检索失败（不影响主流程，{type(e).__name__}）")
 
         try:
             # 读的是**这个调用者自己**那份偏好摘要。偏好原先是一份全站共享的
@@ -179,7 +179,7 @@ class ChatPipeline:
                 self._append_system(
                     messages, "根据用户历史反馈得到的偏好，请遵循：\n" + preference)
         except Exception as e:
-            print(f"偏好读取失败（不影响主流程）: {e}")
+            print(f"偏好读取失败（不影响主流程，{type(e).__name__}）")
 
         return messages, used_ids
 
@@ -352,4 +352,4 @@ class ChatPipeline:
             self.memory.add_memory(self.user_id, signal.quote,
                                    metadata={"kind": signal.kind, "scope": signal.scope})
         except Exception as e:
-            print(f"记忆保存失败: {e}")
+            print(f"记忆保存失败（{type(e).__name__}）")
