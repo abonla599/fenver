@@ -112,6 +112,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
@@ -512,6 +515,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var voiceCheckOpen by remember { mutableStateOf(false) }
     var voiceCheck by remember { mutableStateOf<VoiceCheckup?>(null) }
     val listState = rememberLazyListState()
+    val scrollOrigin = remember(navigationStore, sessionId, sessionEpoch) { navigation.capture() }
+    val scrollFollow = remember(scrollOrigin) { ChatScrollFollowPolicy() }
     val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
@@ -521,6 +526,57 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId &&
         Prefs.baseUrl == navigationServer
     fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)
+    fun scrollScopeCurrent() = navigation.current(scrollOrigin, ::identityCurrent) &&
+        Prefs.requestIdentity() == catalogIdentity
+    fun historyTailVisible(): Boolean {
+        val info = listState.layoutInfo
+        val n = info.totalItemsCount
+        if (n == 0) return true
+        return !listState.canScrollForward &&
+            info.visibleItemsInfo.lastOrNull { it.index == n - 1 }
+                ?.let { it.offset + it.size <= info.viewportEndOffset } == true
+    }
+    // Own every host-issued scroll, including explicit return-to-bottom.
+    // Compose user input can still cancel scrollToItem; finally retires the lease.
+    suspend fun withFollowScroll(explicitJump: Boolean = false, block: suspend () -> Unit) = coroutineScope {
+        // MutatorMutex cancels the scroll coroutine when a real user takes
+        // over. Keep that cancellation inside one child instead of killing the
+        // whole stream-follow ticker for the rest of the reply.
+        val motion = launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!scrollScopeCurrent() ||
+                !scrollFollow.beginProgrammatic(listState.isScrollInProgress, explicitJump)) return@launch
+            try {
+                if (scrollScopeCurrent() && scrollFollow.following) block()
+            } finally {
+                scrollFollow.endProgrammatic()
+                if (scrollScopeCurrent() && !listState.isScrollInProgress)
+                    scrollFollow.observeScrollStopped(historyTailVisible())
+            }
+        }
+        motion.join()
+    }
+    val historyFollowConnection = remember(scrollFollow, listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                // Observe genuine user movement synchronously before it competes
+                // with an auto-follow effect. Never consume the user's delta.
+                if (source == NestedScrollSource.Drag && scrollScopeCurrent() &&
+                    (listState.canScrollBackward || listState.canScrollForward))
+                    scrollFollow.userDrag(available.y)
+                return Offset.Zero
+            }
+        }
+    }
+    // Accessibility/keyboard and native scrolls that bypass the nested drag
+    // callback have the same conservative manual-reading semantics.
+    LaunchedEffect(scrollFollow) {
+        snapshotFlow { Triple(listState.isScrollInProgress, listState.firstVisibleItemIndex,
+            listState.firstVisibleItemScrollOffset) }.collect {
+            if (!scrollScopeCurrent()) return@collect
+            if (listState.isScrollInProgress) scrollFollow.observeScrollStarted()
+            else scrollFollow.observeScrollStopped(historyTailVisible())
+        }
+    }
     fun turnScope() = TurnScope(outgoingIdentity, sessionId, sessionEpoch)
     fun historyWritesBlocked() = !hostCurrent() ||
         outgoingPreflight.historyLocked(turnScope()) ||
@@ -891,23 +947,27 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (drawerState.currentValue == DrawerValue.Open) drawerTick++
     }
 
-    // 流式期间仅近底才跟随，阅读旧消息不被打断。目标为 LazyList 滚动边界而非旧高度，保证落定后延迟挂载的操作行也可见。落定效果的 key 仅使用流式活跃与过程变化摘要，不在组合期逐 token 读取正文；流式滚动由独立节流循环处理。
-    LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars, busy) {
+    // 流式期间仅明确跟随意图仍有效才跟随，阅读旧消息不被打断。目标为 LazyList 滚动边界而非旧高度，保证落定后延迟挂载的操作行也可见。落定效果的 key 仅使用流式活跃与过程变化摘要，不在组合期逐 token 读取正文；流式滚动由独立节流循环处理。
+    LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars, busy, scrollFollow) {
         // The canonical read can release busy after the terminal row and
         // streamActive have already changed. Wait for that release and the
         // next layout before resolving the actual tail; don't fight a drag.
-        if (streamText != null || busy || listState.isScrollInProgress) return@LaunchedEffect
+        if (streamText != null || busy || !scrollScopeCurrent() ||
+            !scrollFollow.allowsAutomatic(listState.isScrollInProgress)) return@LaunchedEffect
         withFrameNanos { }
-        if (listState.isScrollInProgress) return@LaunchedEffect
+        if (!scrollScopeCurrent() || !scrollFollow.allowsAutomatic(listState.isScrollInProgress))
+            return@LaunchedEffect
         val first = listState.layoutInfo
         val total = first.totalItemsCount
         if (total == 0) return@LaunchedEffect
 
         if (streamText == null && !busy) {
             // 落定后先将尾项拉入视口；最多 MAX_BOTTOM_CORRECTIONS 次检查底边，未到边界才补滚。用户离开尾项时停止校正，循环不按布局结果续期。
-            listState.scrollToItem(total - 1, 0)
+            withFollowScroll { listState.scrollToItem(total - 1, 0) }
             repeat(MAX_BOTTOM_CORRECTIONS) {
                 withFrameNanos { }
+                if (!scrollScopeCurrent() || !scrollFollow.allowsAutomatic(listState.isScrollInProgress))
+                    return@LaunchedEffect
                 val now = listState.layoutInfo
                 val t = now.totalItemsCount
                 if (t == 0) return@LaunchedEffect
@@ -915,13 +975,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // 1.6.8 的 ListItemInfo 没有 .end：底边就是 offset + size。
                 if (last == null) return@LaunchedEffect   // 已离近底：这轮校正不归它管
                 if (last.offset + last.size <= now.viewportEndOffset) return@LaunchedEffect
-                listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET)
+                withFollowScroll { listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET) }
             }
         }
     }
 
-    // STREAM_FOLLOW_MS 周期内只在正文长度、过程步数或思考长度变化时考虑滚动。更新变化标记后再检查近底；静默或离开底部不滚。流式状态读取留在协程内。
-    LaunchedEffect(streamActive) {
+    // STREAM_FOLLOW_MS 周期内只在正文长度、过程步数或思考长度变化时考虑滚动。更新变化标记后再检查会话与跟随意图；静默或手动阅读不滚。流式状态读取留在协程内。
+    LaunchedEffect(streamActive, scrollFollow) {
         var lastTextLen = streamText?.length ?: -1
         var lastTraceSize = streamTrace.size
         var lastTraceChars = streamTrace.sumOf { it.text.length }
@@ -939,9 +999,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val info = listState.layoutInfo
             val total = info.totalItemsCount
             if (total == 0) continue
-            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            if (lastVisible < total - 2) continue
-            listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET)
+            // A visible tail item can itself be many screens tall. Index
+            // proximity is not proof of the user's intention to follow.
+            if (!scrollScopeCurrent() || !scrollFollow.allowsAutomatic(listState.isScrollInProgress))
+                continue
+            withFollowScroll { listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET) }
         }
     }
 
@@ -1952,6 +2014,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun sendNow(text: String, reply: ReplyTarget? = currentReply()?.target,
                 queuedDispatch: RelayDispatch<QueuedMsg, QueueOrigin>? = null,
                 voiceSource: VoiceOrigin? = null) {
+        val scrollRevisionAtClick = scrollFollow.revision
         val queuedItem = queuedDispatch?.item
         // An explicit supplement belongs to the ordinary composer. Entering
         // reply focus does not consume it, display it, or attach it to a quote.
@@ -2142,14 +2205,15 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             composer.accepted(queuedDraftCapture, intent.text, intent.attachments)
             // The newly displayed user bubble is not a persisted server row.
             val scrollTicket = navigation.capture()
+            val revealQueued = scrollScopeCurrent() && scrollFollow.requestFollowIfUnchanged(scrollRevisionAtClick)
             scope.launch {
                 withFrameNanos { }
-                if (navigation.current(scrollTicket, ::identityCurrent) && hostCurrent() &&
+                if (revealQueued && navigation.current(scrollTicket, ::identityCurrent) && hostCurrent() &&
                     (relayQueue.items(key).any { it.id == queued.id } ||
                         messages.any { it.localSend?.queueIntentId == queued.id } ||
                         relayDispatch.active?.item?.id == queued.id)) {
                     val total = listState.layoutInfo.totalItemsCount
-                    if (total > 0) listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET)
+                    if (total > 0) withFollowScroll { listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET) }
                 }
             }
             // The queued row already acknowledges a normal submission. Keep
@@ -2248,6 +2312,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // The local quote is the exact accepted intent, not a claimed
                     // server receipt. Only the canonical history confirms it.
                     messages = messages + acceptedUserRow
+                    // An automatic relay must not override a user's later
+                    // reading gesture. Only this accepted explicit send can
+                    // renew the captured follow intent if nothing superseded it.
+                    if (queuedItem == null && scrollScopeCurrent() &&
+                        scrollFollow.requestFollowIfUnchanged(scrollRevisionAtClick)) {
+                        val acceptedScrollTicket = navigation.capture()
+                        scope.launch {
+                            withFrameNanos { }
+                            if (navigation.current(acceptedScrollTicket, ::identityCurrent) &&
+                                messages.any { it.localId == acceptedUserRow.localId }) {
+                                val total = listState.layoutInfo.totalItemsCount
+                                if (total > 0) withFollowScroll { listState.scrollToItem(total - 1, MAX_SCROLL_OFFSET) }
+                            }
+                        }
+                    }
                     if (reply != null) {
                         awaitingReplySync = true
                     } else {
@@ -3050,6 +3129,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             .messageTimeReveal(canRevealMessageTimes, card.sid to sessionEpoch) {
                                 gestureMessageTimes = it
                             }
+                            .then(if (live) Modifier.nestedScroll(historyFollowConnection) else Modifier)
                             .then(if (canRevealMessageTimes) Modifier.semantics {
                                 customActions = listOf(CustomAccessibilityAction(
                                     if (accessibleMessageTimes) "隐藏消息时间" else "显示消息时间"
@@ -3407,12 +3487,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 .zIndex(2f),
                         ) {
                             GhostCircleButton(size = 36.dp, fill = MaterialTheme.colorScheme.surfaceVariant, label = "回到底部", onClick = {
-                                if (drawerCurrent() && navigation.current(bottomTicket, ::identityCurrent)) {
+                                if (drawerCurrent() && navigation.current(bottomTicket, ::identityCurrent) &&
+                                    scrollScopeCurrent()) {
+                                    scrollFollow.requestFollow()
                                     scope.launch {
                                         if (!drawerCurrent() || !navigation.current(bottomTicket, ::identityCurrent))
                                             return@launch
                                         val t = listState.layoutInfo.totalItemsCount
-                                        if (t > 0) listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET)
+                                        if (t > 0) withFollowScroll(explicitJump = true) {
+                                            listState.scrollToItem(t - 1, MAX_SCROLL_OFFSET)
+                                        }
                                     }
                                 }
                             }) {

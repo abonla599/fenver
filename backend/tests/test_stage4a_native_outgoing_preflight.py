@@ -77,7 +77,7 @@ def test_stage4a_source_reserves_before_suspension_and_preserves_drafts():
         ("composer.accepted(draftCapture, intent.text, intent.attachments)", "composer.accepted(draftCapture, intent.text, emptyList())"),
         ("relayQueueVm.restore(claim)", "relayQueue.retain(queueKeyOf(sessionId), claim.item)"),
         ("outgoingPreflight.beginOpening(operation, turnScope())", "true"),
-        ("CoroutineStart.UNDISPATCHED", "CoroutineStart.DEFAULT"),
+        ("scope.launch(start = CoroutineStart.UNDISPATCHED)", "scope.launch(start = CoroutineStart.DEFAULT)"),
         ("Api.chatPayload(pid, pid, outbound, atts, sidAtSend,", "Api.chatPayload(pid, pid, outbound, atts, sessionId,"),
         ("sendNow(result.claim.item.text, reply = null, queuedDispatch = result.claim)", "pending = fn.item.attachments; sendNow(fn.item.text)"),
         ("if (!exactPending() ||", "if (false ||"),

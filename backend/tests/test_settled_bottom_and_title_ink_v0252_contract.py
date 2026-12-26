@@ -93,9 +93,9 @@ def _settle_effect_body(code: str) -> str:
 # ---------- ① 落定贴底：随帧重贴，不许再用单发旧高度 ----------
 
 def _follow_effect_body(code: str) -> str:
-    """取 v0.39 性能 A 包独立出来的流式跟随环（LaunchedEffect(streamActive) { … }）。"""
-    m = re.search(r"LaunchedEffect\(streamActive\)\s*\{", code)
-    assert m, "找不到独立的流式跟随环 LaunchedEffect(streamActive)：贴底两条被并回一条了？"
+    """取 v0.39 性能 A 包独立出来的流式跟随环（LaunchedEffect(streamActive, scrollFollow) { … }）。"""
+    m = re.search(r"LaunchedEffect\(streamActive, scrollFollow\)\s*\{", code)
+    assert m, "找不到独立的流式跟随环 LaunchedEffect(streamActive, scrollFollow)：贴底两条被并回一条了？"
     i = m.end() - 1
     depth = 0
     while i < len(code):
@@ -140,7 +140,7 @@ def test_native_streaming_follow_still_gated_on_already_at_bottom():
     """
     code = _kt_code()
     body = _follow_effect_body(code)
-    assert re.search(r"lastVisible\s*<\s*total\s*-\s*2", body), \
+    assert "scrollScopeCurrent()" in body and "scrollFollow.allowsAutomatic(listState.isScrollInProgress)" in body, \
         "近底闸门没跟进跟随环：每个 token 都把上翻阅读的人拽回底部（网页的流式贴底分支不这样）"
     assert "delay(STREAM_FOLLOW_MS)" in body, "跟随环不吃节拍常量：80ms 的窗口不可审计了"
     assert re.search(r"private const val STREAM_FOLLOW_MS = 80L", code), \

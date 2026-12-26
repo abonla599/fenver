@@ -17,8 +17,8 @@
 贴底拆两条：落定 effect 的 key 使用 `messages.size, streamActive,
 streamTraceStats.size, streamTraceStats.chars, busy`（落定判据仍在协程内读 streamText；
 最后一次历史对账可能晚于流式结束，busy 释放必须再触发落定检查）；
-流式跟随独立成 `LaunchedEffect(streamActive)` 的 80ms 循环，近底闸门
-（lastVisible >= total-2 才跟）原样搬过去。
+流式跟随独立成 `LaunchedEffect(streamActive, scrollFollow)` 的 80ms 循环，近底闸门
+（旧 lastVisible index 启发式换成明确会话跟随意图）。
 
 判据全部读**剥注释后**的源码文本（沿用 _code/_block 那把既有尺子）；
 反向锁见各条 assert 的措辞——把 ticker 撤掉、把 streamVisible 换回直读、
@@ -120,8 +120,8 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
     # streamText == null 这一读法只许活在两条 effect 的协程体内（落定判据/跟随条件），
     # 把这两块摘掉后，剩下的（组合期）文本里不许再出现这一读。
     settle = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                          "streamTraceStats.size, streamTraceStats.chars, busy) {")
-    follow = _block(code, "LaunchedEffect(streamActive) {")
+                          "streamTraceStats.size, streamTraceStats.chars, busy, scrollFollow) {")
+    follow = _block(code, "LaunchedEffect(streamActive, scrollFollow) {")
     rest = code.replace(settle, "").replace(follow, "")
     assert "streamText == null" not in rest, \
         "父级组合里仍有 streamText == null 的直读（落定判据只许在 effect 协程内）"
@@ -132,8 +132,9 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
 def test_settled_effect_keys_swapped_to_stream_active():
     code = _chat()
     body = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                       "streamTraceStats.size, streamTraceStats.chars, busy) {")
-    assert "if (streamText != null || busy || listState.isScrollInProgress) return@LaunchedEffect" in body, \
+                       "streamTraceStats.size, streamTraceStats.chars, busy, scrollFollow) {")
+    assert ("if (streamText != null || busy || !scrollScopeCurrent()" in body
+            and "!scrollFollow.allowsAutomatic(listState.isScrollInProgress)" in body), \
         "对账完成前或用户正在滚动时，不得强制落定"
     assert body.index("withFrameNanos { }") < body.index("val first = listState.layoutInfo"), \
         "对账释放后，必须先等待下一帧布局再测量尾项"
@@ -150,11 +151,11 @@ def test_follow_loop_is_standalone_eighty_ms_with_same_gate():
     m = re.search(r"private const val STREAM_FOLLOW_MS = (\d+)L", code)
     assert m, "STREAM_FOLLOW_MS 文件级常量没了：跟随节拍必须可审计"
     assert int(m.group(1)) == 80, f"跟随窗口实测应为 80ms，实得 {m.group(1)}"
-    body = _block(code, "LaunchedEffect(streamActive) {")
+    body = _block(code, "LaunchedEffect(streamActive, scrollFollow) {")
     assert "while (streamActive && streamText != null)" in body, \
         "跟随循环的退出条件缺 streamActive 或 streamText（协程内读，不是组合键）"
     assert "delay(STREAM_FOLLOW_MS)" in body, "每轮先 delay：不许忙等"
-    assert re.search(r"lastVisible\s*<\s*total\s*-\s*2", body), \
+    assert "scrollScopeCurrent()" in body and "scrollFollow.allowsAutomatic(listState.isScrollInProgress)" in body, \
         "近底闸门没搬进跟随环：上翻阅读会被每个 token 拽回底部"
     assert "scrollToItem(total - 1, MAX_SCROLL_OFFSET)" in body, \
         "跟随不再是顶到滚动边界：v0.28 的贴底手段被换掉了"
@@ -177,7 +178,7 @@ def test_follow_loop_only_scrolls_when_snapshot_actually_changed():
     还原后文件 sha256 与变异前逐字节一致。
     """
     code = _chat()
-    body = _block(code, "LaunchedEffect(streamActive) {")
+    body = _block(code, "LaunchedEffect(streamActive, scrollFollow) {")
     for marker in ("lastTextLen", "lastTraceSize", "lastTraceChars"):
         assert marker in body, f"跟随环没有变化标记 {marker}：回到每 80ms 无条件滚底"
     assert "if (text.length == lastTextLen && traceSize == lastTraceSize &&" in body, \

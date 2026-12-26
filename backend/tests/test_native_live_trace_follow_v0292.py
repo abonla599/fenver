@@ -77,9 +77,9 @@ def _settle_effect_keys(code: str) -> str:
 
 
 def _follow_loop_body(code: str) -> str:
-    """v0.39 性能 A 包：流式跟随独立成 LaunchedEffect(streamActive) 的 80ms 环。"""
-    m = re.search(r"LaunchedEffect\(streamActive\)\s*\{", code)
-    assert m, "找不到独立的流式跟随环 LaunchedEffect(streamActive) { … }"
+    """v0.39 性能 A 包：流式跟随独立成 LaunchedEffect(streamActive, scrollFollow) 的 80ms 环。"""
+    m = re.search(r"LaunchedEffect\(streamActive, scrollFollow\)\s*\{", code)
+    assert m, "找不到独立的流式跟随环 LaunchedEffect(streamActive, scrollFollow) { … }"
     i = m.end() - 1
     depth = 0
     for j in range(i, len(code)):
@@ -110,7 +110,7 @@ def test_the_follow_effect_wakes_up_when_the_panel_grows():
     body = _follow_loop_body(code)
     assert "delay(STREAM_FOLLOW_MS)" in body, \
         "跟随环没有 80ms 节拍：面板长高期间列表又是死的"
-    assert re.search(r"lastVisible\s*<\s*total\s*-\s*2", body), \
+    assert "scrollScopeCurrent()" in body and "scrollFollow.allowsAutomatic(listState.isScrollInProgress)" in body, \
         "跟随环没有同一道近底闸门：上翻阅读会被思考帧拽回底部"
 
 
@@ -119,7 +119,7 @@ def test_settle_scroll_waits_for_reconciliation_and_new_layout():
     keys = [part.strip() for part in _settle_effect_keys(code).split(",")]
     assert "busy" in keys  # terminal frames can precede reconciliation release
     start = re.search(r"LaunchedEffect\(messages\.size[^)]*\)\s*\{", code).end()
-    settle = code[start:code.index("LaunchedEffect(streamActive)", start)]
+    settle = code[start:code.index("LaunchedEffect(streamActive, scrollFollow)", start)]
     assert settle.index("withFrameNanos { }") < settle.index("val first = listState.layoutInfo")
     assert "listState.isScrollInProgress" in settle
 
@@ -156,7 +156,7 @@ def test_the_generate_branch_still_only_follows_when_near_bottom():
                 break
     else:
         raise AssertionError("LaunchedEffect 体大括号不配对")
-    assert re.search(r"lastVisible\s*<\s*total\s*-\s*2", _follow_loop_body(code)), \
+    assert "scrollFollow.allowsAutomatic(listState.isScrollInProgress)" in _follow_loop_body(code), \
         "近底闸门没了：每来一步思考都会把正在上翻阅读的人拽回底部"
     assert "withFrameNanos" in body, "落定随帧重贴被删：v0.28 那个'条目事后长高'的 bug 会回来"
     assert "while (" not in body and "while(" not in body, \
