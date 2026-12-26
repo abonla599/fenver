@@ -14,8 +14,9 @@
    不跑 parseRichTextParts/boldAnnotated——流式期屏幕上是原始 Markdown 标记，
    终稿落进 messages 后照旧走完整解析（取舍与网页 paint 同一句话）。
 
-贴底拆两条：落定 effect 的 key 换成 `messages.size, streamActive,
-streamTrace.size, streamTraceChars`（落定判据仍在协程内读 streamText）；
+贴底拆两条：落定 effect 的 key 使用 `messages.size, streamActive,
+streamTraceStats.size, streamTraceStats.chars, busy`（落定判据仍在协程内读 streamText；
+最后一次历史对账可能晚于流式结束，busy 释放必须再触发落定检查）；
 流式跟随独立成 `LaunchedEffect(streamActive)` 的 80ms 循环，近底闸门
 （lastVisible >= total-2 才跟）原样搬过去。
 
@@ -119,7 +120,7 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
     # streamText == null 这一读法只许活在两条 effect 的协程体内（落定判据/跟随条件），
     # 把这两块摘掉后，剩下的（组合期）文本里不许再出现这一读。
     settle = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                          "streamTraceStats.size, streamTraceStats.chars) {")
+                          "streamTraceStats.size, streamTraceStats.chars, busy) {")
     follow = _block(code, "LaunchedEffect(streamActive) {")
     rest = code.replace(settle, "").replace(follow, "")
     assert "streamText == null" not in rest, \
@@ -131,7 +132,11 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
 def test_settled_effect_keys_swapped_to_stream_active():
     code = _chat()
     body = _block(code, "LaunchedEffect(messages.size, streamActive, "
-                       "streamTraceStats.size, streamTraceStats.chars) {")
+                       "streamTraceStats.size, streamTraceStats.chars, busy) {")
+    assert "if (streamText != null || busy || listState.isScrollInProgress) return@LaunchedEffect" in body, \
+        "对账完成前或用户正在滚动时，不得强制落定"
+    assert body.index("withFrameNanos { }") < body.index("val first = listState.layoutInfo"), \
+        "对账释放后，必须先等待下一帧布局再测量尾项"
     assert "streamText == null && !busy" in body, \
         "落定判据（effect 协程内读）没了：v0.25.1 的旧高度单发公式会回来"
     assert "withFrameNanos" in body and "repeat(MAX_BOTTOM_CORRECTIONS)" in body, \
