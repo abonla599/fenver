@@ -20,6 +20,7 @@ from app.core.providers import store, build_client, thinking_kwargs_for
 from app.core import usage   # 账本：两条聊天路径共用一个口径，别各记一套
 from app.core import stream_events as se
 from app.core.guardrails import RoundGuard
+from app.core.flow_diagnostics import flow_log
 from app.core import approval
 from app.tools.executor import execute_tool_detailed, ToolOutcome
 # 第三态在帧里的唯一记号（工单 #82）由 response.py 统一补齐：给模型的文本与给人的帧
@@ -404,22 +405,26 @@ def stream_chat_events(
                 call_id = slot["id"]
                 name = slot["name"]
                 raw_args = slot["arguments"]
-                # 与 pipeline.py 那行 [Pipeline] 调用工具 同一用途：这条路上曾经静默了
-                # 几个月，出事只能靠猜"到底有没有执行"。
-                print(f"[Stream] 调用工具: {name}({raw_args})", flush=True)
+                # 记录候选调用这一阶段，但参数只进入当前模型/授权界面的既有协议。
+                # 真正开始执行则在护栏和审批都放行后单独记录。
+                flow_log("stream", "tool_candidate", tool=name, round_no=rounds)
 
                 # 先解析一份参数用于帧的展示：合法 JSON → 结构化 arguments（客户端按行
                 # 渲染最好看）；不合法 → 原样 raw 串走 arguments_text，那一帧仍有用，
                 # 因为"参数不是 JSON"本身就是接下来失败的原因。
                 try:
                     parsed_args = json.loads(raw_args or "{}")
+                    parsed_ok = True
                 except json.JSONDecodeError:
                     parsed_args = raw_args
+                    parsed_ok = False
+                    flow_log("stream", "invalid_arguments", tool=name, round_no=rounds)
                 label = _tool_label(name, parsed_args)
 
                 # v0.31 护栏：执行前检查（重复检测 + 成本上限 + 失败退避）
                 guard_blocked = guard.check(name, parsed_args if isinstance(parsed_args, dict) else {})
                 if guard_blocked:
+                    flow_log("stream", "tool_blocked", tool=name, round_no=rounds)
                     msgs.append({"role": "tool", "tool_call_id": call_id,
                                  "content": guard_blocked})
                     if rich:
@@ -435,6 +440,7 @@ def stream_chat_events(
                 gate = approval.prepare_chat_approval(
                     name, parsed_args if isinstance(parsed_args, dict) else {}, user_id)
                 if gate is not None:
+                    flow_log("stream", "approval_blocked", tool=name, round_no=rounds)
                     msgs.append({"role": "tool", "tool_call_id": call_id,
                                  "content": gate.message})
                     if rich:
@@ -464,6 +470,8 @@ def stream_chat_events(
                     _push_frame(frame)
                     yield frame
 
+                if parsed_ok:
+                    flow_log("stream", "tool_dispatch", tool=name, round_no=rounds)
                 if rich:
                     outcome = _run_tool_detailed(name, raw_args, user_id=user_id)
                 else:
@@ -472,6 +480,9 @@ def stream_chat_events(
                 # 护栏：记录结果（三态：成功 / 失败 / 挂起）——判据读 outcome.suspended
                 guard.record_outcome(name, ok=bool(outcome.ok),
                                      suspended=bool(outcome.suspended))
+                flow_log("stream", "tool_finished", tool=name, round_no=rounds,
+                         outcome="suspended" if outcome.suspended else
+                         "succeeded" if outcome.ok else "failed")
                 # R2 工具输出预算闸：单轮累计超限时截断并告知
                 already_trunc = bool(outcome.truncated)
                 result, budget_trunc = guard.clip_output(str(result), already_trunc)

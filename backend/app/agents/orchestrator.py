@@ -26,6 +26,7 @@ from .task_approval import ApprovalNeeded, TaskApproval
 from ..core.llm_client import get_llm_response
 from ..core.provider_continuity import bind_provider, capture_saved_provider
 from ..core.pathmask import hide_paths
+from app.core.flow_diagnostics import flow_log
 from ..core.providers import scrub_secrets, store as provider_store
 from app.tools.executor import execute_tool_detailed, _can_resume
 from app.tools.registry import tools_registry
@@ -287,7 +288,7 @@ class Orchestrator:
                     plan = self.planner.plan(goal, user_id=user_id, provider_id=provider_id)
             except Exception as e:
                 error_msg = scrub_secrets(f"{type(e).__name__}: {e}")
-                print(f"[Orchestrator] 计划生成失败: {error_msg}")
+                flow_log("orchestrator", "planning_error", error=e)
                 return {
                     "task_id": None,
                     "status": "failed",
@@ -529,7 +530,7 @@ class Orchestrator:
             if task.stop_requested:
                 task.mark_cancelled()
                 return {"task_id": task.task_id, "status": "cancelled"}
-            print(f"[Orchestrator] 任务执行出错: {error_msg}")
+            flow_log("orchestrator", "task_error", error=e)
 
             #  这一句原来不是一个方法，而是两行裸写：`task.error = error_msg` +
             # `task.set_status(TaskStatus.FAILED)`。后一行可能抛出异常
@@ -943,12 +944,10 @@ class Orchestrator:
             voided = sweep_timed_out_parks(skip_task_ids=(current_task_id,)
                                            if current_task_id else ())
         except Exception as e:
-            print(f"[Orchestrator] 停点超时清扫没跑动（{type(e).__name__}: "
-                  f"{scrub_secrets(str(e))}）：跳过这一轮家务，所有挂着的断点照旧有效")
+            flow_log("orchestrator", "park_sweep_error", error=e)
             return
         if voided:
-            print(f"[Orchestrator] 已作废 {len(voided)} 条超时停点：{voided}"
-                  f"（只是状态与游标，没有任何一条被重跑）")
+            flow_log("orchestrator", "park_sweep_expired", count=len(voided))
 
     def _expire_if_timed_out(self, task: Task) -> Optional[Dict[str, Any]]:
         """这条挂起的任务是否已经超时；超时就把停点作废并回一句实话，否则回 None。

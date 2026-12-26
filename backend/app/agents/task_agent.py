@@ -11,6 +11,7 @@ from app.agents.task_approval import ApprovalNeeded, check_tool
 from app.agents import task_followups
 from app.core import task_progress
 from app.core.guardrails import RoundGuard
+from app.core.flow_diagnostics import flow_log
 from app.core.llm_client import capture_model_receipt, get_llm_response
 from app.core.provider_continuity import bind_provider
 from app.tools.executor import execute_tool_detailed
@@ -65,8 +66,7 @@ class TaskAgent:
         self.user_id = user_id
         self.provider_id = provider_id
         self.max_turns = 8
-        # 与 ReActAgent 同一个口径：这两行 print 打的是工具入参与结果原文，
-        # 默认关掉；调试时把它翻成 True 即可，不必再往源码里塞临时输出。
+        # verbose 只开启运行阶段与状态诊断，不是打印用户任务、工具参数或结果的权限。
         self.verbose = False
 
     def run(self, task: str, resumed_tool: dict = None) -> str:
@@ -170,14 +170,14 @@ class TaskAgent:
                     tool_args = tool_call.get("arguments", {})
                     
                     if self.verbose:
-                        print(f"    [{self.name}] 调用工具: {tool_name}({tool_args})")
+                        flow_log("task", "tool_candidate", tool=tool_name, round_no=turn + 1)
 
                     # 护栏：执行前检查（成本上限 + 重复检测 + 失败退避）
                     guard_blocked = guard.check(
                         tool_name, tool_args if isinstance(tool_args, dict) else {})
                     if guard_blocked:
                         if self.verbose:
-                            print(f"    [{self.name}] 🚫 护栏拦下 {tool_name}: {guard_blocked}")
+                            flow_log("task", "tool_blocked", tool=tool_name, round_no=turn + 1)
                         messages.append({"role": "assistant", "content": response})
                         messages.append({"role": "user",
                                          "content": f"工具执行结果: {guard_blocked}"})
@@ -201,6 +201,8 @@ class TaskAgent:
                     if current is not None:
                         check_tool(current, tool_name, tool_args)
                         task_progress.before_tool()
+                    if self.verbose:
+                        flow_log("task", "tool_dispatch", tool=tool_name, round_no=turn + 1)
                     outcome = execute_tool_detailed(tool_name, tool_args,
                                                     user_id=self.user_id)
                     # 护栏：挂起这一格**照旧记这一轮**（轮次是真花掉的，不记就是给
@@ -211,6 +213,10 @@ class TaskAgent:
                     # #29 已在 `guardrails.record_outcome` 的 `suspended=` 入口开好这一格，这里接上它。
                     guard.record_outcome(tool_name, ok=bool(outcome.ok),
                                          suspended=bool(outcome.suspended))
+                    if self.verbose:
+                        flow_log("task", "tool_finished", tool=tool_name, round_no=turn + 1,
+                                 outcome="suspended" if outcome.suspended else
+                                 "succeeded" if outcome.ok else "failed")
                     if outcome.suspended:
                         # 不回填给模型、不重试、不编答案：整条子任务在这里交回编排器，
                         # 由它把断点落成 waiting_user。顺序要紧——必须在 clip_output
@@ -222,9 +228,6 @@ class TaskAgent:
                     # 将结果反馈给模型
                     messages.append({"role": "assistant", "content": response})
                     messages.append({"role": "user", "content": f"工具执行结果: {result}"})
-                    
-                    if self.verbose:
-                        print(f"    [{self.name}] 结果: {result[:100]}...")
                 except (ApprovalNeeded, task_progress.ProgressWriteError):
                     raise
                 except TaskNeedsUser:
@@ -235,6 +238,8 @@ class TaskAgent:
                     # tests/test_v0350_a3_suspendable_tool_protocol.py。
                     raise
                 except Exception as e:
+                    if self.verbose:
+                        flow_log("task", "tool_error", round_no=turn + 1, error=e)
                     messages.append({"role": "assistant", "content": response})
                     messages.append({"role": "user", "content": f"工具调用解析错误: {e}，请重试或直接回答。"})
             else:

@@ -295,7 +295,7 @@ class MemoryManager:
             summary = response.choices[0].message.content.strip()
             return summary if summary else text[:max_length]
         except Exception as e:
-            print(f"⚠️ 摘要失败，改用截断: {e}")
+            print(f"⚠️ 摘要失败，改用截断（{type(e).__name__}）")
             return text[:max_length]
 
     def add_memory(self, user_id: str, content: str, metadata: dict = None,
@@ -326,7 +326,8 @@ class MemoryManager:
             ids=[mem_id]
         )
 
-        print(f"📝 记忆已添加: [{user_id}] {content[:50]}...")
+        # Do not log any portion of the user's memory or identity.
+        print("📝 记忆已添加（1 条）")
         return mem_id
 
     # 以下方法保持不变
@@ -435,8 +436,7 @@ class MemoryManager:
             return {"status": "deleted", "count": len(mine)}
 
         except Exception as e:
-            print(f"❌ 批量删除记忆失败: {e}")
-            traceback.print_exc()
+            print(f"❌ 批量删除记忆失败（{type(e).__name__}）")
             return {"error": str(e), "count": 0}
 
     def update_memory(self, memory_id: str, owner: str, new_content: str = None,
@@ -480,8 +480,7 @@ class MemoryManager:
                     metadatas=[meta]
                 )
         except Exception as e:
-            print(f"❌ 更新记忆失败: {e}")
-            traceback.print_exc()
+            print(f"❌ 更新记忆失败（{type(e).__name__}）")
             return {"error": str(e)}
         return {"status": "updated"}
 
@@ -504,7 +503,7 @@ class MemoryManager:
             self.collection.update(ids=ids_to_update, metadatas=new_metadatas)
             print(f"🧠 已衰减 {len(ids_to_update)} 条记忆的权重")
         else:
-            print(f"⚠️ 未找到用户 {user_id} 的记忆")
+            print("⚠️ 未找到当前用户的记忆")
 
     def get_user_memories(self, user_id: str, limit: int = 20) -> list:
         """某个用户的记忆列表。

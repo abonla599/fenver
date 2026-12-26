@@ -887,7 +887,8 @@ def test_nobody_writes_process_text_into_a_log():
     风险登记里那句"思考文本可能复述用户隐私"的前提是它只落在 owner 读得到的地方；而
     `logs/backend.log` 既没有 owner 概念也常常被再抄一份出去。判据是**日志调用的实参**里
     出现过程内容（帧名、reasoning、trace、过程类标识），而不是"禁止一切 print"——发帧侧
-    那句既有诊断 `[Stream] 调用工具: name(args)` 保留，它给的是工具名与参数，不是思考全文。
+    工具诊断走固定事件/安全操作标签（flow_diagnostics），不把参数正文再抄进日志。
+    普通原文、不可信工具名与异常泄露另由 test_tool_log_minimization 的实际工具循环锁住。
 
     两头成色不同，说清楚：服务端今天真的有 18 行日志语句（`server_sites` 那条断言就是
     自证扫到了东西），这一半是在管现成的代码；四个前端文件里 `console.*` / `Log.x()` /
@@ -914,7 +915,7 @@ def test_nobody_writes_process_text_into_a_log():
     server_sites = 0
     for path in EMIT_SIDE:
         for line in _text(path).splitlines():
-            if not re.search(r"\bprint\(|logging\.|logger\.|\.warn\(|\.info\(", line):
+            if not re.search(r"\b(?:print|flow_log)\(|logging\.|logger\.|\.warn\(|\.info\(", line):
                 continue
             server_sites += 1
             hit = [token for token in banned_server if token in line]

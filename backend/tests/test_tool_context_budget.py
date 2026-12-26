@@ -73,7 +73,8 @@ def test_execute_tool_applies_the_budget_itself(monkeypatch, capsys):
     assert len(out) <= TOOL_OUTPUT_BUDGET, f"execute_tool 没有裁：{len(out)} 字"
     assert "省略" in out
     logged = capsys.readouterr().out
-    assert "chatty" in logged and "截断" in logged, "线上截断了却没人知道，等于凭空少功能"
+    assert "event=output_truncated" in logged and "tool=other" in logged, "截断仍须有诊断"
+    assert "chatty" not in logged, "动态工具名不应被打印"
 
 
 def test_failure_text_is_clipped_too(monkeypatch):

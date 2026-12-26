@@ -78,7 +78,7 @@ def test_missing_tier_hides_the_tool_and_shouts_once(monkeypatch, capsys):
     assert "plan_add" not in {t["function"]["name"] for t in get_available_tools_schema()}
     is_available(info)                          # 再问一次：给模型拼清单每次都问
     captured = capsys.readouterr().out
-    assert captured.count("[Tools][ERROR] plan_add") == 1, captured
+    assert captured.count("[Tools] event=suspension_config_missing tool=plan_add") == 1, captured
 
     monkeypatch.setitem(ex._FREQ_LIMITS, "plan_add", (900.0, 6))
     assert is_available(info) is True, "补齐之后仍然藏着它：降级读的是实时配置，不是导入期算死的"

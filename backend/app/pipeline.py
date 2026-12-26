@@ -20,6 +20,7 @@ from app.tools.registry import get_available_tools_schema
 from app.tools.executor import execute_tool_detailed
 from app.core import stream_events as se
 from app.core.guardrails import RoundGuard
+from app.core.flow_diagnostics import flow_log
 from app.core import approval
 from app.tools.builtin_tools import *
 
@@ -168,7 +169,7 @@ class ChatPipeline:
                     self._append_system(
                         messages, "以下是用户相关的历史信息（可能有用）：\n" + "\n".join(lines))
         except Exception as e:
-            print(f"记忆检索失败（不影响主流程）: {e}")
+            print(f"记忆检索失败（不影响主流程，{type(e).__name__}）")
 
         try:
             # 读的是**这个调用者自己**那份偏好摘要。偏好原先是一份全站共享的
@@ -179,7 +180,7 @@ class ChatPipeline:
                 self._append_system(
                     messages, "根据用户历史反馈得到的偏好，请遵循：\n" + preference)
         except Exception as e:
-            print(f"偏好读取失败（不影响主流程）: {e}")
+            print(f"偏好读取失败（不影响主流程，{type(e).__name__}）")
 
         return messages, used_ids
 
@@ -250,6 +251,7 @@ class ChatPipeline:
                         try:
                             args = json.loads(tool_call.function.arguments)
                         except (ValueError, TypeError) as e:
+                            flow_log("pipeline", "invalid_arguments", tool=name, round_no=turn + 1)
                             msgs.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
@@ -259,6 +261,7 @@ class ChatPipeline:
                         # v0.31 护栏：执行前检查（重复检测 + 成本上限 + 失败退避）
                         blocked = guard.check(name, args)
                         if blocked:
+                            flow_log("pipeline", "tool_blocked", tool=name, round_no=turn + 1)
                             msgs.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
@@ -272,6 +275,7 @@ class ChatPipeline:
                         # 聊天审批口径与流式相同，非流式只回填消息与 trace。
                         gate = approval.prepare_chat_approval(name, args, self.user_id)
                         if gate is not None:
+                            flow_log("pipeline", "approval_blocked", tool=name, round_no=turn + 1)
                             msgs.append({
                                 "role": "tool",
                                 "tool_call_id": tool_call.id,
@@ -282,7 +286,7 @@ class ChatPipeline:
                                     tool_call.id, name, _tool_label(name, args),
                                     False, gate.message, elapsed_ms=0, truncated=False))
                             continue
-                        print(f"[Pipeline] 调用工具: {name}({args})")
+                        flow_log("pipeline", "tool_dispatch", tool=name, round_no=turn + 1)
                         label = _tool_label(name, args)
                         # 工单 #76a：两支都产出 ToolOutcome —— 记账判据只许读结构化那一格
                         # （outcome.suspended，执行器在 `ToolOutcome` 上统一赋值的那一格）。
@@ -293,6 +297,9 @@ class ChatPipeline:
                         # 护栏：记录结果（三态：成功 / 失败 / 挂起，挂起不进退避算术）
                         guard.record_outcome(name, ok=bool(outcome.ok),
                                              suspended=bool(outcome.suspended))
+                        flow_log("pipeline", "tool_finished", tool=name, round_no=turn + 1,
+                                 outcome="suspended" if outcome.suspended else
+                                 "succeeded" if outcome.ok else "failed")
                         # R2 工具输出预算闸：单轮累计超限时截断并告知
                         already_trunc = bool(outcome.truncated)
                         result, budget_trunc = guard.clip_output(str(result), already_trunc)
@@ -352,4 +359,4 @@ class ChatPipeline:
             self.memory.add_memory(self.user_id, signal.quote,
                                    metadata={"kind": signal.kind, "scope": signal.scope})
         except Exception as e:
-            print(f"记忆保存失败: {e}")
+            print(f"记忆保存失败（{type(e).__name__}）")

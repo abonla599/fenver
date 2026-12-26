@@ -15,6 +15,7 @@ from app.core.provider_continuity import resolve_call_provider, require_current_
 from app.core.providers import store, build_client, scrub_secrets, thinking_kwargs_for
 from app.core import usage
 from app.core.guardrails import RoundGuard
+from app.core.flow_diagnostics import flow_log
 from app.tools.executor import execute_tool_detailed
 from app.tools.registry import get_available_tools_schema
 
@@ -33,10 +34,7 @@ class ReActAgent:
         self,
         model: str = None,
         max_turns: int = 10,
-        # 默认关。这些 print 会把模型回复原文、工具入参与工具结果整段写进 stdout，
-        # 而桌面版部署里 stdout 就是 EXE 旁的日志文件：里面躺着用户查询的内容和
-        # 带路径的参数，却没有人订阅读它。判据是"开着才响"，不是"写着好看"——
-        # 需要看的时候 `ReActAgent(verbose=True)` 一行就回来，删掉反而两失。
+        # 默认关；调试也只记录固定阶段、次数、状态及安全操作标签，不输出任务原文。
         verbose: bool = False
     ):
         """
@@ -44,7 +42,7 @@ class ReActAgent:
         Args:
             model: provider id（或旧式模型名）；留空 = 用setDefault的那份配置。
             max_turns: 最大思考-行动轮次
-            verbose: 是否打印详细日志
+            verbose: 是否打印最小化运行阶段日志
         """
         self.model = model
         self.max_turns = max_turns
@@ -106,8 +104,7 @@ class ReActAgent:
         messages.append({"role": "user", "content": task})
 
         if self.verbose:
-            print(f"[ReActAgent] 开始执行任务: {task}")
-            print(f"[ReActAgent] 最大轮次: {self.max_turns}, 最大时长: {max_duration}秒")
+            flow_log("react", "started", limit=self.max_turns, duration=max_duration)
 
         # --- 记账状态（与 pipeline/streaming 同口径） ---
         billed = empty_usage()
@@ -122,7 +119,7 @@ class ReActAgent:
                 if elapsed_time > max_duration:
                     timeout_msg = f"任务执行超时（已执行{elapsed_time:.1f}秒，超过{max_duration}秒限制）。以下是目前已获得的部分结果。"
                     if self.verbose:
-                        print(f"[ReActAgent] ⏰ {timeout_msg}")
+                        flow_log("react", "time_limit", round_no=turn + 1, duration=max_duration)
 
                     try:
                         summary = self._force_summarize(client, provider, messages, task, billed=billed)
@@ -132,8 +129,7 @@ class ReActAgent:
                         return timeout_msg
 
                 if self.verbose:
-                    remaining_time = max_duration - elapsed_time
-                    print(f"[ReActAgent] ====== 第 {turn+1}/{self.max_turns} 轮（剩余{remaining_time:.0f}秒）======")
+                    flow_log("react", "round", round_no=turn + 1, limit=self.max_turns)
 
                 # --- 1. 调用LLM获取响应（原生 tool_calls） ---
                 try:
@@ -165,7 +161,7 @@ class ReActAgent:
                     # 打印回来不是假设，出口先过 scrub_secrets（约束：错误文案不裸走）。
                     error_msg = f"调用LLM出错: {scrub_secrets(str(e))}"
                     if self.verbose:
-                        print(f"[ReActAgent] ❌ {error_msg}")
+                        flow_log("react", "model_error", round_no=turn + 1, error=e)
                     return error_msg
 
                 # --- 2. 检查原生 tool_calls ---
@@ -186,6 +182,8 @@ class ReActAgent:
                         try:
                             tool_args = json.loads(tc.function.arguments)
                         except (ValueError, TypeError) as e:
+                            if self.verbose:
+                                flow_log("react", "invalid_arguments", tool=tool_name, round_no=turn + 1)
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
@@ -194,8 +192,7 @@ class ReActAgent:
                             continue
 
                         if self.verbose:
-                            print(f"[ReActAgent] 🔧 调用工具: {tool_name}")
-                            print(f"[ReActAgent] 参数: {json.dumps(tool_args, ensure_ascii=False)}")
+                            flow_log("react", "tool_candidate", tool=tool_name, round_no=turn + 1)
 
                         # v0.31 护栏：执行前检查（成本上限 + 重复检测 + 失败退避）。
                         # 与两条聊天路径同一口径，接在同一个 RoundGuard 上。
@@ -203,7 +200,7 @@ class ReActAgent:
                             tool_name, tool_args if isinstance(tool_args, dict) else {})
                         if guard_blocked:
                             if self.verbose:
-                                print(f"[ReActAgent] 🚫 护栏拦下 {tool_name}: {guard_blocked}")
+                                flow_log("react", "tool_blocked", tool=tool_name, round_no=turn + 1)
                             messages.append({
                                 "role": "tool",
                                 "tool_call_id": tc.id,
@@ -216,6 +213,8 @@ class ReActAgent:
                             # 没带票据的 execute_code 会被执行器直接拒掉。ReAct 这条路
                             # 是同步跑完就返回的，装不下"等用户点确认"这个交互，
                             # 所以这里如实告诉模型改用聊天路径，而不是替用户批准。
+                            if self.verbose:
+                                flow_log("react", "tool_dispatch", tool=tool_name, round_no=turn + 1)
                             outcome = execute_tool_detailed(tool_name, tool_args, user_id=user_id)
                             tool_result = outcome.text   # #76a：给模型的文本仍取 .text 那一格
                             # #76b：成败与挂起都读结构化那两格（outcome.ok / outcome.suspended，
@@ -223,12 +222,14 @@ class ReActAgent:
                             # 两处承重：`_settle_suspension` 的出口判定、`clip_for_model` 的保头截断。
                             guard.record_outcome(tool_name, ok=bool(outcome.ok), suspended=bool(outcome.suspended))
                             if self.verbose:
-                                print(f"[ReActAgent] ✅ 工具结果: {str(tool_result)[:200]}...")
+                                flow_log("react", "tool_finished", tool=tool_name, round_no=turn + 1,
+                                         outcome="suspended" if outcome.suspended else
+                                         "succeeded" if outcome.ok else "failed")
                         except Exception as e:
                             tool_result = f"工具执行错误: {str(e)}"
                             guard.record_outcome(tool_name, False)
                             if self.verbose:
-                                print(f"[ReActAgent] ❌ {tool_result}")
+                                flow_log("react", "tool_error", tool=tool_name, round_no=turn + 1, error=e)
 
                         # 单轮累计输出预算闸（与 executor 的 per-call 4000 互补）。
                         tool_result, _ = guard.clip_output(str(tool_result))
@@ -240,12 +241,12 @@ class ReActAgent:
                 else:
                     # --- 没有工具调用，视为最终答案 ---
                     if self.verbose:
-                        print(f"[ReActAgent] 🎯 获得最终答案")
+                        flow_log("react", "final_answer", round_no=turn + 1)
                     return msg.content or "（模型未返回内容）"
 
             # --- 达到最大轮次，强制总结 ---
             if self.verbose:
-                print(f"[ReActAgent] ⚠️ 达到最大轮次 {self.max_turns}，强制总结")
+                flow_log("react", "round_limit", limit=self.max_turns)
 
             try:
                 return self._force_summarize(client, provider, messages, task, billed=billed)

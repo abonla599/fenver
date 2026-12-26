@@ -6,6 +6,7 @@ from collections import defaultdict
 from typing import NamedTuple, Optional
 
 from app.tools.registry import tools_registry
+from app.core.flow_diagnostics import flow_log
 from app.tools.invocation_arguments import prepare_model_arguments
 from app.tools.response import ToolResponse, ToolSuspended
 
@@ -173,16 +174,14 @@ def suspend_ready_for_model(tool_name: str) -> bool:
     try:
         gaps = suspend_config_gaps(tool_name)
     except Exception as e:
-        print(f"⚠️ 挂起配套检查失败，按可用处理：{tool_name}: {e}")
+        flow_log("executor", "suspension_config_error", tool=tool_name, error=e)
         return True
     if not gaps:
         return True
     key = (tool_name, tuple(gaps))
     if key not in _gap_reports:
         _gap_reports.add(key)
-        print(f"❌ [Tools][ERROR] {tool_name} 声明了 suspends 却缺配套：{'、'.join(gaps)}。"
-              "这一版把它按不可用处理（available()=False，模型看不见它），补齐之前不跑它；"
-              "这里不抛异常是刻意的——导入期一抛，现网启动就死。")
+        flow_log("executor", "suspension_config_missing", tool=tool_name, count=len(gaps))
     return False
 
 
@@ -315,8 +314,7 @@ def execute_tool_detailed(tool_name: str, arguments: dict,
     truncated = len(clipped) != len(raw)
     elapsed_ms = int((time.monotonic() - start) * 1000)
     if truncated:
-        print(f"[Tools] {tool_name} 输出 {len(raw)} 字，超出 {TOOL_OUTPUT_BUDGET} 字预算，"
-              f"已截断后再发给模型")
+        flow_log("executor", "output_truncated", tool=tool_name, limit=TOOL_OUTPUT_BUDGET)
     suspended = bool(getattr(response, "suspended", False))
     suspension = None
     if suspended:
@@ -519,7 +517,7 @@ def _dispatch(tool_name: str, arguments: dict, user_id: str = None,
     # 上百个容器。schema 是模型能碰的唯一契约。
     prepared = prepare_model_arguments(arguments, info, user_id)
     if prepared.dropped:
-        print(f"[Tools] {tool_name} 收到 schema 外的参数 {prepared.dropped}，已丢弃")
+        flow_log("executor", "arguments_dropped", tool=tool_name, count=len(prepared.dropped))
     if prepared.missing_owner:
         return _ret(ToolResponse(False, error="缺少身份：这条工具只查得到某个具体人的数据",
                                  hint="请从已登录的会话里调用"), ran=False)
