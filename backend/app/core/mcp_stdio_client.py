@@ -1007,9 +1007,13 @@ class MCPStdioClient:
                 continue
             self._stderr_window_bytes += size
             self._stats["stderr_lines"] += 1
-            self._stderr_ring.append(text)
+            # stderr is arbitrary third-party content: a credential-pattern
+            # sanitizer is not a privacy boundary. Keep only a fixed diagnostic
+            # marker and bounded counters; neither ring nor process logs should
+            # retain a user's query, identifiers, tool output or exception text.
+            self._stderr_ring.append("line_received")
             with contextlib.suppress(Exception):
-                logger.info("mcp stdio stderr: %s", text)
+                logger.info("mcp stdio stderr: line received")
 
     # ------------------------------------------------------------------ 终止/失败
 

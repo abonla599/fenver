@@ -733,10 +733,9 @@ def test_stderr_sanitizer_hides_each_credential_shape_and_keeps_the_label(label,
 
 
 def test_stderr_thread_logs_only_sanitized_lines(caplog):
-    """接线锁：``_stderr_main`` 必须把 ``_sanitize_stderr_line`` 的产物交给 logger。
+    """接线锁：只留下固定事件，不把第三方 stderr 正文抄入日志或环形缓冲。
 
-    只测脱敏函数本体锁不住「调用被拆掉」：这里直接跑 stderr 线程函数，喂四类形状，
-    判「日志里有标签、没有原值」。拆掉那一行调用就会把明文写进日志，本用例当场红。
+    脱敏函数本体仍有独立用例；这里更强地要求日志/缓冲连密钥标签和正文也不保留。
     """
     tokens = {
         "Bearer ": "Bearer " + "H" * 24,
@@ -754,13 +753,42 @@ def test_stderr_thread_logs_only_sanitized_lines(caplog):
 
     assert client.stats["stderr_lines"] == len(lines), "stderr 线程没把每行都走完"
     logged = "\n".join(r.getMessage() for r in caplog.records)
-    assert "***" in logged, f"logger 里没有打码记号：{logged!r}"
-    for label, token in tokens.items():
-        assert token not in logged, f"{label} 的密钥原值进了日志"
-        assert label in logged, f"{label} 标签被一起吃掉了：{logged!r}"
+    assert logged.splitlines() == ["mcp stdio stderr: line received"] * len(lines)
+    assert list(client._stderr_ring) == ["line_received"] * len(lines)
     ring = "\n".join(client._stderr_ring)
     for label, token in tokens.items():
-        assert token not in ring, f"{label} 的密钥原值进了 stderr 环形缓冲"
+        assert token not in logged and token not in ring
+        assert label not in logged and label not in ring
+
+
+def test_stderr_thread_never_retains_arbitrary_private_text(caplog):
+    """A provider can print ordinary private text without a recognizable credential."""
+    marker = "synthetic_private_conversation_stderr_marker"
+    private_name = "synthetic_private_user_identifier"
+    lines = [f"{marker} {private_name}".encode(), b"\xff" + marker.encode()]
+    client = MCPStdioClient(spawner=lambda: None)
+    client._proc = types.SimpleNamespace(stderr=io.BytesIO(b"\n".join(lines) + b"\n"))
+    caplog.set_level(logging.INFO, logger="app.core.mcp_stdio")
+    client._stderr_main()
+    assert client.stats["stderr_lines"] == len(lines)
+    logged = "\n".join(r.getMessage() for r in caplog.records)
+    ring = "\n".join(client._stderr_ring)
+    assert marker not in logged and private_name not in logged
+    assert marker not in ring and private_name not in ring
+    assert "mcp stdio stderr" in logged
+
+
+def test_stderr_fixed_diagnostic_respects_existing_output_budget(caplog, monkeypatch):
+    from app.core import mcp_stdio_client as mod
+    monkeypatch.setattr(mod, "STDERR_BYTES_PER_MINUTE", 10)
+    client = MCPStdioClient(spawner=lambda: None)
+    client._proc = types.SimpleNamespace(stderr=io.BytesIO(b"abcde\nfghij\nklmno\n"))
+    caplog.set_level(logging.INFO, logger="app.core.mcp_stdio")
+    client._stderr_main()
+    assert client.stats["stderr_lines"] == 2
+    assert client.stats["stderr_dropped_bytes"] == 5
+    assert list(client._stderr_ring) == ["line_received", "line_received"]
+    assert [r.getMessage() for r in caplog.records] == ["mcp stdio stderr: line received"] * 2
 
 
 def test_close_can_cancel_a_real_full_unread_stdin_pipe(tmp_path, monkeypatch):
