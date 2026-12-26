@@ -148,6 +148,44 @@ class RelayQueueBucketsTest {
         assertEquals(listOf(b.copy(text = "changed"), c), q.items("one"))
     }
 
+    @Test fun idleLifecyclePauseCannotPoisonFreshConversationSend() {
+        val q = queue()
+        // ChatUi stops while no message is waiting; the next foreground turn
+        // is a fresh user command, not an uncertain or retained old intent.
+        q.pause("active")
+        assertFalse(q.isPaused("active"))
+        assertTrue(q.enqueue("active", a))
+        assertFalse(q.isPaused("active"))
+        assertTrue(q.takeHead("active", a))
+    }
+
+    @Test fun realPendingPauseSurvivesNewMessagesButNeverLeaksAfterDrain() {
+        val q = queue()
+        assertTrue(q.enqueue("active", a))
+        q.pause("active")
+        assertTrue(q.enqueue("active", b))
+        assertTrue(q.isPaused("active"))
+        assertTrue(q.enqueue("other", c))
+        assertFalse(q.isPaused("other"))
+        assertTrue(q.takeHead("active", a))
+        assertTrue(q.isPaused("active"))
+        assertTrue(q.take("active", b))
+        assertFalse(q.isPaused("active"))
+        assertTrue(q.enqueue("active", c))
+        assertFalse(q.isPaused("active"))
+        q.pause("active")
+        q.delete("active", c.id)
+        assertFalse(q.isPaused("active"))
+        assertTrue(q.enqueue("active", a))
+        assertFalse(q.isPaused("active"))
+        assertTrue(q.takeHead("active", a))
+        // An exact failed dispatch restored from preflight must still pause.
+        q.retain("active", a)
+        assertTrue(q.isPaused("active"))
+        assertEquals(listOf(a), q.items("active"))
+        assertEquals(listOf(c), q.items("other"))
+    }
+
     @Test fun badIndexMissingItemAndStaleBucketDoNotMutateQueue() {
         val q = queue()
         listOf(a, b, c).forEach { q.enqueue("one", it) }

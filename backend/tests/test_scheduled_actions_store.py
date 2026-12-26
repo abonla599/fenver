@@ -1,6 +1,7 @@
 """Real persisted scheduler/receipts, with no external API calls."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 import threading
 import subprocess
 import sys
@@ -429,7 +430,9 @@ with store.lock:
     claim = store._claim(sys.argv[3], manual=True, request_id=sys.argv[4])
 assert claim["last_run"]["status"] == "running"
 os._exit(23)
-""", store.file, sa._iso(clock()), aid, request], capture_output=True, timeout=15)
+""", store.file, sa._iso(clock()), aid, request],
+                           cwd=Path(__file__).resolve().parents[1],
+                           capture_output=True, timeout=15)
     assert child.returncode == 23, child.stderr.decode(errors="replace")
     reopened = sa.ScheduledActions(store.file, clock=clock)
     result = reopened.run_now("owner", aid, sid, sessions, active, request,

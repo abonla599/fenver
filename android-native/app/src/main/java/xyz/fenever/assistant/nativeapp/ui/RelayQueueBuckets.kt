@@ -10,8 +10,18 @@ internal class RelayQueueBuckets<T>(
 ) {
     fun items(key: String): List<T> = queues[key].orEmpty()
     fun isPaused(key: String): Boolean = paused[key] == true
-    fun pause(key: String) { paused[key] = true }
-    fun resume(key: String) { paused[key] = false }
+    // A pause belongs to existing pending intents, not to future messages.
+    // In particular, an idle ON_STOP must not poison the next foreground turn.
+    fun pause(key: String) {
+        if (items(key).isNotEmpty()) paused[key] = true else paused.remove(key)
+    }
+    fun resume(key: String) { paused.remove(key) }
+    private fun replaceItems(key: String, next: List<T>) {
+        if (next.isEmpty()) {
+            queues.remove(key)
+            paused.remove(key)
+        } else queues[key] = next
+    }
     fun enqueue(key: String, item: T): Boolean {
         val items = items(key)
         // A queued intent has one identity within its conversation. Repeated
@@ -29,13 +39,13 @@ internal class RelayQueueBuckets<T>(
     fun takeHead(key: String, expected: T): Boolean {
         val items = items(key)
         if (items.firstOrNull() != expected) return false
-        queues[key] = items.drop(1)
+        replaceItems(key, items.drop(1))
         return true
     }
     fun take(key: String, expected: T): Boolean {
         val items = items(key)
         if (expected !in items) return false
-        queues[key] = items.filter { id(it) != id(expected) }
+        replaceItems(key, items.filter { id(it) != id(expected) })
         return true
     }
     /** Commit a user reorder only if the entire rendered queue is still current.
@@ -68,7 +78,7 @@ internal class RelayQueueBuckets<T>(
     }
     fun delete(key: String, itemId: String) {
         val rest = items(key).filter { id(it) != itemId }
-        if (rest.isEmpty()) queues.remove(key) else queues[key] = rest
+        replaceItems(key, rest)
     }
     fun clear() { queues.clear(); paused.clear() }
 }
