@@ -19,8 +19,8 @@ def test_attachment_only_messages_have_native_long_press_and_bounded_preview():
     assert "onTap" not in gesture
     dialog = P.split("private fun MessageActionsDialog(", 1)[1].split("private fun MessageMenuAction(", 1)[0]
     assert "if (m.content.isNotEmpty()) {" in dialog
-    assert 'MessageMenuAction("复制", onClick = onCopy)' in dialog
-    assert 'MessageMenuAction("选择文本", onClick = onSelect)' in dialog
+    assert 'MessageMenuAction("复制", icon = FenverIcon.Copy, onClick = onCopy)' in dialog
+    assert 'MessageMenuAction("选择文本", icon = FenverIcon.SelectText, onClick = onSelect)' in dialog
     assert 'MessageMenuAction("回复", enabled = supported && !streaming' in dialog
     preview = P.split("internal fun AttPreview(", 1)[1].split("private fun decodeAttachmentPreview", 1)[0]
     assert "Text(a.name," in preview and "maxLines = 1, overflow = TextOverflow.Ellipsis" in preview

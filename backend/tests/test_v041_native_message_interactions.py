@@ -25,8 +25,8 @@ def test_completed_message_menu_and_text_selection():
     row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     gesture = row.split("val messageGesture =", 1)[1].split("else Modifier", 1)[0]
     assert "if (active && !editing)" in gesture
-    assert ".messageLongPress(m.localId) { menuOpen = true }" in gesture
-    assert 'onLongClick(label = "消息操作") { menuOpen = true; true }' in gesture
+    assert ".messageLongPress(m.localId) { openMenuCurrent() }" in gesture
+    assert 'onLongClick(label = "消息操作") { openMenu() }' in gesture
     assert "onClick =" not in gesture and "onTap =" not in gesture
     for action in ('MessageMenuAction(', 'ToolBtn("更多")', 'ToolBtn("复制")', 'ToolBtn(copyTip',
                    'ToolBtn("重新生成"', 'ToolBtn(icon = FenverIcon.ThumbUp',
@@ -38,9 +38,10 @@ def test_completed_message_menu_and_text_selection():
     assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
     assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog
     assert 'if (mine && editing) {' in row
-    assert row.count("menuOpen = true") == 2
+    assert row.count("menuAnchor = anchor") == 1
+    assert "anchorTracker.snapshot(" in row and "rememberUpdatedState(newValue = { openMenu() })" in row
     assert row.count(".then(messageGesture)") == 2
-    assert "WorkspaceResponse(messageGesture)" in row
+    assert "WorkspaceResponse(messageGesture.then(bodyAnchor))" in row
     assert "if (active && menuOpen && !editing)" in row
     assert 'MessageMenuAction("复制"' in dialog
     assert 'MessageMenuAction("选择文本"' in dialog
@@ -83,7 +84,7 @@ def test_assistant_bubble_is_shared_and_content_bounded():
     assert "fillMaxWidth()" not in bubble
     row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     assert "color = scheme.surfaceVariant" in row
-    assert row.index("TracePanel(m.trace") < row.index("WorkspaceResponse(messageGesture)")
+    assert row.index("TracePanel(m.trace") < row.index("WorkspaceResponse(messageGesture.then(bodyAnchor))")
     assert "RichText(m.content, scheme.onSurface)" in row
     stream = PRESENTATION.split("internal fun StreamingBubble(", 1)[1].split("private fun TraceThinkingNow", 1)[0]
     assert stream.index("TracePanel(trace") < stream.index("WorkspaceResponse {")
@@ -92,13 +93,13 @@ def test_assistant_bubble_is_shared_and_content_bounded():
 
 def test_message_menu_focuses_real_message_and_retains_scoped_actions():
     dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
-    assert "Dialog(onDismissRequest = onClose)" in dialog
-    assert "FocusedMessagePreview(m.role, m.content, m.attachments.size)" in dialog
+    assert "AnchoredMessageFocus(anchor, mine = m.role == \"user\", onClose = onClose" in dialog
+    assert "FocusedMessagePreview(m, thumbnailCache, thumbnailIdentity, thumbnailCurrent)" in dialog
     assert "MESSAGE_REACTIONS.forEach" in dialog
     assert "enabled = supported && !reactionPending" in dialog
-    assert 'MessageMenuAction("回复", enabled = supported && !streaming, onClick = onReply)' in dialog
-    assert 'MessageMenuAction("复制", onClick = onCopy)' in dialog
-    assert 'MessageMenuAction("选择文本", onClick = onSelect)' in dialog
+    assert 'MessageMenuAction("回复", enabled = supported && !streaming, icon = FenverIcon.Reply, onClick = onReply)' in dialog
+    assert 'MessageMenuAction("复制", icon = FenverIcon.Copy, onClick = onCopy)' in dialog
+    assert 'MessageMenuAction("选择文本", icon = FenverIcon.SelectText, onClick = onSelect)' in dialog
     assert "heightIn(min = 48.dp)" in dialog
     assert "role = Role.Button" in dialog
     assert 'Text("消息操作"' not in dialog

@@ -49,7 +49,7 @@ enum class FenverIcon {
     Camera, Mic, Keyboard, Plus, ArrowUp, ArrowDown, Stop, Pause, Play, Image, File,
     ChevronDown, ChevronRight, ChevronLeft, ChevronDoubleLeft, ChevronDoubleRight,
     VoiceWave, Menu, TraceEye, StepDone, StepFailed, StepBusy, ThinkingDots,
-    Close, Check, ThumbUp, ThumbDown, Trash, Edit,
+    Close, Check, ThumbUp, ThumbDown, Trash, Edit, Reply, Copy, SelectText,
     Settings, Profile, ModelService, Model, Memory, Schedule, Reminder, Haptic,
     Notification, ClearCache, Info, Refresh, Moon, Mail, OpenExternal,
     License, ServiceAddress, Logout, SwapAccounts, PasswordKey, Export,
@@ -103,6 +103,20 @@ private fun DrawScope.drawFenverIcon(kind: FenverIcon, tint: Color,
         FenverIcon.ThumbDown -> drawThumbDown(tint, k, sw)
         FenverIcon.Trash -> drawTrash(tint, k, sw)
         FenverIcon.Edit -> drawEdit(tint, k, sw)
+        FenverIcon.Reply -> {
+            poly(tint, sw, k, 9f to 5f, 3.8f to 10.2f, 9f to 15.4f)
+            poly(tint, sw, k, 4.2f to 10.2f, 15f to 10.2f, 20f to 15f, 20f to 18.5f)
+        }
+        FenverIcon.Copy -> {
+            bevelFrame(tint, sw, k, 8f, 7f, 20f, 21f)
+            poly(tint, sw, k, 4f to 16.8f, 4f to 3f, 15.8f to 3f)
+        }
+        FenverIcon.SelectText -> {
+            bevelFrame(tint, sw, k, 4f, 3f, 20f, 21f)
+            seg(tint, sw, k, 8f to 9f, 16f to 9f)
+            seg(tint, sw, k, 8f to 13f, 16f to 13f)
+            seg(tint, sw, k, 8f to 17f, 12f to 17f)
+        }
         FenverIcon.Settings -> drawSettings(tint, k, sw)
         FenverIcon.Profile -> drawProfile(tint, k, sw)
         FenverIcon.ModelService -> drawModelService(tint, k, sw)

@@ -89,5 +89,5 @@ def test_post_send_task_picker_reads_only_then_uses_same_exact_receipt_write():
     assert "rows.count { it.messageRef == ref } == 1" in source
     assert "canonicalReceiptRef(ref)" in source and "LocalSendPhase.CANONICAL" in source
     menu = (UI / "ui/ConversationPresentation.kt").read_text()
-    assert 'MessageMenuAction("补充到任务", enabled = supported, onClick = action)' in menu
+    assert 'MessageMenuAction("补充到任务", enabled = supported, icon = FenverIcon.Plus, onClick = action)' in menu
     assert "onSupplementExisting?.let" in menu

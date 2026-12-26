@@ -32,7 +32,7 @@ def test_scroll_owns_movement_and_real_long_press_owns_only_after_hold():
     assert "if (phase == MessagePressState.CANCELLED) break" in PRESS
     assert "if (phase == MessagePressState.MENU_OPENED) change.consume()" in PRESS
     assert ".consume(" not in TIME
-    assert ".messageLongPress(m.localId) { menuOpen = true }" in PRESENTATION
-    assert 'onLongClick(label = "消息操作") { menuOpen = true; true }' in PRESENTATION
+    assert ".messageLongPress(m.localId) { openMenuCurrent() }" in PRESENTATION
+    assert 'onLongClick(label = "消息操作") { openMenu() }' in PRESENTATION
     assert "Modifier.messageLongPress(item.id to item.text)" in PENDING
     assert 'onLongClick(label = "待发送消息操作") { menuOpen = true; true }' in PENDING

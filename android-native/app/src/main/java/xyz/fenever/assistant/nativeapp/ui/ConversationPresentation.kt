@@ -51,12 +51,16 @@ import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
@@ -124,7 +128,31 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
     val scheme = MaterialTheme.colorScheme
     val clipboard = LocalClipboardManager.current
     var draft by remember(editing) { mutableStateOf(seedDraft ?: m.content) }
-    var menuOpen by remember(m.localId, active) { mutableStateOf(false) }
+    val anchorTracker = remember(m.localId, active) { MessageFocusAnchorTracker() }
+    val anchorView = LocalView.current
+    val haptic = LocalHapticFeedback.current
+    var menuAnchor by remember(m.localId, active, editing, m.messageRef, m.content, m.attachments) {
+        mutableStateOf<FocusRect?>(null)
+    }
+    val menuOpen = menuAnchor != null
+    fun openMenu(): Boolean {
+        if (!active || editing) return false
+        val anchor = anchorTracker.snapshot(m.content.isNotEmpty() || m.attachments.isEmpty(),
+            m.attachments.isNotEmpty()) ?: return false
+        if (menuAnchor != null) return true
+        menuAnchor = anchor
+        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        return true
+    }
+    fun closeMenu() { menuAnchor = null }
+    // Preserve the layout slot while the same content is rendered in the focus
+    // window. This prevents a second, dim duplicate when the bubble must move.
+    val bodyAnchor = Modifier.onGloballyPositioned {
+        anchorTracker.body = it.focusScreenRect(anchorView)
+    }.graphicsLayer { alpha = if (menuOpen) 0f else 1f }
+    val attachmentAnchor = Modifier.onGloballyPositioned {
+        anchorTracker.attachments = it.focusScreenRect(anchorView)
+    }.graphicsLayer { alpha = if (menuOpen) 0f else 1f }
     var selectionOpen by remember(m.localId, active) { mutableStateOf(false) }
     fun copyText() {
         val ok = runCatching { clipboard.setText(AnnotatedString(m.content)); true }.getOrDefault(false)
@@ -133,10 +161,11 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
     // The menu is intentionally long-press only: a tap simply leaves the message alone.
     // Feed pointer and accessibility long-click into the same state, without a fake click.
     // Slop-aware long press also retires an unconsumed timestamp reveal drag.
+    val openMenuCurrent by rememberUpdatedState(newValue = { openMenu() })
     val messageGesture = if (active && !editing) Modifier
-        .messageLongPress(m.localId) { menuOpen = true }
+        .messageLongPress(m.localId) { openMenuCurrent() }
         .semantics(mergeDescendants = true) {
-            onLongClick(label = "消息操作") { menuOpen = true; true }
+            onLongClick(label = "消息操作") { openMenu() }
         } else Modifier
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
     Column(Modifier.weight(1f),
@@ -183,7 +212,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
                 // An attachment-only message has a real interactive preview,
                 // not an empty text bubble whose long-press target is invisible.
                 if (m.content.isNotEmpty() || m.attachments.isEmpty()) FenverCard(
-                    modifier = Modifier.widthIn(max = 320.dp).then(messageGesture),
+                    modifier = Modifier.widthIn(max = 320.dp).then(messageGesture).then(bodyAnchor),
                     color = scheme.surfaceVariant,
                     shape = RoundedCornerShape(24.dp),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -195,7 +224,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
                 // 过程面板仍在正文上方，保持独立点击和滚动，不属于气泡的长按区域。
                 if (m.trace.isNotEmpty())
                     TracePanel(m.trace, m.traceExpanded, null, onToggleTrace, onOpenUrl)
-                WorkspaceResponse(messageGesture) {
+                WorkspaceResponse(messageGesture.then(bodyAnchor)) {
                     RichText(m.content, scheme.onSurface)
                 }
             }
@@ -203,7 +232,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         // .msg-atts：图片缩略（≤240×168，圆角 10 描边）或 📄 胶囊；只挂在用户侧
         if (m.attachments.isNotEmpty()) {
             Row(Modifier.widthIn(max = if (mine) 320.dp else 560.dp)
-                .heightIn(min = 48.dp).then(messageGesture)
+                .heightIn(min = 48.dp).then(messageGesture).then(attachmentAnchor)
                 .padding(horizontal = 4.dp).horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -245,20 +274,23 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         })
     }
     if (active && menuOpen && !editing) {
-        MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
-            feedbackAvailable, feedbackEnabled,
-            onReply = { menuOpen = false; onReply() },
-            onSupplementExisting = onSupplementExisting?.let { action ->
-                { menuOpen = false; action() }
-            },
-            onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
-            onClose = { menuOpen = false },
-            onSelect = { menuOpen = false; selectionOpen = true },
-            onCopy = { menuOpen = false; copyText() },
-            onEdit = { menuOpen = false; onStartEdit() },
-            onDelete = { menuOpen = false; onDelete() },
-            onRegen = { menuOpen = false; onRegen() },
-            onFeedback = { rating -> menuOpen = false; onFeedback(rating) })
+        menuAnchor?.let { anchor ->
+            MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
+                feedbackAvailable, feedbackEnabled, anchor,
+                thumbnailCache, thumbnailIdentity, thumbnailCurrent,
+                onReply = { closeMenu(); onReply() },
+                onSupplementExisting = onSupplementExisting?.let { action ->
+                    { closeMenu(); action() }
+                },
+                onReaction = { emoji -> closeMenu(); onReaction(emoji) },
+                onClose = ::closeMenu,
+                onSelect = { closeMenu(); selectionOpen = true },
+                onCopy = { closeMenu(); copyText() },
+                onEdit = { closeMenu(); onStartEdit() },
+                onDelete = { closeMenu(); onDelete() },
+                onRegen = { closeMenu(); onRegen() },
+                onFeedback = { rating -> closeMenu(); onFeedback(rating) })
+        }
     }
     if (active && selectionOpen && !editing) {
         Dialog(onDismissRequest = { selectionOpen = false }) {
@@ -282,6 +314,9 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
                                  isLastAssistant: Boolean, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
+                                 anchor: FocusRect,
+                                 thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                                 thumbnailIdentity: RenewalIdentity, thumbnailCurrent: () -> Boolean,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onSupplementExisting: (() -> Unit)?,
                                  onClose: () -> Unit, onSelect: () -> Unit,
@@ -290,33 +325,31 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                                  onFeedback: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val supported = !m.transient && !m.messageRef.isNullOrBlank()
-    // The native dialog dims and blocks the conversation underneath. Keep the selected
-    // message visible, not a detached wall of buttons. Back or an outside tap dismisses it.
-    Dialog(onDismissRequest = onClose) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-            horizontalAlignment = if (m.role == "user") Alignment.End else Alignment.Start,
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Surface(shape = RoundedCornerShape(28.dp), color = scheme.surface,
+    AnchoredMessageFocus(anchor, mine = m.role == "user", onClose = onClose,
+        reaction = {
+            Surface(shape = RoundedCornerShape(28.dp), color = scheme.surfaceVariant,
                 border = BorderStroke(1.dp, scheme.outline)) {
                 Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 2.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     MESSAGE_REACTIONS.forEach { emoji ->
-                        ToolBtn(emoji, on = m.reaction == emoji,
+                        FocusReactionButton(emoji, chosen = m.reaction == emoji,
                             enabled = supported && !reactionPending) { onReaction(emoji) }
                     }
                 }
             }
-            FocusedMessagePreview(m.role, m.content, m.attachments.size)
-            Surface(shape = RoundedCornerShape(18.dp), color = scheme.surface,
+        },
+        bubble = { FocusedMessagePreview(m, thumbnailCache, thumbnailIdentity, thumbnailCurrent) },
+        menu = {
+            Surface(shape = RoundedCornerShape(18.dp), color = scheme.surfaceVariant,
                 border = BorderStroke(1.dp, scheme.outline)) {
-                Column(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
-                    MessageMenuAction("回复", enabled = supported && !streaming, onClick = onReply)
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 2.dp)) {
+                    MessageMenuAction("回复", enabled = supported && !streaming, icon = FenverIcon.Reply, onClick = onReply)
                     onSupplementExisting?.let { action ->
-                        MessageMenuAction("补充到任务", enabled = supported, onClick = action)
+                        MessageMenuAction("补充到任务", enabled = supported, icon = FenverIcon.Plus, onClick = action)
                     }
                     if (m.content.isNotEmpty()) {
-                        MessageMenuAction("复制", onClick = onCopy)
-                        MessageMenuAction("选择文本", onClick = onSelect)
+                        MessageMenuAction("复制", icon = FenverIcon.Copy, onClick = onCopy)
+                        MessageMenuAction("选择文本", icon = FenverIcon.SelectText, onClick = onSelect)
                     }
                     if (m.role == "user" && !m.transient) {
                         MessageMenuAction("编辑", enabled = !streaming, icon = FenverIcon.Edit, onClick = onEdit)
@@ -341,7 +374,19 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                 }
             }
-        }
+        })
+}
+
+@Composable
+private fun FocusReactionButton(emoji: String, chosen: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Box(Modifier.size(48.dp).clip(CircleShape)
+        .background(if (chosen) scheme.primaryContainer else Color.Transparent)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = "表情回应 $emoji"; selected = chosen },
+        contentAlignment = Alignment.Center) {
+        Text(emoji, fontSize = 20.sp, modifier = Modifier.clearAndSetSemantics {}
+            .graphicsLayer { alpha = if (enabled) 1f else 0.38f })
     }
 }
 
@@ -355,25 +400,42 @@ private fun MessageMenuAction(label: String, enabled: Boolean = true,
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
         .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
+        if (icon != null) {
+            FenverIcon(icon, ink, Modifier.size(19.dp))
+            Spacer(Modifier.width(12.dp))
+        }
         Text(label, modifier = Modifier.weight(1f), color = ink,
             style = MaterialTheme.typography.bodyMedium)
-        if (icon != null) FenverIcon(icon, ink)
     }
 }
 
-/** A bounded, truthful preview; do not substitute the current time or fake read receipts. */
+/** Reuse the actual reading bubble styles, not a five-line text excerpt.
+ * Very long content scrolls in the remaining space. Attachments reuse only
+ * the existing scoped cached thumbnail or filename; opening the menu fetches nothing. */
 @Composable
-private fun FocusedMessagePreview(role: String, content: String, attachmentCount: Int) {
+private fun FocusedMessagePreview(m: UiMsg,
+                                  cache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
+                                  identity: RenewalIdentity, current: () -> Boolean) {
     val scheme = MaterialTheme.colorScheme
-    Surface(shape = RoundedCornerShape(20.dp),
-        color = if (role == "user") scheme.surfaceVariant else scheme.surface,
-        border = BorderStroke(1.dp, scheme.outline)) {
-        Column(Modifier.widthIn(max = 320.dp).padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (content.isNotEmpty()) Text(content, maxLines = 5, overflow = TextOverflow.Ellipsis,
-                color = scheme.onSurface, style = MaterialTheme.typography.bodyLarge)
-            if (attachmentCount > 0) Text("$attachmentCount 个附件", color = scheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodySmall)
+    val mine = m.role == "user"
+    Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        horizontalAlignment = if (mine) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (m.content.isNotEmpty() || m.attachments.isEmpty()) {
+            if (mine) FenverCard(color = scheme.surfaceVariant, shape = RoundedCornerShape(24.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)) {
+                Text(m.content, style = MaterialTheme.typography.bodyLarge, color = scheme.onSurface)
+            } else WorkspaceResponse {
+                RichText(m.content, scheme.onSurface)
+            }
+        }
+        if (m.attachments.isNotEmpty()) Row(Modifier.heightIn(min = 48.dp)
+            .padding(horizontal = 4.dp).horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            m.attachments.forEach { attachment ->
+                AttPreview(attachment, cache, identity, eligible = false, current = current)
+            }
         }
     }
 }
@@ -466,10 +528,9 @@ private fun WorkspaceResponse(modifier: Modifier = Modifier,
     val scheme = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(topStart = 6.dp, topEnd = 20.dp,
         bottomStart = 20.dp, bottomEnd = 20.dp)
-    Column(Modifier.widthIn(max = 560.dp).clip(shape)
+    Column(Modifier.then(modifier).widthIn(max = 560.dp).clip(shape)
         .background(scheme.surface, shape)
         .border(BorderStroke(1.dp, scheme.outline), shape)
-        .then(modifier)
         .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
 }
