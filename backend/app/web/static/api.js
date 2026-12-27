@@ -341,7 +341,7 @@ const API = (() => {
     // A displayed task is bound to the account which saw the request. Do not replay a
     // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
     const taskWrite = method === "POST" && (path === "/v1/tasks"
-      || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
+      || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel|followups)$/.test(path));
     const historyWrite = method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages$/.test(path);
     const historyRead = method === "GET" && /^\/v1\/sessions\/[^/]+$/.test(path);
     const scopedWrite = taskWrite || historyWrite || (method === "PUT" && path === "/v1/schedule")
@@ -352,12 +352,20 @@ const API = (() => {
     // The Cookie may have changed in another tab. A new Web request must carry
     // the authenticated owner's captured scope; never omit it on a retry.
     const composerRequest = expectedOwner !== undefined && (
-      (method === "POST" && (path.startsWith("/v1/sessions?model=") || path === "/v1/chat/summarize")) ||
+      (method === "POST" && (path.startsWith("/v1/sessions?model=") || path === "/v1/chat/summarize" || path === "/v1/chat/suggestions")) ||
       historyRead || (method === "GET" && path === "/v1/sessions"));
-    const ownerBound = deviceContext || composerRequest;
+    const followupScope = expectedOwner !== undefined && (
+      (method === "GET" && /^\/v1\/tasks\/[^/]+$/.test(path))
+      || (method === "POST" && /^\/v1\/tasks\/[^/]+\/followups$/.test(path)));
+    const automationChat = (method === "GET" &&
+      (path.startsWith("/v1/automations/proposals?session_id=") ||
+       path.startsWith("/v1/automations?session_id=") ||
+       /^\/v1\/automations\/[0-9a-f-]{36}$/.test(path))) ||
+      (method === "POST" && /^\/v1\/automations\/proposals\/[0-9a-f-]{36}\/confirm$/.test(path));
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        (composerRequest && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -405,6 +413,17 @@ const API = (() => {
       if (outcome === "reauthed") return request(path, { method, body, signal }, true);
     }
     if (!res.ok) throw await parseError(res);
+    if (automationChat && method === "GET") {
+      if (res.status !== 200 || !String(res.headers?.get("Cache-Control") || "")
+          .split(",").some(v => v.trim().toLowerCase() === "no-store")) {
+        throw Object.assign(new Error("计划读取结果未核对"), { status: 502 });
+      }
+      return res.json();
+    }
+    if (automationChat) {
+      if (res.status !== 202) throw Object.assign(new Error("计划确认结果未核对"), { status: 502 });
+      return res.json();
+    }
     if (deviceContext) {
       // Without an explicit no-store receipt, the guarded metadata protocol
       // is not established. Do not adopt a stale or intermediary-cached answer.
@@ -1072,6 +1091,14 @@ const API = (() => {
     // /v1/chat 有 session_id 就往会话历史里落两条消息，而这个动作必须无副作用：
     // 摘要请求本身不该变成用户"说过的话"。判据见 main.py 的 chat_summarize。
     summarize: (payload, expectedOwner) => request("/v1/chat/summarize", { method: "POST", body: payload, expectedOwner }),
+    followUpSuggestions: (payload, expectedOwner, signal) => {
+      // Only the captured, authenticated owner and canonical revision may opt in.
+      if (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)
+          || !/^[0-9a-f]{64}$/.test(payload?.base_revision || "")
+          || !payload.session_id || !payload.message_ref)
+        return Promise.reject(new Error("无法确认追问建议范围"));
+      return request("/v1/chat/suggestions", { method: "POST", body: payload, expectedOwner, signal });
+    },
     streamChat,
     streamRegeneration,
     cancelRegeneration,
@@ -1123,6 +1150,15 @@ const API = (() => {
     confirmApproval: (ticketId, decision) =>
       request("/v1/approval/confirm", { method: "POST",
         body: { ticket_id: ticketId, decision: decision } }),
+    automationChatProposals: (sessionId, expectedOwner, signal) =>
+      request("/v1/automations/proposals?session_id=" + encodeURIComponent(sessionId), { expectedOwner, signal }),
+    automationChatList: (sessionId, expectedOwner, signal) =>
+      request("/v1/automations?session_id=" + encodeURIComponent(sessionId), { expectedOwner, signal }),
+    automationChatDetail: (id, expectedOwner, signal) =>
+      request("/v1/automations/" + encodeURIComponent(id), { expectedOwner, signal }),
+    automationChatConfirm: (proposalId, sessionId, expectedOwner, decision) =>
+      request("/v1/automations/proposals/" + encodeURIComponent(proposalId) + "/confirm",
+        { method: "POST", expectedOwner, body: { expected_user_id: expectedOwner, session_id: sessionId, decision } }),
     getApprovalStatus: (ticketId) =>
       request("/v1/approval/" + encodeURIComponent(ticketId)),
 
@@ -1145,14 +1181,25 @@ const API = (() => {
       const status = page.status ? "&status=" + encodeURIComponent(page.status) : "";
       return request("/v1/tasks?mine=true&limit=" + taskPageSize + "&offset=" + page.offset + status);
     },
-    startTask: (goal, requestId, providerId, owner) => request("/v1/tasks", {
+    startTask: (goal, requestId, providerId, owner, sessionId) => request("/v1/tasks", {
       method: "POST", body: { goal, request_id: requestId, provider_id: providerId || null,
-                              expected_user_id: owner },
+                              expected_user_id: owner,
+                              ...(sessionId === undefined ? {} : { session_id: sessionId }) },
     }),
     resumeTask: (id, body) =>
       request("/v1/tasks/" + encodeURIComponent(id) + "/resume", { method: "POST", body }),
     stopTask: (id) => request("/v1/tasks/" + encodeURIComponent(id) + "/cancel", { method: "POST" }),
     getTask: (taskId) => request("/v1/tasks/" + encodeURIComponent(taskId)),
+    getFollowupTask: (taskId, owner) => {
+      if (!owner) return Promise.reject(Object.assign(new Error("无法确认当前账号身份"), { status: 409 }));
+      return request("/v1/tasks/" + encodeURIComponent(taskId), { expectedOwner: owner });
+    },
+    addTaskFollowup: (taskId, owner, body) => {
+      if (!owner || body?.expected_user_id !== owner || body?.association !== "explicit")
+        return Promise.reject(Object.assign(new Error("无法确认任务补充输入身份"), { status: 409 }));
+      return request("/v1/tasks/" + encodeURIComponent(taskId) + "/followups",
+        { method: "POST", body, expectedOwner: owner });
+    },
     answerTask: (goal, taskId, userAnswer, waitingSince) =>
       request("/v1/agent/orchestrate", { method: "POST",
         body: { goal, task_id: taskId, user_answer: userAnswer,

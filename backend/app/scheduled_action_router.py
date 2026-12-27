@@ -2,7 +2,7 @@
 from typing import Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.core import authz, scheduled_actions as actions
@@ -82,6 +82,19 @@ def _expected(body, principal):
         raise HTTPException(409, "当前登录身份已变更")
 
 
+def _expected_header(http, principal):
+    # Older clients omit the header, but a captured Web identity cannot read
+    # another account after the Cookie changes in another tab.
+    expected = http.headers.getlist("x-fenver-expected-owner")
+    if expected and expected != [principal.user_id]:
+        raise HTTPException(409, "当前登录身份已变更")
+
+
+def _scoped_read(http, response, principal):
+    _expected_header(http, principal)
+    response.headers["Cache-Control"] = "no-store"
+
+
 def _translate(call):
     try:
         return call()
@@ -107,7 +120,8 @@ def create_proposal(body: ProposalBody, http: Request, principal: Principal = Cu
 
 
 @router.get("/v1/automations/proposals")
-def list_proposals(session_id: str, http: Request, principal: Principal = CurrentPrincipal):
+def list_proposals(session_id: str, http: Request, response: Response, principal: Principal = CurrentPrincipal):
+    _scoped_read(http, response, principal)
     session = _sessions(http).get(session_id, principal.user_id)
     if session is None:
         raise HTTPException(404, "会话不存在")
@@ -122,6 +136,7 @@ def list_proposals(session_id: str, http: Request, principal: Principal = Curren
 def confirm_proposal(proposal_id: str, body: ConfirmBody, http: Request,
                      principal: Principal = CurrentPrincipal):
     _expected(body, principal)
+    _expected_header(http, principal)
     throttle_orchestrate_attempt(http, principal)
     sessions = _sessions(http)
     store = _translate(actions.service)
@@ -139,7 +154,9 @@ def confirm_proposal(proposal_id: str, body: ConfirmBody, http: Request,
 
 
 @router.get("/v1/automations")
-def list_automations(principal: Principal = CurrentPrincipal, session_id: Optional[str] = None):
+def list_automations(http: Request, response: Response, principal: Principal = CurrentPrincipal,
+                     session_id: Optional[str] = None):
+    _scoped_read(http, response, principal)
     return {"automations": _translate(lambda: actions.service().actions(principal.user_id, session_id))}
 
 
@@ -164,7 +181,8 @@ def automation_capabilities(principal: Principal = CurrentPrincipal):
 
 
 @router.get("/v1/automations/{automation_id}")
-def get_automation(automation_id: str, principal: Principal = CurrentPrincipal):
+def get_automation(automation_id: str, http: Request, response: Response, principal: Principal = CurrentPrincipal):
+    _scoped_read(http, response, principal)
     return _translate(lambda: actions.service().detail(principal.user_id, automation_id))
 
 

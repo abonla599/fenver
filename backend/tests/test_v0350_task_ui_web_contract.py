@@ -1641,6 +1641,7 @@ def test_full_task_module_keeps_instances_and_accounts_separate():
       document.visibilityState = "hidden";
       $("taskFilter").value = "";
       state.me = { user_id: "a" };
+      pref.userId = "a";
       pref.provider = "old";
       API.taskPageSize = 7;
       taskCenter.bind();
@@ -1662,6 +1663,7 @@ def test_full_task_module_keeps_instances_and_accounts_separate():
       $("taskAnswerInput").value = "旧回答";
       taskCenter.reset();
       state.me = { user_id: "b" };
+      pref.userId = "b";
       pref.provider = "new";
       release({ task_id:"1", user_id:"a", goal:"旧内容", status:"completed" });
       await pending;

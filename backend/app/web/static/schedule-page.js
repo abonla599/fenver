@@ -530,3 +530,203 @@ function createSchedulePage({ $, API, needsAuth, ownerId }) {
 }
 
 createSchedulePage.pageModuleVersion = 1;
+
+/* Server-authored chat plan cards. No assistant text is parsed for an action.
+ * This is deliberately separate from the existing calendar and its drafts. */
+function createScheduledChatCards({ API, scopeCurrent, make = tag => document.createElement(tag) }) {
+  const uuid4 = v => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+  const uuid5 = v => typeof v === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+  const ref = v => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v);
+  const text = (v, n) => typeof v === "string" && v.trim() && v.length <= n;
+  const date = v => typeof v === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.test(v)
+    && Number.isFinite(Date.parse(v));
+  const recurrences = { once:"单次", periodic:"固定间隔", daily:"每天", weekdays:"工作日", weekly:"每周", monthly:"每月" };
+  const states = { active:"已开启", paused:"已暂停", completed:"已完成", failed:"失败", cancelled:"已取消" };
+  const validSpec = p => p && ["reminder","search_monitor"].includes(p.kind)
+    && text(p.title,80) && text(p.text,800) && date(p.due_at)
+    && Object.prototype.hasOwnProperty.call(recurrences,p.recurrence)
+    && typeof p.timezone === "string" && /^[A-Za-z][A-Za-z0-9_+.-]*(?:\/[A-Za-z0-9_+.-]+)*$/.test(p.timezone)
+    && p.timezone.length <= 80 && !p.timezone.includes("..") && typeof p.notification_enabled === "boolean"
+    && Number.isInteger(p.max_runs) && p.max_runs >= 1 && p.max_runs <= 30
+    && (p.recurrence === "periodic" ? Number.isInteger(p.interval_minutes) && p.interval_minutes >= 5 && p.interval_minutes <= 10080 : p.interval_minutes == null)
+    && (p.kind === "reminder"
+      ? p.query == null && p.match_text == null && p.source == null && (p.recurrence !== "once" || p.max_runs === 1)
+      : text(p.query,160) && text(p.match_text,80) && ["bocha","tavily"].includes(p.source)
+        && p.recurrence !== "once" && p.max_runs >= 3 && (p.interval_minutes == null || p.interval_minutes >= 60)
+        && Number.isInteger(p.daily_search_cap) && p.daily_search_cap >= 0
+        && Number.isInteger(p.global_daily_search_cap) && p.global_daily_search_cap >= 0);
+  const specFields = ["kind","title","text","due_at","recurrence","timezone","notification_enabled",
+    "interval_minutes","max_runs","query","match_text","source","daily_search_cap","global_daily_search_cap"];
+  const signature = p => JSON.stringify(specFields.map(k => p[k] ?? null));
+  const validProposal = (p,sid) => validSpec(p) && uuid4(p.proposal_id) && p.session_id === sid
+    && ref(p.assistant_message_id) && date(p.expires_at) && ["pending","confirmed","rejected","expired"].includes(p.status)
+    && (p.status === "confirmed" ? uuid5(p.automation_id) : p.automation_id == null);
+  const validDetail = (a,sid,id) => validSpec(a) && uuid5(a.automation_id) && a.automation_id === id
+    && a.session_id === sid && Object.prototype.hasOwnProperty.call(states,a.status)
+    && (a.next_run_at == null || date(a.next_run_at));
+  const ordinary = m => m && m.role === "assistant" && !m.transient && !m.ref_unverified && !m.reply_pending
+    && !m.task_result_id && !m.automation_id && !m.automation_event_id && ref(m.message_id) && ref(m.message_ref)
+    && date(m.created_at);
+  const notice = m => m && m.role === "assistant" && !m.transient && !m.ref_unverified && !m.task_result_id
+    && uuid5(m.automation_id) && uuid5(m.automation_event_id) && m.automation_id !== m.automation_event_id
+    && ref(m.message_ref) && m.message_id === m.message_ref && date(m.created_at);
+  const unique = (rows,key,value) => rows.filter(r => r && r[key] === value).length === 1;
+  const receiptMatches = (a,m) => notice(m) && a.automation_id === m.automation_id &&
+    a.confirmation_delivery?.status === "published" && a.confirmation_delivery.message_ref === m.message_ref;
+  const attempts = new Set();
+  let generation = 0, activeRead = null;
+
+  function el(tag, css, value) {
+    const node = make(tag);
+    if (css) node.className = css;
+    if (value !== undefined) node.textContent = value;
+    return node;
+  }
+  function button(label, fn, primary = false) {
+    const b = el("button", primary ? "approval-allow" : "approval-reject", label);
+    b.type = "button"; b.onclick = fn;
+    return b;
+  }
+  function specSummary(p) {
+    let out = [p.text, "首轮：" + p.due_at + "（" + p.timezone + "）",
+      "重复：" + recurrences[p.recurrence] + (p.interval_minutes ? " · " + p.interval_minutes + " 分钟" : ""),
+      "最多运行 " + p.max_runs + " 次", p.notification_enabled ? "结果通知：开启" : "结果通知：关闭"];
+    if (p.kind === "search_monitor") out = out.concat(["搜索来源：" + p.source, "搜索内容：" + p.query,
+      "匹配条件：" + p.match_text, "会在后台调用搜索服务，可能占用额度。",
+      "每日搜索上限（账号 / 全局）：" + p.daily_search_cap + " / " + p.global_daily_search_cap]);
+    return out;
+  }
+  function addSummary(box,p) { for (const line of specSummary(p)) box.appendChild(el("div","approval-summary",line)); }
+  function appendCard(row,title) {
+    const card = el("section","msg-approval scheduled-chat-card");
+    card.setAttribute("aria-label","定时计划");
+    card.appendChild(el("div","approval-head",title)); row.appendChild(card);
+    return card;
+  }
+  function clear(card) { card.textContent = ""; }
+  async function detail(card, scope, aid, row, current, expectedNotice = null) {
+    if (!current()) return;
+    const content = el("div","approval-summary","正在核对计划详情…"); card.appendChild(content);
+    try {
+      const a = await API.automationChatDetail(aid,scope.owner);
+      if (!current() || !content.isConnected) return;
+      if (!validDetail(a,scope.sid,aid) || (expectedNotice && !receiptMatches(a,expectedNotice))) throw Error("invalid detail");
+      clear(card);
+      card.appendChild(el("div","approval-head",a.title + " · " + states[a.status]));
+      addSummary(card,a);
+      card.appendChild(el("div","approval-summary",a.next_run_at ? "下次运行：" + a.next_run_at : "无下次运行时间"));
+      const delivery = a.confirmation_delivery?.status;
+      card.appendChild(el("div","approval-summary",delivery === "published" ? "确认消息已写入相关聊天"
+        : "确认消息尚未核对为已送达"));
+      const actions = el("div","approval-actions");
+      actions.appendChild(button("返回相关聊天",() => {
+        if (!current()) return;
+        clear(card);
+        card.appendChild(el("div","approval-head",a.title + " · " + states[a.status]));
+        const backActions = el("div","approval-actions");
+        backActions.appendChild(button("查看定时任务",() => {
+          if (!current() || !card.isConnected) return;
+          clear(backActions); void detail(card,scope,aid,row,current,expectedNotice);
+        }));
+        card.appendChild(backActions);
+        row.scrollIntoView?.({block:"center"});
+      }));
+      card.appendChild(actions);
+    } catch (_) {
+      if (current() && content.isConnected) content.textContent = "计划详情未能核对，请重新打开会话。";
+    }
+  }
+  function proposalCard(row, p, scope, current) {
+    const card = appendCard(row,(p.kind === "reminder" ? "提醒" : "搜索监控") + " · " + p.title);
+    addSummary(card,p);
+    const status = el("div","approval-summary",{
+      pending:"等待你确认",confirmed:"已确认创建",rejected:"已拒绝",expired:"已过期"
+    }[p.status]);
+    card.appendChild(status);
+    const actions = el("div","approval-actions"); card.appendChild(actions);
+    const detailButton = id => actions.appendChild(button("查看定时任务", () => {
+      if (!current() || !card.isConnected) return;
+      actions.textContent = ""; void detail(card,scope,id,row,current);
+    }));
+    if (p.status === "confirmed") {detailButton(p.automation_id);return;}
+    if (p.status !== "pending") return;
+    const key = JSON.stringify([scope.origin,scope.owner,scope.sid,p.proposal_id]);
+    const choose = async decision => {
+      if (!current() || !card.isConnected || attempts.has(key)) return;
+      attempts.add(key); allow.disabled = reject.disabled = true;
+      status.textContent = "正在核对…";
+      try {
+        const fresh = await API.automationChatProposals(scope.sid,scope.owner);
+        if (!current() || !card.isConnected) return;
+        const list = fresh?.proposals;
+        const again = Array.isArray(list) && unique(list,"proposal_id",p.proposal_id)
+          ? list.find(r => r?.proposal_id === p.proposal_id) : null;
+        if (!validProposal(again,scope.sid) || again.status !== "pending" ||
+            again.assistant_message_id !== p.assistant_message_id || again.expires_at !== p.expires_at ||
+            signature(again) !== signature(p)) throw Error("changed proposal");
+        if (!current() || !card.isConnected) return;
+        // No retries, no provider send. The exact server proposal is an
+        // idempotency key; its durable confirmation receipt determines success.
+        const receipt = await API.automationChatConfirm(p.proposal_id,scope.sid,scope.owner,decision);
+        if (!current() || !card.isConnected) return;
+        const allowed = decision === "allow";
+        if (!receipt || receipt.proposal_id !== p.proposal_id || typeof receipt.replayed !== "boolean" ||
+            receipt.status !== (allowed ? "confirmed" : "rejected") ||
+            (allowed ? !uuid5(receipt.automation_id) : receipt.automation_id != null)) throw Error("unknown receipt");
+        status.textContent = allowed ? "已确认创建，送达状态见任务详情" : "已拒绝";
+        actions.textContent = "";
+        if (allowed) detailButton(receipt.automation_id);
+      } catch (_) {
+        if (current() && card.isConnected) {
+          status.textContent = "确认结果未核对，请重新打开会话查看；没有自动重试。";
+          actions.textContent = "";
+        }
+      } finally { attempts.delete(key); }
+    };
+    const reject = button("拒绝",() => {void choose("reject");});
+    const allow = button("确认创建",() => {void choose("allow");},true);
+    allow.disabled = reject.disabled = attempts.has(key);
+    actions.appendChild(reject); actions.appendChild(allow);
+  }
+
+  async function refresh(inner, scope, rows) {
+    const read = ++generation;
+    activeRead?.abort(); activeRead = null;
+    const current = () => read === generation && inner.isConnected && scopeCurrent(scope,rows);
+    if (!scope?.owner || !ref(scope.sid) || !current()) return;
+    const candidates = rows.map((m,i)=>({m,i})).filter(({m}) => (ordinary(m)||notice(m)) &&
+      unique(rows,"message_ref",m.message_ref) && unique(rows,"message_id",m.message_id));
+    if (!candidates.length) return;
+    const ctrl = new AbortController(); activeRead = ctrl;
+    try {
+      const [props, automations] = await Promise.all([
+        candidates.some(({m})=>ordinary(m)) ? API.automationChatProposals(scope.sid,scope.owner,ctrl.signal) : null,
+        candidates.some(({m})=>notice(m)) ? API.automationChatList(scope.sid,scope.owner,ctrl.signal) : null
+      ]);
+      if (!current()) return;
+      const found = Array.isArray(props?.proposals) ? props.proposals : [];
+      const list = Array.isArray(automations?.automations) ? automations.automations : [];
+      for (const {m,i} of candidates) {
+        const row = inner.querySelector('.msg[data-index="'+i+'"]');
+        if (!row || !row.isConnected || !current()) continue;
+        if (ordinary(m)) {
+          for (const p of found) {
+            if (validProposal(p,scope.sid) && p.assistant_message_id === m.message_id
+                && unique(found,"proposal_id",p.proposal_id)) proposalCard(row,p,scope,current);
+          }
+        } else if (notice(m) && unique(list,"automation_id",m.automation_id)) {
+          const a = list.find(a=>a?.automation_id === m.automation_id);
+          if (!validDetail(a,scope.sid,m.automation_id) || !receiptMatches(a,m)) continue;
+          const card = appendCard(row,"定时计划");
+          const actions = el("div","approval-actions");card.appendChild(actions);
+          actions.appendChild(button("查看定时任务",() => {
+            if (!current() || !card.isConnected) return;
+            actions.textContent = "";void detail(card,scope,m.automation_id,row,current,m);
+          }));
+        }
+      }
+    } catch (_) { /* Absent/stale endpoint: do not invent a card or expose another account. */ }
+    finally { if (activeRead === ctrl) activeRead = null; }
+  }
+  return Object.freeze({ refresh });
+}

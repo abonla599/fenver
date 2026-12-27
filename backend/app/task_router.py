@@ -191,6 +191,9 @@ def start_background_task(request: BackgroundTaskRequest, http: Request,
 @router.post("/v1/tasks/{task_id}/followups", status_code=202)
 def add_task_followup(task_id: str, request: TaskFollowupRequest, http: Request,
                       principal: Principal = CurrentPrincipal):
+    expected_owner = http.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(409, "登录账号已变更，请刷新任务后重新提交。")
     runtime = _attempt(http, principal, require_center=True)
     if runtime.service.storage is None or runtime.sessions is None:
         raise HTTPException(503, "补充输入暂不可用")
@@ -219,11 +222,16 @@ def resume_background_task(task_id: str, request: ResumeTaskRequest, http: Reque
 
 @router.get("/v1/tasks/{task_id}")
 def get_task_status(task_id: str, http: Request, principal: Principal = CurrentPrincipal):
+    # An explicitly owner-scoped Web selection cannot adopt a replacement
+    # Cookie, including a new administrator Cookie. Legacy callers unchanged.
+    expected_owner = http.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(409, "登录账号已变更，请刷新任务后重新提交。")
     service = _runtime(http).service
     if service.storage is None:
         raise HTTPException(503, "任务存储模块尚未就绪")
     return _require_visible(service.detail(
-        task_id, user_id=principal.user_id, is_admin=principal.role == "admin"))
+        task_id, user_id=principal.user_id, is_admin=principal.role == "admin" and not expected_owner))
 
 
 @router.get("/v1/tasks")
