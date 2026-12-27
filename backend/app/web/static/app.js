@@ -2888,13 +2888,18 @@ function rememberHistoryRevision(scope, snapshot, full) {
     ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision,
         retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
           ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
-  if (historyWriteReceipt && (full.answerReplacementStream === true || full.userEditStream === true) &&
+  if (historyWriteReceipt && (full.answerReplacementStream === true || full.userEditStream === true ||
+      full.currentChatStream === true) &&
       full.session_id === scope.sid && scope.owner && canonicalPairRows(full.messages, snapshot)) {
     const receipt = historyWriteReceipt;
     receipt.replacementRows = JSON.parse(JSON.stringify(full.messages));
     receipt.replacementSignature = answerReplacementSignature(snapshot);
     if (full.answerReplacementStream === true) void rememberAnswerReplacementEligibility(receipt);
     if (full.userEditStream === true) void rememberAnswerReplacementEligibility(receipt, true);
+    if (full.currentChatStream === true) {
+      void rememberAnswerReplacementEligibility(receipt, false, true);
+      void rememberAnswerReplacementEligibility(receipt, true, true);
+    }
   }
 }
 // Deterministic comparison of complete public server rows, not adjacency or
@@ -2928,10 +2933,11 @@ function currentReplacementReceipt(receipt) {
     receipt.snapshot === state.messages && receipt.replacementSignature === answerReplacementSignature(state.messages) &&
     !hasUnsafeHistory();
 }
-async function rememberAnswerReplacementEligibility(receipt, edit = false) {
+async function rememberAnswerReplacementEligibility(receipt, edit = false, fresh = false) {
   const scope = receipt.scope;
   try {
-    const result = await (edit ? API.userEditEligibility : API.answerReplacementEligibility)({
+    const result = await (fresh ? (edit ? API.currentChatEditEligibility : API.currentChatEligibility)
+      : edit ? API.userEditEligibility : API.answerReplacementEligibility)({
       sessionId:scope.sid, expectedOwner:scope.owner, baseRevision:receipt.revision,
       scopeCurrent:()=>currentReplacementReceipt(receipt),
     });
@@ -2943,7 +2949,11 @@ async function rememberAnswerReplacementEligibility(receipt, edit = false) {
         rows[answerIndex].role !== "assistant" || isServerEvent(rows[userIndex]) ||
         isServerEvent(rows[answerIndex])) return;
     const offer = Object.freeze({userIndex,answerIndex,
-      userRef:result.user_message_ref,answerRef:result.assistant_message_ref});
+      userRef:result.user_message_ref,answerRef:result.assistant_message_ref,
+      ...(fresh ? {contextPolicy:result.context_policy} : {})});
+    // The exact mode wins if somehow both versions are offered. Never infer a
+    // different policy based on a transport failure or stale reply.
+    if (fresh && (edit ? receipt.editOffer : receipt.replacementOffer)) return;
     if (edit) receipt.editOffer = offer;
     else receipt.replacementOffer = offer;
     // No whole-history rerender here: it closes an open menu and scrolls to
@@ -2952,7 +2962,7 @@ async function rememberAnswerReplacementEligibility(receipt, edit = false) {
       const button=$("messages").querySelector(edit
         ? `.msg[data-index="${userIndex}"] [data-act="edit"]`
         : `.msg[data-index="${answerIndex}"] [data-act="regen"]`);
-      if(button){button.textContent=edit ? "编辑" : "重新生成";button.classList.remove("hidden");}
+      if(button){button.textContent=edit ? "编辑" : fresh ? "按当前对话重新生成" : "重新生成";button.classList.remove("hidden");}
     }
   } catch (_) { /* unavailable / stale / old server: do not show action */ }
 }
@@ -3258,7 +3268,8 @@ function messageNode(m, index) {
   }
   const retry = tools.querySelector('[data-act="regen"]');
   const replaceAnswer = canReplaceAnswer(index);
-  retry.textContent = replaceAnswer ? "重新生成" : "重试回答";
+  retry.textContent = replaceAnswer ? (historyWriteReceipt?.replacementOffer?.contextPolicy
+    ? "按当前对话重新生成" : "重新生成") : "重试回答";
   retry.classList.toggle("hidden", !complete || !(replaceAnswer || canRetryAnswer(index)));
   tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
@@ -3548,17 +3559,25 @@ async function regenerateAnswered(index, editDraft = null) {
   if (edit && (offer.answerIndex !== index || offer.userRef !== editDraft.userRef ||
       answeredEditDrafts.get(answeredEditKey(scope,offer.userRef)) !== editDraft ||
       !validAnsweredEdit(editedContent,before[offer.userIndex].content))) return;
+  const fresh = offer.contextPolicy === "current-transcript-no-tools-no-memory";
+  if (offer.contextPolicy && !fresh) return;
+  if (fresh) {
+    // Explicit, per-operation consent: this is not replay of the hidden context.
+    if (!window.confirm("仅根据当前对话文字生成新回答，不读取长期记忆和个人偏好，也不调用工具。继续吗？")) return;
+    if (!currentReplacementReceipt(receipt) || (edit ? receipt.editOffer : receipt.replacementOffer) !== offer ||
+        state.streaming) return;
+  }
   const controller = new AbortController();
   const holder = {role:"assistant",content:"",transient:true};
   const node = messageNode(holder, snapshot.length);
   const body = node.querySelector(".msg-body");
-  const job = {controller,node,lastEventId:"",stopping:false,finished:false,replacement:true,userEdit:edit};
+  const job = {controller,node,lastEventId:"",stopping:false,finished:false,replacement:true,userEdit:edit,freshContext:fresh};
   const current = () => state.regeneration===job && state.controller===controller &&
     sameMessageScope(scope) && !controller.signal.aborted && state.messages===snapshot &&
     receipt.replacementSignature===answerReplacementSignature(snapshot);
   const opts = {sessionId:scope.sid, expectedOwner:scope.owner, userMessageRef:offer.userRef,
     assistantMessageRef:offer.answerRef, operationId:crypto.randomUUID(), baseRevision:receipt.revision,
-    ...(edit ? {content:editedContent} : {}),
+    ...(edit ? {content:editedContent} : {}), ...(fresh ? {contextPolicy:offer.contextPolicy} : {}),
     signal:controller.signal,scopeCurrent:current,
     onCursor:cursor=>{job.lastEventId=cursor; if(job.stopPending && current()){
       job.stopPending=false; void stop();
@@ -3575,7 +3594,8 @@ async function regenerateAnswered(index, editDraft = null) {
   scrollBottom();
   let confirmed=false,cancelled=false;
   try {
-    const done=await (edit ? API.streamUserEdit : API.streamAnswerReplacement)(opts,text=>{
+    const done=await (fresh ? (edit ? API.streamCurrentChatEdit : API.streamCurrentChat)
+      : edit ? API.streamUserEdit : API.streamAnswerReplacement)(opts,text=>{
       if(!current())return;
       holder.content+=text;body.textContent=holder.content;scrollBottom();
     });
@@ -4131,7 +4151,8 @@ async function stop() {
     if (!job.lastEventId) { job.stopPending = true; return; }
     job.stopping = true;
     try {
-      const result = await (job.userEdit ? API.cancelUserEdit : job.replacement ? API.cancelAnswerReplacement : API.cancelRegeneration)(
+      const result = await (job.freshContext ? (job.userEdit ? API.cancelCurrentChatEdit : API.cancelCurrentChat)
+        : job.userEdit ? API.cancelUserEdit : job.replacement ? API.cancelAnswerReplacement : API.cancelRegeneration)(
         { ...job.opts, lastEventId: job.lastEventId });
       if (!["cancelled","warning"].includes(result.status)) throw Error();
     } catch (_) {
