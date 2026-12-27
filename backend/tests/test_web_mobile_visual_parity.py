@@ -396,18 +396,20 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     expanded = page.locator(".home-deck-collapse")
                     cards = page.locator(".home-deck-card")
                     assert cards.count() == 3
-                    assert min(rect(page, ".home-deck-compact")["height"], rect(page, ".home-deck-compact")["width"]) >= 72
                     assert page.locator(".home-deck-heading > p").inner_text().endswith("愉快")
-                    assert compact.get_attribute("aria-expanded") == "false"
                     writes_before_deck = list(writes)
-                    if width == 390 and color == "dark":
-                        check_deck_motion(page)
-                    if width >= 1024 and color == "dark":
-                        compact.press("Enter")
+                    desktop = width >= 1024
+                    if desktop:
+                        assert compact.is_hidden() and expanded.is_hidden()
+                        check_desktop_deck(page, width, height, playwright.expect, tmp_path, engine, color)
                     else:
+                        assert min(rect(page, ".home-deck-compact")["height"], rect(page, ".home-deck-compact")["width"]) >= 72
+                        assert compact.get_attribute("aria-expanded") == "false"
+                        if width == 390 and color == "dark":
+                            check_deck_motion(page)
                         compact.click()
+                        assert compact.is_hidden() and page.locator("#suggestions").is_hidden()
                     playwright.expect(deck).to_have_attribute("data-expanded", "true")
-                    assert compact.is_hidden() and page.locator("#suggestions").is_hidden()
                     widths, heights = page.evaluate("""() => {
                         const boxes = [...document.querySelectorAll('.home-deck-card')].map(card => card.getBoundingClientRect());
                         return [boxes.map(r => r.width), boxes.map(r => r.height)];
@@ -426,16 +428,22 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     playwright.expect(page.locator("#input")).to_have_value("请保留草稿")
                     assert "请先处理" in page.locator(".home-deck-notice").inner_text()
                     page.locator("#input").fill("")
-                    action.click()
-                    playwright.expect(deck).to_have_attribute("data-expanded", "false")
+                    if desktop:
+                        action.press("Enter")
+                        playwright.expect(deck).to_have_attribute("data-expanded", "true")
+                        assert page.locator("#input").input_value() == page.locator(".home-deck-prompt").first.text_content()
+                    else:
+                        action.click()
+                        playwright.expect(deck).to_have_attribute("data-expanded", "false")
                     playwright.expect(page.locator("#input")).to_be_focused()
                     assert len(page.locator("#input").input_value()) > 20
                     assert writes == writes_before_deck, "Home deck must never send automatically"
                     page.locator("#input").fill("")
                     page.locator("#input").blur()
-                    compact.click()
-                    expanded.click()
-                    playwright.expect(deck).to_have_attribute("data-expanded", "false")
+                    if not desktop:
+                        compact.click()
+                        expanded.click()
+                        playwright.expect(deck).to_have_attribute("data-expanded", "false")
                     page.locator("#attachBtn").click()
                     page.locator("#attachMenu").wait_for()
                     for selector in ("#pickCamera", "#pickImage", "#pickFile"):
@@ -570,6 +578,21 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
 
             if engine == "firefox":
                 return
+            # Wide, touch-only hardware keeps the original continuous gestures.
+            context = browser.new_context(viewport={"width": 1280, "height": 960}, has_touch=True,
+                                          is_mobile=True, service_workers="block", reduced_motion="reduce")
+            unexpected, writes = fixture(context, True)
+            page = context.new_page()
+            page.goto(origin + "/app/")
+            page.locator("#sessionGroups .sb-item.active").wait_for(state="attached")
+            page.locator(".home-deck-compact").wait_for()
+            check_deck_motion(page)
+            page.locator(".home-deck-compact").tap()
+            page.locator(".home-deck-collapse").wait_for()
+            assert page.locator(".home-deck-preview").first.is_hidden()
+            assert not unexpected and writes == [("POST", "/v1/sessions")]
+            context.close()
+
             # Unauthorized boot exercises the actual login/registration overlay,
             # with no real credentials, registration or authentication submission.
             for width in (320, 375, 390, 430):
@@ -595,6 +618,89 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 context.close()
         finally:
             browser.close()
+
+
+def check_desktop_deck(page, width, height, expect, tmp_path, engine, color):
+    deck = page.locator(".native-home-deck")
+    triggers = page.locator(".home-deck-preview")
+    prompt = page.locator('.home-deck-prompt[aria-hidden="false"]')
+    editor = page.locator("#input")
+    heading = page.locator(".home-deck-heading")
+    group = page.locator(".home-deck-cards").bounding_box()
+    pane = page.locator("#messages").bounding_box()
+    top = heading.bounding_box()["y"]
+    bottom = group["y"] + group["height"]
+    assert pane["y"] <= top < bottom <= pane["y"] + pane["height"]
+    assert abs((top + bottom) / 2 - pane["y"] - pane["height"] / 2) <= 2
+    assert bottom < editor.bounding_box()["y"]
+    assert all(button.is_visible() for button in triggers.all()) and triggers.count() == 3
+    if color != "dark":
+        return
+    requests = []
+
+    def record(request):
+        requests.append(request.url)
+
+    page.on("request", record)
+    first = triggers.first
+    first.hover()
+    expect(prompt).to_be_visible()
+    assert len(prompt.inner_text()) > 20
+    first.click()
+    page.mouse.move(1, 1)
+    expect(first).to_have_attribute("aria-pressed", "true")
+    expect(prompt).to_be_visible()
+    assert page.locator(".home-deck-cards").bounding_box() == group
+    page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-preview.png"))
+    page.keyboard.press("Escape")
+    expect(first).to_be_focused()
+    expect(prompt).to_have_count(0)
+    page.keyboard.press("Tab")
+    expect(page.locator(".home-deck-action").first).to_be_focused()
+    page.keyboard.press("Tab")
+    second = triggers.nth(1)
+    expect(second).to_be_focused()
+    expect(prompt).to_have_id("homePrompt1")
+    page.keyboard.press("Space")
+    expect(second).to_have_attribute("aria-pressed", "true")
+    heading.click(position={"x": 2, "y": 2})
+    expect(second).to_be_focused()
+    expect(prompt).to_have_count(0)
+    second.press("Enter")
+    expect(second).to_have_attribute("aria-pressed", "true")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    expect(triggers.last).to_be_focused()
+    expect(prompt).to_have_id("homePrompt2")
+    page.keyboard.press("Escape")
+    expect(editor).to_have_value("")
+    page.remove_listener("request", record)
+    assert not requests, requests
+
+    if width == 1440:
+        ids = page.locator(".home-deck-card").evaluate_all("els => els.map(el => el.dataset.cardId)")
+        editor.fill("跨断点草稿")
+        for visit in range(2):
+            page.set_viewport_size({"width": 900, "height": 800})
+            expect(deck).to_have_attribute("data-desktop", "false")
+            if visit == 0:
+                page.locator(".home-deck-compact").press("Enter")
+            expect(page.locator(".home-deck-collapse")).to_be_visible()
+            page.set_viewport_size({"width": width, "height": height})
+            expect(deck).to_have_attribute("data-desktop", "true")
+            expect(editor).to_have_value("跨断点草稿")
+        assert ids == page.locator(".home-deck-card").evaluate_all("els => els.map(el => el.dataset.cardId)")
+        editor.fill("")
+        page.set_viewport_size({"width": 1024, "height": 450})
+        page.evaluate("document.documentElement.style.fontSize = '24px'")
+        action = page.locator(".home-deck-action").last
+        action.scroll_into_view_if_needed()
+        expect(action).to_be_in_viewport(ratio=0.99)
+        assert page.locator("#messages").evaluate("el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.evaluate("document.documentElement.style.fontSize = ''")
+        page.set_viewport_size({"width": width, "height": height})
+        page.wait_for_function("document.querySelector('#messages').clientHeight > 600")
 
 
 def check_navigation(page, width, expect):

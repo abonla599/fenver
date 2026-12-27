@@ -89,7 +89,11 @@
     }
     return last;
   }
-  function reset() { last = null; }
+  let unbind = null;
+  function reset() {
+    unbind?.();
+    unbind = last = null;
+  }
   function icon(doc, kind) {
     // The same-document sprite supplies the SVG namespace, not an external URL.
     const ns = doc.querySelector?.("svg")?.namespaceURI;
@@ -124,6 +128,10 @@
     const doc = root.ownerDocument;
     const main = host.parentElement;
     if (!main?.classList) return false;
+    unbind?.();
+    const win = doc.defaultView;
+    const desktopQuery = win?.matchMedia?.("(min-width: 1024px) and (hover: hover) and (pointer: fine)");
+    let desktop = !!desktopQuery?.matches;
     const lease = viewState(scope, date);
     const rows = lease.rows;
     const current = () => last === lease && root.isConnected && canUse();
@@ -140,6 +148,22 @@
     const deck = node(doc, "div", "home-deck-cards");
     deck.id = "homeRecommendationDeck";
     const cards = [];
+    const previews = node(doc, "div", "home-deck-previews");
+    let pinned = null, visible = null;
+    function preview(selected) {
+      visible = selected;
+      cards.forEach(({card, text, trigger}, i) => {
+        text.setAttribute("aria-hidden", String(i !== selected));
+        card.classList.toggle("previewing", i === selected);
+        trigger.setAttribute("aria-pressed", String(i === pinned));
+      });
+    }
+    function dismiss(restore) {
+      const previous = pinned;
+      pinned = null;
+      if (restore && previous !== null) cards[previous].trigger.focus({preventScroll:true});
+      preview(null);
+    }
     rows.forEach((row, index) => {
       const card = node(doc, "article", "home-deck-card");
       card.dataset.cardId = row[0];
@@ -149,16 +173,44 @@
       line.append(icon(doc, row[5]), node(doc,"h3", "", row[1]));
       const action = node(doc, "button", "home-deck-action", row[3]);
       action.type = "button";
-      action.setAttribute("aria-label", row[3] + "，填入输入框");
-      detail.append(line, node(doc, "p", "home-deck-description", row[2]), action);
+      const trigger = node(doc, "button", "home-deck-preview");
+      trigger.type = "button";
+      trigger.setAttribute("aria-label", "预览建议，" + row[1]);
+      const text = node(doc, "p", "home-deck-prompt", row[4]);
+      text.id = "homePrompt" + index;
+      trigger.setAttribute("aria-describedby", text.id);
+      previews.append(text);
+      trigger.onclick = () => {
+        if (!desktop || !current()) return;
+        trigger.focus({preventScroll:true});
+        pinned = pinned === index ? null : index;
+        preview(pinned);
+      };
+      function reveal() {
+        if (desktop && pinned === null && current()) preview(index);
+      }
+      function leave(event) {
+        if (!desktop || card.contains(event.relatedTarget)) return;
+        // A locked preview survives pointer movement, but keyboard navigation
+        // must always describe the card now in focus.
+        if (event.type === "focusout" && event.relatedTarget && pinned === index) pinned = null;
+        if (pinned === null && visible === index) preview(null);
+      }
+      card.addEventListener("mouseenter", reveal);
+      card.addEventListener("focusin", reveal);
+      card.addEventListener("mouseleave", leave);
+      card.addEventListener("focusout", leave);
+      detail.append(trigger, line, node(doc, "p", "home-deck-description", row[2]), action);
       card.append(detail);
       action.onclick = () => {
-        if (motion || !current() || !lease.expanded) return;
+        if (motion || !current() || (!desktop && !lease.expanded)) return;
+        if (desktop) dismiss(false);
         if (onChoose(row[4])) {
-          if (root.isConnected && last === lease) change(false, false);
+          notice.textContent = "";
+          if (!desktop && root.isConnected && last === lease) change(false, false);
         } else notice.textContent = "请先处理当前输入或附件，再选择推荐";
       };
-      cards.push({card, detail, action});
+      cards.push({card, detail, action, trigger, text});
       deck.append(card);
     });
     const compact = node(doc, "button", "home-deck-compact");
@@ -171,23 +223,28 @@
     deck.append(compact);
     const notice = node(doc,"p","home-deck-notice","");
     notice.setAttribute("role","status");
-    root.append(lead, deck, notice);
+    root.append(lead, deck, previews, notice);
 
-    function paint(expanded = lease.expanded) {
+    // Desktop visibility is independent of the saved touch expansion state.
+    function paint(expanded = desktop || lease.expanded) {
+      root.dataset.desktop = String(desktop);
+      previews.hidden = !desktop;
       root.dataset.expanded = String(expanded);
-      main.classList.toggle("native-home-expanded", expanded);
+      main.classList.toggle("native-home-expanded", !desktop && expanded);
       compact.hidden = expanded;
       compact.setAttribute("aria-expanded", String(expanded));
-      toggle.hidden = !expanded;
+      toggle.hidden = desktop || !expanded;
       toggle.setAttribute("aria-expanded", String(expanded));
-      cards.forEach(({card,detail}) => {
+      cards.forEach(({card, detail, trigger, action}, i) => {
+        trigger.hidden = !desktop;
+        action.textContent = desktop ? "填入建议" : rows[i][3];
+        action.setAttribute("aria-label", desktop ? "填入建议，" + rows[i][1] : rows[i][3] + "，填入输入框");
         detail.hidden = !expanded;
         card.setAttribute("aria-hidden", String(!expanded));
       });
     }
     // Keep the committed target separate from the visible position so a second
     // drag can interrupt a settle without restarting at either endpoint.
-    const win = doc.defaultView;
     const prompts = main.querySelector?.("#suggestions");
     const reduced = win?.matchMedia?.("(prefers-reduced-motion: reduce)");
     const editing = () => main.querySelector?.(".composer :focus");
@@ -302,7 +359,7 @@
     // claimed. Pointer capture is only needed for mouse/pen outside the deck.
     function begin(event, point, id) {
       suppressClick = false;
-      if (start || !current() || editing() || host.scrollTop > 2 ||
+      if (desktop || start || !current() || editing() || host.scrollTop > 2 ||
           event.target?.closest?.(".home-deck-action, .home-deck-collapse") ||
           (!lease.expanded && host.scrollHeight > host.clientHeight + 2)) return;
       start = {id, x:point.clientX, y:point.clientY, expanded:lease.expanded, peak:0};
@@ -378,6 +435,37 @@
         else cancel();
       });
     }
+    function switchLayout() {
+      if (!root.isConnected || last !== lease) return;
+      const focused = root.contains(doc.activeElement);
+      desktop = desktopQuery.matches;
+      suppressClick = false;
+      dismiss(false);
+      finish(false);
+      if (focused && !root.contains(doc.activeElement))
+        (desktop ? cards[0].trigger : lease.expanded ? toggle : compact).focus({preventScroll:true});
+    }
+    function outside(event) {
+      if (!desktop || pinned === null || !root.isConnected || deck.contains(event.target)) return;
+      dismiss(root.contains(event.target) || event.target === host);
+    }
+    function escape(event) {
+      if (desktop && visible !== null && event.key === "Escape" && root.isConnected &&
+          (root.contains(event.target) || event.target === doc.body)) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss(true);
+      }
+    }
+    doc.addEventListener?.("keydown", escape, true);
+    desktopQuery?.addEventListener?.("change", switchLayout);
+    doc.addEventListener?.("click", outside);
+    unbind = () => {
+      desktopQuery?.removeEventListener?.("change", switchLayout);
+      doc.removeEventListener?.("click", outside);
+      doc.removeEventListener?.("keydown", escape, true);
+    };
+    dismiss(false);
     main.classList.add("native-home-active");
     paint();
     return true;

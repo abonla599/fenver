@@ -339,10 +339,79 @@
   .app .native-home-deck,
   .app .native-home-active #suggestions { max-width: 780px; }
 }
-@media (min-width: 1024px) {
-  /* The vertical stack animation assumes one column throughout the drag. */
-  .app .native-home-deck { --home-motion: initial; }
-  .native-home-deck[data-expanded="true"] .home-deck-cards {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
+
+/* Match the pointer capability used by the deck controller. Keep the preview
+   in flow below the cards, with equal space above on a tall screen. */
+.app .native-home-deck[data-desktop="true"] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: 1fr auto auto minmax(min-content, 1fr);
+  gap: 20px;
+  padding-block: 4px 16px;
+}
+.native-home-deck[data-desktop="true"] .home-deck-heading { grid-row: 2; }
+.native-home-deck[data-desktop="true"] .home-deck-cards {
+  grid-row: 3;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+.native-home-deck[data-desktop="true"] .home-deck-card {
+  position: relative;
+  border-radius: 16px;
+}
+.native-home-deck[data-desktop="true"] .home-deck-detail {
+  padding: 20px;
+  gap: 14px;
+}
+.native-home-deck[data-desktop="true"] .home-deck-title {
+  flex-direction: column;
+  align-items: flex-start;
+}
+.home-deck-preview {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  border-radius: inherit;
+  border: 0;
+  background: transparent;
+}
+.home-deck-preview[hidden], .home-deck-previews[hidden] { display: none; }
+.native-home-deck[data-desktop="true"] .home-deck-action {
+  position: relative;
+  border-radius: 10px;
+  min-height: 42px;
+  color: var(--fv-accent);
+}
+.home-deck-card.previewing {
+  background: var(--fv-surface-2);
+  border-color: var(--fv-accent);
+}
+.home-deck-card.previewing .home-deck-action { background: var(--fv-bg); }
+.home-deck-preview:focus-visible {
+  outline: 2px solid var(--fv-accent);
+  outline-offset: 3px;
+}
+.home-deck-previews,
+.native-home-deck[data-desktop="true"] .home-deck-notice {
+  grid-area: 4 / 1;
+  align-self: start;
+  overflow-wrap: anywhere;
+}
+/* Reserve the largest local prompt so hovering never moves a click target. */
+.home-deck-previews { display: grid; grid-template-columns: minmax(0, 1fr); }
+.home-deck-prompt[aria-hidden="true"] { visibility: hidden; }
+.app .native-home-deck .home-deck-prompt {
+  grid-area: 1 / 1;
+  font-size: .875rem;
+  line-height: 1.6;
+  text-align: left;
+  margin: 0;
+  padding: 0 12px;
+  border-left: 2px solid var(--fv-accent);
+}
+.home-deck-previews:has(.home-deck-prompt[aria-hidden="false"]) + .home-deck-notice { display: none; }
+.app .native-home-active:has([data-desktop="true"]) #suggestions {
+  flex-flow: row wrap;
+  justify-content: center;
+  max-height: 100px;
 }
