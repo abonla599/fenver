@@ -6,6 +6,7 @@ import uuid
 import pytest
 
 from app.agents import task_store as store, task_result_publication as publication
+from app.task_center import TaskPool
 from app.session.session_store import SessionStore, SessionMessageConflict
 
 
@@ -17,8 +18,11 @@ def outbox(tmp_path, monkeypatch):
     sessions = SessionStore(str(tmp_path / "sessions.json"))
     sid = sessions.create("model", "owner")["session_id"]
 
-    def complete(*, session=sid, user="owner", status=store.TaskStatus.COMPLETED, final="verified final"):
+    def complete(*, session=sid, user="owner", status=store.TaskStatus.COMPLETED, final="verified final",
+                 task_id=None):
         task = store.Task("goal", user_id=user, provider_id="model")
+        if task_id is not None:
+            task.task_id = task_id
         task.request_id, task.attempt_id = str(uuid.uuid4()), str(uuid.uuid4())
         task.steering_session_id = session
         task.set_status(store.TaskStatus.RUNNING, persist=False, phase="summary")
@@ -143,3 +147,85 @@ def test_forged_existing_message_id_is_not_publication_proof(outbox):
     assert len(messages) == 1 and messages[0]["content"] == "forged"
     assert "task_result_id" not in messages[0]
     assert publication.detail(task)["message_ref"] is None
+
+
+def test_restart_reconciliation_rotates_past_failed_results(outbox, monkeypatch):
+    sessions, sid, complete, path = outbox
+    other_sid = sessions.create("model", "other")["session_id"]
+    blocked = [complete(task_id=str(uuid.UUID(int=i + 1))).task_id for i in range(50)]
+    healthy = complete(task_id=str(uuid.UUID(int=51)), session=other_sid, user="other")
+    # Restart from the durable outbox, before any result publication.
+    store.restore()
+    reopened = SessionStore(str(path / "sessions.json"))
+    pool = TaskPool()
+    pool.configure_result_reconciliation(lambda: reopened)
+    actual_flush = reopened._flush
+    attempts = []
+
+    def failing_selected_flush():
+        # Inject a repeatable, result-specific failure at the actual SessionStore
+        # atomic write boundary. Its rollback + task outbox must remain intact.
+        receipts = reopened._sessions[sid].get("task_result_receipts") or {}
+        if receipts:
+            attempts.append(next(iter(receipts)))
+            raise OSError("synthetic selected result write failure")
+        attempts.append(healthy.task_id)
+        actual_flush()
+
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(reopened, "_flush", failing_selected_flush)
+            pool.reconcile_results()
+            assert attempts == blocked  # a single cycle remains bounded to 50
+            assert reopened.get(sid, "owner")["messages"] == []
+            assert reopened.get(other_sid, "other")["messages"] == []
+            assert len(publication.pending_ids(limit=51)) == 51
+
+            pool.reconcile_results()
+            assert len(attempts) == 100
+            assert healthy.task_id in attempts[50:]
+            messages = reopened.get(other_sid, "other")["messages"]
+            assert len(messages) == 1
+            assert messages[0]["content"] == healthy.final_answer
+            assert messages[0]["task_result_id"] == healthy.task_id
+            assert store.get_task(healthy.task_id).result_publication == "published"
+            assert reopened.get(sid, "owner")["messages"] == []
+
+        # Once the fault recovers, all previously blocked rows can publish.
+        pool.reconcile_results()
+        assert not publication.pending_ids()
+        store.restore()
+        persisted = SessionStore(str(path / "sessions.json"))
+        results = persisted.get(sid, "owner")["messages"]
+        assert len(results) == 50
+        assert {row["task_result_id"] for row in results} == set(blocked)
+        pool.configure_result_reconciliation(lambda: persisted)
+        pool.reconcile_results()
+        assert SessionStore(str(path / "sessions.json")).get(other_sid, "other")["messages"] == messages
+        assert len(SessionStore(str(path / "sessions.json")).get(sid, "owner")["messages"]) == 50
+        assert all(store.get_task(tid).result_publication == "published" for tid in blocked)
+    finally:
+        pool.shutdown()
+
+
+def test_pending_batch_can_wrap_when_cursor_is_no_longer_pending(outbox):
+    _, _, complete, _ = outbox
+    ids = [str(uuid.UUID(int=i)) for i in (1, 2, 3, 4)]
+    # Insertion order is not relied on by the cursor.
+    for tid in reversed(ids):
+        complete(task_id=tid)
+    assert publication.pending_ids(limit=2, after=None) == ids[:2]
+    assert store.delete_task(ids[1])
+    assert publication.pending_ids(limit=2, after=ids[1]) == ids[2:]
+    assert publication.pending_ids(limit=2, after=ids[3]) == [ids[0], ids[2]]
+    assert publication.pending_ids(limit=10, after=ids[3]) == [ids[0], *ids[2:]]
+    # New arrivals on either side of a completed batch's cursor must be
+    # considered, along with older entries, without requiring a cursor row.
+    before = str(uuid.UUID(int=0))
+    after = str(uuid.UUID(int=5))
+    complete(task_id=after)
+    complete(task_id=before)
+    assert publication.pending_ids(limit=2, after=ids[3]) == [after, before]
+    assert publication.pending_ids(limit=2, after=before) == [ids[0], ids[2]]
+    assert publication.pending_ids(limit=10, after=ids[3]) == [after, before, ids[0], *ids[2:]]
+    assert publication.pending_ids(limit=0, after=ids[3]) == []

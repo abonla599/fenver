@@ -73,14 +73,25 @@ class TaskPool:
         self._pool = None
         self._active = {}
         self._result_sessions = None
+        self._result_cursor = None
 
     def configure_result_reconciliation(self, sessions):
         # Enabled only while the application's exclusive data-root lock is held.
         with store._lock:
             self._result_sessions = sessions
+            self._result_cursor = None
 
     def reconcile_results(self):
-        for task_id in task_result_publication.pending_ids():
+        with store._lock:
+            if self._result_sessions is None:
+                return
+            batch = task_result_publication.pending_ids(after=self._result_cursor)
+            if batch:
+                # Advance by the attempted batch, not only successful writes.
+                # Persistent individual failures must not monopolize every cycle.
+                # This cursor is scheduling state, not a receipt or durable claim.
+                self._result_cursor = batch[-1]
+        for task_id in batch:
             with store._lock:
                 if self._result_sessions is None:
                     return
