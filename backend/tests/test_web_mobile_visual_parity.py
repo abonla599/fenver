@@ -1123,6 +1123,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                                    json={**summary, "messages": current["rows"]})
                     elif path == "/v1/uploads" and request.method == "POST":
                         assert request.headers.get("x-fenver-expected-owner") == OWNER
+                        assert "multipart/form-data" in request.headers.get("content-type", "")
                         rr.fulfill(json={"id": "synthetic-file", "name": "draft.txt", "kind": "file", "size": 5})
                     else:
                         rr.fulfill(status=404, json={"detail": "fixture only"})
@@ -1135,12 +1136,67 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
                 button = page.locator("#historyConflictRecovery")
                 playwright.expect(button).to_be_hidden()
-                # Actual synthetic file selection exercises picker scope and uploader.
-                page.locator("#attachBtn").click()
-                with page.expect_file_chooser() as chooser:
-                    page.locator("#pickFile").click()
-                chooser.value.set_files({"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"})
+                # Exercise the actual attachment menu and picker admission. Some headless
+                # mobile Chromium configurations do not report the OS chooser event.
+                # Observe the real hidden input click and its captured scope, then
+                # supply a real File via Playwright (the normal browser change event).
+                # No direct draft mutation or replacement of the application's picker.
+                page.wait_for_function("sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())")
+                page.evaluate("""() => {
+                    const input = document.getElementById("fileInput");
+                    input.addEventListener("click", () => {
+                        const scope = attachmentPickers.get(input);
+                        if (scope && attachmentScopeCurrent(scope)) {
+                            input.dataset.fixturePickerOwner = scope.owner;
+                            input.dataset.fixturePickerSession = scope.sid;
+                            input.dataset.fixturePickerEpoch = String(scope.attachmentEpoch);
+                        }
+                    }, {once:true});
+                    // Observe the actual File before the registered application handler
+                    // clears the input and hands it to uploadAttachmentBatch.
+                    input.addEventListener("change", () => {
+                        const file = input.files[0];
+                        if (file) {
+                            input.dataset.fixtureFileName = file.name;
+                            input.dataset.fixtureFileSize = String(file.size);
+                            file.text().then(text => input.dataset.fixtureFileText = text);
+                        }
+                    }, {capture:true,once:true});
+                }""")
+                choosers = []
+                page.on("filechooser", lambda chooser: choosers.append(chooser))
+                attach, pick = page.locator("#attachBtn"), page.locator("#pickFile")
+                if width < 860:
+                    attach.tap()
+                else:
+                    attach.click()
+                playwright.expect(page.locator("#attachMenu")).to_be_visible()
+                if width < 860:
+                    pick.tap()
+                else:
+                    pick.click()
+                file_input = page.locator("#fileInput")
+                playwright.expect(file_input).to_have_attribute("data-fixture-picker-owner", OWNER)
+                playwright.expect(file_input).to_have_attribute("data-fixture-picker-session", sid)
+                assert page.evaluate("""() => {
+                    const input = document.getElementById("fileInput");
+                    const scope = attachmentPickers.get(input);
+                    return !!scope && attachmentScopeCurrent(scope) &&
+                        String(scope.attachmentEpoch) === input.dataset.fixturePickerEpoch;
+                }""")
+                playwright.expect(page.locator("#attachMenu")).to_be_hidden()
+                fixture_file = {"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"}
+                if choosers:
+                    assert choosers[-1].element.get_attribute("id") == "fileInput"
+                    choosers[-1].set_files(fixture_file)
+                else:
+                    file_input.set_input_files(fixture_file)
+                playwright.expect(file_input).to_have_attribute("data-fixture-file-name", "draft.txt")
+                playwright.expect(file_input).to_have_attribute("data-fixture-file-size", "5")
+                playwright.expect(file_input).to_have_attribute("data-fixture-file-text", "draft")
                 playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                page.wait_for_function("state.pending.some(a=>a.id==='synthetic-file') && !attachmentOperationsBusy()")
+                assert ("POST", "/v1/uploads") in writes
                 editor = page.locator("#input")
                 editor.fill("保留草稿")
                 editor.blur()
