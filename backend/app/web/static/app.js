@@ -3556,18 +3556,30 @@ async function idleEventSuffix(rows, scope, prefixLength, current) {
       ids.add(id);
     }
     const marked = ["task_result_id","automation_id","automation_event_id"].some(k=>k in row);
-    if (!marked) { if(i>=prefixLength) return null; continue; }
-    const task = uuid(row.task_result_id,"4") && !("automation_id" in row || "automation_event_id" in row);
-    const automation = uuid(row.automation_id,"5") && uuid(row.automation_event_id,"5") &&
-      row.automation_id !== row.automation_event_id && !("task_result_id" in row);
-    const allowed = new Set(["role","content","message_id","message_ref","created_at","reaction",
-      ...(task ? ["task_result_id"] : ["automation_id","automation_event_id"])]);
-    if (!(task || automation) || row.role !== "assistant" || !row.content.trim() ||
-        row.message_ref !== row.message_id || Object.keys(row).some(k=>!allowed.has(k)) ||
+    if (!marked && i<prefixLength) continue;
+    if (!row.content.trim() ||
         ("created_at" in row && (typeof row.created_at !== "string" ||
           !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/.test(row.created_at) ||
           !Number.isFinite(Date.parse(row.created_at.replace(/(\.\d{3})\d+(?=\+00:00$)/,"$1"))))) ||
         ("reaction" in row && row.reaction !== null && !MESSAGE_REACTIONS.includes(row.reaction))) return null;
+    const common = ["role","content","message_ref","created_at","reaction"];
+    if (!marked) {
+      // Only server-stamped plain chat rows. A question can arrive a poll
+      // before its answer. Never infer their association or grant retry rights.
+      const user = row.role === "user";
+      const fields = new Set([...common, ...(user ? ["source_provider_id"] : ["message_id","trace","memory_ids"])]);
+      if (!uuid(row.message_ref,"4") || !("created_at" in row) || Object.keys(row).some(k=>!fields.has(k)) ||
+          (user ? typeof row.source_provider_id !== "string" || !row.source_provider_id :
+            !uuid(row.message_id,"4") || row.message_id === row.message_ref)) return null;
+      suffix.push(projectCanonicalWebRow(row));
+      continue;
+    }
+    const task = uuid(row.task_result_id,"4") && !("automation_id" in row || "automation_event_id" in row);
+    const automation = uuid(row.automation_id,"5") && uuid(row.automation_event_id,"5") &&
+      row.automation_id !== row.automation_event_id && !("task_result_id" in row);
+    const allowed = new Set([...common,"message_id",...(task ? ["task_result_id"] : ["automation_id","automation_event_id"])]);
+    if (!(task || automation) || row.role !== "assistant" ||
+        row.message_ref !== row.message_id || Object.keys(row).some(k=>!allowed.has(k))) return null;
     const kind = task ? "fenver-task-result" : "fenver-automation";
     const event = task ? row.task_result_id : row.automation_event_id;
     if (receipts.has(kind+event)) return null;

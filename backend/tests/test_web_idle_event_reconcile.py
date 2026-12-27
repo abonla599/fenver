@@ -20,7 +20,7 @@ def server_event(task=True, owner=OWNER, session=SID):
                 reaction=None, **({"task_result_id": TASK} if task else {"automation_id": AUTO, "automation_event_id": EVENT}))
 
 
-def harness():
+def harness(owner=OWNER, sid=SID):
     app = (STATIC / "app.js").read_text()
     # Actual composer scope, canonical receipt and metadata functions; synthetic DOM
     # and transport isolate race behavior from network/account credentials.
@@ -62,14 +62,14 @@ let requests=[], remote, release, delayed=false;
 const API={getAnswerReplacementHistory:async(opts)=>{
  requests.push(opts); if(delayed) await new Promise(r=>release=r); return remote;
 }};
-""" % tuple(json.dumps(x, ensure_ascii=False) for x in (OWNER,SID,server_event(),server_event(False),server_event(owner="other"),server_event(session="55555555-5555-4555-8555-555555555555"))) + helpers + """
+""" % tuple(json.dumps(x, ensure_ascii=False) for x in (owner,sid,server_event(),server_event(False),server_event(owner="other"),server_event(session="55555555-5555-4555-8555-555555555555"))) + helpers + """
 const user={role:'user',content:'hello',message_ref:'user-ref',message_id:'user-id',reaction:null};
 const answer={role:'assistant',content:'answer',message_ref:'answer-ref',message_id:'answer-id',reaction:null};
-function setup(raw=[user,answer]) {
+function setup(raw=[user,answer],revision='a'.repeat(64)) {
  state.messages=raw.map(x=>projectCanonicalWebRow(x));state.composerReady=composerScope();
  state.pending=[{id:'file',name:'test.pdf',kind:'file',size:7}];
  nodes=state.messages.map(messageNode);made=[];empty=!nodes.length;
- historyWriteReceipt=null;rememberHistoryRevision(composerScope(),state.messages,{session_id:sid,messages:raw,historyRevision:'a'.repeat(64)});
+ historyWriteReceipt=null;rememberHistoryRevision(composerScope(),state.messages,{session_id:sid,messages:raw,historyRevision:revision});
  remote={session_id:sid,messages:[...raw,task,automation],historyRevision:'b'.repeat(64)};
 }
 function currentRows(){return state.messages.map(m=>m.content);}
@@ -77,8 +77,8 @@ function expectUnchanged(){assert.deepEqual(currentRows(),['hello','answer']);as
 """
 
 
-def execute(tmp_path, body):
-    run(tmp_path, harness() + "\n(async()=>{\n" + body + "\n})().catch(e=>{console.error(e);process.exit(1)});")
+def execute(tmp_path, body, owner=OWNER, sid=SID):
+    run(tmp_path, harness(owner, sid) + "\n(async()=>{\n" + body + "\n})().catch(e=>{console.error(e);process.exit(1)});")
 
 
 def test_append_real_task_and_automation_preserving_draft_feedback_focus_and_scroll(tmp_path):
@@ -221,3 +221,78 @@ current=false;await assert.rejects(answerReplacementRead(opts,false));assert.equ
 current=true;controller.abort();await assert.rejects(answerReplacementRead(opts,false));assert.equal(calls.length,3);
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
+
+
+def test_other_client_chat_then_task_across_foreground_polls(tmp_path, client, enforced, monkeypatch):
+    from contextlib import closing
+
+    from app import main
+    from app.session.session_store import SessionStore
+    from tests.conftest import peer_client
+
+    store = SessionStore(str(tmp_path / "sessions.json"))
+    monkeypatch.setattr(main, "sessions_store", store)
+    auth = enforced("跨端追加")
+    other = enforced("隔离账户")
+    sid = client.post("/v1/sessions", headers=auth).json()["session_id"]
+    owner = client.get("/v1/auth/me", headers=auth).json()["user_id"]
+    path = f"/v1/sessions/{sid}"
+    assert store.add_message(sid, owner, "user", "old")
+    with closing(peer_client(("127.0.0.1", 54322))) as web:
+        def read():
+            response = web.get(path, headers={**auth, "X-Fenver-Expected-Owner": owner})
+            assert response.status_code == 200
+            return dict(response.json(), historyRevision=response.headers["X-Fenver-History-Revision"])
+
+        initial = read()
+        ref = store.add_chat_user_message(sid, owner, "remote question", source_provider_id="synthetic")
+        question = read()
+        assert store.add_chat_assistant_message(sid, owner, "remote answer", str(uuid.uuid4()), user_message_ref=ref)
+        assert store.publish_task_result(sid, owner, TASK, "finished")[0] == "published"
+        latest = read()
+        assert client.get(path, headers=auth).json()["messages"] == latest["messages"]
+        assert web.get(path, headers=other).status_code == 404
+
+    execute(tmp_path, """
+const [initial,question,latest] = %s;
+setup(initial.messages,initial.historyRevision);
+const attachment=state.pending[0];
+input.value='local only';
+const read=API.getAnswerReplacementHistory;
+API.getAnswerReplacementHistory=async()=>{throw Error('offline')};
+await pollIdleEvents();
+assert.deepEqual(currentRows(),['old']);
+assert.equal(historyWriteReceipt.revision,initial.historyRevision);
+API.getAnswerReplacementHistory=read;
+remote=question;
+await pollIdleEvents();
+assert.deepEqual(currentRows(),['old','remote question']);
+remote=latest;
+await pollIdleEvents();
+await pollIdleEvents();
+assert.deepEqual(currentRows(),['old','remote question','remote answer','finished']);
+assert.equal(state.messages.at(-1).task_result_id,task.task_result_id);
+assert.equal(historyWriteReceipt.revision,latest.historyRevision);
+assert.equal(input.value,'local only');assert.equal(state.pending[0],attachment);
+assert.equal(nodes.length,4);
+setup(initial.messages,initial.historyRevision);remote=latest;
+await pollIdleEvents(); // a single read after both appends
+assert.deepEqual(currentRows(),['old','remote question','remote answer','finished']);
+// A delayed read must not replace a newer view, even on the same route.
+setup(initial.messages,initial.historyRevision);
+delayed=true;
+const pending=pollIdleEvents();
+setup(latest.messages,latest.historyRevision);
+remote=question;
+release();await pending;
+assert.equal(historyWriteReceipt.revision,latest.historyRevision);
+assert.equal(historyWriteReceipt.idleConflict,undefined);
+assert.deepEqual(currentRows(),['old','remote question','remote answer','finished']);
+setup(initial.messages,initial.historyRevision);
+remote=latest;
+const switched=pollIdleEvents();
+pref.userId='other';state.me={user_id:'other'};
+release();await switched;
+assert.deepEqual(currentRows(),['old']);
+assert.equal(made.length,0);
+""" % json.dumps([initial, question, latest]), owner, sid)
