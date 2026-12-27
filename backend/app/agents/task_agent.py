@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))  # backend 目录
 
 import json
 from app.agents.task_approval import ApprovalNeeded, check_tool
+from app.agents.task_store import _lock as _task_store_lock
 from app.agents import task_followups
 from app.core import task_progress
 from app.core.guardrails import RoundGuard
@@ -137,6 +138,19 @@ class TaskAgent:
                              "content": f"工具执行结果: {seed}"})
 
         seen_followups = set()
+
+        def reconsider_tool(current, response):
+            # A newer admitted message invalidates an unhanded proposal, not
+            # an already executed tool. Retain the draft only as a proposal;
+            # the next model round will append the new mailbox snapshot.
+            if not task_followups.snapshot(current, self.user_id, self.provider_id,
+                                           exclude=seen_followups):
+                return False
+            messages.append({"role": "assistant", "content": response})
+            messages.append({"role": "user", "content":
+                             "用户有新的补充消息，上述工具提议未执行。请结合补充重新决定，不要把提议视为工具结果。"})
+            return True
+
         for turn in range(self.max_turns):
             task_progress.before_model()
             current = task_progress.current_task()
@@ -172,6 +186,11 @@ class TaskAgent:
                     if self.verbose:
                         flow_log("task", "tool_candidate", tool=tool_name, round_no=turn + 1)
 
+                    # Avoid counting or checking approval for a proposal that
+                    # was already stale when the model response arrived.
+                    if reconsider_tool(current, response):
+                        continue
+
                     # 护栏：执行前检查（成本上限 + 重复检测 + 失败退避）
                     guard_blocked = guard.check(
                         tool_name, tool_args if isinstance(tool_args, dict) else {})
@@ -199,8 +218,24 @@ class TaskAgent:
                     # 于是永远续不上。结构化那一格（outcome.suspended）才是判据。
                     current = task_progress.current_task()
                     if current is not None:
-                        check_tool(current, tool_name, tool_args)
-                        task_progress.before_tool()
+                        # Availability checks may invoke registered callbacks;
+                        # keep them outside the task-store lock. An approval
+                        # proposal isn't parked until the mailbox is rechecked.
+                        approval_needed = None
+                        try:
+                            check_tool(current, tool_name, tool_args)
+                        except ApprovalNeeded as request:
+                            approval_needed = request
+                        with _task_store_lock:
+                            task_progress.before_model()
+                            # Admission and the new hand-off serialize here.
+                            # A later follow-up cannot revoke an invocation
+                            # already handed off (or reuse its approval).
+                            if reconsider_tool(current, response):
+                                continue
+                            if approval_needed is not None:
+                                raise approval_needed
+                            task_progress.before_tool()
                     if self.verbose:
                         flow_log("task", "tool_dispatch", tool=tool_name, round_no=turn + 1)
                     outcome = execute_tool_detailed(tool_name, tool_args,
