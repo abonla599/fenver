@@ -700,32 +700,142 @@ class SessionStore:
                              separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()
 
-    def confirm_legacy_snapshot(self, session_id: str, owner: str, messages: list) -> bool:
-        """A legacy PUT without a revision may only acknowledge an exact GET.
+    @classmethod
+    def _android43_ack_models(cls, session_id, owner, session, current, incoming, encode):
+        """Return required terminal model proofs, or None for an unsafe projection.
 
-        No mutation, merge, or disk flush is allowed. A reduced projection or
-        a legitimate old-client edit is indistinguishable from a stale write.
-        Compare the full ordered public snapshot under the owner/store lock.
+        0.43 SessionApi.replaceMessages has exactly these wire fields;
+        metadata unavailable to that writer may be omitted, never changed.
+        Whole-row order and every supplied identity are checked. A missing ref
+        is allowed only at the final proven ordinary turn, never guessed by
+        matching text. Nonempty traces and attachments cannot be ignored.
+        """
+        fields = {"role", "content", "message_id", "message_ref", "model", "trace"}
+        server_fields = {"created_at", "reaction", "source_provider_id", "memory_ids",
+                         "reply_to", "reply_user_ref", "task_result_id",
+                         "automation_id", "automation_event_id"}
+        if not isinstance(incoming, list) or len(incoming) != len(current):
+            return None
+        refs, ids, missing_refs, models = set(), set(), [], {}
+        raw_rows = session["messages"]
+        bindings = {}
+
+        def binding(index):
+            if index not in bindings:
+                bindings[index] = cls._verified_ordinary_answer_binding(
+                    session_id, owner, raw_rows, raw_rows[index])
+            return bindings[index]
+
+        for index, (row, proposed) in enumerate(zip(current, incoming)):
+            if (not isinstance(row, dict) or not isinstance(proposed, dict)
+                    or set(proposed) - fields or set(row) - fields - server_fields
+                    or row.get("role") not in ("user", "assistant")
+                    or not isinstance(row.get("content"), str)
+                    or proposed.get("role") != row["role"] or proposed.get("content") != row["content"]):
+                return None
+            ref, message_id = row.get("message_ref"), row.get("message_id")
+            if not isinstance(ref, str) or not ref or ref in refs:
+                return None
+            refs.add(ref)
+            if "message_ref" in proposed:
+                if not isinstance(proposed["message_ref"], str) or proposed["message_ref"] != ref:
+                    return None
+            else:
+                missing_refs.append(index)
+            if message_id is not None:
+                if not isinstance(message_id, str) or not message_id or message_id in ids:
+                    return None
+                ids.add(message_id)
+                if proposed.get("message_id") != message_id:
+                    return None
+            elif "message_id" in proposed:
+                return None
+
+            trace = row.get("trace")
+            if trace is not None and not isinstance(trace, list):
+                return None
+            if trace:
+                if encode(proposed.get("trace")) != encode(trace):
+                    return None
+            elif "trace" in proposed:
+                return None  # 0.43 never emits an empty trace.
+
+            model = row.get("model")
+            if model is not None:
+                if not isinstance(model, str) or proposed.get("model") != model:
+                    return None
+            elif "model" in proposed:
+                # The real DONE has a model but _entry does not persist it.
+                # Never substitute provider_id, guess from text or trust the
+                # incoming value. Verify a genuine completed stream afterward.
+                value = proposed["model"]
+                proof = binding(index) if row["role"] == "assistant" else None
+                if (not isinstance(value, str) or not value or not message_id
+                        or proof is None or proof["status"] != "completed"):
+                    return None
+                models[message_id] = (row["content"], value)
+
+        if missing_refs:
+            count = len(current)
+            if count < 2 or any(i not in (count - 2, count - 1) for i in missing_refs):
+                return None
+            user, answer = current[-2:]
+            proof = binding(count - 1)
+            model = incoming[-1].get("model")
+            message_id = answer.get("message_id")
+            if (user["role"] != "user" or answer["role"] != "assistant" or not message_id
+                    or not isinstance(model, str) or not model
+                    or proof is None or proof["status"] != "completed"
+                    or proof["user_message_ref"] != user["message_ref"]):
+                return None
+            # Even if the history carries a model, missing refs require the
+            # actual recent completed ordinary stream, not textual inference.
+            models[message_id] = (answer["content"], model)
+        return models
+
+    def confirm_legacy_snapshot(self, session_id: str, owner: str, messages: list) -> bool:
+        """An unversioned PUT can acknowledge only the exact current history.
+
+        Besides the full GET, recognize 0.43's provably equivalent reduced
+        projection. No merge, write, revision change or receipt reconstruction.
+        Any real difference, uncertainty or stale prefix remains a conflict.
         """
         if len(messages) > MAX_SESSION_MESSAGES:
             raise SessionLimitError(f"messages 最多 {MAX_SESSION_MESSAGES} 条")
+        conflict = "历史未修改，请升级客户端并重新打开会话，勿重复发送。"
+
+        def encode(value):
+            return json.dumps(value, ensure_ascii=True, sort_keys=True,
+                              allow_nan=False, separators=(",", ":"))
+
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
                 return False
             current = self.public(session)["messages"]
             try:
-                # Sorting object keys is safe; array order, duplicate rows,
-                # value types, omitted/null fields and metadata remain exact.
-                # Never normalize away a difference or echo incoming content.
-                encode = lambda rows: json.dumps(rows, ensure_ascii=True,
-                                                 sort_keys=True, allow_nan=False,
-                                                 separators=(",", ":"))
-                equal = isinstance(messages, list) and encode(messages) == encode(current)
+                if isinstance(messages, list) and encode(current) == encode(messages):
+                    return True
+                models = self._android43_ack_models(session_id, owner, session, current, messages, encode)
             except (TypeError, ValueError):
-                equal = False
-            if not equal:
-                raise SessionMessageConflict("历史未修改，请升级客户端并重新打开会话，勿重复发送。")
+                models = None
+            if models is None:
+                raise SessionMessageConflict(conflict)
+            if not models:
+                return True
+            revision = self.history_revision(session_id, session)
+
+        # No nested store / run-registry locks. An actual append, reaction or
+        # history edit while inspecting run evidence invalidates the ACK.
+        from app.core.stream_runs import verify_recent_history_models
+        if not verify_recent_history_models(owner, session_id, models):
+            raise SessionMessageConflict(conflict)
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.get("owner") != owner:
+                return False
+            if self.history_revision(session_id, session) != revision:
+                raise SessionMessageConflict(conflict)
             return True
 
     def replace(self, session_id: str, owner: str, messages: list, *, base_revision=None) -> bool:
