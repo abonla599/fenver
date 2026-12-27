@@ -244,3 +244,42 @@ def test_model_proposal_cannot_follow_client_rewritten_assistant_message(client,
             assert rejected.status_code == 409, (mode, rejected.text)
             assert client.get(list_path, headers=owner).json()["proposals"] == []
             assert actions.actions(uid, sid) == []
+
+
+def test_resume_retry_keeps_due_occurrence(client, enforced, monkeypatch, tmp_path):
+    owner, foreign = enforced("周期属主"), enforced("周期旁人")
+    uid = client.get("/v1/auth/me", headers=owner).json()["user_id"]
+    other = client.get("/v1/auth/me", headers=foreign).json()["user_id"]
+    now = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+    actions = sa.ScheduledActions(str(tmp_path / "actions.json"), clock=lambda: now[0])
+    sessions = SessionStore(str(tmp_path / "sessions.json"))
+    monkeypatch.setattr(sa, "service", lambda: actions)
+    monkeypatch.setattr(main, "sessions_store", sessions)
+    sid = sessions.create("model", uid)["session_id"]
+    sibling = sessions.create("model", uid)["session_id"]
+    proposal = actions.propose(uid, sid, _id(), {
+        "kind": "reminder", "title": "周期提醒", "text": "合成任务",
+        "due_at": (now[0] + timedelta(minutes=5)).isoformat(), "interval_minutes": 10})
+    aid = actions.confirmation(uid, proposal["proposal_id"], sid, "allow", sessions)["automation_id"]
+    url = f"/v1/automations/{aid}/state"
+    body = {"expected_user_id": uid, "session_id": sid, "expected_revision": 0, "action": "resume"}
+    assert client.post(url, headers=owner, json={**body, "action": "pause"}).status_code == 200
+    now[0] += timedelta(minutes=14)
+    resumed = client.post(url, headers=owner, json=body)
+    assert resumed.status_code == 200
+    now[0] += timedelta(minutes=1)
+    assert datetime.fromisoformat(resumed.json()["next_run_at"]) == now[0]
+    assert client.post(url, headers=foreign, json={**body, "expected_user_id": other}).status_code == 404
+    assert client.post(url, headers=owner, json={**body, "session_id": sibling}).status_code == 404
+    assert client.post(url, headers=owner, json={**body, "expected_state": "paused"}).status_code == 409
+
+    # A retry without the optional state precondition arrives before the worker polls.
+    retry = client.post(url, headers=owner, json=body)
+    assert retry.status_code == 200
+    for _ in range(2):
+        actions.run_due(sessions, lambda user: user == uid)
+    assert retry.json()["next_run_at"] == resumed.json()["next_run_at"]
+    assert actions.detail(uid, aid)["runs_started"] == 1
+    messages = sessions.get(sid, uid)["messages"]
+    assert [m["content"] for m in messages].count("提醒：合成任务") == 1
+    assert not sessions.get(sibling, uid)["messages"]

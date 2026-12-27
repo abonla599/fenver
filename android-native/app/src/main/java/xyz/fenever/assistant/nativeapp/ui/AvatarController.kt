@@ -23,8 +23,11 @@ internal class AvatarController(private val identity: RenewalIdentity) {
     private val presentation = AvatarPresentation(AvatarDisplay(
         if (cached != null) AvatarPreset.fromId(cached.preset_id) else stableAvatarFallback(identity.owner)))
     private var confirmedImage: AvatarRevisionImage<Bitmap>? = null
-    var display by mutableStateOf(presentation.display)
-        private set
+    private var mountedDisplay by mutableStateOf(presentation.display)
+    // Account changes can precede Compose disposal of the previous mount.
+    var display: AvatarDisplay
+        get() = if (authority.current(active())) mountedDisplay else AvatarDisplay(null)
+        private set(value) { mountedDisplay = value }
     var editable by mutableStateOf(false)
         private set
     var loading by mutableStateOf(false)
@@ -87,7 +90,9 @@ internal class AvatarController(private val identity: RenewalIdentity) {
                 note = "头像暂未加载，请刷新后再试。"
             }
         } finally {
-            if (authority.readCurrent(ticket, active())) loading = false
+            val current = active()
+            if (!authority.current(current)) dispose()
+            else if (authority.readCurrent(ticket, current)) loading = false
             authority.finishRead(ticket)
         }
     }
@@ -132,7 +137,9 @@ internal class AvatarController(private val identity: RenewalIdentity) {
             // Handled together with cancellation below: a PUT whose reply did
             // not arrive is uncertain, not permission to send it again.
         } finally {
-            if (authority.saveCurrent(operation, active())) {
+            val current = active()
+            if (!authority.current(current)) dispose()
+            else if (authority.saveCurrent(operation, current)) {
                 if (!success) {
                     presentation.rollback(operation)
                     display = presentation.display
@@ -151,6 +158,8 @@ internal class AvatarController(private val identity: RenewalIdentity) {
 
     fun dispose() {
         authority.dispose()
+        note = null
+        refreshNeeded = false
         editable = false
         loading = false
         saving = false

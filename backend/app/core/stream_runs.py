@@ -318,6 +318,15 @@ def resumable(run: Optional[StreamRun], cursor: int) -> bool:
         return True
 
 
+def _reader_snapshot(run: StreamRun, cursor: int):
+    """调用方持有 run.cond。每次等待后按最新缓冲边界重新取未读帧。"""
+    # append 连续编号、只从头裁剪，因此可直接定位下一帧，避免每个读者
+    # 在锁内扫描全部历史。切片保留独立列表，锁外合帧时仍可继续裁剪。
+    start = cursor + 1 - run.events[0]["seq"] if run.events else 0
+    gap = start < 0
+    return gap, [] if gap else run.events[start:], run.finished, run.last_seq
+
+
 def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
     """从 cursor（已收到的最后一个 seq）起补帧，run 未终则挂着等新帧。
 
@@ -343,17 +352,11 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
     try:
         while True:
             with run.cond:
-                gap = bool(run.events) and run.events[0]["seq"] > cursor + 1
-                batch = [] if gap else [e for e in run.events if e["seq"] > cursor]
-                finished = run.finished
-                last = run.last_seq
+                gap, batch, finished, last = _reader_snapshot(run, cursor)
                 if not gap and not batch and not finished:
                     # 1 秒的超时只是兜底：append/finish 都 notify，正常等待不该走到它
                     run.cond.wait(1.0)
-                    gap = bool(run.events) and run.events[0]["seq"] > cursor + 1
-                    batch = [] if gap else [e for e in run.events if e["seq"] > cursor]
-                    finished = run.finished
-                    last = run.last_seq
+                    gap, batch, finished, last = _reader_snapshot(run, cursor)
                 # 读时合帧窗口：批尾还是可合并的 content 且 run 未终，才多等一次
                 # COALESCE_SECONDS 让相邻正文进缓冲，然后重读。只等这一次、有上界；
                 # 非 content 收尾、已终态、空批都不走这条路。窗口后必须重新判
@@ -364,10 +367,7 @@ def sse_frames(run: StreamRun, cursor: int = 0) -> Generator[str, None, None]:
                 if (not gap and batch and not finished and not first_normal_content
                         and _mergeable_content(batch[-1]["payload"])):
                     run.cond.wait(COALESCE_SECONDS)
-                    gap = bool(run.events) and run.events[0]["seq"] > cursor + 1
-                    batch = [] if gap else [e for e in run.events if e["seq"] > cursor]
-                    finished = run.finished
-                    last = run.last_seq
+                    gap, batch, finished, last = _reader_snapshot(run, cursor)
             if gap:
                 # 在线读者被缓冲的裁减追上了：明说续不上，别将错就错——这条帧没有
                 # seq，因为它不属于缓冲里那个连续的事件流

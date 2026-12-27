@@ -18,7 +18,8 @@ from .regeneration_claim import observe_regeneration
 from .regeneration_ingress import RegenerateRequest, TextBinding, _context
 from .regeneration_stream_binding import stream_callbacks
 
-_ROUTE = "/v1/sessions/{session_id}/regeneration/plain-text-v1/stream"
+STREAM_VERSION = "plain-text-v1"
+_ROUTE = "/v1/sessions/{session_id}/regeneration/" + STREAM_VERSION + "/stream"
 _SECRET = secrets.token_bytes(32)
 _NO_STORE = {"Cache-Control": "no-store"}
 _CANNOT_RESUME = {"code": "cannot_resume", "resumable": False, "retryable": False,

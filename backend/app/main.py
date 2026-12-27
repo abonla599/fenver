@@ -1415,8 +1415,11 @@ def regeneration_stream_router():
         parse_cursor=_parse_last_event_id)
 
 
+_regeneration_stream_version = None
 if os.environ.get("FENVER_EXPERIMENTAL_REGENERATION_STREAM") == "1":
+    from app.session.regeneration_http import STREAM_VERSION
     app.include_router(regeneration_stream_router())
+    _regeneration_stream_version = STREAM_VERSION
 
 
 # ---------- 审批层 ----------
@@ -1540,7 +1543,8 @@ def get_approval_status(ticket_id: str,
 from app.session.session_router import (MessageReactionRequest, SessionMessagesRequest,
                                         SessionRoutes)
 
-_session_routes = SessionRoutes(lambda: sessions_store)
+_session_routes = SessionRoutes(lambda: sessions_store,
+                                regeneration_stream_version=_regeneration_stream_version)
 app.include_router(_session_routes.router)
 # Prior Python imports keep pointing at the actual registered endpoints.
 create_session = _session_routes.create_session

@@ -53,9 +53,10 @@ def _revision_required() -> bool:
 
 
 class SessionRoutes:
-    def __init__(self, get_store: Callable[[], SessionStore]):
+    def __init__(self, get_store: Callable[[], SessionStore], *, regeneration_stream_version: Optional[str] = None):
         self._get_store = get_store
         self._revision_required = _revision_required()
+        self._regeneration_stream_version = regeneration_stream_version
         self.router = APIRouter()
         self.router.add_api_route("/v1/sessions", self.create_session, methods=["POST"])
         self.router.add_api_route("/v1/sessions", self.list_sessions, methods=["GET"])
@@ -95,6 +96,8 @@ class SessionRoutes:
         response.headers["X-Fenver-History-Revision"] = store.history_revision(session_id, session)
         if self._revision_required:
             response.headers["X-Fenver-History-Write-Policy"] = "revision-required"
+        if self._regeneration_stream_version is not None:
+            response.headers["X-Fenver-Regeneration-Stream"] = self._regeneration_stream_version
         return store.public(session)
 
     def delete_session(self, session_id: str, principal: Principal = CurrentPrincipal):

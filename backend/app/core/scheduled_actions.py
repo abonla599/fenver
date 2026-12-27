@@ -536,6 +536,9 @@ class ScheduledActions:
             elif action == "resume" and old["status"] in ("active", "paused"):
                 if (old["last_run"] or {}).get("status") == "running":
                     raise ActionError("上一次执行尚未结束")
+                # A resume retry must not skip an active occurrence awaiting the next poll.
+                if old["status"] == "active":
+                    return self._action_view(old)
                 row["status"] = "active"
                 # A paused repeat skips missed occurrences rather than
                 # suddenly replaying them. A paused single reminder can
