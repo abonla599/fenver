@@ -176,5 +176,41 @@ def test_web_reference_semantics_are_still_there():
     js = _read(STATIC / "app.js")
     assert "stick = host.scrollHeight - host.scrollTop - host.clientHeight" in js, \
         "网页流式贴底闸读不到了：安卓这条锁的对照失效"
-    assert re.search(r"function renderMessages[\s\S]{0,900}?host\.scrollTop\s*=\s*host\.scrollHeight", js), \
+    # Limit the search to the renderer itself instead of a character budget
+    # that breaks when unrelated rendering/accessibility code grows.
+    renderer = js.split("function renderMessages(", 1)[1].split("\nfunction emptyState(", 1)[0]
+    assert re.search(r"(?m)^  host\.scrollTop\s*=\s*host\.scrollHeight;\s*$", renderer), \
         "网页 renderMessages 结尾的无条件滚底读不到了：落定语义的对照失效"
+    assert renderer.index("renderPendingChatRows(inner)") < renderer.index("host.scrollTop"), \
+        "落定滚底必须计入最后挂载的待处理行高度"
+
+
+def test_web_settled_renderer_rolls_to_measured_bottom(tmp_path):
+    import shutil
+    import subprocess
+    import pytest
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    js = _read(STATIC / "app.js")
+    render = js[js.index("function renderMessages("):js.index("function emptyState(")]
+    source = """
+const assert = require('node:assert/strict');
+const el=()=>({children:[],appendChild(n){this.children.push(n)}});
+const host={scrollHeight:100,scrollTop:17,innerHTML:"",
+  parentElement:{classList:{remove(){}}},appendChild(){}};
+const $=id=>{assert.equal(id,"messages");return host};
+const state={messages:[{role:"user",content:"long reply"}]};
+const document={createElement:el};
+const closeMessageMenu=()=>{},syncTopTitle=()=>{},composerScope=()=>({}),
+ pendingChatRows=()=>[],mountOrphanedAnsweredEditDrafts=()=>{},renderSuggestions=()=>{},
+ messageNode=()=>el(),renderPendingChatRows=()=>{host.scrollHeight=500},
+ renderContextRing=()=>{};
+""" + render + """
+renderMessages();
+assert.equal(host.scrollTop,500,"normal settled render follows the final measured bottom");
+"""
+    script = tmp_path / "settled-bottom.cjs"
+    script.write_text(source, encoding="utf-8")
+    result = subprocess.run([node,str(script)],capture_output=True,text=True,timeout=10)
+    assert result.returncode == 0, result.stderr

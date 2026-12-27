@@ -6540,6 +6540,10 @@ function bind() {
   $("pickImage").onclick = () => { setAttachMenu(false); beginAttachmentPick($("imageInput")); };
   $("pickFile").onclick = () => { setAttachMenu(false); beginAttachmentPick($("fileInput")); };
   document.addEventListener("click", (e) => {
+    // The picker action already closes the menu. Its synchronous input.click()
+    // bubbles outside the menu before the asynchronous history popstate arrives;
+    // another close here would request a second back traversal out of the chat.
+    if (e.target === $("fileInput") || e.target === $("imageInput")) return;
     const menu = $("attachMenu");
     if (!menu.classList.contains("hidden") && !menu.contains(e.target)) setAttachMenu(false);
   });

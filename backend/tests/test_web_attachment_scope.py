@@ -243,3 +243,59 @@ assert(calls[1].opts.signal.aborted);later.resolve(item("late"));await p;
 assert.deepEqual(state.pending.map(x=>x.id),["confirmed"]);
 events.pageshow({persisted:true});assert(!$("sendBtn").disabled);
 """)
+
+
+def test_picker_click_closes_attach_layer_once_even_before_popstate(tmp_path):
+    """The hidden picker input click bubbles synchronously before history.go settles."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    app = (STATIC / "app.js").read_text()
+    layers = (STATIC / "layers.js").read_text()
+    menus = app[app.index("function setAttachMenu(open)"):app.index("/* ---------------- 网页内拍照")]
+    picker = app[app.index("function beginAttachmentPick(input)"):app.index("async function pickFiles(input)")]
+    start = app.index('$("attachBtn").onclick =')
+    binding = app[start:app.index("  // 模型快切芯片", start)]
+    source = r"""
+const assert=require("node:assert/strict");
+const nodes={}, traversals=[], outsideListeners=[];
+const history={replaceState(){},pushState(){},go(delta){traversals.push(delta)}};
+function el(id){
+ const classes=new Set(id==="attachMenu"?["hidden"]:[]);
+ return {id,value:"",classList:{add(k){classes.add(k)},remove(k){classes.delete(k)},contains(k){return classes.has(k)}},
+   contains(target){return target===nodes.pickFile||target===nodes.pickImage||target===nodes.pickCamera},
+   click(){outsideListeners.forEach(f=>f({target:this}))}};
+}
+const $=id=>nodes[id]||(nodes[id]=el(id));
+const document={addEventListener(type,listener){assert.equal(type,"click");outsideListeners.push(listener)}};
+const attachmentPickers=new WeakMap(), scope={owner:"synthetic-owner",sid:"synthetic-session",attachmentEpoch:1};
+const captureAttachmentScope=()=>scope;
+""" + layers + """
+const Layers=makeLayerStack(history);
+""" + menus + picker + binding + """
+for(const [button,input] of [["pickFile","fileInput"],["pickImage","imageInput"]]){
+  toggleAttachMenu();
+  assert.equal(Layers.top(),"attachMenu");
+  assert.equal($("attachMenu").classList.contains("hidden"),false);
+  traversals.length=0;
+  // Browser dispatches the menu action first, then input.click() bubbles,
+  // then the original button click bubbles; popstate remains asynchronous.
+  $(button).onclick({target:$(button)});
+  outsideListeners.forEach(f=>f({target:$(button)}));
+  assert.deepEqual(traversals,[-1],"one user choice must request exactly one back traversal");
+  assert.equal(attachmentPickers.get($(input)),scope);
+  assert.equal($("attachMenu").classList.contains("hidden"),false);
+  Layers.reconcile({layers:[]});
+  assert.equal($("attachMenu").classList.contains("hidden"),true);
+}
+toggleAttachMenu();
+traversals.length=0;
+outsideListeners.forEach(f=>f({target:$("outside")}));
+assert.deepEqual(traversals,[-1],"ordinary outside click must still close the layer");
+Layers.reconcile({layers:[]});
+assert.equal($("attachMenu").classList.contains("hidden"),true);
+"""
+    script = tmp_path / "picker-layer.cjs"
+    script.write_text(source, encoding="utf-8")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr

@@ -1130,10 +1130,55 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
 
                 context.route("**/*", route)
                 page = context.new_page()
-                page.on("pageerror", lambda error: errors.append(str(error)))
+                timeline = []
+                diagnostic_path = tmp_path / f"recovery-{width}-navigation.json"
+
+                def record(event, value):
+                    timeline.append({"event": event, "value": value})
+                    diagnostic_path.write_text(json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                def capture(label):
+                    # A second Back can destroy the document while Playwright is
+                    # waiting. Record what is still present, without mutating history.
+                    try:
+                        observed = page.evaluate("""() => {
+                          const picker = document.getElementById("fileInput");
+                          const scope = typeof composerScope === "function" ? composerScope() : null;
+                          return {url: location.href, length: history.length, state: history.state,
+                            layerDepth: typeof Layers === "undefined" ? null : Layers.depth(),
+                            ready: scope && sameComposerScope(scope),
+                            pickerPresent: !!picker, pickerOwner: picker?.dataset.fixturePickerOwner || null,
+                            pickerSession: picker?.dataset.fixturePickerSession || null,
+                            menu: document.getElementById("attachMenu")?.className || null,
+                            body: document.body?.innerText.slice(0, 200) || null};
+                        }""")
+                    except Exception as error:
+                        observed = {"url": page.url, "evaluationError": str(error)}
+                    record(label, observed)
+                    return observed
+
+                def page_error(error):
+                    errors.append(str(error))
+                    record("pageerror", str(error))
+
+                page.on("pageerror", page_error)
+                page.on("framenavigated", lambda frame: record("navigation", frame.url) if frame == page.main_frame else None)
+                page.on("console", lambda message: record("event", message.text)
+                        if message.text.startswith("fixture-history:") else None)
                 page.goto(origin + "/app/", wait_until="domcontentloaded")
                 playwright.expect(page.locator("#authModal")).to_be_hidden()
                 playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
+                # Ordinary settled rendering must still follow the measured bottom.
+                page.evaluate("""() => {
+                    document.getElementById("messages").scrollTop = 0;
+                    renderMessages();
+                }""")
+                page.wait_for_function("""() => {
+                    const host = document.getElementById("messages");
+                    return host.scrollHeight > host.clientHeight &&
+                        host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
+                }""")
+                capture("boot and ordinary settled render")
                 button = page.locator("#historyConflictRecovery")
                 playwright.expect(button).to_be_hidden()
                 # Exercise the actual attachment menu and picker admission. Some headless
@@ -1144,7 +1189,12 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 page.wait_for_function("sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())")
                 page.evaluate("""() => {
                     const input = document.getElementById("fileInput");
+                    for (const name of ["popstate","pagehide"]) window.addEventListener(name, () =>
+                        console.log("fixture-history:" + JSON.stringify({name,url:location.href,
+                            length:history.length,state:history.state})));
                     input.addEventListener("click", () => {
+                        console.log("fixture-history:" + JSON.stringify({name:"picker-click",
+                            url:location.href,length:history.length,state:history.state}));
                         const scope = attachmentPickers.get(input);
                         if (scope && attachmentScopeCurrent(scope)) {
                             input.dataset.fixturePickerOwner = scope.owner;
@@ -1166,37 +1216,60 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 choosers = []
                 page.on("filechooser", lambda chooser: choosers.append(chooser))
                 attach, pick = page.locator("#attachBtn"), page.locator("#pickFile")
-                if width < 860:
-                    attach.tap()
-                else:
-                    attach.click()
-                playwright.expect(page.locator("#attachMenu")).to_be_visible()
-                if width < 860:
-                    pick.tap()
-                else:
-                    pick.click()
-                file_input = page.locator("#fileInput")
-                playwright.expect(file_input).to_have_attribute("data-fixture-picker-owner", OWNER)
-                playwright.expect(file_input).to_have_attribute("data-fixture-picker-session", sid)
-                assert page.evaluate("""() => {
-                    const input = document.getElementById("fileInput");
-                    const scope = attachmentPickers.get(input);
-                    return !!scope && attachmentScopeCurrent(scope) &&
-                        String(scope.attachmentEpoch) === input.dataset.fixturePickerEpoch;
-                }""")
-                playwright.expect(page.locator("#attachMenu")).to_be_hidden()
-                fixture_file = {"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"}
-                if choosers:
-                    assert choosers[-1].element.get_attribute("id") == "fileInput"
-                    choosers[-1].set_files(fixture_file)
-                else:
-                    file_input.set_input_files(fixture_file)
-                playwright.expect(file_input).to_have_attribute("data-fixture-file-name", "draft.txt")
-                playwright.expect(file_input).to_have_attribute("data-fixture-file-size", "5")
-                playwright.expect(file_input).to_have_attribute("data-fixture-file-text", "draft")
-                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
-                page.wait_for_function("state.pending.some(a=>a.id==='synthetic-file') && !attachmentOperationsBusy()")
-                assert ("POST", "/v1/uploads") in writes
+                initial_history = capture("before opening attachment menu")
+                assert initial_history["state"] == {"layers": []}, initial_history
+                try:
+                    if width < 860:
+                        attach.tap()
+                    else:
+                        attach.click()
+                    playwright.expect(page.locator("#attachMenu")).to_be_visible()
+                    opened_history = capture("attachment menu open")
+                    assert opened_history["url"] == initial_history["url"], opened_history
+                    assert opened_history["state"] == {"layers": ["attachMenu"]}, opened_history
+                    assert opened_history["length"] == initial_history["length"] + 1, opened_history
+                    if width < 860:
+                        pick.tap()
+                    else:
+                        pick.click()
+                    capture("file action clicked")
+                    file_input = page.locator("#fileInput")
+                    playwright.expect(file_input).to_have_attribute("data-fixture-picker-owner", OWNER)
+                    playwright.expect(file_input).to_have_attribute("data-fixture-picker-session", sid)
+                    assert page.evaluate("""() => {
+                        const input = document.getElementById("fileInput");
+                        const scope = attachmentPickers.get(input);
+                        return !!scope && attachmentScopeCurrent(scope) &&
+                            String(scope.attachmentEpoch) === input.dataset.fixturePickerEpoch;
+                    }""")
+                    playwright.expect(page.locator("#attachMenu")).to_be_hidden()
+                    closed_history = capture("attachment menu closed")
+                    assert closed_history["url"] == initial_history["url"], closed_history
+                    assert closed_history["state"] == {"layers": []}, closed_history
+                    assert closed_history["layerDepth"] == 0 and closed_history["ready"], closed_history
+                    assert closed_history["length"] == opened_history["length"], closed_history
+                    assert closed_history["pickerOwner"] == OWNER and closed_history["pickerSession"] == sid, closed_history
+                    fixture_file = {"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"}
+                    if choosers:
+                        assert choosers[-1].element.get_attribute("id") == "fileInput"
+                        choosers[-1].set_files(fixture_file)
+                    else:
+                        file_input.set_input_files(fixture_file)
+                    playwright.expect(file_input).to_have_attribute("data-fixture-file-name", "draft.txt")
+                    playwright.expect(file_input).to_have_attribute("data-fixture-file-size", "5")
+                    playwright.expect(file_input).to_have_attribute("data-fixture-file-text", "draft")
+                    playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                    page.wait_for_function("state.pending.some(a=>a.id==='synthetic-file') && !attachmentOperationsBusy()")
+                    assert ("POST", "/v1/uploads") in writes
+                    capture("scoped file upload complete")
+                except Exception:
+                    observed = capture("attachment failure")
+                    try:
+                        page.screenshot(path=str(tmp_path / f"recovery-{width}-attachment-failure.png"))
+                    except Exception as screenshot_error:
+                        record("screenshot error", str(screenshot_error))
+                    print("Attachment failure diagnostic:", json.dumps({"observed": observed, "timeline": timeline}, ensure_ascii=False))
+                    raise
                 editor = page.locator("#input")
                 editor.fill("保留草稿")
                 editor.blur()
@@ -1204,6 +1277,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 current.update(rows=changed, rev="b" * 64)
                 page.evaluate("pollIdleEvents()")
                 playwright.expect(button).to_be_visible()
+                capture("known history conflict")
                 playwright.expect(page.locator("#sendBtn")).to_be_disabled()
                 playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
                 assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
@@ -1233,6 +1307,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 assert len(history_reads) >= 4 and all(m == "GET" and owner == OWNER for m, owner in history_reads)
                 assert writes == snapshot, writes
                 assert not errors, errors
+                capture("history recovery complete")
                 page.screenshot(path=str(tmp_path / f"recovery-{width}.png"))
                 context.close()
         finally:
