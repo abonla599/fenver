@@ -351,8 +351,13 @@ const API = (() => {
     const deviceContext = path === "/v1/device/context" && (method === "GET" || method === "DELETE");
     // The Cookie may have changed in another tab. A new Web request must carry
     // the authenticated owner's captured scope; never omit it on a retry.
-    if (deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
-        || expectedOwner !== expectedOwner.trim())) {
+    const composerRequest = expectedOwner !== undefined && (
+      (method === "POST" && (path.startsWith("/v1/sessions?model=") || path === "/v1/chat/summarize")) ||
+      historyRead || (method === "GET" && path === "/v1/sessions"));
+    const ownerBound = deviceContext || composerRequest;
+    if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
+        || expectedOwner !== expectedOwner.trim())) ||
+        (composerRequest && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -360,19 +365,19 @@ const API = (() => {
       res = await fetch(path, {
         method,
         signal,
-        ...(scopedWrite || deviceContext || historyRead ? { redirect: "error" } : {}),
-        ...(deviceContext || historyRead ? { cache: "no-store" } : {}),
+        ...(scopedWrite || ownerBound || historyRead ? { redirect: "error" } : {}),
+        ...(ownerBound || historyRead ? { cache: "no-store" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
           ...authHeaders(),
           ...csrfHeaders(method),
-          ...(deviceContext ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
+          ...(ownerBound ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) { NetMinder.note(e); throw e; }
-    if (res.status === 428 && !scopedWrite && !deviceContext) {
+    if (res.status === 428 && !scopedWrite && !ownerBound) {
       if (reauthTried) throw await parseError(res);
       const pw = await askAdminReauth();
       if (!pw) throw new Error("已取消二次验证");
@@ -392,7 +397,7 @@ const API = (() => {
       }
       return request(path, { method, body, signal }, healed, true);
     }
-    if (res.status === 401 && !scopedWrite && !deviceContext && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
+    if (res.status === 401 && !scopedWrite && !ownerBound && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
       /* 绝对上限到点的那一次 401：先试阶梯第三层，成了就把原来这一枪原样重打一次。
        * `healed` 是递归闸门——重打那一枪再 401 就照老路抛给 needsAuth 落登录页，
        * 一次失败最多两发请求，绝不在这条缝里循环。 */
@@ -715,9 +720,15 @@ const API = (() => {
    */
   async function streamChat(opts, onChunk, onEvent) {
     const scopedQuote = typeof opts.replyTo === "string" && !!opts.replyTo;
-    const scopedSession = scopedQuote || (!!opts.sessionId && typeof opts.scopeCurrent === "function");
+    const scopedSession = scopedQuote || (!!opts.sessionId && typeof opts.scopeCurrent === "function") ||
+      opts.expectedOwner !== undefined;
     const open = async (lastEventId) => {
       const headers = { "Content-Type": "application/json", ...authHeaders(), ...csrfHeaders("POST") };
+      if (opts.expectedOwner !== undefined) {
+        if (typeof opts.expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(opts.expectedOwner))
+          throw Object.assign(new Error("无法确认当前账号身份"),{status:409});
+        headers["X-Fenver-Expected-Owner"] = opts.expectedOwner;
+      }
       if (lastEventId) headers["Last-Event-ID"] = lastEventId;   // 续播凭据：<run_id>:<seq>
       const body = {
         model: opts.model, provider: opts.provider, messages: opts.messages,
@@ -925,12 +936,15 @@ const API = (() => {
     return URL.createObjectURL(await res.blob());
   }
 
-  async function upload(file) {
+  async function upload(file, { expectedOwner, signal } = {}) {
+    if (expectedOwner !== undefined && (typeof expectedOwner !== "string" ||
+        !expectedOwner.trim() || expectedOwner !== expectedOwner.trim())) throw new Error("附件所属账号未确认");
     const fd = new FormData();
     fd.append("file", file, file.name);
     const res = await fetch("/v1/uploads", {
-      method: "POST", body: fd, credentials: "same-origin",
-      headers: { ...authHeaders(), ...csrfHeaders("POST") },
+      method: "POST", body: fd, credentials: "same-origin", redirect: "error", signal,
+      headers: { ...authHeaders(), ...csrfHeaders("POST"),
+        ...(expectedOwner === undefined ? {} : { "X-Fenver-Expected-Owner": expectedOwner }) },
     });
     if (!res.ok) throw await parseError(res);   // 不设 Content-Type，交给浏览器带 boundary
     return res.json();
@@ -1037,9 +1051,9 @@ const API = (() => {
     deviceContextStatus: (expectedOwner) => request("/v1/device/context", { expectedOwner }),
     revokeDeviceContext: (expectedOwner) => request("/v1/device/context", { method: "DELETE", expectedOwner }),
 
-    createSession: (model) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST" }),
-    listSessions: () => request("/v1/sessions"),
-    getSession: (id) => request("/v1/sessions/" + encodeURIComponent(id)),
+    createSession: (model, expectedOwner) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST", expectedOwner }),
+    listSessions: expectedOwner => request("/v1/sessions", { expectedOwner }),
+    getSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { expectedOwner }),
     setMessageReaction: (sid, ref, emoji) => request(
       `/v1/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(ref)}/reaction`,
       { method: "PUT", body: { emoji } }),
@@ -1057,7 +1071,7 @@ const API = (() => {
     // v0.40 自动压缩：把一段对话压成前情摘要。**不是** chat 的别名——
     // /v1/chat 有 session_id 就往会话历史里落两条消息，而这个动作必须无副作用：
     // 摘要请求本身不该变成用户"说过的话"。判据见 main.py 的 chat_summarize。
-    summarize: (payload) => request("/v1/chat/summarize", { method: "POST", body: payload }),
+    summarize: (payload, expectedOwner) => request("/v1/chat/summarize", { method: "POST", body: payload, expectedOwner }),
     streamChat,
     streamRegeneration,
     cancelRegeneration,

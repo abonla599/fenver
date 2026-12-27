@@ -1890,8 +1890,10 @@ def test_a_brand_new_identity_is_not_blocked_on_choosing_a_model():
     assert "serverDefaultProvider" in cur, "currentProvider 还是「清单里没命中就返回 null」"
     assert "serverDefaultProvider" in _function_body(js, "loadModels"), \
         "loadModels 另写了一套挑选规则：两处口径迟早分家"
-    assert "await loadModels()" in _function_body(js, "send"), \
-        "清单还没回来时该先去拉一次，而不是直接拒发"
+    assert "sendComposerIntent(text, null)" in _function_body(js, "send")
+    send = _function_body(js, "sendComposerIntent")
+    assert "await loadModels()" in send, "清单还没回来时该先去拉一次，而不是直接拒发"
+    assert send.index("await loadModels()") < send.index("if (!current()) return false"), "模型清单回来后必须核对发送起点"
 
 
 def test_the_default_model_choice_comes_from_the_server_only():
@@ -3714,8 +3716,10 @@ const PREAMBLE = `
 const flow = [];
 const statuses = [];
 let inflight = 0, peak = 0;
-const state = { messages: [], sessions: [], providers: [], me: { role: "user" } };
+const state = { messages: [], sessions: [], providers: [], me: { role: "user",user_id:"fixture-owner" } };
 const pref = { sessionId: SC.sessionId || "", provider: "p1", userId: "fixture-owner" };
+const location = {origin:"https://fixture.invalid"};
+const updateSendEnabled = ()=>{};
 let messageViewEpoch = 0;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function beat(tag, ms, failStatus) {
@@ -3743,7 +3747,7 @@ const API = {
       pref.sessionId = "new-session";
       state.messages = [{role:"user",content:"new scope"}];
     }
-    return { messages: SC.messages || [] };
+    return { session_id: id, messages: SC.messages || [] };
   },
   async fileBlobUrl(id) {
     flow.push("start:file:" + id);
@@ -3821,6 +3825,7 @@ def _run_boot_js(scenario: dict) -> dict:
     snippet = emoji_decl + "\nlet historyWriteReceipt = null;\n" + "\n".join(_fn_text(js, n) for n in
                         ("hydrateImageUrls", "messageScope", "sameMessageScope", "historyWriteSignature",
                          "rememberHistoryRevision", "messageMeta", "isServerEvent",
+                         "composerScope", "sameComposerRoute", "sameComposerScope", "markComposerReady",
                          "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")
@@ -4119,6 +4124,10 @@ const localStorage = {
 };
 const window = { matchMedia: () => ({ matches: false }) };
 const state = { me: null, sessions: [], messages: [] };
+const location = {origin:"https://fixture.invalid"};
+const composerTextDrafts = new Map();
+const updateSendEnabled = ()=>{};
+let messageViewEpoch = 0;
 let created = 0;
 function setStatus(text, isErr) { flow.push("setStatus"); }
 function applyRole() { flow.push("applyRole"); }
@@ -4199,7 +4208,8 @@ def _run_identity_js(scenario: dict) -> dict:
     js = _js()
     names = ("readIdentities", "saveIdentities", "currentEntry", "patchCurrent",
              "setCurrent", "addIdentity", "ensureIdentityFromMe", "touchIdentity",
-             "loadWho", "ensureSession")
+             "loadWho", "ensureSession", "messageScope", "sameMessageScope",
+             "composerScope", "sameComposerRoute", "composerDraftKey")
     snippet = "\n".join(_decl_line(js, k) for k in ("IDENTITY_CAP", "ID_KEY"))
     snippet += "\n" + "\n".join(_fn_text(js, n) for n in names) + "\n" + _const_object(js, "pref")
     d = Path(tempfile.mkdtemp(prefix="identity-js-"))
@@ -4274,14 +4284,14 @@ def test_a_device_that_already_removes_someone_is_left_alone():
 def test_an_unrecognized_device_invents_no_identity():
     """认不出人（401）时不凭空造身份：那一屏该出现的还是登录/注册面。
 
-    顺带把这轮症状的形状钉住：没有身份条目时指针确实存不住（第二次 ensureSession
-    又建了一条）。这一格就是"把修复删掉之后第一格会退成什么样"的对照。
+    没有身份条目时指针无法可靠落位，新的账号范围闸必须阻止两次 ensureSession
+    都创建无法归属的会话；不能把原来两次创建的故障当成应保留能力。
     """
     out = _run_identity_js({"meFail": 401})
     assert out["entries"] == 0, f"服务端没认人，本机却记了一个：{out}"
     assert out["afterWho"] == "", out
     assert out["firstPointer"] == "" and out["secondPointer"] == "", out
-    assert out["created"] == 2, "这条对照认的是『没身份就存不住指针』，不是修复本身"
+    assert out["created"] == 0, "身份未确认前不许猜账号并新建无法归属的会话"
 
 
 def test_a_me_response_without_a_user_id_does_not_create_a_broken_entry():
@@ -4289,6 +4299,7 @@ def test_a_me_response_without_a_user_id_does_not_create_a_broken_entry():
     out = _run_identity_js({"me": {"username": "缺 id", "role": "admin"}})
     assert out["entries"] == 0 and out["afterWho"] == "", out
     assert out["threw"] is None, f"缺 user_id 直接把启动炸了：{out}"
+    assert out["created"] == 0, "缺 user_id 不得新建会话"
 
 
 # ---------- v0.25 网页泳道：断线不重发整轮（T2.4 / T2.5 / T2.8） ----------

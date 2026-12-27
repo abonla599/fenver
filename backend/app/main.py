@@ -965,6 +965,9 @@ def chat_summarize(request: ChatRequest, http: Request, principal: Principal = C
     它只回答一段文本。调用方（app.js 的 compactWithModel）对任何非 2xx 都退回
     本地抽取式摘要，所以这里的失败路径不需要对用户说人话——它永远不会被看见。
     """
+    expected_owner = http.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(409, "登录身份已变更，请刷新后重试。")
     if request.device_context_ref is not None:
         raise HTTPException(400, private_screen_turn.SCREEN_UNSUPPORTED)
     if request.reply_to is not None:
@@ -1374,6 +1377,9 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     410 cannot_resume——这句话的含义就是"别自动重发原文"。续播不计入付费限流
     账：它不出网，只读这一进程的内存（防刷屏靠保留窗与缓冲上限，不靠钱闸门）。
     """
+    expected_owner = http.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(409, "登录身份已变更，请刷新后重试。")
     # Until the owner-only private stream lifecycle is implemented, refuse
     # screen references even on Last-Event-ID replay. Never silently ignore a
     # reference or start a model call that could expose screen-derived frames.
@@ -1384,7 +1390,8 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
         run_id, cursor = _parse_last_event_id(raw)
         run = stream_runs.get_run(run_id) if run_id else None
         mine = (run is not None and not getattr(run, "regeneration_http_operation", None)
-                and (principal.role == "admin" or run.user_id == principal.user_id))
+                and (run.user_id == principal.user_id or
+                     (not expected_owner and principal.role == "admin")))
         # 三类"续播不了"合成一句话（CANNOT_RESUME 常量）：拿 410 探 run_id
         # 存在与否，得到的信息量为零。admin 可跨属主续播，与任务面同权同形。
         if not mine or not stream_runs.resumable(run, cursor):
@@ -2192,8 +2199,14 @@ def search_source_proxy(req: SearchProxyRequest, http: Request,
 
 # ---------- 附件上传 ----------
 @app.post("/v1/uploads")
-def upload_attachment(file: UploadFile = File(...),
+def upload_attachment(request: Request, file: UploadFile = File(...),
                             principal: Principal = CurrentPrincipal):
+    # Optional Web composer scope is a fence, never an authentication
+    # credential. A changed same-origin Cookie must not persist another user's
+    # selected file; old native clients need not supply this optional header.
+    expected_owner = request.headers.getlist("x-fenver-expected-owner")
+    if expected_owner and expected_owner != [principal.user_id]:
+        raise HTTPException(status_code=409, detail="登录身份已变更，请重新选择附件")
     # 先读满硬上限+1 字节再判，而不是裸 read() 全量进内存：save() 的分档体积校验
     # 在拿到完整 blob 之后才跑，挡不住"先把你内存打爆"。read(n) 对 SpooledTemporaryFile
     # 只多要一字节用于判超限，正常文件行为与原来逐字节一致。

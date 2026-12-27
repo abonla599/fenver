@@ -293,9 +293,9 @@ const state = {
   // 预算被模型上限夹过一次的那笔账：{ id, from, to }，由 syncCtxRow/setContextBudget 记，
   // 卡片印一次就清（spec §3.2「提示一次，不静默保留越界值」）。也是本机态，随身份清。
   budgetClamped: null,
-  // v0.39.x 驾驶舱（Task 5）："立即插话"的待发射件——{sid, user, item}，
-  // 只在出发会话/身份还成立时被 streamInto 消费一次；换身份/清空队列都要归零。
-  forceNext: null,
+  // A claimed, not yet admitted ordinary send remains visible as a local
+  // pending bubble. It never enters state.messages or the outbound transcript.
+  pendingDispatch: null,
 };
 
 // 实例只在三个工厂齐备后建立。旧缓存 HTML 可能仍只有 app.js。
@@ -588,7 +588,8 @@ function extractiveSummaryOf(msgs) {
  *     绝不因为摘要失败把用户这一轮卡住；
  *  ④ 摘要本身也占预算，超过预算 1/4 就从最早那几条继续丢，直到塞得下。
  * 原文进摘要器前先切到 AUTO_COMPACT_MAX_SRC 以内：摘要请求自己也要装得下。 */
-async function compactWithModel(msgs, budgetTokens) {
+async function compactWithModel(msgs, budgetTokens, scope) {
+  if (!sameComposerScope(scope)) return extractiveSummaryOf(msgs);
   const cm = currentProvider();
   if (!cm) return extractiveSummaryOf(msgs);
   let src = msgs;
@@ -617,7 +618,7 @@ async function compactWithModel(msgs, budgetTokens) {
     try {
       // 走专用端点，不走 /v1/chat：后者有 session_id 就落历史，摘要会变成
       // 用户说过的话。这里要的是"无副作用地问一句、拿一段文本"。
-      const res = await API.summarize(Object.assign({ signal: ctrl ? ctrl.signal : undefined }, payload));
+      const res = await API.summarize(Object.assign({ signal: ctrl ? ctrl.signal : undefined }, payload), scope.owner);
       out = String((res && res.reply) || "").trim();
     } finally {
       if (timer) clearTimeout(timer);
@@ -638,6 +639,8 @@ async function compactWithModel(msgs, budgetTokens) {
 }
 
 function ensureContextFits() {
+  const scope = composerScope();
+  if (!sameComposerScope(scope)) return;
   const cm = currentProvider();
   if (!cm) return;
   const sid = pref.sessionId;
@@ -669,15 +672,16 @@ function ensureContextFits() {
   // 钩子，一轮里会连调十几次；不设闸就是十几次并发的付费调用。
   if (state.compactingBySession && state.compactingBySession[sid]) return;
   state.compactingBySession = state.compactingBySession || {};
-  state.compactingBySession[sid] = true;
-  compactWithModel(moved, budgetTokens).then((summary) => {
+  const compacting = state.compactingBySession;
+  compacting[sid] = true;
+  compactWithModel(moved, budgetTokens, scope).then((summary) => {
     // 只写回还是同一个会话的那一份：期间用户可能已经切走，
     // 把 A 的前情摘要挂到 B 的头上就是串会话（v0.36.1 那道守卫的同族）。
-    if (summary && pref.sessionId === sid) {
+    if (summary && sameComposerScope(scope)) {
       state.contextSummaryBySession[sid] = summary;
     }
   }).catch(() => { /* 兜底摘要已经在了，这里失败不影响任何东西 */ })
-    .then(() => { state.compactingBySession[sid] = false; });
+    .then(() => { if (state.compactingBySession === compacting) compacting[sid] = false; });
 }
 
 function outbound() {
@@ -841,144 +845,158 @@ function putBackQueueItem(sessionId, item) {
   const q = queueFor(sessionId);
   if (!q.items.some((x) => x.id === item.id)) q.items.unshift(item);
   q.paused = true;
-  state.pending = [];
   renderQueueStrip();
   renderContextRing();
 }
 
-/* Fix Round 1（Important 二）：forceNext 的失配判据，纯函数——回队动作经 putBack
- * 注入（streamInto 传自己的落桶闭包，测试传探针），本函数只回答"该不该回队"。
- * 用户在 A 点「立即插话」后切到 B（哪怕 B 有在途流）：B 的 streamInto 因 sid 不
- * 匹配不会消费，A 的条目又已从 A 队列摘除——两侧都不接就是悬空丢消息。
- * 桶键取 forceNext.sid（原队列），绝不取"当前会话"。 */
-function requeueForceNext(forceNext, currentSid, currentUser, putBack) {
-  if (!forceNext) return false;
-  if (currentSid === forceNext.sid && currentUser === forceNext.user) return false;
-  putBack(forceNext.sid, forceNext.item);
+// UI-only representation of a captured pending user intent. Never fabricates
+// message_ref/message_id and never participates in state.messages/history/outbound.
+function pendingChatRows(route) {
+  if (!sameComposerRoute(route)) return [];
+  const q = state.queues && state.queues[queueKey(route.sid)];
+  const claimed = state.pendingDispatch;
+  const rows = (q?.items || []).map((item,index) => ({
+    item, status: q.paused ? "未发送" : "等待发送",
+    canRetry: index === 0 && q.paused && !state.streaming,
+    editing: false
+  }));
+  if (claimed && !(q?.items || []).includes(claimed.item) && claimed.route.sid === route.sid && claimed.route.owner === route.owner &&
+      claimed.route.origin === route.origin && claimed.route.epoch === route.epoch &&
+      claimed.route.authGen === route.authGen)
+    rows.unshift({item:claimed.item,status:"正在准备",canRetry:false,editing:true});
+  return rows;
+}
+function pendingChatBubble(row, route) {
+  const {item,status,canRetry,editing} = row;
+  const node = document.createElement("div");
+  node.className = "msg user pending-chat-row";
+  const body = document.createElement("div");
+  body.className = "msg-body";
+  body.textContent = item.text || "";
+  if (item.text || !item.attachments?.length) node.appendChild(body);
+  if (item.attachments?.length) {
+    const atts = document.createElement("div");
+    atts.className = "msg-atts";
+    for (const attachment of item.attachments) {
+      const label = document.createElement("span");
+      label.className = "att-tag";
+      label.textContent = attachment.name || "附件";
+      atts.appendChild(label);
+    }
+    node.appendChild(atts);
+  }
+  const controls = document.createElement("div");
+  controls.className = "pending-chat-controls";
+  const statusNode = document.createElement("span");
+  statusNode.className = "pending-chat-status";
+  statusNode.textContent = status;
+  controls.appendChild(statusNode);
+  const current = () => !editing && sameComposerScope(route) && queueFor(route.sid).items.includes(item);
+  const action = (symbol,label,fn) => {
+    const button=document.createElement("button");
+    button.type="button";button.className="icon-btn";button.textContent=symbol;button.setAttribute("aria-label",label);
+    button.title=label;button.onclick=()=>{if(current())fn()};
+    controls.appendChild(button);
+  };
+  if (!editing) {
+    action("✎","编辑未发送消息",()=>recoverPendingMessage(route,item));
+    action("×","删除未发送消息",()=>{
+      const q=queueFor(route.sid);
+      q.items=q.items.filter(x=>x!==item);
+      if (typeof revokeAttachmentUrl === "function") item.attachments?.forEach(revokeAttachmentUrl);
+      renderQueueStrip();renderContextRing();
+    });
+    if (canRetry) action("↻","重新发送这条消息",()=>retryPendingMessage(route,item));
+  }
+  node.appendChild(controls);
+  return node;
+}
+function recoverPendingMessage(route,item) {
+  if (!sameComposerScope(route) || state.composerPreparing || !queueFor(route.sid).items.includes(item) ||
+      $("input").value.trim() || state.pending.length || replyDraft ||
+      (typeof attachmentOperationsBusy === "function" && attachmentOperationsBusy())) {
+    setStatus("先发送或清理当前草稿，再编辑这条消息",true);return false;
+  }
+  if (item.attachments?.length && (typeof adoptAttachmentDraft !== "function" ||
+      !adoptAttachmentDraft(route,item.attachments))) return false;
+  const q=queueFor(route.sid);
+  q.items=q.items.filter(x=>x!==item);
+  $("input").value=item.text || "";autosize($("input"));$("input").focus();
+  updateSendEnabled();renderQueueStrip();renderContextRing();
   return true;
 }
-
-function queueCardNode(item) {
-  const row = document.createElement("div");
-  row.className = "queue-card";
-  const text = document.createElement("div");
-  text.className = "queue-text";
-  text.textContent = item.text;          // 用户原文只进 textContent，绝不 innerHTML
-  const meta = document.createElement("div");
-  meta.className = "queue-meta";
-  meta.textContent = `${item.model ? item.model + " · " : ""}+${Number(item.k) || 0}K`;
-  const edit = document.createElement("button");
-  edit.type = "button"; edit.textContent = "编辑";
-  edit.onclick = () => {
-    // 行内 textarea 编辑：不用 window.prompt——MIUI 浏览器的 prompt 实测只收 15 个字符。
-    const ta = document.createElement("textarea");
-    ta.className = "queue-edit";
-    ta.value = item.text;
-    const save = document.createElement("button");
-    save.type = "button"; save.textContent = "保存";
-    save.onclick = () => {
-      item.text = ta.value.trim() || item.text;
-      item.k = Math.round(estimateTokens(item.text) / 1000) + 1;
-      renderQueueStrip(); renderContextRing();
-    };
-    const cancel = document.createElement("button");
-    cancel.type = "button"; cancel.textContent = "取消";
-    cancel.onclick = renderQueueStrip;
-    text.replaceWith(ta);
-    meta.after(save, cancel);
-    ta.focus();
-  };
-  const del = document.createElement("button");
-  del.type = "button"; del.textContent = "删除";
-  del.onclick = () => { const q = queueFor(pref.sessionId); q.items = q.items.filter((x) => x.id !== item.id); renderQueueStrip(); renderContextRing(); };
-  const now = document.createElement("button");
-  now.type = "button"; now.textContent = "立即插话";
-  now.onclick = () => queueShowNow(item);
-  row.append(text, meta, edit, del, now);
-  return row;
+function retryPendingMessage(route,item) {
+  if (!sameComposerScope(route) || state.streaming || state.composerPreparing ||
+      !requireConfirmedHistory()) return;
+  const q=queueFor(route.sid);
+  // A retry only admits the paused head, not an insert-ahead/interrupt action.
+  if (!q.paused || q.sendingId !== null || q.items[0] !== item) return;
+  if (relayImageBlocked(item)) {setStatus("当前模型不支持图片，请更换模型后再试",true);return;}
+  q.paused=false;renderQueueStrip();
+  maybeRelay({normal:true},route.sid,route.owner);
 }
-
+function renderPendingChatRows(inner) {
+  if (!inner) return;
+  inner.querySelector(".pending-chat-group")?.remove();
+  const route=composerScope(), rows=pendingChatRows(route);
+  if (!rows.length) return;
+  const group=document.createElement("div");
+  group.className="pending-chat-group";
+  group.setAttribute("aria-live","polite");
+  for (const row of rows) group.appendChild(pendingChatBubble(row,route));
+  inner.appendChild(group);
+}
 function renderQueueStrip() {
-  const strip = $("queueStrip");
-  if (!strip) return;                    // DOM 还没就绪（boot 早期）：没有条可画
-  const q = queueFor(pref.sessionId);
-  strip.classList.toggle("hidden", q.items.length === 0);
-  $("queueCount").textContent = `${q.items.length} 条待发送`;
-  $("queuePauseBtn").textContent = q.paused ? "继续" : "暂停";
-  const host = $("queueList"); host.textContent = "";
-  q.items.forEach((it) => host.appendChild(queueCardNode(it)));
+  // The old separate controls are intentionally unreachable. Keep the old
+  // template IDs until a coordinated HTML update removes the inert markup.
+  $("queueStrip")?.classList.add("hidden");
+  const host=$("messages");
+  const inner=host?.querySelector(".messages-inner");
+  const stick=host && host.scrollHeight-host.scrollTop-host.clientHeight<120;
+  renderPendingChatRows(inner);
+  if (stick) host.scrollTop=host.scrollHeight;
 }
 
-function clearQueue() {
-  const q = queueFor(pref.sessionId);
-  q.items = [];
-  q.sendingId = null;
-  q.paused = false;
-  state.forceNext = null;
-  renderQueueStrip();
-  renderContextRing();
+function restoreQueuedIntent(route,item,status) {
+  if (route.owner !== pref.userId || route.owner !== state.me?.user_id ||
+      route.origin !== location.origin || route.authGen !== (state.composerAuthGeneration || 0) ||
+      state.composerAuthBlocked) return;
+  putBackQueueItem(route.sid,item);
+  if (sameComposerRoute(route)) setStatus(status,true);
 }
-
-function queueShowNow(item) {
-  if (state.regeneration) { setStatus("请先等重试结束，再发送队列消息"); return; }
-  if (!window.confirm("会停止当前回答（已生成部分保留），并立即发送这条消息。")) return;
-  const q = queueFor(pref.sessionId);
-  q.items = q.items.filter((x) => x.id !== item.id);
-  renderQueueStrip();
-  if (!state.streaming) {
-    // 没有在途回答：不用借"停止→终帧"那一拍，直接走同一条发送路；发不出去照旧回队。
-    // Fix Round 1（Important 一）：直发分支同样要过视觉闸——带图条目在没有在途流时
-    // 点「立即插话」直发非视觉模型，同样是白花一轮钱换一个读不到图的回答。
-    // 拦下时条目放回原队列并暂停（点「继续」或换模型后仍在），不调 send。
-    if (relayImageBlocked(item)) {
-      putBackQueueItem(pref.sessionId, item);
-      setStatus("插话这条带图片，当前模型不支持视觉：换视觉模型或移除附件后点「继续」", true);
-      return;
-    }
-    state.pending = item.attachments || [];
-    send(item.text).then((started) => {
-      if (started === false) {
-        putBackQueueItem(pref.sessionId, item);
-        setStatus("插话未发出：这条已放回队列，队列已暂停", true);
-      }
-    }).catch(() => {
-      putBackQueueItem(pref.sessionId, item);
-      setStatus("插话发送出错：这条已放回队列，队列已暂停", true);
-    });
-    return;
-  }
-  state.forceNext = { sid: pref.sessionId, user: pref.userId, item };
-  stop();
-}
-
 function maybeRelay(result, sidAtSend, userAtSend) {
+  if (pref.userId !== userAtSend || state.me?.user_id !== userAtSend || state.composerAuthBlocked) return;
+  const route = composerScope();
   const q = queueFor(sidAtSend);
   if (!result || !result.normal || pref.sessionId !== sidAtSend ||
       pref.userId !== userAtSend || document.visibilityState !== "visible") {
     q.paused = true; renderQueueStrip(); return;
   }
   setTimeout(() => {
-    if (state.streaming || pref.sessionId !== sidAtSend || pref.userId !== userAtSend ||
+    if (!sameComposerScope(route) || state.streaming ||
+        pref.sessionId !== sidAtSend || pref.userId !== userAtSend ||
         !canRelay(sidAtSend, pref.sessionId, state.streaming, document.visibilityState)) return;
     if (relayImageBlocked(q.items[0])) {
       q.paused = true; renderQueueStrip();
-      setStatus("队首这条带图片，当前模型不支持视觉：换视觉模型或移除附件后点「继续」", true);
+      setStatus("这条消息包含图片，当前模型不支持。更换支持图片的模型后重试。", true);
       return;
     }
     const item = nextQueueItem(sidAtSend);
     if (!item) return;
-    state.pending = item.attachments || [];
-    send(item.text).then((started) => {
-      if (started === false) {
-        putBackQueueItem(sidAtSend, item);
-        setStatus("自动接力没发出去：这条已放回队首，队列已暂停", true);
-      }
-    }).catch(() => {
-      // Fix Round 1（顺带三）：send 抛异常同样回队暂停；.finally 照常释放 sendingId，
-      // putBackQueueItem 按 id 去重，then 里已回队的条目不会被塞回两次。
-      putBackQueueItem(sidAtSend, item);
-      setStatus("自动接力发送出错：这条已放回队首，队列已暂停", true);
-    }).finally(() => finishQueueItem(sidAtSend, item.id));
+    if (!sameComposerScope(route)) { restoreQueuedIntent(route,item,"这条消息未发送"); finishQueueItem(route.sid,item.id); return; }
+    state.pendingDispatch={route,item};renderQueueStrip();
+    sendComposerIntent(item.text,item).then((started) => {
+      if (started === false) restoreQueuedIntent(route,item,"这条消息未发送，内容已保留。");
+    }).catch(() => restoreQueuedIntent(route,item,"发送遇到问题，内容已保留。"))
+      .finally(() => {
+        if (state.pendingDispatch?.item === item && state.pendingDispatch.route === route) {
+          state.pendingDispatch=null;renderQueueStrip();
+        }
+        if (route.owner === pref.userId && route.owner === state.me?.user_id &&
+            route.origin === location.origin && route.authGen === (state.composerAuthGeneration || 0) &&
+            !state.composerAuthBlocked)
+          finishQueueItem(route.sid,item.id);
+      });
   }, 300);
 }
 
@@ -1137,6 +1155,7 @@ function showAuthView(which) {
  *  分别由 hideAuth / showAuth 收掉这一态，所以那两个函数里各清一次。
  */
 function showAuthPending() {
+  invalidateComposerAuth();
   const modal = $("authModal");
   modal.classList.add("pending");
   modal.classList.remove("hidden");
@@ -1179,6 +1198,7 @@ function playAuthSheet() {
 }
 
 function showAuth(mode) {
+  invalidateComposerAuth();
   clearAuthPending();
   setAuthMode(mode || authMode);
   showAuthView("auth");
@@ -1344,7 +1364,12 @@ async function submitRecovery() {
   }
 }
 
-function hideAuth() { clearAuthPending(); $("authModal").classList.add("hidden"); }
+function hideAuth() {
+  clearAuthPending(); $("authModal").classList.add("hidden");
+  state.composerAuthBlocked = false;
+  if (state.composerReady) markComposerReady(state.composerReady);
+  updateSendEnabled();
+}
 
 /** 拿到令牌之后的固定动作：明文当场收编成 httpOnly Cookie、落地人名册、重取身份
  *  与数据、收起这层。adopt 是全页面对 res.token 唯一的一次消费——它失败就等
@@ -1352,6 +1377,7 @@ function hideAuth() { clearAuthPending(); $("authModal").classList.add("hidden")
  *  boot 那一次是在没有凭据的状态下跑的，模型清单与会话列表全是 401，不重跑就得
  *  叫用户手动刷新一次页面才算登录成功。 */
 async function afterAuth(res) {
+  invalidateComposerAuth();
   await API.adopt(res.token);       // 凭据落地 = 换 Cookie；明文到此为止
   addIdentity(res);                 // 只记名字进来并把这个人设为当前身份，不记凭什么
   // v0.35.0 #143②：续命凭据已由服务端在注册/登录响应里种进 httpOnly Cookie
@@ -2514,22 +2540,200 @@ function markChipFailed(chip, name, message) {
   chip.append(ico, msg, rm);
 }
 
+// A picker is issued from a concrete composer, not whichever account/session
+// happens to be visible when the OS returns its result. Confirmed drafts alone
+// may leave this route; incomplete uploads and pending camera permission cannot.
+let attachmentEpoch = 0;
+let attachmentPickers = new WeakMap();
+const attachmentUploads = new Set();
+const attachmentDrafts = new Map();
+let attachmentVisibleKey = null;
+
+function captureAttachmentScope() {
+  const scope = composerScope();
+  return attachmentDraftReady(scope) ? Object.freeze({ ...scope, attachmentEpoch }) : null;
+}
+
+function attachmentScopeCurrent(scope) {
+  return !!scope && scope.attachmentEpoch === attachmentEpoch && attachmentDraftReady(scope);
+}
+
+function attachmentOperationsBusy() { return attachmentUploads.size > 0; }
+
+function revokeAttachmentUrl(rec) {
+  if (typeof rec?.url === "string" && rec.url.startsWith("blob:")) URL.revokeObjectURL(rec.url);
+}
+
+function retireAttachmentOperations({ close = true } = {}) {
+  attachmentEpoch += 1;
+  attachmentPickers = new WeakMap();
+  for (const op of attachmentUploads) {
+    op.controller.abort();
+    for (const chip of op.chips) chip.remove();
+  }
+  attachmentUploads.clear();
+  if (cam.scope || cam.stream) {
+    if (close) closeCamera();
+    else releaseCameraCapture();
+  }
+}
+
+function attachmentDraftKey(scope) {
+  return scope?.owner && scope.origin ? JSON.stringify([scope.origin, scope.owner, scope.sid || ""]) : null;
+}
+
+function attachmentDraftReady(scope) {
+  return sameComposerScope(scope) && (!state.pending.length || attachmentVisibleKey === attachmentDraftKey(scope));
+}
+
+// A session/account switch in another tab must not relabel the visible
+// draft's attachments under the newest localStorage pointer.
+function stashAttachmentDraft(scope) {
+  const key = attachmentDraftKey(scope);
+  retireAttachmentOperations();
+  if (key && key === attachmentVisibleKey) {
+    const old = attachmentDrafts.get(key) || [];
+    old.filter(a => !state.pending.includes(a)).forEach(revokeAttachmentUrl);
+    if (state.pending.length) attachmentDrafts.set(key, state.pending.slice());
+    else attachmentDrafts.delete(key);
+  } else {
+    state.pending.forEach(revokeAttachmentUrl);
+  }
+  state.pending = [];
+  attachmentVisibleKey = null;
+  $("attRow").innerHTML = "";
+}
+
+function restoreAttachmentDraft(scope) {
+  if (!sameComposerScope(scope)) return;
+  const key = attachmentDraftKey(scope);
+  if (!key) return;
+  if (attachmentVisibleKey !== key) {
+    state.pending.forEach(revokeAttachmentUrl);
+    state.pending = [];
+  }
+  const saved = attachmentDrafts.get(key);
+  if (saved) {
+    attachmentDrafts.delete(key);
+    const known = new Set(state.pending.map(rec => rec.id));
+    state.pending.push(...saved.filter(rec => !known.has(rec.id)));
+  }
+  attachmentVisibleKey = key;
+  $("attRow").innerHTML = "";
+  state.pending.forEach(rec => $("attRow").appendChild(attachmentChip(rec)));
+  updateSendEnabled();
+}
+
+// Only an explicitly scoped caller may adopt an attachment list. In
+// particular, never overwrite an independent visible draft for queue replay.
+function adoptAttachmentDraft(scope, items) {
+  if (!attachmentDraftReady(scope) || state.pending.length || !Array.isArray(items)) return false;
+  retireAttachmentOperations();
+  state.pending = items.slice();
+  attachmentVisibleKey = attachmentDraftKey(scope);
+  $("attRow").innerHTML = "";
+  state.pending.forEach(rec => $("attRow").appendChild(attachmentChip(rec)));
+  updateSendEnabled();
+  return true;
+}
+
+function discardAttachmentDraft(scope) {
+  const key = attachmentDraftKey(scope);
+  if (!key) return;
+  (attachmentDrafts.get(key) || []).forEach(revokeAttachmentUrl);
+  attachmentDrafts.delete(key);
+}
+
+function clearAttachmentDrafts() {
+  clearPending();
+  for (const saved of attachmentDrafts.values()) saved.forEach(revokeAttachmentUrl);
+  attachmentDrafts.clear();
+}
+
+function migrateAttachmentDraft(oldScope, newScope) {
+  if (!oldScope || oldScope.sid || !newScope?.sid || oldScope.owner !== newScope.owner ||
+      oldScope.origin !== newScope.origin || !sameComposerScope(newScope)) return;
+  retireAttachmentOperations();
+  const oldKey = attachmentDraftKey(oldScope);
+  if (attachmentVisibleKey !== oldKey) {
+    state.pending.forEach(revokeAttachmentUrl);
+    state.pending = [];
+  }
+  const saved = attachmentDrafts.get(oldKey);
+  if (saved) {
+    attachmentDrafts.delete(oldKey);
+    // Creation belongs to the same composer. Do not replace newer visible
+    // selections if it completed while a draft was already restored.
+    const known = new Set(state.pending.map(rec => rec.id));
+    state.pending.push(...saved.filter(rec => !known.has(rec.id)));
+  }
+  attachmentVisibleKey = attachmentDraftKey(newScope);
+  $("attRow").innerHTML = "";
+  state.pending.forEach(rec => $("attRow").appendChild(attachmentChip(rec)));
+  updateSendEnabled();
+}
+
+function beginAttachmentPick(input) {
+  const scope = captureAttachmentScope();
+  if (!scope) return;
+  attachmentPickers.set(input, scope);
+  input.value = "";
+  input.click();
+}
+
 async function pickFiles(input) {
+  const scope = attachmentPickers.get(input);
+  attachmentPickers.delete(input);
   const files = [...input.files];
   input.value = "";
-  for (const file of files) {
-    const chip = attachmentChip({ name: file.name, size: file.size, kind: "?" }, true);
+  if (!attachmentScopeCurrent(scope) || !files.length) return;
+  await uploadAttachmentBatch(files, scope, "附件上传失败：");
+}
+
+async function uploadAttachmentBatch(items, scope, failurePrefix, prepare = async file => file, consumed) {
+  if (!attachmentScopeCurrent(scope)) return;
+  const op = { controller: new AbortController(), chips: new Set() };
+  attachmentUploads.add(op);
+  const current = () => attachmentUploads.has(op) && !op.controller.signal.aborted && attachmentScopeCurrent(scope);
+  // Show every selected file immediately; network uploads can remain bounded
+  // and sequential without making the next selected filename disappear.
+  const entries = items.map(item => {
+    const name = item.name || "shared";
+    const chip = attachmentChip({ name, size: Number(item.size) || 0, kind: "?" }, true);
+    op.chips.add(chip);
     $("attRow").appendChild(chip);
-    try {
-      const rec = await API.upload(file);
-      chip.replaceWith(attachmentChip(rec));
-      state.pending.push(rec);
-    } catch (e) {
-      markChipFailed(chip, file.name, e.message);
-      setStatus("附件上传失败：" + e.message, true);
-    }
-  }
+    return {item, name, chip};
+  });
   updateSendEnabled();
+  try {
+    for (const {item, name, chip} of entries) {
+      if (!current()) break;
+      try {
+        const file = await prepare(item);
+        if (!current()) break;
+        const rec = await API.upload(file, { expectedOwner: scope.owner, signal: op.controller.signal });
+        if (!current()) { revokeAttachmentUrl(rec); break; }
+        chip.replaceWith(attachmentChip(rec));
+        state.pending.push(rec);
+        attachmentVisibleKey = attachmentDraftKey(scope);
+        if (consumed) consumed(item);
+      } catch (e) {
+        if (!current()) break;
+        markChipFailed(chip, name, e.message);
+        setStatus(failurePrefix + e.message, true);
+        // A stale server Cookie cannot be followed by more uploads from the
+        // same picker. The server fences the first mismatched request too.
+        if ([401, 403, 409].includes(e.status)) break;
+      } finally {
+        if (!current()) chip.remove();
+        op.chips.delete(chip);
+      }
+    }
+  } finally {
+    for (const chip of op.chips) chip.remove();
+    attachmentUploads.delete(op);
+    if (attachmentScopeCurrent(scope)) updateSendEnabled();
+  }
 }
 
 function attachmentChip(rec, busy) {
@@ -2561,7 +2765,9 @@ function attachmentChip(rec, busy) {
     rm.textContent = "×";
     rm.setAttribute("aria-label", "移除附件");
     rm.onclick = () => {
+      if (el.parentNode !== $("attRow")) return;
       state.pending = state.pending.filter((a) => a.id !== rec.id);
+      revokeAttachmentUrl(rec);
       el.remove();
       updateSendEnabled();
     };
@@ -2571,14 +2777,17 @@ function attachmentChip(rec, busy) {
 }
 
 function clearPending() {
-  state.pending.forEach((a) => a.url && URL.revokeObjectURL(a.url));
+  retireAttachmentOperations();
+  state.pending.forEach(revokeAttachmentUrl);
   state.pending = [];
+  attachmentVisibleKey = null;
   $("attRow").innerHTML = "";
 }
 
 function updateSendEnabled() {
   const text = $("input").value.trim();
-  $("sendBtn").disabled = !state.streaming && !(text || state.pending.length);
+  $("sendBtn").disabled = !attachmentDraftReady(composerScope()) || attachmentOperationsBusy() ||
+    (!state.streaming && !(text || state.pending.length));
 }
 
 /* 图片预览并发取（2026-09-22）。原先是 `for (const a of atts) { a.url = await ... }`：
@@ -2600,7 +2809,12 @@ async function hydrateImageUrls(atts) {
 
 /* ---------------- 会话侧栏 ---------------- */
 async function loadSessions() {
-  const data = await API.listSessions();
+  const owner = pref.userId;
+  const origin = location.origin, authGen = state.composerAuthGeneration || 0;
+  if (!owner || owner !== state.me?.user_id) return;
+  const data = await API.listSessions(owner);
+  if (owner !== pref.userId || owner !== state.me?.user_id || origin !== location.origin ||
+      authGen !== (state.composerAuthGeneration || 0)) return;
   state.sessions = data.sessions || [];
   renderSessions();
 }
@@ -2667,8 +2881,17 @@ function sessionItem(s) {
   del.onclick = async (ev) => {
     ev.stopPropagation();
     if (!confirm("删除这个会话？")) return;
+    const scope = composerScope();
+    if (!sameComposerScope(scope)) return;
     await API.deleteSession(s.session_id);
-    if (pref.sessionId === s.session_id) { resetMessageScope(); pref.sessionId = ""; state.messages = []; renderMessages(); }
+    if (!sameComposerRoute(scope)) return;
+    const deleted = { ...scope, sid: s.session_id };
+    composerTextDrafts.delete(composerDraftKey(deleted));
+    if (typeof discardAttachmentDraft === "function") discardAttachmentDraft(deleted);
+    if (scope.sid === s.session_id) {
+      resetMessageScope(); retireComposerRoute(); pref.sessionId = ""; state.messages = [];
+      clearPending(); restoreComposerText(composerScope()); markComposerReady(composerScope()); renderMessages();
+    }
     await loadSessions();
     closeSidebar();
   };
@@ -2678,46 +2901,105 @@ function sessionItem(s) {
   return el;
 }
 
-async function ensureSession() {
-  if (pref.sessionId && state.sessions.some((s) => s.session_id === pref.sessionId)) return;
-  const created = await API.createSession(pref.provider);
-  pref.sessionId = created.session_id;
-  state.messages = [];
-  await loadSessions();
+async function ensureSession(scope = composerScope()) {
+  if (!sameComposerRoute(scope) || state.composerCreate) return null;
+  if (scope.sid) return scope;
+  const creation = { scope };
+  state.composerCreate = creation;
+  updateSendEnabled();
+  try {
+    const created = await API.createSession(pref.provider, scope.owner);
+    if (state.composerCreate !== creation || !sameComposerRoute(scope)) return null;
+    if (!created || typeof created.session_id !== "string" || !created.session_id) throw Error("会话创建未确认");
+    // The same unnamed draft now has a server ID. Retire any old picker lease
+    // but retain confirmed attachments/text and this exact send reservation.
+    if (typeof retireAttachmentOperations === "function") retireAttachmentOperations();
+    pref.sessionId = created.session_id;
+    messageViewEpoch += 1;
+    const current = composerScope();
+    state.messages = [];
+    state.composerReady = current;
+    state.composerCreate = null;
+    if (typeof migrateAttachmentDraft === "function") migrateAttachmentDraft(scope, current);
+    composerTextDrafts.delete(composerDraftKey(scope));
+    // List refresh is not part of creation. A later route change cannot retarget
+    // this returned scope or consume the unnamed draft in another conversation.
+    loadSessions().catch(() => {});
+    updateSendEnabled();
+    return current;
+  } finally {
+    if (state.composerCreate === creation) {
+      state.composerCreate = null;
+      updateSendEnabled();
+    }
+  }
 }
 
 async function switchSession(id) {
+  if (!id || state.composerAuthBlocked || pref.userId !== state.me?.user_id) return;
+  stashComposerDraft(composerScope());
   resetMessageScope();
+  retireComposerRoute();
   pref.sessionId = id;
-  const scope = messageScope();
-  const full = await API.getSession(id);
-  if (!sameMessageScope(scope)) return;
-  state.messages = (full.messages || []).map((m) => ({
-    ...projectCanonicalWebRow(m),
-    // trace 只进界面不进模型：outbound() 那份历史由 truncateWithin 重新包成
-    // {role,content}，而 replaceMessages 回写整份历史时必须带上它（v0.29.0 落盘回放）
-    trace: m.trace,
-  }));
-  rememberHistoryRevision(scope, state.messages, full);
-  await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
+  const scope = composerScope();
+  state.messages = [];
+  state.pending = [];
+  $("attRow").innerHTML = "";
+  restoreComposerText(scope);
   renderMessages();
   renderSessions();
-  // 队列按会话分桶（Task 5）：换会话必须把排队条换成新会话那一份，绝不串条。
   renderQueueStrip();
-  syncPersonaChip();
+  updateSendEnabled();
+  try {
+    const full = await API.getSession(id, scope.owner);
+    if (!sameComposerRoute(scope)) return;
+    if (full?.session_id !== id || !Array.isArray(full.messages)) throw Error("会话加载未确认");
+    const rows = full.messages.map(m => ({ ...projectCanonicalWebRow(m), trace: m.trace }));
+    state.messages = rows;
+    rememberHistoryRevision(scope, rows, full);
+    await hydrateImageUrls(rows.flatMap(m => m.attachments || []));
+    if (!sameComposerRoute(scope) || state.messages !== rows) return;
+    markComposerReady(scope);
+    renderMessages();
+    renderSessions();
+    renderQueueStrip();
+    syncPersonaChip();
+  } catch (e) {
+    if (!sameComposerRoute(scope)) return;
+    state.composerReady = null;
+    updateSendEnabled();
+    if (!needsAuth(e)) setStatus("会话加载失败，请重新打开：" + e.message,true);
+  }
 }
 
 async function newChat() {
+  if (state.composerAuthBlocked || pref.userId !== state.me?.user_id) return;
+  stashComposerDraft(composerScope());
   resetMessageScope();
+  retireComposerRoute();
   pref.sessionId = "";
   state.messages = [];
-  clearPending();
-  await ensureSession();
+  state.pending = [];
+  $("attRow").innerHTML = "";
+  const scope = composerScope();
+  restoreComposerText(scope);
+  markComposerReady(scope);
   renderMessages();
   renderSessions();
   renderQueueStrip();
   syncPersonaChip();
-  $("input").focus();
+  try {
+    const created = await ensureSession(scope);
+    if (!created || !sameComposerScope(created)) return;
+    renderMessages();
+    renderSessions();
+    renderQueueStrip();
+    syncPersonaChip();
+    $("input").focus();
+  } catch (e) {
+    if (sameComposerRoute(scope) && !needsAuth(e))
+      setStatus("会话创建失败，草稿已保留：" + e.message,true);
+  }
 }
 
 /* ---------------- 渲染消息 ---------------- */
@@ -2735,7 +3017,7 @@ function renderMessages() {
   inner.className = "messages-inner";
   host.appendChild(inner);
 
-  if (!state.messages.length) {
+  if (!state.messages.length && !pendingChatRows(composerScope()).length) {
     inner.appendChild(emptyState());
     mountOrphanedAnsweredEditDrafts(inner);
     renderSuggestions(true);
@@ -2745,6 +3027,7 @@ function renderMessages() {
   renderSuggestions(false);
   state.messages.forEach((m, i) => inner.appendChild(messageNode(m, i)));
   mountOrphanedAnsweredEditDrafts(inner);
+  renderPendingChatRows(inner);
   host.scrollTop = host.scrollHeight;
   renderContextRing();   // 消息增减（含切会话/发送/回落）是环读数最频繁的变化源
 }
@@ -2783,7 +3066,11 @@ function renderSuggestions(show) {
     // focus 之后把光标钉到句尾（v0.21 原生端修过同一条，双端同契约）
     b.onclick = () => {
       const el = $("input");
-      el.value = text; autosize(el); el.focus();
+      // Assigning textarea.value does not emit input. Use the same event as
+      // typing so send availability (and the draft owner, when present) updates.
+      el.value = text;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.focus();
       el.setSelectionRange(text.length, text.length);
     };
     box.appendChild(b);
@@ -2875,6 +3162,83 @@ let replyDraft = null;
 const pendingReactions = new Set();
 const pendingModelFeedback = new Set();
 let messageViewEpoch = 0;
+// Confirmed input belongs to exactly one owner, origin and selected session.
+// Text buckets live in this tab only; explicit auth transition discards them.
+const composerTextDrafts = new Map();
+function composerScope() {
+  return { ...messageScope(), origin: location.origin, authGen:state.composerAuthGeneration || 0 };
+}
+function sameComposerRoute(scope) {
+  return !!scope && !!scope.owner && scope.owner === state.me?.user_id &&
+    scope.origin === location.origin && scope.authGen === (state.composerAuthGeneration || 0) &&
+    sameMessageScope(scope);
+}
+function sameComposerScope(scope) {
+  return sameComposerRoute(scope) && !state.composerAuthBlocked && !state.switching &&
+    !state.composerCreate && !!state.composerReady &&
+    sameMessageScope(state.composerReady) && state.composerReady.origin === scope.origin &&
+    state.composerReady.authGen === scope.authGen;
+}
+function composerDraftKey(scope) { return JSON.stringify([scope.origin, scope.owner, scope.sid]); }
+function stashComposerDraft(scope) {
+  if (!sameComposerRoute(scope)) return;
+  const text = $("input").value;
+  if (text) composerTextDrafts.set(composerDraftKey(scope), text);
+  else composerTextDrafts.delete(composerDraftKey(scope));
+  if (typeof stashAttachmentDraft === "function") stashAttachmentDraft(scope);
+  else clearPending();
+}
+function restoreComposerText(scope) {
+  if (!sameComposerRoute(scope)) return;
+  $("input").value = composerTextDrafts.get(composerDraftKey(scope)) || "";
+  composerTextDrafts.delete(composerDraftKey(scope));
+  autosize($("input"));
+}
+function onComposerStorageChanged(e) {
+  if (e.key !== ID_KEY && e.key !== CURRENT_KEY) return;
+  const ready = state.composerReady;
+  if (!ready || sameComposerRoute(ready)) return;
+  invalidateComposerAuth();
+  state.messages = [];
+  renderMessages();
+  setStatus("账号或会话在另一标签页变更，请重新打开页面。",true);
+}
+function markComposerReady(scope) {
+  if (!sameComposerRoute(scope)) return false;
+  state.composerReady = scope;
+  if (sameComposerScope(scope) && typeof restoreAttachmentDraft === "function")
+    restoreAttachmentDraft(scope);
+  updateSendEnabled();
+  return true;
+}
+function retireComposerRoute() {
+  if (typeof retireAttachmentOperations === "function") retireAttachmentOperations();
+  if (typeof retireVoiceOperations === "function") retireVoiceOperations();
+  state.pendingDispatch = null;
+  state.composerReady = null;
+  state.composerCreate = null;
+  state.composerPreparing = null;
+  // Detach the old local reader; never issue cancellation or replay its paid turn.
+  // Backend producer remains independent of this browser's reader.
+  if (state.controller) state.controller.abort();
+  state.controller = null;
+  state.streaming = false;
+  state.currentRunId = null;
+  $("stopBtn").classList.add("hidden");
+  $("sendBtn").classList.remove("hidden");
+}
+function invalidateComposerAuth() {
+  state.composerAuthBlocked = true;
+  state.composerAuthGeneration = (state.composerAuthGeneration || 0) + 1;
+  resetMessageScope();
+  retireComposerRoute();
+  composerTextDrafts.clear();
+  if (typeof clearAttachmentDrafts === "function") clearAttachmentDrafts();
+  else clearPending();
+  $("input").value = "";
+  autosize($("input"));
+  updateSendEnabled();
+}
 let historyWriteReceipt = null;
 const answeredEditDrafts = new Map(); // in-memory drafts, keyed by owner/session/message
 // The token belongs to this exact owner/session/view and visible history, never just the session id.
@@ -3108,7 +3472,7 @@ async function refreshMessageMeta(scope, snapshot) {
   if (!sameMessageScope(scope) || !scope.sid || snapshot !== state.messages) return;
   const snapshotSignature = historyWriteSignature(snapshot);
   try {
-    const full = await API.getSession(scope.sid);
+    const full = await API.getSession(scope.sid, scope.owner);
     if (!sameMessageScope(scope) || snapshot !== state.messages || snapshotSignature !== historyWriteSignature(snapshot)) return;
     historyWriteReceipt = null;
     const local = snapshot.filter(m => !m.transient), remote = full.messages || [];
@@ -3662,46 +4026,10 @@ async function streamInto() {
   const holder = { role: "assistant", content: "", trace: [] };
   state.messages.push(holder);
   renderMessages();
-  // 出发锚点（Task 5）：接力只认"还在出发时的那个会话、那个人、那个前台状态"。
-  // 流还在途人就切了会话/身份或把页面切后台，这一轮结束后不自动发（见 maybeRelay）。
-  const sidAtSend = pref.sessionId;
-  const userAtSend = pref.userId;
+  const route = composerScope(), sidAtSend = route.sid, userAtSend = route.owner;
   const result = await runStream(holder);
-  if (state.forceNext && state.forceNext.sid === sidAtSend &&
-      state.forceNext.user === userAtSend) {
-    // Fix Round 1（Important 二）：run 结束时人已切走会话/身份——这一轮不再替人发
-    // （send 会以"当前" pref 起轮，A 的插话打到 B 头上就是串台花钱）。条目按
-    // forceNext.sid 放回**原会话队列**并暂停，人回来点「继续」或再点插话。
-    const f = state.forceNext;
-    if (requeueForceNext(f, pref.sessionId, pref.userId, (sid, item) => {
-      const back = queueFor(sid);
-      if (!back.items.some((x) => x.id === item.id)) back.items.unshift(item);
-      back.paused = true;
-    })) {
-      state.forceNext = null;
-      setStatus("插话这条没替你发：已切走会话/身份，条目已放回原队列并暂停", true);
-      renderQueueStrip();
-      renderContextRing();
-      return false;
-    }
-    // "立即插话"的落点：这条流一终止（stop 已把它收落）就优先发这一条，
-    // 剩余队列保持 paused=true（stop() 里已置），由人点「继续」再恢复接力。
-    state.forceNext = null;
-    if (relayImageBlocked(f.item)) {
-      putBackQueueItem(sidAtSend, f.item);
-      setStatus("插话这条带图片，当前模型不支持视觉：换视觉模型或移除附件", true);
-      return false;
-    }
-    state.pending = f.item.attachments || [];
-    // Fix Round 1（顺带三）：send 抛异常同样按"没发出去"处理——回队暂停，不留悬空条目。
-    const started = await send(f.item.text).catch(() => false);
-    if (started === false) {
-      putBackQueueItem(sidAtSend, f.item);
-      setStatus("插话未发出：这条已放回队列，队列已暂停", true);
-    }
-    return started;
-  }
-  maybeRelay(result, sidAtSend, userAtSend);
+  if (!sameComposerScope(route)) return false;
+  maybeRelay(result,sidAtSend,userAtSend);
   return true;
 }
 
@@ -3743,62 +4071,121 @@ async function replaceMessages(list) {
 /* ---------------- 发送与流式 ----------------
  * send 对调用方回布尔："这一轮真的开始了"或"忙时已被队列接住"= true；
  * 无文本/无 provider/ensureSession 失败/队列满等早退 = false。
- * 自动接力（maybeRelay / forceNext）拿到 false 必须把条目放回队列——
+ * 自动接力（maybeRelay）拿到 false 必须把条目放回原会话——
  * false 意味着原文哪儿都没去，静默吞掉就是丢用户的消息。 */
 async function send(text) {
+  return sendComposerIntent(text, null);
+}
+async function sendComposerIntent(text, queuedItem) {
   text = (text || "").trim();
-  if (!text && !state.pending.length) return false;
   if (!requireConfirmedHistory()) return false;
-
+  const scope = composerScope();
+  if (!sameComposerScope(scope) || state.composerPreparing || state.regeneration ||
+      (!queuedItem && typeof attachmentDraftReady === "function" && !attachmentDraftReady(scope)) ||
+      (typeof attachmentOperationsBusy === "function" && attachmentOperationsBusy())) return false;
+  const inputAtSend = $("input").value;
+  const attachments = (queuedItem ? queuedItem.attachments || [] : state.pending).slice();
+  if (!text && !attachments.length) return false;
   if (replyDraft && !sameMessageScope(replyDraft)) clearReplyDraft();
-  const draftAtSend = replyDraft;
-  if (draftAtSend && state.pending.length) { setStatus("引用回复暂不支持同时发送附件，请移除附件或取消引用",true); return false; }
-  if (state.streaming && replyDraft) { setStatus("当前正在生成，请稍后发送引用回复", true); return false; }
-  if (state.streaming) {
-    // 忙时不抢当前这一轮流：落进接力队列，等它正常结束后由 maybeRelay 自动发。
+  const draftAtSend = queuedItem ? null : replyDraft;
+  if (draftAtSend && attachments.length) { setStatus("引用回复暂不支持同时发送附件，请移除附件或取消引用",true); return false; }
+  if (queuedItem && (state.streaming || state.pendingDispatch?.item !== queuedItem ||
+      !sameComposerScope(state.pendingDispatch.route))) return false;
+  const backlog = !queuedItem && (state.streaming || queueFor(scope.sid).items.length > 0 ||
+    queueFor(scope.sid).sendingId !== null);
+  if (backlog && draftAtSend) return false;
+  if (backlog) {
+    const paused = queueFor(scope.sid).paused && queueFor(scope.sid).items.length > 0;
     const item = { id: `q_${Date.now()}_${Math.random().toString(16).slice(2)}`,
-                   text, attachments: state.pending.slice(),
-                   model: (currentProvider() || {}).name || "",
+                   text, attachments, model: (currentProvider() || {}).name || "",
                    k: Math.round(estimateTokens(text) / 1000) + 1 };
-    if (!enqueueQueueItem(pref.sessionId, item)) { setStatus("接力队列已满，先发掉一条或清空", true); return false; }
-    clearPending(); $("input").value = ""; updateSendEnabled();
-    renderQueueStrip(); renderContextRing(); setStatus("已加入接力队列");
+    if (!enqueueQueueItem(scope.sid,item)) {setStatus("待发送消息较多，请稍后再发",true);return false;}
+    if (paused) pauseQueue(scope.sid,true);
+    // Retire only the accepted attachment draft; queue owns the original refs.
+    // Keep blob URLs alive until the queue actually dispatches/discards them.
+    if (typeof retireAttachmentOperations === "function") retireAttachmentOperations();
+    state.pending = []; $("attRow").innerHTML = "";
+    if ($("input").value === inputAtSend && inputAtSend.trim() === text) {
+      $("input").value = ""; autosize($("input"));
+    }
+    updateSendEnabled();renderQueueStrip();renderContextRing();
+    if (!state.streaming && !paused && queueFor(scope.sid).sendingId === null)
+      maybeRelay({normal:true},scope.sid,scope.owner);
     return true;
   }
 
-  if (!state.providers.length) {
-    // 打开页面就按发送时模型清单还在路上：先拉一次。拉不到才承认"服务端没配"，
-    // 否则一句"当前没有可用模型"会把一次正常的网络竞态说成服务坏了。
-    try { await loadModels(); } catch (e) { /* 落到下面那句 */ }
-  }
-
-  if (!currentProvider()) {
-    if (isAdmin()) {
-      setStatus("当前没有可用模型，请在「设置 → 模型服务」中配置", true);
-      openSettings("providers");
-    } else {
-      setStatus("当前没有可用模型：可在「设置 → 模型服务」用自己的 API Key 添加模型，或联系管理员配置", true);
+  const ticket = { scope };
+  state.composerPreparing = ticket;
+  updateSendEnabled();
+  let route = scope, admitted = false;
+  let userRow = null;
+  const current = () => state.composerPreparing === ticket && sameComposerScope(route);
+  try {
+    if (!state.providers.length) {
+      try { await loadModels(); } catch (_) {}
     }
+    if (!current()) return false;
+    if (!currentProvider()) {
+      if (isAdmin()) {
+        setStatus("当前没有可用模型，请在「设置 → 模型服务」中配置",true);
+        openSettings("providers");
+      } else setStatus("当前没有可用模型",true);
+      return false;
+    }
+    if (!route.sid) {
+      const created = await ensureSession(route);
+      if (!created || state.composerPreparing !== ticket || !sameComposerScope(created)) return false;
+      route = created;
+    }
+    if (!current() || !requireConfirmedHistory() || state.regeneration ||
+        (!queuedItem && typeof attachmentDraftReady === "function" && !attachmentDraftReady(route)) ||
+        state.streaming || (!queuedItem && (typeof attachmentOperationsBusy === "function" && attachmentOperationsBusy()))) return false;
+    // A changing input is not authority to send new attachments. Preserve the
+    // draft on any mismatch, rather than consuming the new selection.
+    if (!queuedItem && (attachments.length !== state.pending.length ||
+        attachments.some((a,i) => a !== state.pending[i]))) return false;
+    if (draftAtSend && (replyDraft !== draftAtSend || !sameMessageScope(draftAtSend))) return false;
+    const reply = draftAtSend && state.messages.some(m => m.message_ref === draftAtSend.ref)
+      ? { message_ref: draftAtSend.ref, role: draftAtSend.role, excerpt: draftAtSend.excerpt } : null;
+    if (draftAtSend && !reply) { clearReplyDraft(); setStatus("引用已失效，请重新选择",true); return false; }
+    if (queuedItem && replyDraft) return false;
+    const atts = attachments.map(a => ({ id:a.id,name:a.name,kind:a.kind,size:a.size,url:a.url }));
+    userRow = {role:"user",content:text,attachments:atts,reply_to:reply,reply_pending:!!reply};
+    state.messages.push(userRow);
+    admitted = true;
+    if (queuedItem && state.pendingDispatch?.item === queuedItem) state.pendingDispatch=null;
+    if (!queuedItem) {
+      clearReplyDraft(); clearPending();
+      if ($("input").value === inputAtSend && inputAtSend.trim() === text) {
+      $("input").value = ""; autosize($("input"));
+    }
+    }
+    renderMessages();
+    // No yield between accepting the immutable draft and reserving the stream.
+    // The ordinary stream captures this same route/owner before its first fetch.
+    state.composerPreparing = null;
+    await streamInto();
+    return true;
+  } catch (e) {
+    if (admitted) {
+      // The user row is already accepted. No false return may requeue and
+      // automatically repeat a possibly paid request.
+      if (sameComposerRoute(route) && state.messages.includes(userRow)) {
+        userRow.ref_unverified = true;
+        state.composerReady = null;
+        updateSendEnabled();
+        setStatus("发送结果未确认，请重新打开会话；不会重发",true);
+      }
+      return true;
+    }
+    if (current() && !needsAuth(e)) setStatus("发送准备失败，草稿已保留：" + e.message,true);
     return false;
+  } finally {
+    if (state.composerPreparing === ticket) {
+      state.composerPreparing = null;
+      updateSendEnabled();
+    }
   }
-
-  try { await ensureSession(); }
-  catch (e) { if (!needsAuth(e)) setStatus("会话创建失败：" + e.message, true); return false; }
-  if (!requireConfirmedHistory()) return false;
-
-  if (state.regeneration) return false;
-  const atts = state.pending.map((a) => ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: a.url }));
-  if (draftAtSend && (replyDraft !== draftAtSend || !sameMessageScope(draftAtSend))) return false;
-  const draft = draftAtSend;
-  const reply = draft && sameMessageScope(draft) && state.messages.some(m => m.message_ref === draft.ref)
-    ? { message_ref: draft.ref, role: draft.role, excerpt: draft.excerpt } : null;
-  if (draft && !reply) { clearReplyDraft(); setStatus("引用已失效，请重新选择",true); return false; }
-  state.messages.push({ role: "user", content: text, attachments: atts, reply_to: reply, reply_pending: !!reply });
-  clearReplyDraft();
-  clearPending();
-  renderMessages();
-  await streamInto();
-  return true;
 }
 
 /* 触屏那一侧发完问题把输入框焦点交出去，软键盘随之收起；桌面留着焦点，下一句直接打字。
@@ -3829,11 +4216,13 @@ async function runStream(holder) {
   state.streaming = true;
   state.controller = new AbortController();
   const controllerAtSend = state.controller;
-  $("sendBtn").classList.add("hidden");
+  $("sendBtn").classList.remove("hidden");
   $("stopBtn").classList.remove("hidden");
-  setStatus("生成中…");
+  updateSendEnabled();
 
-  const node = $("messages").querySelector(".messages-inner").lastElementChild;
+  const nodes = $("messages").querySelector(".messages-inner").children;
+  const realRows = Array.from(nodes || []).filter(el=>el.classList.contains("msg"));
+  const node = realRows[realRows.length-1];
   if (node) node.classList.add("typing");
   const body = node ? node.querySelector(".msg-body") : null;
   // 标记"这里正在流式渲染"：markdown.js 的 highlightPending() 补扫会跳过带
@@ -3911,7 +4300,7 @@ async function runStream(holder) {
   try {
     const done = await API.streamChat(
       { model: providerId, provider: providerId, messages: sent, attachments,
-        sessionId: pref.sessionId, signal: controllerAtSend.signal,
+        sessionId: sidAtSend, expectedOwner: scopeAtSend.owner, signal: controllerAtSend.signal,
         replyTo: lastUser.reply_to?.message_ref,
         scopeCurrent: streamStillCurrent,
         // Task 13A：发不发这一格由那一个判据决定，取值用**这一轮真正会用的那条记录**
@@ -4066,7 +4455,7 @@ async function persistCurrent(scope, snapshot, holder, lastUser, receipt, termin
   }
   if (!scope.sid || outcome.receiptConflict) return unresolved();
   try {
-    const full = await API.getSession(scope.sid);
+    const full = await API.getSession(scope.sid, scope.owner);
     if (!current()) return false;
     const remote = full?.messages;
     if (!Array.isArray(remote) || remote.some(m => !m || typeof m.content !== "string" ||
@@ -4140,7 +4529,7 @@ async function persistCurrent(scope, snapshot, holder, lastUser, receipt, termin
  * cancelled→done 终帧并正常收尾。run_id 是 runStream 里从流元数据抓来落在 state 上的。 */
 async function stop() {
   // 显式停止 = 这一轮的结局不是"答完"：当前会话的接力队列原地暂停（Task 5），
-  // 由人点「继续」再恢复。放在最前面，因为 cancel 成功会提前 return。
+  // 未发送行继续保留；手动重试只允许队首，放在最前面避免 cancel 提前返回。
   pauseQueue(pref.sessionId, true);
   const job = state.regeneration;
   if (job) {
@@ -4863,26 +5252,15 @@ function fmtReminderAt(ms) {
  * 形状都只对齐一次），拿回附件记录挂进待发送区，然后让壳删掉本地那份。
  */
 async function drainShares() {
-  if (!SHELL.present) return;                 // 浏览器里没有队列：第一句就出去
+  if (!SHELL.present) return;
+  const scope = captureAttachmentScope();
+  if (!scope) return;
   const items = SHELL.pendingShares();
-  for (const meta of items) {
-    const chip = attachmentChip({ name: meta.name, size: Number(meta.size) || 0, kind: "?" }, true);
-    $("attRow").appendChild(chip);
-    try {
-      const blob = await SHELL.readShare(meta.id);
-      // cacheDir 里的东西系统随时可能自己清掉；读不到要人说"重新分享一次"，不能静默
-      if (!blob) throw new Error("已经不在这台手机上了，请重新分享一次");
-      const file = new File([blob], meta.name || "shared", { type: blob.type });
-      const rec = await API.upload(file);
-      chip.replaceWith(attachmentChip(rec));
-      state.pending.push(rec);
-      SHELL.consumeShare(meta.id);
-    } catch (e) {
-      markChipFailed(chip, meta.name, e.message);
-      setStatus("分享的文件上传失败：" + e.message, true);
-    }
-  }
-  updateSendEnabled();
+  await uploadAttachmentBatch(items, scope, "分享的文件上传失败：", async meta => {
+    const blob = await SHELL.readShare(meta.id);
+    if (!blob) throw new Error("已经不在这台手机上了，请重新分享一次");
+    return new File([blob], meta.name || "shared", { type: blob.type });
+  }, meta => SHELL.consumeShare(meta.id));
 }
 
 /** 壳拒收分享的五个固定码 → 一句话。键必须与壳的 SharePolicy.Intake 小写名一一对应
@@ -4924,13 +5302,16 @@ function onShellEvent(evt) {
  *  漏一项就是"界面写着 B、屏幕上画着 A 的对话"——用户据此判断「账号之间记忆共享」，
  *  哪怕服务端从来没共享过。所以这些项列在一处，而不是散在切换路径里各清各的。 */
 function resetViewForIdentity() {
-  resetMessageScope();
+  invalidateComposerAuth();
+  state.me = null;
   state.messages = [];
   state.sessions = [];
   state.pending = [];
   // v0.39.x 驾驶舱两张表（Task 4）：校准锚点与整理 offset 都是"这个人这个会话"的
   // 内存态。换身份不清，上一个人的用量锚点会校准到新会话头上。
   state.contextDropBySession = {};
+  state.contextSummaryBySession = {};
+  state.compactingBySession = {};
   state.lastUsageBySession = {};
   // 模型卡的记录缓存与卡片本机态同理（Task 9）：那份缓存是全量 PUT 的唯一来源，
   // 换人不清空的话，下一次"保存能力"会把上一个人的 base_url 发到新身份的那扇门里。
@@ -4965,7 +5346,7 @@ function resetViewForIdentity() {
   // 接力队列同样随身份清掉（Task 5）：队列只在内存、条目是上一个人的原文，
   // 待发的"立即插话"也一起作废——绝不带着旧身份/旧会话的落点去发新轮。
   resetQueuesForIdentity();
-  state.forceNext = null;
+  state.pendingDispatch = null;
   renderQueueStrip();
   state.memoryQuery = "";
   state.filter = "";
@@ -5015,7 +5396,8 @@ async function switchTo(userId) {
 async function logoutCurrent() {
   const hit = currentEntry();
   if (!hit) { showAuth("login"); return; }
-  if (!await dropIdentity(hit.userId)) return;
+  invalidateComposerAuth();
+  if (!await dropIdentity(hit.userId)) { showAuth("login"); return; }
   resetViewForIdentity();
   // 挑"最新一条"与 currentEntry 的兜底同一条规则：清单的插入顺序里可能躺着已被
   // 删除的账号，不排序会预填一个根本不存在的人的名字。
@@ -5127,9 +5509,42 @@ function toggleAttachMenu() {
  * 弹出自己的"相机/文件"面板，导致点相机还要再选一次。这里直接用 getUserMedia
  * 在页面内取景，完全不经过系统选择器。
  */
-const cam = { stream: null, blob: null };
+const cam = { stream: null, blob: null, scope: null, generation: 0, capture: 0, closing: false };
+
+function stopCameraStream(stream) {
+  if (stream) for (const track of stream.getTracks()) track.stop();
+}
+
+function cameraCurrent(generation) {
+  return !cam.closing && document.visibilityState !== "hidden" &&
+    cam.generation === generation && attachmentScopeCurrent(cam.scope);
+}
+
+function releaseCameraCapture() {
+  // Invalidate synchronously, before history.go() delivers popstate. A
+  // permission result or toBlob callback cannot resurrect this camera.
+  cam.generation += 1;
+  cam.capture += 1;
+  cam.scope = null;
+  cam.blob = null;
+  const stream = cam.stream;
+  cam.stream = null;
+  stopCameraStream(stream);
+  $("camVideo").srcObject = null;
+  // Clearing dimensions clears the pixels of an abandoned photo too.
+  $("camCanvas").width = 0;
+  $("camCanvas").height = 0;
+}
 
 async function openCamera() {
+  const scope = captureAttachmentScope();
+  if (!scope || cam.closing || document.visibilityState === "hidden") return;
+  if (cam.scope) {
+    if (!cameraCurrent(cam.generation)) closeCamera();
+    return;
+  }
+  cam.scope = scope;
+  const generation = ++cam.generation;
   cam.blob = null;
   $("camHint").textContent = "";
   $("camCanvas").classList.add("hidden");
@@ -5137,6 +5552,7 @@ async function openCamera() {
   $("camShoot").classList.remove("hidden");
   $("camRetake").classList.add("hidden");
   $("camUse").classList.add("hidden");
+  $("camUse").disabled = true;
   $("cameraModal").classList.remove("hidden");
   Layers.open("camera", hideCamera);
 
@@ -5148,51 +5564,77 @@ async function openCamera() {
     return;
   }
   try {
-    cam.stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: { ideal: "environment" } },
       audio: false,
     });
-    $("camVideo").srcObject = cam.stream;
-    await $("camVideo").play().catch(() => {});
+    if (!cameraCurrent(generation)) {
+      stopCameraStream(stream);
+      if (cam.generation === generation && cam.scope) closeCamera();
+      return;
+    }
+    cam.stream = stream;
+    $("camVideo").srcObject = stream;
+    await $("camVideo").play();
+    if (cam.generation === generation && !cameraCurrent(generation)) closeCamera();
   } catch (e) {
-    // 权限被拒或无摄像头：不要静默失败。提示写进状态栏——浮层马上就关了，
-    // 只写在浮层里用户根本来不及看。
+    if (!cameraCurrent(generation)) return;
     const reason = `无法打开相机（${e.name || e.message}），请使用文件选择器`;
     $("camHint").textContent = reason;
     setStatus(reason, true);
-    setTimeout(closeCamera, 900);
+    closeCamera();
   }
 }
 
-/* 停轨必须跟着"这一层真的收起了"走，而不是跟着某个按钮：权限被拒时的延时关闭、
-   返回键、Esc、点「取消」四条路都得把摄像头指示灯关掉，漏一条就是一直亮着。 */
+/* All routes that really hide this layer flow through the history stack.
+ * The cancel button releases the device before the asynchronous popstate. */
 function hideCamera() {
-  if (cam.stream) {
-    cam.stream.getTracks().forEach((t) => t.stop());
-    cam.stream = null;
-  }
+  releaseCameraCapture();
+  cam.closing = false;
   $("cameraModal").classList.add("hidden");
 }
 
-function closeCamera() { Layers.close("camera"); }
+function closeCamera() {
+  if (cam.closing || $("cameraModal").classList.contains("hidden")) return;
+  cam.closing = true;
+  releaseCameraCapture();
+  Layers.close("camera");
+}
 
 function shootPhoto() {
+  const generation = cam.generation;
+  if (!cameraCurrent(generation)) return;
   const video = $("camVideo");
   const canvas = $("camCanvas");
   if (!video.videoWidth) { $("camHint").textContent = "相机还没准备好，稍等一下再拍"; return; }
-  canvas.width = video.videoWidth;
-  canvas.height = video.videoHeight;
-  canvas.getContext("2d").drawImage(video, 0, 0);
-  canvas.toBlob((blob) => { cam.blob = blob; }, "image/jpeg", 0.92);
-  canvas.classList.remove("hidden");
-  video.classList.add("hidden");
-  $("camShoot").classList.add("hidden");
-  $("camRetake").classList.remove("hidden");
-  $("camUse").classList.remove("hidden");
+  const capture = ++cam.capture;
+  cam.blob = null;
+  $("camUse").disabled = true;
+  try {
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0);
+    canvas.toBlob((blob) => {
+      if (!cameraCurrent(generation) || cam.capture !== capture) return;
+      cam.blob = blob;
+      $("camUse").disabled = !blob;
+      if (!blob) $("camHint").textContent = "没有拍到内容，请重拍";
+    }, "image/jpeg", 0.92);
+    canvas.classList.remove("hidden");
+    video.classList.add("hidden");
+    $("camShoot").classList.add("hidden");
+    $("camRetake").classList.remove("hidden");
+    $("camUse").classList.remove("hidden");
+  } catch (e) {
+    $("camHint").textContent = "拍照失败，请重新拍摄";
+  }
 }
 
 function retake() {
+  if (!cameraCurrent(cam.generation)) return;
+  cam.capture += 1;
   cam.blob = null;
+  $("camUse").disabled = true;
   $("camCanvas").classList.add("hidden");
   $("camVideo").classList.remove("hidden");
   $("camShoot").classList.remove("hidden");
@@ -5201,20 +5643,28 @@ function retake() {
 }
 
 async function usePhoto() {
+  if (!cameraCurrent(cam.generation)) return;
   if (!cam.blob) { $("camHint").textContent = "没有拍到内容"; return; }
+  const scope = cam.scope;
   const file = new File([cam.blob], `拍照-${Date.now()}.jpg`, { type: "image/jpeg" });
   closeCamera();
-  const chip = attachmentChip({ name: file.name, size: file.size, kind: "?" }, true);
-  $("attRow").appendChild(chip);
-  try {
-    const rec = await API.upload(file);
-    chip.replaceWith(attachmentChip(rec));
-    state.pending.push(rec);
-  } catch (e) {
-    markChipFailed(chip, file.name, e.message);
+  await uploadAttachmentBatch([file], scope, "拍照上传失败：");
+}
+
+// Leaving a page cannot keep a camera permission promise or upload alive.
+// On a BFCache return the old, already-released modal still closes via Layers.
+window.addEventListener("pagehide", () => retireAttachmentOperations({ close: false }));
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  if (!$("cameraModal").classList.contains("hidden") && !cam.scope) {
+    cam.closing = false;
+    closeCamera();
   }
   updateSendEnabled();
-}
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && (cam.scope || cam.stream)) closeCamera();
+});
 
 /* ---------------- 侧栏开合 ---------------- */
 function openSidebar() {
@@ -5287,14 +5737,13 @@ function retireVoiceOperations() {
   if (voice.armed || voice.active) voiceStopEngine();
 }
 function voiceAccountCurrent(scope) {
-  return !!scope?.owner && sameMessageScope(scope) && !state.switching &&
-    document.visibilityState !== "hidden";
+  return sameComposerScope(scope) && document.visibilityState !== "hidden";
 }
 function voiceScopeCurrent(scope) {
   // A recognition may finish while an asynchronous attachment upload or a
   // change of reply target completes. Do not implicitly send a changed draft.
-  return voiceAccountCurrent(scope) && !$("input").value.trim() &&
-    scope.reply === replyDraft && state.pending.length === scope.pending.length &&
+  return voiceAccountCurrent(scope) && !attachmentOperationsBusy() && attachmentDraftReady(scope) &&
+    !$("input").value.trim() && scope.reply === replyDraft && state.pending.length === scope.pending.length &&
     state.pending.every((item, i) => item === scope.pending[i]);
 }
 function voiceFinish(rec, scope) {
@@ -5367,7 +5816,7 @@ function bindVoiceHold() {
   input.addEventListener("pointerdown", (e) => {
     if (window.innerWidth > 860 || e.pointerType !== "touch" || !e.isPrimary || e.button > 0) return;
     if (input.value.trim() || voice.armed || voice.active) return;
-    const scope = { ...messageScope(), reply: replyDraft, pending: state.pending.slice() };
+    const scope = { ...composerScope(), reply: replyDraft, pending: state.pending.slice() };
     if (!voiceScopeCurrent(scope)) return;
     e.preventDefault(); // 有能力的空白触摸才接管，轻点松手同步补原生聚焦。
     voice.armed = true; voice.scope = scope; voice.pointerId = e.pointerId;
@@ -5463,19 +5912,14 @@ function bind() {
     const text = el.value;
     if (!requireConfirmedHistory()) return;
     if (replyDraft && state.streaming) { setStatus("当前正在生成，请稍后发送引用回复",true); return; }
-    const draftBeforeSubmit = replyDraft, submitScope = messageScope();
-    el.value = ""; autosize(el);
-    send(text).then(ok => { if (!ok && draftBeforeSubmit && sameMessageScope(submitScope) && !el.value) { el.value=text; autosize(el); updateSendEnabled(); } });
+    const submitScope = composerScope();
+    if (!sameComposerScope(submitScope)) return;
+    // Send owns clearing the accepted draft before its first transport await.
+    // Its terminal callback never clears newer text (even identical text).
+    void send(text);
   };
   $("stopBtn").onclick = stop;
-  // 接力队列头部两键（Task 5）：暂停/继续是同一个键位翻转文案（renderQueueStrip 管），
-  // 清空只动当前会话的桶。
-  $("queuePauseBtn").onclick = () => {
-    const q = queueFor(pref.sessionId);
-    pauseQueue(pref.sessionId, !q.paused);
-    renderQueueStrip();
-  };
-  $("queueClearBtn").onclick = clearQueue;
+  $("queueStrip")?.classList.add("hidden");
 
   const input = $("input");
   input.addEventListener("keydown", (e) => {
@@ -5497,8 +5941,8 @@ function bind() {
   // 那条历史一起换掉。这里再关一次就是同一件事的两个执行者——而且关是异步的
   // （history.go），紧跟着的 pushState 会落错条目，返回键从这一刻起就对不上界面。
   $("pickCamera").onclick = () => openCamera();
-  $("pickImage").onclick = () => { setAttachMenu(false); $("imageInput").click(); };
-  $("pickFile").onclick = () => { setAttachMenu(false); $("fileInput").click(); };
+  $("pickImage").onclick = () => { setAttachMenu(false); beginAttachmentPick($("imageInput")); };
+  $("pickFile").onclick = () => { setAttachMenu(false); beginAttachmentPick($("fileInput")); };
   document.addEventListener("click", (e) => {
     const menu = $("attachMenu");
     if (!menu.classList.contains("hidden") && !menu.contains(e.target)) setAttachMenu(false);
@@ -5732,23 +6176,27 @@ function setupKeyboardAware() {
    理由见那里：并发之后状态条是谁后回来谁抢，自己写就可能被 loadModels 那句
    setStatus("") 擦掉，症状从"空聊天区 + 一句实话"退化成"空聊天区 + 什么都没有"。 */
 async function restore() {
-  // 没有指针不等于"没什么可做的"：那正是上一个人的对话该消失的时刻。
-  // 原先这里直接 return，靠"拿旧 id 去 GET 会撞 404"才把消息清掉——那是运气。
-  if (!pref.sessionId) { state.messages = []; return null; }
-  const scope = messageScope();
+  state.composerReady = null;
+  const scope = composerScope();
+  if (!sameComposerRoute(scope)) return null;
+  if (!pref.sessionId) { state.messages = []; markComposerReady(scope); return null; }
   try {
-    const full = await API.getSession(scope.sid);
-    if (!sameMessageScope(scope)) return null;
-    state.messages = (full.messages || []).map((m) => ({
-      ...projectCanonicalWebRow(m),
-      trace: m.trace,   // 重开网页版也看得见上一轮的过程（见 openSession 同一处注释）
-    }));
-    rememberHistoryRevision(scope, state.messages, full);
-    await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
+    const full = await API.getSession(scope.sid, scope.owner);
+    if (!sameComposerRoute(scope)) return null;
+    if (full?.session_id !== scope.sid || !Array.isArray(full.messages)) throw Error("会话恢复未确认");
+    const rows = full.messages.map(m => ({ ...projectCanonicalWebRow(m), trace: m.trace }));
+    state.messages = rows;
+    rememberHistoryRevision(scope, rows, full);
+    await hydrateImageUrls(rows.flatMap(m => m.attachments || []));
+    if (!sameComposerRoute(scope) || state.messages !== rows) return null;
+    markComposerReady(scope);
   } catch (e) {
-    if (!sameMessageScope(scope)) return null;
-    // 指针指的这条会话在服务端已经没有了：归零指针，界面按"新对话"走，不是一句错误。
-    if (e.status === 404) { pref.sessionId = ""; state.messages = []; return null; }
+    if (!sameComposerRoute(scope)) return null;
+    if (e.status === 404) {
+      pref.sessionId = ""; state.messages = [];
+      markComposerReady(composerScope()); return null;
+    }
+    state.composerReady = null; updateSendEnabled();
     return e;
   }
   return null;
@@ -5784,14 +6232,18 @@ async function restore() {
  * 一致）重新抛给 boot 那个 needsAuth(e) 出口：出口只有一个，几路失败都是它。
  * 已经改写成功的 state 不回滚：谁坏了说谁，其余照旧露出来。 */
 async function loadServerData() {
+  const scope = composerScope();
   const [models, sessions, history] = await Promise.allSettled([
     loadModels(), loadSessions(), restore(),
   ]);
+  if (scope.owner !== pref.userId || scope.origin !== location.origin ||
+      scope.owner !== state.me?.user_id || scope.epoch !== messageViewEpoch ||
+      scope.authGen !== (state.composerAuthGeneration || 0)) return;
   const lost = history.status === "fulfilled" ? history.value : null;
   if (lost && !needsAuth(lost)) setStatus("会话加载失败：" + lost.message, true);
   const first = [models, sessions, history].find((r) => r.status === "rejected");
   if (first) throw first.reason;
-  if (!pref.sessionId && currentProvider()) await ensureSession();
+  if (!pref.sessionId && currentProvider() && state.composerReady) await ensureSession(composerScope());
 }
 
 /* HTML 允许缓存 30 秒（backend/app/web/web_router.py 的 PAGE_CACHE），于是"旧页面配
@@ -5835,6 +6287,7 @@ async function boot() {
   // 一个还在线的人当陌生人，或者让旧明文多活一个页面生命周期。
   await upgradeIdentitiesToCookie();
   bind();
+  window.addEventListener("storage", onComposerStorageChanged);
   setupKeyboardAware();
   // 壳的事件入口只注册这一次。没有桥时这个数组永远没人推，注册本身无害。
   SHELL.onEvent(onShellEvent);

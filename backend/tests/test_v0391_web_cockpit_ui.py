@@ -287,118 +287,59 @@ def test_budget_provider_id_is_the_single_source_for_ring_outbound_and_send():
 
 
 def test_relay_queue_ui_and_auto_send_guards():
-    html = _html()
-    js = _js()
-    assert 'id="queueStrip"' in html and 'id="queueList"' in html
-    assert 'id="queuePauseBtn"' in html
-    composer = html[html.index('class="composer"'):html.index('id="chatForm"')]
-    assert 'id="queueStrip"' in composer, "排队条没放输入卡上方"
-    send = _function_body(js, "send")
-    assert "enqueueQueueItem(" in send and "已加入接力队列" in send, \
-        "忙时发送没有入队"
-    assert "return false" in send and "return true" in send, \
-        "send 没有把'接住/没接住'回传给调用方（自动接力失败会丢条目）"
-    relay = _function_body(js, "maybeRelay")
-    assert "canRelay(" in relay, "自动接力没有会话/前台/暂停闸"
-    assert "setTimeout(" in relay, "自动接力没有给落定一拍留时间"
-    assert "finishQueueItem(" in relay, "发送中条目没有释放"
-    assert "started === false" in relay, "自动接力发送失败没有把条目放回队列"
-    assert "relayImageBlocked(" in relay, "自动接力缺视觉闸：带图条目会打到非视觉模型"
-    assert "resetQueuesForIdentity()" in _function_body(js, "resetViewForIdentity"), \
-        "换身份没清队列"
-    assert "forceNext" in _function_body(js, "resetViewForIdentity"), \
-        "换身份没清待发的立即插话条目"
-    assert "pauseQueue(" in _function_body(js, "stop"), "停止没有暂停队列"
-    assert re.search(r'addEventListener\("visibilitychange"[\s\S]{0,220}pauseQueue\(', js), \
-        "切后台没有暂停当前会话队列"
-    card = _function_body(js, "queueCardNode")
-    assert "textContent" in card, "队列卡没有用 textContent 落用户原文"
-    _no_html_sinks(card, "接力排队条")
-    assert "queueShowNow(" in card, "队列卡没挂立即插话"
+    html, js = _html(), _js()
+    if 'id="queueStrip"' in html:
+        assert re.search(r'id="queueStrip"[^>]*class="[^"]*hidden', html)
     strip = _function_body(js, "renderQueueStrip")
-    assert "renderMessages" not in strip, "排队条刷新里递归重画消息"
-    into = _function_body(js, "streamInto")
-    assert "sidAtSend" in into and "userAtSend" in into, "没捕获出发时的会话/身份锚点"
-    assert "maybeRelay(" in into and "forceNext" in into, "流结束没接接力/立即插话出口"
-    assert "relayImageBlocked(" in into, "立即插话缺视觉闸"
-    rs = _function_body(js, "runStream")
-    assert "return { normal:" in rs, "runStream 没有返回 {normal} 结局"
-    assert re.search(r"\bresumed\b", rs), "断线取回/cannot_resume 没算非正常结束"
-    assert "function clearQueue(" in js, "接口要求的 clearQueue() 不存在"
-    # 插话发送失败同样回队暂停（streamInto 的 forceNext 分支）。
-    assert "started === false" in into, "forceNext 发送失败没有回队"
-
-
-# ---------------- Task 5 Fix Round 1：插话视觉闸 + forceNext 悬空回队 ----------------
-# 两条 Important：①queueShowNow 的"无在途流直接发"分支不过视觉闸，带图条目在无流时
-# 点「立即插话」会直发非视觉模型；②在 A 点插话后切到 B，forceNext={sid:A} 谁都不消费，
-# 条目从任何排队条上消失。修复口径：失配时按 forceNext.sid 回队原队列并暂停；
-# 三条 promise 链（queueShowNow 直发 / maybeRelay / forceNext 发送）异常一律回队，
-# 不留悬挂 sendingId；#queueCount 补 aria-live。
-
-
-def test_shownow_vision_gate_and_force_next_requeue_guards():
-    js = _js()
-    html = _html()
-    # ①直接发分支的视觉闸：必须排在 send( 之前，闸放在 send 后等于没闸。
-    show = _function_body(js, "queueShowNow")
-    assert "relayImageBlocked(" in show, \
-        "queueShowNow 缺视觉闸：无在途流时带图条目会直发非视觉模型"
-    assert show.index("relayImageBlocked(") < show.index("send("), \
-        "queueShowNow 的视觉闸判在 send 之后：拦不住直发"
-    assert "putBackQueueItem(" in show, "插话被视觉闸拦下时条目没有放回队列并暂停"
-    assert ".catch(" in show, "queueShowNow 直发链没有 catch：异常会静默吞掉条目"
-    # ②forceNext 失配回队：streamInto 里必须引用 forceNext.sid 作回队桶键、经 queueFor 落桶。
-    into = _function_body(js, "streamInto")
-    assert "requeueForceNext(" in into, "streamInto 没有过期 forceNext 的回队闸"
-    assert "forceNext.sid" in into and "queueFor(" in into, \
-        "forceNext 失配分支没有按 forceNext.sid 经 queueFor( 回队"
-    assert ".catch(" in into, "forceNext 发送链没有 catch：异常留下悬空条目"
+    assert 'classList.add("hidden")' in strip
+    assert "renderPendingChatRows(inner)" in strip and "renderMessages" not in strip
+    send = _function_body(js, "sendComposerIntent")
+    assert "enqueueQueueItem(" in send and "return true" in send and "return false" in send
+    assert "state.pendingDispatch?.item !== queuedItem" in send
     relay = _function_body(js, "maybeRelay")
-    assert ".catch(" in relay, "maybeRelay 发送链没有 catch：异常悬挂 sendingId"
-    # ③待发计数对读屏可播报。
-    assert re.search(r'id="queueCount"[^>]*aria-live="polite"', html), \
-        "#queueCount 没有 aria-live=\"polite\"：待发条数变化不会播报"
-    assert "function requeueForceNext(" in js, "回队判据纯函数 requeueForceNext 不存在"
+    for guard in ("canRelay(", "setTimeout(", "finishQueueItem(", "started === false",
+                  "relayImageBlocked(", "sameComposerScope(route)", "restoreQueuedIntent("):
+        assert guard in relay
+    assert "resetQueuesForIdentity()" in _function_body(js, "resetViewForIdentity")
+    assert "pendingDispatch = null" in _function_body(js, "retireComposerRoute")
+    assert "pauseQueue(" in _function_body(js, "stop")
+    assert re.search(r'addEventListener\("visibilitychange"[\s\S]{0,220}pauseQueue\(', js)
+    bubble = _function_body(js, "pendingChatBubble")
+    assert "textContent" in bubble and "state.messages" not in bubble
+    _no_html_sinks(bubble, "普通待发送消息")
+    into = _function_body(js, "streamInto")
+    assert all(x in into for x in ("sidAtSend","userAtSend","maybeRelay(","sameComposerScope(route)"))
+    rs = _function_body(js, "runStream")
+    assert "return { normal:" in rs and "resumed" in rs
+    assert '$("sendBtn").classList.remove("hidden")' in rs
+    assert "queueShowNow(" not in js and "forceNext" not in js
+    assert 'group.setAttribute("aria-live","polite")' in _function_body(js,"renderPendingChatRows")
 
 
-# 行为锁（Task 3 的 Node vm 口径）：requeueForceNext 是注入 putBack 的纯判据——
-# 无 forceNext/锚点仍匹配 → 不动作；会话或身份任一切走 → 按 forceNext.sid 回队一次。
-_REQUEUE_FORCE_NEXT_HARNESS = r"""
-const fs=require("fs"), vm=require("vm");
-const ctx={}; vm.createContext(ctx);
-vm.runInContext(fs.readFileSync(process.argv[2],"utf8"), ctx);
-const calls=[];
-const putBack=(sid,item)=>calls.push(sid+":"+item.id);
-const out={
-  nullCase: ctx.requeueForceNext(null,"s1","u1",putBack),
-  match: ctx.requeueForceNext({sid:"s1",user:"u1",item:{id:"a"}},"s1","u1",putBack),
-  userSwitched: ctx.requeueForceNext({sid:"s1",user:"u1",item:{id:"b"}},"s1","u2",putBack),
-  sessionSwitched: ctx.requeueForceNext({sid:"s1",user:"u1",item:{id:"c"}},"s2","u1",putBack),
-  calls,
-};
-process.stdout.write(JSON.stringify(out));
-"""
+def test_pending_retry_rechecks_head_vision_and_scope_and_never_cancels_prior_answer():
+    js = _js()
+    retry = _function_body(js,"retryPendingMessage")
+    assert "sameComposerScope(route)" in retry and "state.streaming" in retry
+    assert "q.items[0] !== item" in retry
+    assert retry.index("relayImageBlocked(") < retry.index("maybeRelay(")
+    assert "stop(" not in retry
+    retain = _function_body(js,"restoreQueuedIntent")
+    assert "route.owner !== pref.userId" in retain
+    assert "route.authGen !==" in retain and "putBackQueueItem(route.sid,item)" in retain
+    assert "state.pending = " not in retain  # must not change current composer's draft
+    recover = _function_body(js,"recoverPendingMessage")
+    assert 'state.pending.length' in recover and '$("input").value.trim()' in recover
+    assert recover.index("adoptAttachmentDraft(") < recover.index("q.items=q.items.filter(")
 
 
-def test_requeue_force_next_pure_function_requeues_only_on_mismatch():
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("这台机器上没有 node，跑不了这段 JS")
-    src = _fn_text(_js(), "requeueForceNext")
-    d = Path(tempfile.mkdtemp(prefix="model-cockpit-requeue-"))
-    (d / "fns.js").write_text(src, encoding="utf-8")
-    (d / "harness.cjs").write_text(_REQUEUE_FORCE_NEXT_HARNESS, encoding="utf-8")
-    r = subprocess.run([node, str(d / "harness.cjs"), str(d / "fns.js")],
-                       capture_output=True, text=True, encoding="utf-8", timeout=120)
-    assert r.returncode == 0, f"harness 自己跑失败：\n{r.stdout}\n{r.stderr}"
-    out = json.loads(r.stdout)
-    assert out["nullCase"] is False and out["match"] is False, \
-        f"没有 forceNext / 锚点仍成立时不许回队：{out}"
-    assert out["userSwitched"] is True and out["sessionSwitched"] is True, \
-        f"身份或会话任一切走都必须回队：{out}"
-    assert out["calls"] == ["s1:b", "s1:c"], \
-        f"回队桶键必须是 forceNext.sid（原队列），不是当前会话：{out}"
+def test_pending_presentation_never_publishes_fake_server_history():
+    js = _js()
+    pending = _function_body(js,"renderPendingChatRows")
+    assert 'document.createElement("div")' in pending and 'pendingChatBubble(' in pending
+    assert "state.messages" not in pending and "replaceMessages(" not in pending
+    bubble = _function_body(js,"pendingChatBubble")
+    assert "message_ref" not in bubble and "message_id" not in bubble
+    assert "stop(" not in bubble
 
 
 # ---------------- Task 9：模型卡 / 模型管理 / 设置页迁移 ----------------

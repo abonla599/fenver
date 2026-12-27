@@ -9,7 +9,7 @@ Export issuance/redemption and its separate capability policy remain in main.
 import os
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from app.core.authz import CurrentPrincipal, Principal
@@ -78,18 +78,27 @@ class SessionRoutes:
     # owner，否则"我是谁"就成了客户端说了算。
     # 非本人一律 404 而不是 403：403 等于承认这个 id 存在，session_id 是 uuid4，
     # 但只要有一次 403 漏出来，这个接口就成了"哪些会话真实存在"的探测器。
-    def create_session(self, model: Optional[str] = None,
+    @staticmethod
+    def _check_expected_owner(http: Request, principal: Principal) -> None:
+        expected = http.headers.getlist("x-fenver-expected-owner")
+        if expected and expected != [principal.user_id]:
+            raise HTTPException(status_code=409, detail="登录身份已变更，请刷新后重试。")
+
+    def create_session(self, http: Request, model: Optional[str] = None,
                        principal: Principal = CurrentPrincipal):
+        self._check_expected_owner(http, principal)
         # 默认不再刻服务商名（F-1f）。会话上的 model 只是展示元数据——真正用哪个
         # provider 是每次聊天时 resolve 决定的，这里传空串而不是 None：老记录与
         # 白名单投影里该字段一直是字符串，别让"没指定"把形状改成 null。
         return self._get_store().create(model or "", owner=principal.user_id)
 
-    def list_sessions(self, principal: Principal = CurrentPrincipal):
+    def list_sessions(self, http: Request, principal: Principal = CurrentPrincipal):
+        self._check_expected_owner(http, principal)
         return {"sessions": self._get_store().list_summaries(principal.user_id)}
 
-    def get_session(self, session_id: str, response: Response,
+    def get_session(self, session_id: str, response: Response, http: Request,
                     principal: Principal = CurrentPrincipal):
+        self._check_expected_owner(http, principal)
         store = self._get_store()
         session = store.get(session_id, owner=principal.user_id)
         if session is None:

@@ -24,6 +24,7 @@ import pytest
 STATIC = Path(__file__).resolve().parents[1] / "app/web/static"
 HTML = (STATIC / "index.html").read_text(encoding="utf-8")
 CSS = (STATIC / "style.css").read_text(encoding="utf-8")
+JS = (STATIC / "app.js").read_text(encoding="utf-8")
 CSS = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
 
 
@@ -128,6 +129,20 @@ def test_pwa_manifest_splash_and_browser_theme_use_the_same_fenver_color():
     assert manifest["display"] == "standalone" and manifest["start_url"] == "./"
     assert 'rel="apple-touch-icon" href="icon.png"' in HTML
     assert '<meta name="apple-mobile-web-app-capable" content="yes">' in HTML
+
+
+def test_suggestion_selection_updates_via_the_real_input_event_no_auto_send():
+    # Programmatic value assignment is silent in browser DOM. The normal
+    # input listener owns send eligibility and, in scoped Web builds, drafts.
+    # Exercise the exact source in both focused browser and integrated builds.
+    handler = JS.split("function renderSuggestions(show) {", 1)[1].split("/* ----------", 1)[0]
+    assert 'el.value = text;' in handler
+    assert 'el.dispatchEvent(new Event("input", { bubbles: true }));' in handler
+    assert handler.index('el.value = text;') < handler.index('el.dispatchEvent(')
+    assert handler.index('el.dispatchEvent(') < handler.index('el.focus();')
+    assert handler.index('el.focus();') < handler.index('el.setSelectionRange(text.length, text.length);')
+    assert not re.search(r"\b(?:send|requestSubmit|submit)\s*\(", handler)
+    assert 'input.addEventListener("input"' in JS
 
 
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
@@ -235,6 +250,14 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     page.locator(".empty-state h2").wait_for()
                     page.locator("#authModal").wait_for(state="hidden")
                     page.locator("#modelChip").wait_for()
+                    # Hidden auth alone could be the unreachable-server path.
+                    # Prove our synthetic identity and chosen usable model
+                    # actually reached the live UI, plus session creation.
+                    playwright.expect(page.locator("#userName")).to_have_text("合成验收")
+                    playwright.expect(page.locator("#modelChipName")).to_have_text("deepseek-flash")
+                    page.locator("#sessionGroups .sb-item.active").wait_for(state="attached")
+                    playwright.expect(page.locator("#input")).to_have_value("")
+                    playwright.expect(page.locator("#sendBtn")).to_be_disabled()
                     assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
                     assert page.evaluate("getComputedStyle(document.querySelector('.empty-state img')).display") == "none"
                     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
@@ -264,9 +287,25 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     page.locator("#attachMenu").wait_for(state="hidden")
                     suggestion = page.locator("#suggestions button").first
                     expected = suggestion.inner_text()
+                    writes_before_suggestion = list(writes)
+                    page.evaluate("""() => {
+                        window.__fixtureSuggestionInputs = [];
+                        document.querySelector('#input').addEventListener('input', event => {
+                            window.__fixtureSuggestionInputs.push({value: event.target.value, bubbles: event.bubbles});
+                        });
+                    }""")
                     suggestion.click()
-                    assert page.locator("#input").input_value() == expected
-                    assert not page.locator("#sendBtn").is_disabled()
+                    playwright.expect(page.locator("#input")).to_have_value(expected)
+                    playwright.expect(page.locator("#input")).to_be_focused()
+                    playwright.expect(page.locator("#sendBtn")).to_be_enabled()
+                    assert page.evaluate("window.__fixtureSuggestionInputs") == [
+                        {"value": expected, "bubbles": True}]
+                    assert page.evaluate("""() => {
+                        const editor = document.querySelector('#input');
+                        return editor.selectionStart === editor.value.length &&
+                               editor.selectionEnd === editor.value.length;
+                    }""")
+                    assert writes == writes_before_suggestion, "Suggestion must not send a message"
                     if width <= 860:
                         # Force the existing visual-viewport sizing seam, not a
                         # simulated physical keyboard. The real editor remains reachable.

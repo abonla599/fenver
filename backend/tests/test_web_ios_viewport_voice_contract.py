@@ -56,8 +56,11 @@ function runTimers(){for(const [id,fn] of [...timeouts]){if(timeouts.delete(id))
 function runFrame(){const list=frames.splice(0);for(const fn of list)fn();}
 let scope={owner:"synthetic-a",sid:"one",epoch:1};
 const messageScope=()=>({...scope});
-const state={switching:false,pending:[]};let replyDraft=null;
+const state={switching:false,pending:[],authGen:1,ready:true,uploading:false};let replyDraft=null;
 const sameMessageScope=s=>!!s&&s.owner===scope.owner&&s.sid===scope.sid&&s.epoch===scope.epoch;
+const composerScope=()=>({...messageScope(),origin:"https://fixture.invalid",authGen:state.authGen});
+const sameComposerScope=s=>sameMessageScope(s)&&s.origin==="https://fixture.invalid"&&s.authGen===state.authGen&&!state.switching&&state.ready;
+const attachmentOperationsBusy=()=>state.uploading, attachmentDraftReady=s=>sameComposerScope(s);
 const sends=[], statuses=[];const send=t=>sends.push(t), setStatus=t=>statuses.push(t);
 let scrolls=0;function scrollBottom(){scrolls++;}
 const input=$("input"), host=$("messages");
@@ -184,6 +187,9 @@ three.onend();assert.deepEqual(sends,["release"]);
     'state.pending.push({id:"late-file"});',
     'replyDraft={ref:"new-quote"};',
     'state.switching=true;',
+    'state.authGen++;',
+    'state.ready=false;',
+    'state.uploading=true;',
 ])
 def test_late_result_cannot_send_in_changed_account_session_or_draft(tmp_path, change):
     run(tmp_path, "window.webkitSpeechRecognition=Speech;", r"""

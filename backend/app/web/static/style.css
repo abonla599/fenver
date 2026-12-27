@@ -1663,3 +1663,25 @@ a.set-mini { text-decoration: none; }
 .app .reply-draft span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .app .reply-draft button { min-width: 44px; min-height: 44px; color: var(--fv-text); background: transparent;
   border: 0; font-size: 20px; cursor: pointer; }
+
+/* Pending ordinary conversation rows are not a separate queue panel. Keep
+   the canonical user bubble, with only its own status/actions below. */
+.app .pending-chat-group { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.app .pending-chat-row { gap: 4px; }
+.app .pending-chat-status {
+  max-width: 100%; padding-inline: 6px; color: var(--fv-text-2);
+  font-size: 12px; line-height: 1.4; overflow-wrap: anywhere;
+}
+.app .pending-chat-controls {
+  display: flex; flex-wrap: wrap; justify-content: flex-end;
+  align-items: center; gap: 4px; max-width: 100%;
+}
+.app .pending-chat-controls button {
+  min-width: 44px; min-height: 44px; padding: 4px 9px;
+  border: 1px solid transparent; border-radius: var(--fv-radius-pill);
+  background: transparent; color: var(--fv-text-2); cursor: pointer; font-size: 16px;
+}
+.app .pending-chat-controls button:hover,
+.app .pending-chat-controls button:focus-visible {
+  background: var(--fv-surface-2); color: var(--fv-text);
+}
