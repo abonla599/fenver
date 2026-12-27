@@ -2786,8 +2786,10 @@ function clearPending() {
 
 function updateSendEnabled() {
   const text = $("input").value.trim();
-  $("sendBtn").disabled = !attachmentDraftReady(composerScope()) || attachmentOperationsBusy() ||
-    (!state.streaming && !(text || state.pending.length));
+  const ready = attachmentDraftReady(composerScope()) && !attachmentOperationsBusy();
+  $("sendBtn").disabled = !ready || (!state.streaming && !(text || state.pending.length));
+  const microphone = $("voiceComposeBtn");
+  if (microphone) microphone.disabled = !ready || !!text;
 }
 
 /* 图片预览并发取（2026-09-22）。原先是 `for (const a of atts) { a.url = await ... }`：
@@ -3006,12 +3008,14 @@ async function newChat() {
 function syncTopTitle() {
   const s = state.sessions.find((x) => x.session_id === pref.sessionId);
   $("topTitle").textContent = (s && s.title) || "新对话";
+  $("openSidebar")?.setAttribute?.("aria-label", "打开会话列表，当前会话：" + $("topTitle").textContent);
 }
 
 function renderMessages() {
   closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
+  host.parentElement?.classList?.remove("native-home-active", "native-home-expanded");
   host.innerHTML = "";
   const inner = document.createElement("div");
   inner.className = "messages-inner";
@@ -3044,6 +3048,21 @@ function emptyState() {
   // 这里原先有一段"支持 Markdown…模型在设置里怎么挑"的说明：界面不教人怎么用，
   // 而且它指的那一页名已经变了。要读说明去 docs/用户手册.md。
   el.append(img, h, sub);
+  if (globalThis.FenverHomeDeck?.mount) {
+    const scope = composerScope();
+    const current = () => sameComposerScope(scope) && !state.messages.length &&
+      !pendingChatRows(scope).length && !state.streaming;
+    globalThis.FenverHomeDeck.mount(el, h, sub, $("messages"), scope, current, text => {
+      const input = $("input");
+      if (!current() || state.composerPreparing || input.value.length || state.pending.length ||
+          replyDraft || !attachmentDraftReady(scope) || attachmentOperationsBusy() || !requireConfirmedHistory()) return false;
+      input.value = text;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
+      input.setSelectionRange(text.length, text.length);
+      return true;
+    });
+  }
   return el;
 }
 
@@ -3058,6 +3077,7 @@ function renderSuggestions(show) {
   const box = $("suggestions");
   box.innerHTML = "";
   if (!show) return;
+  const scope = composerScope();
   SUGGESTIONS.forEach((text) => {
     const b = document.createElement("button");
     b.type = "button";
@@ -3066,6 +3086,9 @@ function renderSuggestions(show) {
     // focus 之后把光标钉到句尾（v0.21 原生端修过同一条，双端同契约）
     b.onclick = () => {
       const el = $("input");
+      if (!sameComposerScope(scope) || !b.isConnected || el.value.length || state.pending.length ||
+          replyDraft || state.composerPreparing || attachmentOperationsBusy() || !attachmentDraftReady(scope) ||
+          state.streaming || state.messages.length || pendingChatRows(scope).length) return;
       // Assigning textarea.value does not emit input. Use the same event as
       // typing so send availability (and the draft owner, when present) updates.
       el.value = text;
@@ -3230,6 +3253,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  globalThis.FenverHomeDeck?.reset();
   globalThis.profileAvatar?.reset();
   state.composerAuthBlocked = true;
   state.composerAuthGeneration = (state.composerAuthGeneration || 0) + 1;
@@ -4786,9 +4810,16 @@ const SET_PAGES = { providers: "模型服务", accounts: "账户",
                     persona: "角色设定", memory: "长期记忆", reminders: "提醒",
                     schedule: "日程", tasks: "任务", feedback: "意见反馈", searchkeys: "搜索源", devicecontext: "设备感知" };
 
-function openSettings(page) {
+function openSettings(page, profileOnly = false) {
   // 从侧栏点进别的页面，也是离开日程页：先确认，再把弹层换掉。
   if (page && page !== "schedule" && !schedulePage.canLeave()) return;
+  // One account view, one owner-scoped avatar and one dialog stack. The top
+  // account entrance only presents account data; ordinary settings remains intact.
+  const profileView = profileOnly && !!$("setListTitle");
+  $("settings").classList.toggle("profile-only", profileView);
+  const title = $("setListTitle");
+  if (title) title.textContent = profileView ? "账号资料" : "设置";
+  $("settings").setAttribute?.("aria-label", profileView ? "账号资料" : "设置");
   $("settings").classList.remove("hidden");
   Layers.open("settings", hideSettings);
   showSetList();
@@ -5806,6 +5837,9 @@ function bindVoiceHold() {
   const input = $("input");
   // 无识别引擎（含非安全上下文）：连 pointerdown 监听都不装，iOS 保留原生聚焦。
   if (!VOICE_SR) return;
+  const voiceButton = $("voiceComposeBtn");
+  voiceButton?.classList.remove("hidden");
+  if (voiceButton) voiceButton.onclick = (e) => { if (!e.detail) input.focus(); };
   // 波纹条：与原生 WaveBars 同一个权重——sin 包络两头低中间高 + 打散抖动；
   // Web Speech 没有音量回调，律动交给 CSS 动画自己呼吸。
   const bars = $("voiceBars");
@@ -5818,55 +5852,58 @@ function bindVoiceHold() {
     b.style.animationDelay = Math.round(-seed * 800) + "ms";
     bars.appendChild(b);
   }
-  input.addEventListener("pointerdown", (e) => {
-    if (window.innerWidth > 860 || e.pointerType !== "touch" || !e.isPrimary || e.button > 0) return;
-    if (input.value.trim() || voice.armed || voice.active) return;
-    const scope = { ...composerScope(), reply: replyDraft, pending: state.pending.slice() };
-    if (!voiceScopeCurrent(scope)) return;
-    e.preventDefault(); // 有能力的空白触摸才接管，轻点松手同步补原生聚焦。
-    voice.armed = true; voice.scope = scope; voice.pointerId = e.pointerId;
-    voice.downX = e.clientX; voice.downY = e.clientY;
-    const id = e.pointerId;
-    voice.timer = setTimeout(() => {
-      voice.timer = null;
-      if (!voice.armed || voice.pointerId !== id || voice.scope !== scope) return;
-      voice.armed = false;
-      if (!voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
-      if (!voiceStart(scope) && voice.pointerId === id) voice.armed = true;
-    }, 260);
-    try { input.setPointerCapture(id); } catch (err) {}
-  });
-  input.addEventListener("pointermove", (e) => {
-    if (e.pointerId !== voice.pointerId) return;
-    if (voice.armed &&
-        (Math.abs(voice.downY - e.clientY) > 12 || Math.abs(voice.downX - e.clientX) > 12)) {
-      voiceClearTimer(); voice.armed = false;
-    }
-    if (voice.active) {
-      const cancel = voice.downY - e.clientY > 100;
-      if (cancel !== voice.cancelling) { voice.cancelling = cancel; voiceShow(cancel); }
-    }
-  });
-  input.addEventListener("pointerup", (e) => {
-    if (e.pointerId !== voice.pointerId) return;
-    voiceClearTimer();
-    const wasArmed = voice.armed, scope = voice.scope;
-    voice.armed = false; voice.pointerId = null; // implicit lostpointercapture must not cancel a completed release
-    if (voice.active) {
-      if (voice.cancelling || !voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
-      voice.released = true;
-      if (voice.ended) voiceFinish(voice.rec, scope);
-      else { try { voice.rec.stop(); } catch (e) { voiceStopEngine(); } }
-    } else {
-      voice.scope = null;
-      if (wasArmed && voiceAccountCurrent(scope)) input.focus();
-    }
-  });
-  const cancel = (e) => {
-    if (e.pointerId === voice.pointerId) voiceStopEngine();
-  };
-  input.addEventListener("pointercancel", cancel);
-  input.addEventListener("lostpointercapture", cancel);
+  // Both the original text hold and genuine microphone affordance share one lease.
+  for (const target of [input, voiceButton].filter(Boolean)) {
+    target.addEventListener("pointerdown", (e) => {
+      if (window.innerWidth > 860 || e.pointerType !== "touch" || !e.isPrimary || e.button > 0) return;
+      if (input.value.trim() || voice.armed || voice.active) return;
+      const scope = { ...composerScope(), reply: replyDraft, pending: state.pending.slice() };
+      if (!voiceScopeCurrent(scope)) return;
+      e.preventDefault(); // 有能力的空白触摸才接管，轻点松手同步补原生聚焦。
+      voice.armed = true; voice.scope = scope; voice.pointerId = e.pointerId;
+      voice.downX = e.clientX; voice.downY = e.clientY;
+      const id = e.pointerId;
+      voice.timer = setTimeout(() => {
+        voice.timer = null;
+        if (!voice.armed || voice.pointerId !== id || voice.scope !== scope) return;
+        voice.armed = false;
+        if (!voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+        if (!voiceStart(scope) && voice.pointerId === id) voice.armed = true;
+      }, 260);
+      try { target.setPointerCapture(id); } catch (err) {}
+    });
+    target.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== voice.pointerId) return;
+      if (voice.armed &&
+          (Math.abs(voice.downY - e.clientY) > 12 || Math.abs(voice.downX - e.clientX) > 12)) {
+        voiceClearTimer(); voice.armed = false;
+      }
+      if (voice.active) {
+        const cancel = voice.downY - e.clientY > 100;
+        if (cancel !== voice.cancelling) { voice.cancelling = cancel; voiceShow(cancel); }
+      }
+    });
+    target.addEventListener("pointerup", (e) => {
+      if (e.pointerId !== voice.pointerId) return;
+      voiceClearTimer();
+      const wasArmed = voice.armed, scope = voice.scope;
+      voice.armed = false; voice.pointerId = null; // implicit lostpointercapture must not cancel a completed release
+      if (voice.active) {
+        if (voice.cancelling || !voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+        voice.released = true;
+        if (voice.ended) voiceFinish(voice.rec, scope);
+        else { try { voice.rec.stop(); } catch (e) { voiceStopEngine(); } }
+      } else {
+        voice.scope = null;
+        if (wasArmed && voiceAccountCurrent(scope)) input.focus();
+      }
+    });
+    const cancel = (e) => {
+      if (e.pointerId === voice.pointerId) voiceStopEngine();
+    };
+    target.addEventListener("pointercancel", cancel);
+    target.addEventListener("lostpointercapture", cancel);
+  }
   input.addEventListener("input", () => {
     if (voice.armed || voice.active) voiceStopEngine();
   });
@@ -5891,6 +5928,10 @@ function bind() {
   // 不传 tab：落在哪一页由 openSettings 按角色决定（管理员=模型服务，其他人=连接）。
   // 收起侧栏是必须的：手机上它是抽屉，不收就是一片遮罩挡在面板前面。
   $("whoRow").onclick = () => { openSettings(); closeSidebar(); };
+  const topAvatarButton = $("topAvatarBtn");
+  if (topAvatarButton) topAvatarButton.onclick = () => {
+    if (state.me?.user_id && state.me.user_id === pref.userId) openSettings(undefined, true);
+  };
   $("sessionSearch").oninput = (e) => { state.filter = e.target.value; renderSessions(); };
 
   $("modelSel").onchange = (e) => {
@@ -5937,7 +5978,7 @@ function bind() {
   // 提示不该留着（v0.21 双端同契约）。v0.22 起窄屏真的能按住说话——但只有
   // 浏览器带识别引擎才写这句兑现得了的话；桌面端保留 Shift+Enter 提示。
   input.placeholder = window.innerWidth > 860 ? "发消息，Shift + Enter 换行"
-    : (VOICE_SR ? "发消息或按住说话" : "发消息");
+    : "问问 Fenver";
   bindVoiceHold();
 
   $("attachBtn").onclick = (e) => { e.stopPropagation(); toggleAttachMenu(); };

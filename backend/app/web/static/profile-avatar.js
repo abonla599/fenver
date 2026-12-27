@@ -12,12 +12,14 @@ globalThis.profileAvatar = (() => {
   ]);
   const el = id => document.getElementById(id);
   const trigger = el("setAvatar"), sidebar = el("userAvatar"), panel = el("avatarPicker");
+  const top = el("topAvatar"), topButton = el("topAvatarBtn");
   const save = el("avatarSave"), note = el("avatarNote"), options = el("avatarOptions");
   let active, choice;
 
   function icon(id) {
     const [, bg, fg, path] = presets.get(id);
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    // The existing, same-document icon sprite declares the standard SVG namespace.
+    const svg = document.createElementNS(document.querySelector("svg").namespaceURI, "svg");
     svg.setAttribute("viewBox", "0 0 48 48");
     svg.setAttribute("aria-hidden", "true");
     svg.dataset.preset = id;
@@ -42,6 +44,8 @@ globalThis.profileAvatar = (() => {
     close();
     trigger.disabled = true;
     sidebar.textContent = trigger.textContent = "·";
+    if (top) top.textContent = "·";
+    if (topButton) { topButton.disabled = true; topButton.setAttribute("aria-label", "打开账户"); }
     active?.controller.abort();
     if (active?.url) URL.revokeObjectURL(active.url);
     active = null;
@@ -67,7 +71,7 @@ globalThis.profileAvatar = (() => {
   }
   function display(scope, profile, image) {
     if (!current(scope)) return;
-    for (const target of [trigger, sidebar]) target.replaceChildren(image ? image.cloneNode() : icon(profile.preset_id));
+    for (const target of [trigger, sidebar, top].filter(Boolean)) target.replaceChildren(image ? image.cloneNode() : icon(profile.preset_id));
     if (!image && scope.url) URL.revokeObjectURL(scope.url);
     if (!image) scope.url = null;
     scope.profile = profile;
@@ -78,6 +82,11 @@ globalThis.profileAvatar = (() => {
     reset();
     if (!/^[!-~]{1,256}$/.test(owner || "") || owner !== pref.userId) return;
     sidebar.textContent = trigger.textContent = fallback;
+    if (top) top.textContent = fallback;
+    if (topButton) {
+      topButton.disabled = false;
+      topButton.setAttribute("aria-label", "打开账户：" + (state.me?.username || fallback));
+    }
     const scope = active = {origin: location.origin, owner, generation, controller: new AbortController()};
     try {
       const profile = await (await request(scope)).json();

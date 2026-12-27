@@ -16,6 +16,8 @@ const ASSETS = [
   "style.css",
   "app.js",
   "profile-avatar.js",
+  "home-deck.css",
+  "home-deck.js",
   "task-center.js",
   "chat-trace.js",
   "settings-feedback.js",

@@ -16,6 +16,8 @@ import json
 import mimetypes
 import os
 import re
+import shutil
+import subprocess
 from urllib.parse import unquote, urlparse
 
 import pytest
@@ -52,6 +54,8 @@ def test_real_controls_and_browser_attachment_paths_preserved():
         "openSidebar": ("button", "打开侧栏"),
         "input": ("textarea", "消息"),
         "modelChip": ("button", "切换模型"),
+        "topAvatarBtn": ("button", "打开账户"),
+        "voiceComposeBtn": ("button", "按住说话，松手发送"),
         "attachBtn": ("button", "添加附件"),
         "stopBtn": ("button", "停止生成"),
         "sendBtn": ("button", "发送"),
@@ -59,7 +63,7 @@ def test_real_controls_and_browser_attachment_paths_preserved():
     for control, (tag, name) in controls.items():
         actual, attrs = one_element(elements, control)
         assert actual == tag and attrs.get("aria-label") == name
-    for name in ("topTitle", "modelChipName", "whoRow", "userAvatar", "userName",
+    for name in ("topTitle", "modelChipName", "whoRow", "userAvatar", "userName", "topAvatar",
                  "chatForm", "statusHint", "suggestions", "messages", "settings",
                  "pickCamera", "pickImage", "pickFile", "authUser", "authPass", "authGo"):
         one_element(elements, name)
@@ -143,6 +147,46 @@ def test_suggestion_selection_updates_via_the_real_input_event_no_auto_send():
     assert handler.index('el.focus();') < handler.index('el.setSelectionRange(text.length, text.length);')
     assert not re.search(r"\b(?:send|requestSubmit|submit)\s*\(", handler)
     assert 'input.addEventListener("input"' in JS
+
+
+def test_profile_only_and_full_settings_share_the_real_dialog_without_navigation_writes():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node not installed")
+    implementation = JS[JS.index("function openSettings("):JS.index("function closeSettings(")]
+    fixture = r"""
+const assert = require("node:assert/strict");
+const classes = new Set(["hidden"]);
+const settings = {
+  classList: {toggle(k,enabled){enabled?classes.add(k):classes.delete(k)},
+              remove(k){classes.delete(k)},add(k){classes.add(k)}},
+  setAttribute(k,v){this[k]=v}
+};
+const title={textContent:"设置"};
+const $=id=>({settings,setListTitle:title}[id]||null);
+const schedulePage={canLeave:()=>true};
+let pop,opens=0,shows=0;
+const Layers={open(name,fn){assert.equal(name,"settings");pop=fn;opens++}};
+const showSetList=()=>{shows++};
+const deviceContextPage=undefined;
+"""
+    driver = r"""
+openSettings(undefined,true);
+assert(classes.has("profile-only")&&!classes.has("hidden"));
+assert.equal(title.textContent,"账号资料");
+assert.equal(settings["aria-label"],"账号资料");
+pop();assert(classes.has("hidden"));
+openSettings();
+assert(!classes.has("profile-only")&&!classes.has("hidden"));
+assert.equal(title.textContent,"设置");
+assert.equal(settings["aria-label"],"设置");
+assert.equal(opens,2);assert.equal(shows,2);
+"""
+    result = subprocess.run([node, "-e", fixture + implementation + driver],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert '#settings.profile-only #setList .set-scroll > :not([data-profile-section]) { display: none; }' in CSS
+    assert HTML.count("data-profile-section") == 4
 
 
 @pytest.mark.parametrize("engine", ("chromium", "webkit"))
@@ -275,15 +319,31 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
                     assert page.evaluate("getComputedStyle(document.querySelector('.empty-state img')).display") == "none"
                     assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
-                    for selector in ("#attachBtn", "#sendBtn"):
-                        target = fits(page, selector, width, height)
-                        assert min(target["width"], target["height"]) >= 44
+                    target = fits(page, "#attachBtn", width, height)
+                    assert min(target["width"], target["height"]) >= (48 if width <= 860 else 44)
+                    if width <= 860:
+                        assert not page.locator("#sendBtn").is_visible(), "Empty mobile composer has no send action"
+                        supported = page.evaluate("!!(window.isSecureContext && (window.SpeechRecognition || window.webkitSpeechRecognition))")
+                        assert page.locator("#voiceComposeBtn").is_visible() == supported
+                        if supported:
+                            mic = fits(page, "#voiceComposeBtn", width, height)
+                            assert min(mic["width"], mic["height"]) >= 48
+                    else:
+                        send = fits(page, "#sendBtn", width, height)
+                        assert min(send["width"], send["height"]) >= 44
                     assert page.locator("#suggestions button").count() > 0
                     fits(page, "#modelChip", width, height)
                     if width <= 860:
                         menu = fits(page, "#openSidebar", width, height)
-                        assert min(menu["width"], menu["height"]) >= 44
+                        assert min(menu["width"], menu["height"]) >= 48
                         assert page.locator(".top-brand").is_visible()
+                        assert page.locator(".top-brand").inner_text() == "Fenver"
+                        top = fits(page, "#topAvatarBtn", width, height)
+                        assert min(top["width"], top["height"]) >= 48
+                        circle = rect(page, "#topAvatar")
+                        assert abs(circle["width"] - 38) < 1 and abs(circle["height"] - 38) < 1
+                        assert page.evaluate("getComputedStyle(document.querySelector('#modelChip')).backgroundColor") == "rgba(0, 0, 0, 0)"
+                        assert page.locator("#input").get_attribute("placeholder") == "问问 Fenver"
                         # The idle greeting and real prompts are now adjacent, while
                         # the input card remains on the bottom edge of the viewport.
                         header = rect(page, ".empty-state")
@@ -293,6 +353,42 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         assert 0 <= height - form["y"] - form["height"] <= 40
                     screenshot = tmp_path / f"fenver-{engine}-{width}-{color}-home.png"
                     page.screenshot(path=str(screenshot))
+                    # Current native home deck, not a cosmetic placeholder.
+                    deck = page.locator(".native-home-deck")
+                    compact = page.locator(".home-deck-compact")
+                    expanded = page.locator(".home-deck-collapse")
+                    cards = page.locator(".home-deck-card")
+                    assert cards.count() == 3
+                    assert min(rect(page, ".home-deck-compact")["height"], rect(page, ".home-deck-compact")["width"]) >= 72
+                    assert page.locator(".home-deck-heading > p").inner_text().endswith("愉快")
+                    assert compact.get_attribute("aria-expanded") == "false"
+                    writes_before_deck = list(writes)
+                    compact.click()
+                    playwright.expect(deck).to_have_attribute("data-expanded", "true")
+                    assert compact.is_hidden() and page.locator("#suggestions").is_hidden()
+                    widths, heights = page.evaluate("""() => {
+                        const boxes = [...document.querySelectorAll('.home-deck-card')].map(card => card.getBoundingClientRect());
+                        return [boxes.map(r => r.width), boxes.map(r => r.height)];
+                    }""")
+                    assert max(widths) - min(widths) <= 1 and max(heights) - min(heights) <= 1
+                    page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-home-expanded.png"))
+                    action = page.locator(".home-deck-action").first
+                    # A current draft must never be silently replaced by a card.
+                    page.locator("#input").fill("请保留草稿")
+                    action.click()
+                    playwright.expect(page.locator("#input")).to_have_value("请保留草稿")
+                    assert "请先处理" in page.locator(".home-deck-notice").inner_text()
+                    page.locator("#input").fill("")
+                    action.click()
+                    playwright.expect(deck).to_have_attribute("data-expanded", "false")
+                    playwright.expect(page.locator("#input")).to_be_focused()
+                    assert len(page.locator("#input").input_value()) > 20
+                    assert writes == writes_before_deck, "Home deck must never send automatically"
+                    page.locator("#input").fill("")
+                    page.locator("#input").blur()
+                    compact.click()
+                    expanded.click()
+                    playwright.expect(deck).to_have_attribute("data-expanded", "false")
                     page.locator("#attachBtn").click()
                     page.locator("#attachMenu").wait_for()
                     for selector in ("#pickCamera", "#pickImage", "#pickFile"):
@@ -312,6 +408,8 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     playwright.expect(page.locator("#input")).to_have_value(expected)
                     playwright.expect(page.locator("#input")).to_be_focused()
                     playwright.expect(page.locator("#sendBtn")).to_be_enabled()
+                    send = fits(page, "#sendBtn", width, height)
+                    assert min(send["width"], send["height"]) >= (48 if width <= 860 else 44)
                     assert page.evaluate("window.__fixtureSuggestionInputs") == [
                         {"value": expected, "bubbles": True}]
                     assert page.evaluate("""() => {
@@ -345,11 +443,21 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                                 document.body.style.height='';
                                 document.querySelector('#input').blur();
                             }""")
-                        page.locator("#openSidebar").click()
-                        page.locator("#sidebar.open").wait_for()
-                    page.locator("#whoRow").click()
+                        # Profile is the native top-right account entry. Opening it
+                        # must not need the drawer or create a second identity fetch.
+                        page.locator("#topAvatarBtn").click()
+                    else:
+                        page.locator("#whoRow").click()
                     page.locator("#settings").wait_for()
                     fits(page, "#closeSettings", width, height)
+                    if width <= 860:
+                        assert page.locator("#setListTitle").inner_text() == "账号资料"
+                        assert page.locator("#settings").get_attribute("aria-label") == "账号资料"
+                        assert not page.locator("#rowProviders").is_visible()
+                        assert rect(page, "#setAvatar")["width"] == 76
+                    else:
+                        assert page.locator("#setListTitle").inner_text() == "设置"
+                        assert page.locator("#rowProviders").is_visible()
                     assert all(method == "POST" and path == "/v1/sessions" for method, path in writes), writes
                     if width == 320:
                         page.set_default_timeout(3500)
@@ -366,6 +474,35 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         assert writes.count(("PUT", "/v1/auth/avatar")) == 1
                         if color == "dark":
                             check_avatar_transitions(page, playwright.expect)
+                    if width == 390 and color == "dark":
+                        page.locator("#closeSettings").click()
+                        page.locator("#settings").wait_for(state="hidden")
+                        assert page.locator("#input").is_visible()
+                        page.locator("#openSidebar").click()
+                        page.locator("#sidebar.open").wait_for()
+                        page.locator("#whoRow").click()
+                        page.locator("#settings").wait_for()
+                        assert page.locator("#setListTitle").inner_text() == "设置"
+                        assert page.locator("#rowProviders").is_visible()
+                        page.locator("#closeSettings").click()
+                        page.locator("#settings").wait_for(state="hidden")
+                        page.evaluate(r"""() => {
+                            const input = document.querySelector('#input');
+                            input.value = '';
+                            input.dispatchEvent(new Event('input', {bubbles:true}));
+                            state.messages = [
+                              {role:'user', content:'今天晚饭吃什么？帮我想个菜单'},
+                              {role:'assistant', content:'可以选一个轻松的晚餐：\n\n- 番茄炒蛋\n- 蒜蓉西兰花\n- 紫菜蛋花汤'}
+                            ];
+                            renderMessages();
+                        }""")
+                        user = fits(page, ".msg.user .msg-body", width, height)
+                        assistant = fits(page, ".msg.assistant .msg-body", width, height)
+                        assert assistant["width"] > user["width"]
+                        for selector in (".msg.user .msg-body", ".msg.assistant .msg-body"):
+                            assert page.evaluate("sel=>getComputedStyle(document.querySelector(sel)).fontSize", selector) == "16px"
+                            assert page.evaluate("sel=>getComputedStyle(document.querySelector(sel)).lineHeight", selector) == "24px"
+                        page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-chat.png"))
                     assert not unexpected, unexpected
                     context.close()
 
@@ -420,7 +557,7 @@ def check_avatar_transitions(page, expect):
       };
       window.changeOwner = async (owner, preset, status=200, hold=false, custom=false) => {
         invalidateComposerAuth();
-        if (document.querySelector('#setAvatar > *, #userAvatar > *')) throw Error('old avatar');
+        if (document.querySelector('#setAvatar > *, #userAvatar > *, #topAvatar > *')) throw Error('old avatar');
         window.fixtureAvatar = {owner, preset, status, hold, custom};
         addIdentity({user_id:owner, username:owner, role:'user'});
         API.me = async () => ({user_id:owner, username:owner, role:'user'});
@@ -440,7 +577,7 @@ def check_avatar_transitions(page, expect):
     page.evaluate("fixtureAvatar.status = 503")
     page.locator("#avatarSave").tap()
     expect(page.locator("#avatarNote")).to_contain_text("重试")
-    assert page.locator('[data-preset="whale"]:is(#setAvatar > *, #userAvatar > *)').count() == 2
+    assert page.locator('[data-preset="whale"]:is(#setAvatar > *, #userAvatar > *, #topAvatar > *)').count() == 3
     page.locator("#avatarCancel").tap()
     page.evaluate("""() => {
       delete window.releaseAvatar;
@@ -454,16 +591,17 @@ def check_avatar_transitions(page, expect):
     page.locator('#setAvatar [data-preset="cloud"]').wait_for()
     page.evaluate("releaseAvatar()")
     expect(page.locator('#setAvatar [data-preset="cloud"]')).to_be_visible()
+    assert page.locator('#topAvatar [data-preset="cloud"]').count() == 1
     for status in (401, 404):
         page.evaluate("status => changeOwner('B', 'sun', status)", status)
         expect(avatar).to_be_disabled()
-        assert not page.locator("#setAvatar > *, #userAvatar > *").count()
+        assert not page.locator("#setAvatar > *, #userAvatar > *, #topAvatar > *").count()
     page.evaluate("changeOwner('A', 'moon', 200, false, true)")
     page.locator("#setAvatar img").wait_for()
     assert page.locator("#setAvatar img").get_attribute("src").startswith("blob:")
     page.evaluate("changeOwner('B', 'mountain')")
     page.locator('#setAvatar [data-preset="mountain"]').wait_for()
-    assert not page.locator("#setAvatar img, #userAvatar img").count()
+    assert not page.locator("#setAvatar img, #userAvatar img, #topAvatar img").count()
     # Another tab changes the locally selected owner before the storage event
     # is delivered. Even a fake delayed valid old-owner response cannot paint.
     page.evaluate("delete window.releaseAvatar")
@@ -472,6 +610,6 @@ def check_avatar_transitions(page, expect):
     page.evaluate("setCurrent('B'); releaseAvatar()")
     page.wait_for_timeout(30)
     expect(avatar).to_be_disabled()
-    assert not page.locator("#setAvatar svg, #userAvatar svg, #setAvatar img, #userAvatar img").count()
+    assert not page.locator("#setAvatar svg, #userAvatar svg, #topAvatar svg, #setAvatar img, #userAvatar img, #topAvatar img").count()
     page.evaluate("changeOwner('B', 'mountain')")
     page.locator('#setAvatar [data-preset="mountain"]').wait_for()

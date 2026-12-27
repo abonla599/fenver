@@ -1,0 +1,302 @@
+/* Native HomeDeckUi dimensions and canonical Fenver tokens. This layer only
+   mounts for empty, current chat; old cached Web markup keeps its old layout. */
+.app .native-home-active .messages {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.app .native-home-active .messages-inner {
+  min-height: 100%;
+}
+.app .native-home-deck {
+  width: 100%;
+  max-width: 440px;
+  flex: 1 0 auto;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 14px 0 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 14px;
+  text-align: center;
+  color: var(--fv-text);
+}
+.app .native-home-deck[data-expanded="true"] {
+  justify-content: flex-start;
+}
+.app .native-home-deck .home-deck-heading {
+  width: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.app .native-home-deck .home-deck-heading p {
+  margin: 0;
+  color: var(--fv-text-2);
+  font-size: .875rem;
+  line-height: 1.25rem;
+}
+.app .native-home-deck .home-deck-heading h2 {
+  margin: 0;
+  color: var(--fv-text);
+  font-size: 1.375rem;
+  line-height: 1.875rem;
+  font-weight: 700;
+  letter-spacing: normal;
+  overflow-wrap: anywhere;
+}
+.home-deck-collapse {
+  border: 0;
+  margin: 0;
+  background: transparent;
+  color: var(--fv-text-2);
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.home-deck-collapse svg {
+  width: 18px;
+  height: 18px;
+  transform: rotate(180deg);
+}
+.home-deck-cards {
+  position: relative;
+  display: grid;
+  width: 100%;
+  /* All three surfaces are actual recommendation cards, not artwork. */
+  min-width: 0;
+  align-items: start;
+}
+.home-deck-card {
+  background: var(--fv-surface);
+  border: 1px solid var(--fv-line);
+  border-radius: 20px;
+  min-width: 0;
+  color: var(--fv-text);
+}
+.native-home-deck[data-expanded="false"] .home-deck-card {
+  grid-area: 1 / 1;
+  min-height: max(72px, 4.5rem);
+  align-self: start;
+  justify-self: center;
+}
+.native-home-deck[data-expanded="false"] .home-deck-card[data-depth="0"] {
+  width: 100%;
+  z-index: 3;
+}
+.native-home-deck[data-expanded="false"] .home-deck-card[data-depth="1"] {
+  width: 95.5%;
+  margin-top: 8px;
+  z-index: 2;
+}
+.native-home-deck[data-expanded="false"] .home-deck-card[data-depth="2"] {
+  width: 91%;
+  margin-top: 16px;
+  z-index: 1;
+}
+.home-deck-compact {
+  position: relative;
+  grid-area: 1 / 1;
+  z-index: 4;
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) 16px;
+  align-items: center;
+  gap: 10px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: max(72px, 4.5rem);
+  border: 1px solid transparent;
+  border-radius: 20px;
+  padding: 10px 16px;
+  text-align: left;
+  background: transparent;
+  color: var(--fv-text);
+  cursor: pointer;
+}
+.home-deck-compact > svg:first-child,
+.home-deck-title > svg {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
+  color: var(--fv-accent);
+}
+.home-deck-compact > svg:last-child {
+  width: 16px;
+  height: 16px;
+  color: var(--fv-text-2);
+}
+.home-deck-summary {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.home-deck-summary-title,
+.home-deck-summary-description {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-deck-summary-title {
+  font-size: 1.0625rem;
+  font-weight: 700;
+  line-height: 1.5rem;
+}
+.home-deck-summary-description {
+  color: var(--fv-text-2);
+  font-size: .75rem;
+  line-height: 1rem;
+}
+.native-home-deck[data-expanded="true"] .home-deck-cards {
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-auto-rows: 1fr;
+  align-items: stretch;
+}
+.native-home-deck[data-expanded="true"] .home-deck-card {
+  display: flex;
+  animation: fenver-home-reveal 180ms ease-out both;
+}
+@keyframes fenver-home-reveal {
+  from { opacity: .65; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.home-deck-detail {
+  box-sizing: border-box;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  padding: 14px 16px;
+}
+.home-deck-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.home-deck-title h3 {
+  min-width: 0;
+  margin: 0;
+  font-size: 1.0625rem;
+  line-height: 1.5rem;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.app .native-home-deck .home-deck-description {
+  margin: 0;
+  color: var(--fv-text-2);
+  font-size: .875rem;
+  line-height: 1.25rem;
+  overflow-wrap: anywhere;
+}
+.home-deck-action {
+  margin-top: auto;
+  border: 1px solid var(--fv-line);
+  border-radius: 24px;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 12px;
+  background: transparent;
+  color: var(--fv-text);
+  font-size: .8125rem;
+  font-weight: 500;
+  line-height: 1.125rem;
+  cursor: pointer;
+}
+.home-deck-action:hover,
+.home-deck-compact:hover,
+.home-deck-collapse:hover {
+  border-color: var(--fv-accent);
+  background: var(--fv-surface-2);
+}
+.home-deck-compact:focus-visible,
+.home-deck-collapse:focus-visible,
+.home-deck-action:focus-visible {
+  outline: 2px solid var(--fv-accent);
+  outline-offset: 2px;
+}
+.home-deck-compact[hidden],
+.home-deck-collapse[hidden],
+.home-deck-detail[hidden],
+.app .native-home-active.native-home-expanded #suggestions {
+  display: none;
+}
+.app .native-home-deck .home-deck-notice {
+  margin: 0;
+  color: var(--fv-text-2);
+  font-size: .8125rem;
+}
+.home-deck-notice:empty {
+  display: none;
+}
+/* Native starter rows remain independent of the deck and composer. No full
+   row hitbox: a shorter prompt leaves the adjacent blank space untappable. */
+.app .native-home-active #suggestions {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  flex-wrap: nowrap;
+  gap: 0;
+  margin-bottom: 6px;
+  max-height: 150px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior-y: contain;
+}
+.app .native-home-active #suggestions:empty { display: none; }
+.app .native-home-active #suggestions button {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  max-width: 100%;
+  min-height: 48px;
+  text-align: left;
+  line-height: 1.25rem;
+  font-size: .875rem;
+  font-weight: 400;
+  padding: 5px 8px;
+  background: transparent;
+  border-radius: 12px;
+  border: 1px solid transparent;
+}
+.app .native-home-active #suggestions button::before {
+  flex: 0 0 18px;
+  display: block;
+  content: "✧";
+  margin-right: 10px;
+  color: var(--fv-text-2);
+  font-size: 18px;
+}
+.app .native-home-active #suggestions button:hover { background: var(--fv-surface-2); }
+/* Small viewports / IME use native scrolling and retain the title; they do
+   not scale glyphs or force the card viewport to overlap the editor.
+   Focusing the compact/reveal controls must not jump the collapsed heading. */
+@supports selector(.main:has(.composer:focus-within)) {
+  .app .native-home-active:has(.composer:focus-within) .native-home-deck {
+    justify-content: flex-start;
+  }
+  @media (min-height: 650px) {
+    .app .native-home-active:not(:has(.composer:focus-within)) .native-home-deck[data-expanded="false"] {
+      touch-action: pan-x;
+    }
+  }
+}
+.app .native-home-active .composer:focus-within #suggestions {
+  max-height: 50px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .native-home-deck[data-expanded="true"] .home-deck-card {
+    animation: none;
+  }
+}

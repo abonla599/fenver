@@ -18,7 +18,7 @@ client = TestClient(app)
 
 STATIC = Path(STATIC_DIR)
 PAGE_MODULES = ("app.js", "task-center.js", "chat-trace.js", "settings-feedback.js", "schedule-page.js")
-JS_FILES = ("api.js", *PAGE_MODULES, "profile-avatar.js", "markdown.js", "sw.js")
+JS_FILES = ("api.js", *PAGE_MODULES, "profile-avatar.js", "home-deck.js", "markdown.js", "sw.js")
 
 # 「检查更新」那颗退路的两个去向，都是**同源相对路径**：与官网「安卓版」那颗同一个口径
 # （tests/test_website.py::test_the_android_button_downloads_through_our_own_endpoint），
@@ -42,7 +42,7 @@ def test_app_serves_html_shell():
 
 
 def test_static_assets_reachable():
-    assets = ("style.css", *PAGE_MODULES, "profile-avatar.js", "api.js", "markdown.js", "sw.js",
+    assets = ("style.css", "home-deck.css", *PAGE_MODULES, "profile-avatar.js", "home-deck.js", "api.js", "markdown.js", "sw.js",
               "manifest.webmanifest", "icon.png",
               "vendor/marked.min.js", "vendor/purify.min.js",
               "vendor/highlight.min.js", "vendor/hljs-github-dark.min.css")

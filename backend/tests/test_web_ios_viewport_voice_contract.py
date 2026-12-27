@@ -74,10 +74,10 @@ class Speech {
   abort(){this.aborted++;this.onend?.();}
   results(...texts){this.onresult?.({resultIndex:Math.max(0,texts.length-1),results:texts.map(t=>[{transcript:t}])});}
 }
-function pointer(type,overrides={}){
+function pointer(type,overrides={},target=input){
  const event={pointerType:"touch",isPrimary:true,pointerId:7,button:0,clientX:100,clientY:200,
    prevented:false,preventDefault(){this.prevented=true},...overrides};
- input.dispatch(type,event);return event;
+ target.dispatch(type,event);return event;
 }
 const height=()=>props.get("--fv-visual-viewport-height");
 """
@@ -130,6 +130,7 @@ def test_missing_or_insecure_speech_does_not_intercept_native_taps(tmp_path, set
 bindVoiceHold();
 assert.equal(pointer("pointerdown").prevented,false);
 assert.equal(input.handlers.has("pointerdown"),false);
+assert.equal($("voiceComposeBtn").handlers.has("pointerdown"),false);
 runTimers();assert.equal(recs.length,0);
 assert.deepEqual(sends,[]);
 """)
@@ -208,4 +209,22 @@ assert.equal(recs.length,0);
 pointer("pointerdown");runTimers();const rec=recs[0];rec.results("private");
 retireVoiceOperations();assert.equal(rec.aborted,1);
 rec.onend();pointer("pointerup");assert.deepEqual(sends,[]);
+""")
+
+
+def test_real_microphone_button_reuses_same_confirmed_touch_lease(tmp_path):
+    run(tmp_path, "window.webkitSpeechRecognition=Speech;", r"""
+const microphone=$("voiceComposeBtn");
+microphone.classList.add("hidden");
+bindVoiceHold();assert(!microphone.classList.contains("hidden"));
+assert(pointer("pointerdown",{},microphone).prevented);
+runTimers();assert.equal(recs.length,1);
+recs[0].results("从麦克风");
+recs[0].onend();assert.deepEqual(sends,[]);
+pointer("pointerup",{},microphone);
+assert.deepEqual(sends,["从麦克风"]);
+pointer("pointerdown",{},microphone);
+pointer("pointercancel",{},microphone);
+runTimers();assert.equal(recs.length,1);
+assert.deepEqual(sends,["从麦克风"]);
 """)

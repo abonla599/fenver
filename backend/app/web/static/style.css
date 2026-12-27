@@ -1507,20 +1507,20 @@ a.set-mini { text-decoration: none; }
    menus fall back to the normal, scrollable conversation viewport.
    Older Safari without :has keeps the base flex layout and both composer rows. */
 @supports selector(.main:has(.empty-state)) {
-  .app .main:has(.empty-state):has(#input:placeholder-shown:not(:focus)):not(:has(
+  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
     .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
     .attach-menu:not(.hidden), .model-menu:not(.hidden), #stopBtn:not(.hidden))) .messages {
     flex: 0 1 auto;
   }
-  .app .main:has(.empty-state):has(#input:placeholder-shown:not(:focus)):not(:has(
+  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
     .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
     .attach-menu:not(.hidden), .model-menu:not(.hidden), #stopBtn:not(.hidden))) .composer {
     display: flex; flex-direction: column; flex: 1 1 auto;
   }
-  .app .main:has(.empty-state):has(#input:placeholder-shown:not(:focus)) .composer > * {
+  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)) .composer > * {
     width: 100%;
   }
-  .app .main:has(.empty-state) .composer > .input-card { margin-top: auto; }
+  .app .main:has(.empty-state:not(.native-home-deck)) .composer > .input-card { margin-top: auto; }
   /* Empty, unfocused messages keep the attachment and send controls beside the
      text field. Focus, status or a running turn restores the full-width editor
      with its normal action row; no controls or status messages are removed. */
@@ -1696,3 +1696,139 @@ a.set-mini { text-decoration: none; }
 #avatarOptions [aria-pressed=true] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--accent); }
 #avatarPicker .btn { min-height: 44px; }
 #avatarNote { font-size: 14px; text-align: left; margin: 10px 0; }
+
+
+/* Android ChatTopNavigation and composer metrics, translated into CSS px.
+   Desktop keeps its conversation title and existing full keyboard controls. */
+@media (max-width: 860px) {
+  .app .topbar {
+    min-height: calc(56px + var(--safe-top)); gap: 4px;
+    padding: calc(4px + var(--safe-top)) calc(4px + var(--safe-right)) 4px calc(4px + var(--safe-left));
+  }
+  .app .top-heading { flex: 0 1 auto; min-width: 0; padding-left: 4px; }
+  .app .top-brand { font-size: 22px; font-weight: 700; line-height: 30px; white-space: nowrap; }
+  .app .top-title { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .app .model-chip {
+    flex: 1 1 0; min-width: 0; max-width: none; min-height: 48px;
+    justify-content: flex-start; padding: 4px; margin: 0; gap: 6px;
+    border-color: transparent; border-radius: 16px; background: transparent;
+    color: var(--fv-text-2); font-size: 14px; line-height: 20px;
+  }
+  .app .model-chip .chip-caret { width: 18px; height: 18px; flex: none; opacity: 1; }
+  .app .model-chip:hover, .app .model-chip.open { background: var(--fv-surface-2); color: var(--fv-text); }
+  .app #openSidebar, .app #closeSidebar, .app #topAvatarBtn {
+    width: 48px; height: 48px; min-width: 48px; min-height: 48px;
+    flex: none; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+    background: transparent; border: 0; border-radius: 50%;
+  }
+  .app #topAvatarBtn { margin-inline-start: auto; color: var(--fv-accent-ink); }
+  .app #topAvatar {
+    width: 38px; height: 38px; flex: none; border-radius: 50%; overflow: hidden;
+    display: grid; place-items: center; background: var(--fv-accent);
+    font-size: 18px; font-weight: 650;
+  }
+  .app #topAvatarBtn:disabled #topAvatar { background: var(--fv-surface-2); color: var(--fv-text-2); }
+  .app #topAvatar > * { width: 100%; height: 100%; border-radius: 50%; object-fit: cover; }
+  .app .messages-inner { gap: 20px; }
+  .app .msg-role { font-size: 12px; line-height: 16px; }
+  .app .msg.assistant .msg-role { padding-left: 12px; border-left: 0; position: relative; color: var(--fv-text); }
+  .app .msg.assistant .msg-role::before {
+    content: ""; position: absolute; inset-inline-start: 0; top: 6px;
+    width: 8px; height: 3px; background: var(--fv-accent); border-radius: 3px;
+  }
+  .app .msg.assistant .msg-body {
+    width: 100%; min-width: 0; border-radius: 6px 20px 20px 20px;
+    font-size: 16px; line-height: 24px; padding: 12px 16px;
+    border-color: var(--fv-line); background: var(--fv-surface);
+  }
+  .app .msg.user .msg-body {
+    max-width: 82%; border-radius: 24px; border-color: transparent;
+    font-size: 16px; line-height: 24px; padding: 10px 16px; background: var(--fv-surface-2);
+  }
+  .app .composer { padding: 4px calc(12px + var(--safe-right)) calc(12px + var(--safe-bottom)) calc(12px + var(--safe-left)); }
+  .app .input-card {
+    background: var(--fv-surface-2); border-radius: 24px; border-color: var(--fv-line);
+    box-shadow: none; padding: 8px; gap: 2px;
+  }
+  .app .input-card:focus-within { border-color: var(--fv-line); box-shadow: none; }
+  .app #input { font-size: 16px; line-height: 24px; min-height: 44px; padding: 10px 6px; }
+  .app #input::placeholder { color: var(--fv-text-2); }
+  .app .input-foot { gap: 4px; }
+  .app .input-foot #voiceComposeBtn { order: 0; touch-action: none; }
+  .app .input-foot #statusHint { order: 1; }
+  .app .input-foot #stopBtn { order: 2; }
+  .app .input-foot #attachBtn { order: 3; }
+  .app .input-foot #sendBtn { order: 4; }
+  .app .input-foot #voiceComposeBtn, .app .input-foot #attachBtn,
+  .app .input-foot #stopBtn, .app .input-foot #sendBtn {
+    width: 48px; height: 48px; min-width: 48px; min-height: 48px;
+    flex: none; padding: 0; display: grid; place-items: center; border-radius: 50%;
+  }
+  .app .input-foot #voiceComposeBtn, .app .input-foot #attachBtn, .app .input-foot #stopBtn {
+    background: var(--fv-surface); border: 1px solid var(--fv-text-3); color: var(--fv-text);
+  }
+  .app .input-foot #voiceComposeBtn:disabled { opacity: .55; cursor: not-allowed; }
+  .app .input-foot #sendBtn:enabled { background: var(--fv-accent); border-color: var(--fv-accent); color: var(--fv-accent-ink); }
+  .app .input-foot #sendBtn:disabled { background: var(--fv-surface); color: var(--fv-text-2); }
+  .app .input-foot #attachBtn.open { border-color: var(--fv-accent); color: var(--fv-accent); }
+  .app #topAvatarBtn:focus-visible, .app .input-foot button:focus-visible, .app .model-chip:focus-visible {
+    outline: 2px solid var(--fv-accent); outline-offset: 2px;
+  }
+  @supports selector(.input-card:has(#input)) {
+    /* An empty, unfocused composer has no send action. When speech is available,
+       the microphone and attachment controls flank the text field. */
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled) {
+      grid-template-columns: 48px minmax(0, 1fr) 48px; gap: 4px; padding: 6px; border-radius: 28px;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled) #voiceComposeBtn {
+      grid-column: 1; grid-row: 1;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled) #input {
+      grid-column: 2; grid-row: 1; max-height: 48px; text-align: left; padding: 10px 4px;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled) #attachBtn {
+      grid-column: 3; grid-row: 1;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled) #sendBtn {
+      display: none;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled):has(#voiceComposeBtn.hidden) {
+      grid-template-columns: minmax(0, 1fr) 48px;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled):has(#voiceComposeBtn.hidden) #input {
+      grid-column: 1; padding-left: 12px;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:disabled):has(#voiceComposeBtn.hidden) #attachBtn {
+      grid-column: 2;
+    }
+    /* Attachment-only drafts are sendable and must keep the expanded action row. */
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:enabled) {
+      grid-template-columns: minmax(0, 1fr); gap: 2px; border-radius: 24px;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:enabled) .input-foot {
+      display: flex;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:enabled) #input {
+      grid-column: 1; grid-row: auto;
+    }
+    .app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden))):has(#sendBtn:enabled) #statusHint {
+      position: static; width: auto; height: auto; overflow: hidden; clip-path: none;
+    }
+    .app .input-card:has(#voiceComposeBtn.hidden) #input { touch-action: auto; }
+  }
+}
+@media (max-width: 340px) {
+  .app .top-brand { font-size: 20px; }
+  .app .model-chip { font-size: 13px; gap: 2px; }
+}
+
+/* The account shortcut has its own profile presentation but reuses the
+   authenticated account rows and picker. Opening full settings restores all groups. */
+#settings.profile-only #setList .set-scroll > :not([data-profile-section]) { display: none; }
+#settings.profile-only #setList .set-me {
+  display: flex; flex-direction: column; gap: 8px; align-items: center;
+  text-align: center; padding: 24px 12px; background: transparent; border-color: transparent;
+}
+#settings.profile-only #setAvatar { width: 76px; height: 76px; }
+#settings.profile-only #setMe { font-size: 22px; font-weight: 700; line-height: 30px; }
+#settings.profile-only #setRole { font-size: 13px; line-height: 18px; }
