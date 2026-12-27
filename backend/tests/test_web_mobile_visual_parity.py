@@ -1594,3 +1594,132 @@ localStorage.setItem('identities', JSON.stringify([{userId:'fixture-history-owne
         finally:
             context.close()
             browser.close()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_message_menu_keyboard_focus_real_browser(engine):
+    """Real DOM focus/keyboard dispatch, with the shipping template and menu handlers.
+
+    The surrounding fixture has no backend or account, and allows no network.
+    This is browser evidence, not physical keyboard, touch or screen reader QA.
+    """
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+
+    def unavailable(reason):
+        if required:
+            pytest.fail(f"Required {engine} message keyboard validation unavailable: {reason}")
+        pytest.skip(f"{engine} message keyboard validation remains unverified: {reason}")
+
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        unavailable("Playwright not installed")
+
+    start = HTML.index('<template id="msgTpl">')
+    template = HTML[start:HTML.index("</template>", start) + len("</template>")]
+    hidden_rule = re.search(r"\.hidden\s*\{[^}]+\}", CSS).group()
+    functions = JS[JS.index("function closeMessageMenu("):JS.index("function messageNode(")]
+    events = JS[JS.index('  document.addEventListener("pointerdown", (e) => {\n    if (openMessageMenu'):
+                JS.index("\n}\n\nasync function exportCurrent()")]
+
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+                          or browser_type.executable_path)
+        if not executable.is_file():
+            unavailable(f"{engine} binary not installed")
+        browser = browser_type.launch(executable_path=str(executable), headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900},
+                                      service_workers="block", reduced_motion="reduce")
+        denied, errors = [], []
+        try:
+            def deny(route):
+                denied.append(route.request.url)
+                route.abort()
+
+            context.route("**/*", deny)
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.set_content(f"<style>{hidden_rule}</style><aside id='sidebar'></aside>"
+                             "<input id='before' aria-label='before'><main id='host'></main>"
+                             "<textarea id='after' aria-label='after'></textarea>" + template)
+            page.add_script_tag(content="""
+const $=id=>document.getElementById(id);
+let openMessageMenu=null, layerEscapes=0, sidebarPointerOpening=false, sidebarKeyboardNavigation=false;
+const Layers={closeTop(){layerEscapes++;}};
+const m={role:'assistant',content:'synthetic message'};
+const state={messages:[m],streaming:false}, messageScope=()=>({}), sameMessageScope=()=>true;
+""" + functions + events + """
+const node=$('msgTpl').content.firstElementChild.cloneNode(true);
+node.querySelector('.msg-body').textContent=m.content;
+const tools=node.querySelector('.msg-tools');
+tools.querySelectorAll('button').forEach(b=>{
+  b.classList.toggle('hidden', !['select','copy'].includes(b.dataset.act));
+});
+$('host').appendChild(node);
+bindMessageMenu(node,m,0,tools);
+""")
+            expect = playwright.expect
+            message = page.locator(".msg")
+            menu = page.locator(".msg-tools")
+            first = menu.locator('[data-act="select"]')
+            second = menu.locator('[data-act="copy"]')
+            after = page.locator("#after")
+            before = page.locator("#before")
+
+            message.focus()
+            page.keyboard.press("Shift+F10")
+            expect(menu).to_be_visible()
+            expect(first).to_be_focused()
+            # Re-enter already-visible actions from the message itself.
+            message.focus()
+            page.keyboard.press("Shift+F10")
+            expect(first).to_be_focused()
+            # Chromium uses actual Tab navigation. Programmatic focus moves in
+            # WebKit also exercise real focusin/out, without assuming its
+            # platform-specific default for including buttons in Tab traversal.
+            if engine == "chromium":
+                page.keyboard.press("Tab")
+            else:
+                second.focus()
+            expect(second).to_be_focused()
+            expect(menu).to_be_visible()
+            if engine == "chromium":
+                page.keyboard.press("Tab")
+            else:
+                after.focus()
+            expect(after).to_be_focused()
+            expect(menu).to_be_hidden()
+            page.keyboard.press("Escape")
+            expect(after).to_be_focused()
+            assert page.evaluate("layerEscapes") == 1
+
+            # Escape from an action returns to its owning message.
+            message.focus()
+            page.keyboard.press("Shift+F10")
+            expect(first).to_be_focused()
+            page.keyboard.press("Escape")
+            expect(message).to_be_focused()
+            expect(menu).to_be_hidden()
+
+            # A pointer-opened menu need not acquire focus. A subsequent
+            # asynchronous action close(true) must leave a separate input alone.
+            before.focus()
+            message.dispatch_event("contextmenu", {"bubbles": True, "cancelable": True,
+                                                    "detail": 1})
+            expect(menu).to_be_visible()
+            expect(before).to_be_focused()
+            page.evaluate("closeMessageMenu(true)")
+            expect(before).to_be_focused()
+            expect(menu).to_be_hidden()
+            message.dispatch_event("contextmenu", {"bubbles": True, "cancelable": True,
+                                                    "detail": 1})
+            expect(menu).to_be_visible()
+            after.focus()
+            expect(menu).to_be_hidden()
+            expect(after).to_be_focused()
+            assert not errors, errors
+            assert not denied, denied
+        finally:
+            context.close()
+            browser.close()

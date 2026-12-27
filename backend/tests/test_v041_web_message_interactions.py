@@ -14,7 +14,8 @@ def _run(tmp_path, code):
         pytest.skip("node is not installed")
     path = tmp_path / "fixture.js"
     path.write_text(code, encoding="utf-8")
-    subprocess.run([node, str(path)], check=True, timeout=10, capture_output=True, text=True)
+    result = subprocess.run([node, str(path)], timeout=10, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_message_metadata_requires_exact_canonical_history_and_scope(tmp_path):
@@ -272,6 +273,7 @@ let openMessageMenu=null, timer=null, selection='', focused=null, scopeCurrent=t
 const setTimeout=fn=>{timer=fn;return 1;};
 const clearTimeout=()=>{timer=null;};
 const window={getSelection:()=>({toString:()=>selection})};
+const document={activeElement:null};
 const m={role:'assistant',content:'text'};
 const state={messages:[m],streaming:false};
 const messageScope=()=>({});
@@ -282,10 +284,13 @@ function fakeNode(){
   classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},
   addEventListener:(type,fn)=>listeners[type]=fn,
   setAttribute:(k,v)=>attrs[k]=v,
-  focus:()=>focused='message',closest:()=>null};
+  focus(){focused='message';document.activeElement=this;},closest:()=>null};
 }
 const node=fakeNode(),tools=fakeNode();
-tools.querySelector=()=>({focus:()=>focused='action'});
+const action={focus(){focused='action';document.activeElement=this;}};
+tools.querySelector=()=>action;
+tools.contains=target=>target===action;
+node.contains=target=>target===node||tools.contains(target);
 tools.classList.add('hidden');
 function emit(type,props={}){
  let prevented=false;
@@ -310,6 +315,7 @@ emit('pointerdown');fire();
 assert.ok(!tools.classList.contains('hidden'));
 emit('pointerup');
 assert.ok(!tools.classList.contains('hidden'));
+node.focus();
 closeMessageMenu(true);
 assert.equal(focused,'message');
 assert.ok(tools.classList.contains('hidden'));
@@ -329,4 +335,92 @@ assert.ok(!tools.classList.contains('hidden'));
 closeMessageMenu();
 emit('pointerdown');scopeCurrent=false;fire();
 assert.ok(tools.classList.contains('hidden'));
+""")
+
+
+@pytest.mark.parametrize("scenario", [
+    "reenter", "tab_out", "pointer_then_keyboard_out", "restore_only_menu_focus",
+])
+def test_message_menu_keyboard_focus_lifecycle(tmp_path, scenario):
+    """Execute actual message menu and document event wiring with a focus-event fixture."""
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    functions = app[app.index("function closeMessageMenu("):app.index("function messageNode(")]
+    events = app[app.index('  document.addEventListener("pointerdown", (e) => {\n    if (openMessageMenu'):
+                 app.index("\n}\n\nasync function exportCurrent()")]
+    _run(tmp_path, r"""
+const assert=require('node:assert/strict');
+let openMessageMenu=null;
+const window={getSelection:()=>({toString:()=>''})};
+const globalListeners={}, document={activeElement:null,
+  addEventListener(type,fn){globalListeners[type]=fn;}};
+const messages=[{role:'assistant',content:'synthetic'}];
+const state={messages,streaming:false}, messageScope=()=>({}), sameMessageScope=()=>true;
+let layerEscapes=0;
+const Layers={closeTop(){layerEscapes++;}};
+const sidebar={classList:{contains:()=>false}}, $=id=>id==='sidebar'?sidebar:null;
+let sidebarPointerOpening=false, sidebarKeyboardNavigation=false;
+function el(parent=null){
+  const listeners={}, classes=new Set();
+  return {isConnected:true,listeners,parent,
+    classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},
+    addEventListener:(type,fn)=>listeners[type]=fn,setAttribute(){},closest:()=>null,
+    contains(target){for(let cur=target;cur;cur=cur.parent) if(cur===this)return true;return false;},
+    focus(){
+      const prev=document.activeElement;
+      if(prev===this)return;
+      document.activeElement=this;
+      for(let cur=prev;cur;cur=cur.parent)
+        cur.listeners.focusout?.({target:prev,relatedTarget:this});
+      globalListeners.focusin?.({target:this,relatedTarget:prev});
+    }};
+}
+const outside=el(), node=el(), tools=el(node), first=el(tools), second=el(tools);
+tools.querySelector=()=>first;
+tools.classList.add('hidden');
+function key(target,key,shiftKey=false){
+  let prevented=false;
+  const event={target,key,shiftKey,preventDefault(){prevented=true;}};
+  target.listeners.keydown?.(event);
+  globalListeners.keydown?.(event);
+  return prevented;
+}
+function pointerOpen(){
+  node.listeners.contextmenu({target:node,detail:1,preventDefault(){}});
+}
+""" + functions + events + "\n" + f"const scenario={scenario!r};\n" + r"""
+bindMessageMenu(node,messages[0],0,tools);
+if(scenario==='reenter'){
+  node.focus();
+  assert.equal(key(node,'F10',true),true);
+  assert.equal(document.activeElement,first);
+  node.focus(); // Shift+Tab to the same message, while the menu is open.
+  assert.equal(key(node,'ContextMenu'),true);
+  assert.equal(document.activeElement,first,'keyboard must enter an already-open menu');
+} else if(scenario==='tab_out'){
+  node.focus();key(node,'F10',true);
+  second.focus();
+  assert.ok(!tools.classList.contains('hidden'),'internal focus movement must retain actions');
+  outside.focus();
+  assert.ok(tools.classList.contains('hidden'),'leaving the message must dismiss actions');
+  assert.equal(openMessageMenu,null);
+  key(outside,'Escape');
+  assert.equal(document.activeElement,outside,'Escape outside must not steal focus');
+  assert.equal(layerEscapes,1);
+} else if(scenario==='pointer_then_keyboard_out'){
+  pointerOpen(); // pointer menu may not have any focused descendant.
+  assert.ok(!tools.classList.contains('hidden'));
+  outside.focus();
+  assert.ok(tools.classList.contains('hidden'),'focus elsewhere must dismiss pointer-opened menu');
+  assert.equal(openMessageMenu,null);
+} else if(scenario==='restore_only_menu_focus'){
+  outside.focus(); pointerOpen();
+  // An asynchronous reaction receipt can request close(true).
+  closeMessageMenu(true);
+  assert.equal(document.activeElement,outside,'closing must not steal unrelated focus');
+  node.focus();key(node,'F10',true);
+  assert.equal(document.activeElement,first);
+  key(first,'Escape');
+  assert.ok(tools.classList.contains('hidden'));
+  assert.equal(document.activeElement,node,'Escape within actions returns to its message');
+}
 """)

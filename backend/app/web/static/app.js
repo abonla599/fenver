@@ -4046,10 +4046,14 @@ async function refreshMessageMeta(scope, snapshot) {
 function closeMessageMenu(restoreFocus = false) {
   const open = openMessageMenu;
   if (!open) return false;
+  // A late reaction receipt or Escape must not pull focus away from another control.
+  const active = document.activeElement;
+  const returnFocus = restoreFocus && open.node.isConnected &&
+    (active === open.node || open.tools.contains(active));
   openMessageMenu = null;
   open.tools.classList.add("hidden");
   open.node.classList.remove("menu-open");
-  if (restoreFocus && open.node.isConnected) open.node.focus({ preventScroll: true });
+  if (returnFocus) open.node.focus({ preventScroll: true });
   return true;
 }
 
@@ -4060,11 +4064,13 @@ function bindMessageMenu(node, m, index, tools) {
   const interactive = (el) => el.closest("a,button,input,textarea,select,pre,code,summary,[contenteditable]");
   const open = (focus = false) => {
     if (!current()) return;
-    if (openMessageMenu?.node === node) return;
-    closeMessageMenu();
-    openMessageMenu = { node, tools };
-    tools.classList.remove("hidden");
-    node.classList.add("menu-open");
+    if (openMessageMenu?.node !== node) {
+      closeMessageMenu();
+      openMessageMenu = { node, tools };
+      tools.classList.remove("hidden");
+      node.classList.add("menu-open");
+    }
+    // The keyboard shortcut must enter the actions even if already visible.
     if (focus) tools.querySelector("button:not(.hidden)")?.focus();
   };
   // 消息自身是键盘焦点，不再占用一个常驻的三点按钮。
@@ -4076,6 +4082,9 @@ function bindMessageMenu(node, m, index, tools) {
     if (e.key === "ContextMenu" || (e.shiftKey && e.key === "F10")) {
       e.preventDefault(); open(true);
     }
+  });
+  node.addEventListener("focusout", (e) => {
+    if (openMessageMenu?.node === node && !node.contains(e.relatedTarget)) closeMessageMenu();
   });
   // 右键与键盘 ContextMenu/Shift+F10。选中的原文、链接和代码保留浏览器自己的菜单。
   node.addEventListener("contextmenu", (e) => {
@@ -6713,6 +6722,10 @@ function bind() {
      两份真相——相机已经改成"关掉那一层时停轨"之后，这里漏掉一层不会报错，只会让
      指示灯一直亮着。顺序、让位、多步回退全在 layers.js 那一处算。 */
   document.addEventListener("pointerdown", (e) => {
+    if (openMessageMenu && !openMessageMenu.node.contains(e.target)) closeMessageMenu();
+  });
+  // Touch/right-click can open actions without moving keyboard focus into them.
+  document.addEventListener("focusin", (e) => {
     if (openMessageMenu && !openMessageMenu.node.contains(e.target)) closeMessageMenu();
   });
   document.addEventListener("keydown", (e) => {
