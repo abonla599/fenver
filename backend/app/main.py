@@ -1077,17 +1077,39 @@ def launch_reserved_regeneration(run, principal, prepared, pipe, used_memory_ids
             raise ValueError("Invalid regeneration binding")
         if claim(run, principal, user_message_ref, prepared) is not True:
             raise ValueError("Regeneration unavailable")
+        # The private per-run binding is installed only after the durable claim.
+        # Keep the ordinary producer/thread signature identical for all callers.
+        with run.cond:
+            run._regeneration_binding = (user_message_ref, settle)
         return launch_stream_run(run, provider, messages, user_text, principal, pipe,
-                                 used_memory_ids, thinking_index,
-                                 regeneration=(user_message_ref, settle))
+                                 used_memory_ids, thinking_index)
     except Exception:
         run.finish("failed")
         raise
 
 
+def _confirm_regeneration_terminal(run, regeneration, *, outcome, user_message_ref,
+                                   full_text, trace, used_memory_ids, reply_to, usage_out):
+    """One durable save attempt for a reserved regeneration, never a replay."""
+    from app.core import stream_events as se
+
+    try:
+        confirmed = run.claim_message_save() and regeneration[1](
+            run=run, user_message_ref=user_message_ref, status=outcome,
+            full_text=full_text, trace=trace, memory_ids=used_memory_ids,
+            reply_to=reply_to, usage=dict(usage_out))
+    except Exception:
+        confirmed = False
+    if confirmed is True:
+        return True
+    run.append({**se.error_frame("保存结果未确认，请勿重发"),
+                "status": "unknown", "retryable": False, "resumable": False})
+    return False
+
+
 def launch_stream_run(run: "stream_runs.StreamRun", provider, messages, user_text,
                       principal: Principal, pipe, used_memory_ids,
-                      thinking_index: int = None, *, regeneration=None) -> threading.Thread:
+                      thinking_index: int = None) -> threading.Thread:
     """启动生产线程。与端点分开写，是为了契约测试能在不开 HTTP 流的处境下
     装配一轮（test_v025_stream_cancel_contract 需要中途取消的确定性时机）。
 
@@ -1098,14 +1120,13 @@ def launch_stream_run(run: "stream_runs.StreamRun", provider, messages, user_tex
     t = threading.Thread(target=_produce_stream,
                          args=(run, provider, messages, user_text, principal,
                                pipe, used_memory_ids, thinking_index),
-                         kwargs={"regeneration": regeneration} if regeneration else {},
                          daemon=True, name=f"stream-run-{run.run_id[:8]}")
     t.start()
     return t
 
 
 def _produce_stream(run, provider, messages, user_text, principal, pipe, used_memory_ids,
-                    thinking_index=None, *, regeneration=None):
+                    thinking_index=None):
     """把一轮流式对话的每一步都变成带序号的缓冲帧：生产者只此一个线程。
 
     与改造前的 generate() 的三点不同，每一点都是 R3 判据的正面：
@@ -1170,20 +1191,9 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     user_message_ref = None
     reply_to = getattr(run, "reply_to", None) if run.session_id else None
 
-    def confirm_terminal(outcome):
-        # One attempt even if storage committed but acknowledgement was lost.
-        try:
-            confirmed = run.claim_message_save() and regeneration[1](
-                run=run, user_message_ref=user_message_ref, status=outcome,
-                full_text=full_text, trace=trace, memory_ids=used_memory_ids,
-                reply_to=reply_to, usage=dict(usage_out))
-        except Exception:
-            confirmed = False
-        if confirmed is True:
-            return True
-        run.append({**se.error_frame("保存结果未确认，请勿重发"),
-                    "status": "unknown", "retryable": False, "resumable": False})
-        return False
+    # Every ordinary run has no private regeneration binding. Only the
+    # explicit durable launch path writes it before starting the thread.
+    regeneration = getattr(run, "_regeneration_binding", None)
 
     begin_trace()
     try:
@@ -1228,7 +1238,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
 
         # 保存助手回复到会话（如果提供了 session_id）——闩内只有一次
         if regeneration is not None:
-            if not confirm_terminal("completed"):
+            if not _confirm_regeneration_terminal(
+                    run, regeneration, outcome="completed", user_message_ref=user_message_ref,
+                    full_text=full_text, trace=trace, used_memory_ids=used_memory_ids,
+                    reply_to=reply_to, usage_out=usage_out):
                 return
         elif run.session_id and run.claim_message_save():
             sessions_store.add_chat_assistant_message(
@@ -1256,7 +1269,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 取消点之前已经产出的过程帧与留痕照发照存：屏幕上看到过的不该在历史里消失。
         trace = se.compact_trace(collect_steps())
         if regeneration is not None:
-            if not confirm_terminal("cancelled"):
+            if not _confirm_regeneration_terminal(
+                    run, regeneration, outcome="cancelled", user_message_ref=user_message_ref,
+                    full_text=full_text, trace=trace, used_memory_ids=used_memory_ids,
+                    reply_to=reply_to, usage_out=usage_out):
                 return
         elif run.session_id and full_text and run.claim_message_save():
             sessions_store.add_chat_assistant_message(
@@ -1281,7 +1297,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         status = "cancelled"
     except Exception as e:
         if regeneration is not None:
-            if confirm_terminal("failed"):
+            if _confirm_regeneration_terminal(
+                    run, regeneration, outcome="failed", user_message_ref=user_message_ref,
+                    full_text=full_text, trace=trace, used_memory_ids=used_memory_ids,
+                    reply_to=reply_to, usage_out=usage_out):
                 run.append({**se.error_frame("重生成失败"), "retryable": False})
             return
         reason = _fail_reason(e)

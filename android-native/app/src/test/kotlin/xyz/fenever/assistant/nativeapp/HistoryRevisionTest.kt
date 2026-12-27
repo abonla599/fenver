@@ -1,7 +1,6 @@
 package xyz.fenever.assistant.nativeapp
 
-import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
+import okhttp3.Headers
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
@@ -50,25 +49,21 @@ class HistoryRevisionTest {
     @Test fun lostAckDoesNotRefreshOrReplay() = exchange(listOf(rev), 0, false)
 
     private fun exchange(headers: List<String>, code: Int, success: Boolean, count: Int = 0) {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         val requests = CopyOnWriteArrayList<String>()
         val bodies = CopyOnWriteArrayList<String>()
-        server.createContext("/v1/sessions/s") { http ->
-            http.use {
-                requests.add(it.requestMethod + " " + it.requestURI.path)
-                bodies.add(it.requestBody.bufferedReader().readText())
-                val read = it.requestMethod == "GET"
-                if (!read && code == 0) return@use
-                if (read) headers.forEach { value -> it.responseHeaders.add("X-Fenver-History-Revision", value) }
-                val text = if (read) """{"session_id":"s","messages":[],"historyRevision":"$rev"}"""
-                    else """{"status":"updated","count":$count}"""
-                it.sendResponseHeaders(if (read) 200 else code, text.length.toLong())
-                it.responseBody.write(text.toByteArray())
-            }
+        val server = LoopbackHttp {
+            requests.add(it.method + " " + it.path)
+            bodies.add(it.body)
+            val read = it.method == "GET"
+            if (!read && code == 0) return@LoopbackHttp null
+            val response = Headers.Builder()
+            if (read) headers.forEach { value -> response.add("X-Fenver-History-Revision", value) }
+            val text = if (read) """{"session_id":"s","messages":[],"historyRevision":"$rev"}"""
+                else """{"status":"updated","count":$count}"""
+            LoopbackHttp.Reply(if (read) 200 else code, text, response.build())
         }
-        server.start()
         try {
-            val identity = who.copy(server = "http://127.0.0.1:" + server.address.port)
+            val identity = who.copy(server = server.origin)
             val client = OkHttpClient()
             val response = ScopedMetadataRead(client).read("/v1/sessions/s", identity.server, "fixture") { true }
             val json = Json { ignoreUnknownKeys = true }
@@ -96,7 +91,7 @@ class HistoryRevisionTest {
             }
             assertEquals(expected, requests)
         } finally {
-            server.stop(0)
+            server.close()
         }
     }
 }

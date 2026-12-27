@@ -24,7 +24,7 @@ internal class RegenerationIntent(
 
     // Precisely three ASCII fields. No local transcript, provider, credentials,
     // message content or client-chosen context digest can enter this payload.
-    internal val body = """{"operation_id":"$operationId","user_message_ref":"$userMessageRef","base_revision":"$baseRevision"}"""
+    internal val body = "{\"operation_id\":\"$operationId\",\"user_message_ref\":\"$userMessageRef\",\"base_revision\":\"$baseRevision\"}"
     internal val path = "/v1/sessions/$sessionId/regeneration/plain-text-v1/stream"
 
     internal class Request internal constructor(val path: String, val body: String, val lastEventId: String?)

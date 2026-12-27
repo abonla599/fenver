@@ -1,7 +1,6 @@
 package xyz.fenever.assistant.nativeapp
 
-import com.sun.net.httpserver.HttpServer
-import java.net.InetSocketAddress
+import okhttp3.Headers
 import java.util.concurrent.ConcurrentLinkedQueue
 import okhttp3.OkHttpClient
 import org.junit.Assert.*
@@ -20,26 +19,19 @@ class RegenerationTransportTest {
     @Test fun dedicatedSequenceAndNoAutomaticRetryOrRedirect() {
         val calls = ConcurrentLinkedQueue<Seen>()
         val statuses = ConcurrentLinkedQueue(listOf(200, 200, 200, 404, 409, 410, 307, 503))
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/") { ex ->
-            calls += Seen(ex.requestMethod, ex.requestURI.path,
-                ex.requestBody.bufferedReader(Charsets.UTF_8).use { it.readText() },
-                ex.requestHeaders.getFirst("Authorization"),
-                ex.requestHeaders.getFirst("X-Fenver-Expected-Owner"),
-                ex.requestHeaders.getFirst("Last-Event-ID"))
+        val server = LoopbackHttp { ex ->
+            calls += Seen(ex.method, ex.path, ex.body, ex.headers["Authorization"],
+                ex.headers["X-Fenver-Expected-Owner"], ex.headers["Last-Event-ID"])
             val status = statuses.poll() ?: 500
-            if (status == 307) ex.responseHeaders.add("Location", "/v1/chat/stream")
-            if (status == 503) ex.responseHeaders.add("Retry-After", "0")
+            val headers = Headers.Builder().add("Content-Type", "text/event-stream")
+            if (status == 307) headers.add("Location", "/v1/chat/stream")
+            if (status == 503) headers.add("Retry-After", "0")
             val payload = if (status == 200) "data: {}\n\n" else "{}"
-            ex.responseHeaders.add("Content-Type", "text/event-stream")
-            val bytes = payload.toByteArray()
-            ex.sendResponseHeaders(status, bytes.size.toLong())
-            ex.responseBody.use { it.write(bytes) }
+            LoopbackHttp.Reply(status, payload, headers.build())
         }
-        server.start()
         try {
             val transport = RegenerationTransport(OkHttpClient())
-            val origin = "http://127.0.0.1:${server.address.port}"
+            val origin = server.origin
             fun send(req: RegenerationIntent.Request, expected: Int) {
                 transport.exchange(req, origin, "owner", "captured", { true }).use {
                     assertEquals(expected, it.code)
@@ -72,6 +64,6 @@ class RegenerationTransportTest {
             val stale = RegenerationIntent(session, ref, "c".repeat(64))
             assertTrue(runCatching { transport.exchange(stale.start(), origin, "owner", "captured", { false }) }.isFailure)
             assertEquals(8, calls.size)
-        } finally { server.stop(0) }
+        } finally { server.close() }
     }
 }
