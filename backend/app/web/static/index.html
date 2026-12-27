@@ -114,6 +114,19 @@
       <path d="M4.7 9.3A7.8 7.8 0 0 1 19.3 9.3M19.3 14.7A7.8 7.8 0 0 1 4.7 14.7"/>
       <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/>
     </g></symbol>
+    <!-- 对话主控与原生 Main UI 同格网；停止为对称等边圆角方框。 -->
+    <symbol id="fv-menu" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4.5 6.8h15M4.5 12h15M4.5 17.2h15"/>
+    </g></symbol>
+    <symbol id="fv-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 5.6v12.8M5.6 12h12.8"/>
+    </g></symbol>
+    <symbol id="fv-send" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 19.4V5.6M5.1 9.6l1.4 1.4L12 5.6l5.5 5.4 1.4-1.4"/>
+    </g></symbol>
+    <symbol id="fv-stop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="6" y="6" width="12" height="12" rx="1.8"/>
+    </g></symbol>
   </defs></svg>
   <div class="app">
     <!-- 侧栏 -->
@@ -170,8 +183,11 @@
            hidden 仍是默认值——模型清单要等 /v1/models 回来才知道有几条，默认可见
            等于冷启动闪一个空芯片（判据 tests/test_web_pwa.py 的芯片段）。 -->
       <header class="topbar">
-        <button class="icon-btn only-mobile" id="openSidebar" aria-label="打开侧栏">☰</button>
-        <span class="top-title" id="topTitle">新对话</span>
+        <button class="icon-btn only-mobile" type="button" id="openSidebar" aria-label="打开侧栏"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-menu"/></svg></button>
+        <div class="top-heading">
+          <span class="top-brand only-mobile">Fenver</span>
+          <span class="top-title" id="topTitle">新对话</span>
+        </div>
         <button type="button" class="model-chip hidden" id="modelChip" aria-label="切换模型" title="切换模型"><span class="chip-name" id="modelChipName"></span><span class="chip-caret">⌄</span></button>
       </header>
 
@@ -191,14 +207,14 @@
         </div>
         <div class="reply-draft hidden" id="replyDraft"><span id="replyDraftText"></span><button type="button" id="replyCancel" aria-label="取消引用">×</button></div>
         <form class="input-card" id="chatForm">
-          <textarea id="input" rows="1" placeholder="发消息，Shift + Enter 换行" autocomplete="off"></textarea>
+          <textarea id="input" rows="1" aria-label="消息" placeholder="发消息，Shift + Enter 换行" autocomplete="off"></textarea>
           <div class="input-foot">
-            <button type="button" class="icon-btn plus-btn" id="attachBtn" aria-label="添加附件" title="添加附件">＋</button>
-            <span class="hint" id="statusHint"></span>
+            <button type="button" class="icon-btn plus-btn" id="attachBtn" aria-label="添加附件" title="添加附件"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-plus"/></svg></button>
+            <span class="hint" id="statusHint" role="status" aria-live="polite"></span>
             <!-- 模型芯片已搬到顶栏（见上）。这里只剩停止与发送：输入脚是窄屏上
                  最贵的一行，只放每轮都要按的东西。 -->
-            <button type="button" class="btn hidden" id="stopBtn">停止</button>
-            <button type="submit" class="btn btn-send" id="sendBtn" aria-label="发送">↑</button>
+            <button type="button" class="btn hidden" id="stopBtn" aria-label="停止生成" title="停止生成"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-stop"/></svg></button>
+            <button type="submit" class="btn btn-send" id="sendBtn" aria-label="发送"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-send"/></svg></button>
           </div>
         </form>
 

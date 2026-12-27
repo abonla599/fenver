@@ -5,7 +5,7 @@
 | 你想做什么 | 应该看哪一部分 |
 | --- | --- |
 | 在 Android 手机上使用 Fenver | [手机安装](#手机安装android) |
-| 在电脑或其他设备的浏览器使用 | [网页版](#网页版) |
+| iPhone、iPad、电脑或其他设备通过浏览器使用 | [网页版](#网页版) |
 | 把 Fenver 服务部署到自己的电脑或服务器 | [Windows 自部署](#windows-自部署) 或 [Docker 自部署](#docker-自部署) |
 
 普通用户只需要安装 Android 原生客户端，或打开网页版。**不需要安装 Python、Docker，也不需要配置模型 API 密钥。**
@@ -28,7 +28,7 @@
 
 直接打开 [Fenver 网页版](https://ai.fenever.xyz/app/)，按页面提示注册或登录，无需安装软件。
 
-目前尚未提供 iOS、Windows 或 macOS 原生客户端；这些设备可通过浏览器使用。
+目前尚未提供 iOS、Windows 或 macOS 原生客户端。iPhone、iPad 用户可用 Safari 直接访问网页版，无需下载 Android APK；语音、相机和文件等能力取决于浏览器及设备权限。
 
 ---
 

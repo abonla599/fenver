@@ -5228,18 +5228,30 @@ function openSidebar() {
 function hideSidebar() { $("sidebar").classList.remove("open"); $("backdrop").classList.remove("show"); }
 function closeSidebar() { Layers.close("sidebar"); }
 
+// iOS can leave innerHeight at the layout viewport height while the
+// keyboard reduces visualViewport. Never resize the layout to a pinch zoom.
+function mobileVisualHeight() {
+  const vv = window.visualViewport;
+  const touchViewport = window.innerWidth <= 860 ||
+    !!window.matchMedia?.("(pointer: coarse)")?.matches;
+  if (!touchViewport || !vv || Math.abs((vv.scale ?? 1) - 1) > 0.01 ||
+      !Number.isFinite(vv.height) || vv.height <= 0) return null;
+  return Math.round(vv.height);
+}
+
 function autosize(el) {
   el.style.height = "auto";
-  el.style.height = Math.min(el.scrollHeight, window.innerHeight * 0.4) + "px";
+  el.style.height = Math.min(el.scrollHeight, (mobileVisualHeight() ?? window.innerHeight) * 0.4) + "px";
 }
 
 /* ---------------- 按住说话（v0.22，与原生 VoiceUi 同一套交互） ----------------
- * 窄屏（≤860px，和 Enter 键/placeholder 同一条分界）且输入框为空时长按起说：
- * Web Speech API 实时转写，松手发送（走和表单同一个 send()），上滑 100px 进
- * 取消区再松手即丢弃。桌面鼠标不接管；浏览器没有识别引擎时长按只说实话。 */
-const VOICE_SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-const voice = { armed: false, active: false, cancelling: false,
-                text: "", timer: 0, rec: null, downX: 0, downY: 0 };
+ * 只接管能力已确认的窄屏触摸。没有浏览器识别引擎时，输入框完全保留
+ * 系统原生触摸/聚焦（仍可用键盘自己的听写键），不接管麦克风。
+ * 上滑取消，真正松手后才发；Safari 提前结束识别时也要等松手。 */
+const VOICE_SR = window.isSecureContext === false ? null : (window.SpeechRecognition || window.webkitSpeechRecognition);
+const voice = { armed: false, active: false, cancelling: false, released: false, ended: false,
+                text: "", timer: null, rec: null, downX: 0, downY: 0,
+                pointerId: null, scope: null };
 
 function voiceShow(cancelling) {
   const mask = $("voiceMask");
@@ -5257,54 +5269,89 @@ function voiceHide() {
   $("voiceMask").classList.remove("cancelling");
   voiceHeard("");
 }
+function voiceClearTimer() {
+  if (voice.timer !== null) clearTimeout(voice.timer);
+  voice.timer = null;
+}
 function voiceStopEngine() {
   const rec = voice.rec;
-  voice.active = false; voice.rec = null;
+  // Invalidate before abort() (some engines call onend immediately).
+  voiceClearTimer();
+  voice.armed = voice.active = voice.cancelling = voice.released = voice.ended = false;
+  voice.rec = null; voice.scope = null; voice.pointerId = null;
+  voice.text = "";
   if (rec) { try { rec.abort(); } catch (e) {} }
   voiceHide();
 }
+function retireVoiceOperations() {
+  if (voice.armed || voice.active) voiceStopEngine();
+}
+function voiceAccountCurrent(scope) {
+  return !!scope?.owner && sameMessageScope(scope) && !state.switching &&
+    document.visibilityState !== "hidden";
+}
+function voiceScopeCurrent(scope) {
+  // A recognition may finish while an asynchronous attachment upload or a
+  // change of reply target completes. Do not implicitly send a changed draft.
+  return voiceAccountCurrent(scope) && !$("input").value.trim() &&
+    scope.reply === replyDraft && state.pending.length === scope.pending.length &&
+    state.pending.every((item, i) => item === scope.pending[i]);
+}
+function voiceFinish(rec, scope) {
+  if (voice.rec !== rec || !voice.active || !voice.released || !voice.ended) return;
+  const t = voice.text.trim();
+  const maySend = !voice.cancelling && voiceScopeCurrent(scope);
+  voice.active = voice.armed = voice.cancelling = voice.released = voice.ended = false;
+  voice.rec = null; voice.scope = null; voice.pointerId = null; voice.text = "";
+  voiceHide();
+  if (!maySend) return;
+  if (t) send(t); else setStatus("没听到什么，再长按说一次", true);
+}
 
-function voiceStart() {
-  if (!VOICE_SR) {
-    setStatus("这个浏览器不支持语音输入，换 Chrome / Edge 或系统浏览器试试", true);
-    return;
-  }
-  voice.active = true; voice.cancelling = false; voice.text = "";
-  voiceShow(false);
-  const rec = new VOICE_SR();
+function voiceStart(scope) {
+  if (!VOICE_SR || !voiceScopeCurrent(scope)) return false;
+
+  let rec;
+  try { rec = new VOICE_SR(); }
+  catch (e) { setStatus("语音识别没启动成，请使用键盘听写或再试一次", true); return false; }
+  voice.active = true; voice.cancelling = false; voice.released = false; voice.ended = false; voice.text = "";
   voice.rec = rec;
+  voiceShow(false);
+  const current = () => voice.active && voice.rec === rec;
   rec.lang = "zh-CN"; rec.interimResults = true; rec.continuous = false; rec.maxAlternatives = 1;
   rec.onresult = (ev) => {
-    let fin = "", inter = "";
-    for (let i = ev.resultIndex; i < ev.results.length; i++) {
-      const r = ev.results[i];
-      if (r.isFinal) fin += r[0].transcript; else inter += r[0].transcript;
-    }
-    voiceHeard(fin || inter);
-    if (fin) voice.text = fin; else if (!voice.text) voice.text = inter;
+    if (!current()) return;
+    if (!voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+    // resultIndex is only the changed suffix. Read the whole result list so
+    // replacement interim results and earlier finalized words are not lost.
+    let text = "";
+    for (let i = 0; i < ev.results.length; i++) text += ev.results[i][0].transcript;
+    voice.text = text;
+    voiceHeard(text);
   };
   rec.onerror = (ev) => {
-    // aborted 是取消区松手/重开时的自家用语，不外传
-    if (ev.error === "aborted") return;
+    if (!current()) return;
+    const sameScope = voiceScopeCurrent(scope);
     voiceStopEngine();
+    if (!sameScope || ev.error === "aborted") return;
     if (ev.error === "not-allowed" || ev.error === "service-not-allowed")
-      setStatus("页面要用麦克风，允许后才能识别", true);
+      setStatus("页面要用麦克风，允许后才能识别；也可使用键盘听写", true);
     else if (ev.error !== "no-speech") setStatus("没听清，再长按说一次", true);
   };
   rec.onend = () => {
-    // 只有"松手待发送、等收尾"这一路还挂着 active；取消与出错都已自行收摊
-    if (!voice.active) return;
-    const t = (voice.text || "").trim();
-    voice.active = false; voice.rec = null; voiceHide();
-    if (voice.cancelling) { voice.cancelling = false; return; }
-    if (t) send(t); else setStatus("没听到什么，再长按说一次", true);
+    if (!current()) return;
+    if (!voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+    voice.ended = true;
+    voiceFinish(rec, scope);  // 提前 onend 也必须等明确松手，不能自动替人发话。
   };
-  try { rec.start(); }
-  catch (e) { voiceStopEngine(); setStatus("语音识别没启动成，再长按试一次", true); }
+  try { rec.start(); return true; }
+  catch (e) { voiceStopEngine(); setStatus("语音识别没启动成，请使用键盘听写或再试一次", true); return false; }
 }
 
 function bindVoiceHold() {
   const input = $("input");
+  // 无识别引擎（含非安全上下文）：连 pointerdown 监听都不装，iOS 保留原生聚焦。
+  if (!VOICE_SR) return;
   // 波纹条：与原生 WaveBars 同一个权重——sin 包络两头低中间高 + 打散抖动；
   // Web Speech 没有音量回调，律动交给 CSS 动画自己呼吸。
   const bars = $("voiceBars");
@@ -5318,36 +5365,62 @@ function bindVoiceHold() {
     bars.appendChild(b);
   }
   input.addEventListener("pointerdown", (e) => {
-    if (window.innerWidth > 860 || e.button > 0) return;   // 桌面、右键盘不接管
-    if (input.value.trim()) return;                          // 有字留给编辑，同原生
-    if (voice.armed || voice.active) return;
-    e.preventDefault();                                      // 压掉聚焦/光标/选字起手
-    voice.armed = true; voice.downX = e.clientX; voice.downY = e.clientY;
-    voice.timer = setTimeout(() => { voice.timer = 0; voice.armed = false; voiceStart(); }, 260);
-    try { input.setPointerCapture(e.pointerId); } catch (err) {}
+    if (window.innerWidth > 860 || e.pointerType !== "touch" || !e.isPrimary || e.button > 0) return;
+    if (input.value.trim() || voice.armed || voice.active) return;
+    const scope = { ...messageScope(), reply: replyDraft, pending: state.pending.slice() };
+    if (!voiceScopeCurrent(scope)) return;
+    e.preventDefault(); // 有能力的空白触摸才接管，轻点松手同步补原生聚焦。
+    voice.armed = true; voice.scope = scope; voice.pointerId = e.pointerId;
+    voice.downX = e.clientX; voice.downY = e.clientY;
+    const id = e.pointerId;
+    voice.timer = setTimeout(() => {
+      voice.timer = null;
+      if (!voice.armed || voice.pointerId !== id || voice.scope !== scope) return;
+      voice.armed = false;
+      if (!voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+      if (!voiceStart(scope) && voice.pointerId === id) voice.armed = true;
+    }, 260);
+    try { input.setPointerCapture(id); } catch (err) {}
   });
   input.addEventListener("pointermove", (e) => {
+    if (e.pointerId !== voice.pointerId) return;
     if (voice.armed &&
         (Math.abs(voice.downY - e.clientY) > 12 || Math.abs(voice.downX - e.clientX) > 12)) {
-      clearTimeout(voice.timer); voice.timer = 0; voice.armed = false;  // 先动了=不是按住说话
+      voiceClearTimer(); voice.armed = false;
     }
     if (voice.active) {
       const cancel = voice.downY - e.clientY > 100;
       if (cancel !== voice.cancelling) { voice.cancelling = cancel; voiceShow(cancel); }
     }
   });
-  const up = () => {
-    if (voice.timer) { clearTimeout(voice.timer); voice.timer = 0; }
-    const wasArmed = voice.armed; voice.armed = false;
+  input.addEventListener("pointerup", (e) => {
+    if (e.pointerId !== voice.pointerId) return;
+    voiceClearTimer();
+    const wasArmed = voice.armed, scope = voice.scope;
+    voice.armed = false; voice.pointerId = null; // implicit lostpointercapture must not cancel a completed release
     if (voice.active) {
-      if (voice.cancelling) voiceStopEngine();
-      else { try { voice.rec.stop(); } catch (e) { voiceStopEngine(); } }  // 停引擎等最终结果，onend 发
-    } else if (wasArmed) {
-      input.focus();     // 轻点：pointerdown 被我们压了，聚焦补回来（键盘照常弹）
+      if (voice.cancelling || !voiceScopeCurrent(scope)) { voiceStopEngine(); return; }
+      voice.released = true;
+      if (voice.ended) voiceFinish(voice.rec, scope);
+      else { try { voice.rec.stop(); } catch (e) { voiceStopEngine(); } }
+    } else {
+      voice.scope = null;
+      if (wasArmed && voiceAccountCurrent(scope)) input.focus();
     }
+  });
+  const cancel = (e) => {
+    if (e.pointerId === voice.pointerId) voiceStopEngine();
   };
-  input.addEventListener("pointerup", up);
-  input.addEventListener("pointercancel", () => { voice.armed = false; if (voice.active) voiceStopEngine(); });
+  input.addEventListener("pointercancel", cancel);
+  input.addEventListener("lostpointercapture", cancel);
+  input.addEventListener("input", () => {
+    if (voice.armed || voice.active) voiceStopEngine();
+  });
+  // Safari 切到相册/系统权限界面、退后台或返回历史页时，不能留下延迟启动的定时器。
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") retireVoiceOperations();
+  });
+  window.addEventListener("pagehide", retireVoiceOperations);
 }
 
 /* ---------------- 事件绑定 ---------------- */
@@ -5610,30 +5683,47 @@ async function exportCurrent() {
   }
 }
 
-/** 移动端软键盘会盖住输入框：把 body 高度收到可视视口，flex 布局即整体让位。 */
+/** iOS Safari 的软键盘通常只缩短 visualViewport，不改变 100dvh 的布局高度。 */
 function setupKeyboardAware() {
   const vv = window.visualViewport;
-  if (!vv || window.innerWidth > 860) return;
-
-  // visualViewport 的 resize/scroll 是成串到来的，每次都直接写 body 高度
-  // 会强制同步布局：用 rAF 合并成每帧最多一次（兜底风格同 runStream）。
+  if (!vv) return;
   const raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 32); };
-  let pending = 0;
+  let pending = false, applied = null;
   const apply = () => {
-    pending = 0;
-    document.body.style.height = `${Math.round(vv.height)}px`;
-    if (document.activeElement === $("input")) scrollBottom();
+    pending = false;
+    const height = mobileVisualHeight();
+    if (height === applied) return;
+    // 只跟随已经贴底的聊天；读历史时不能因地址栏/键盘的滚动事件拉回底部。
+    const host = $("messages");
+    const composerInput = $("input");
+    const followBottom = document.activeElement === composerInput && host &&
+      host.scrollHeight - host.clientHeight - host.scrollTop <= 64;
+    applied = height;
+    if (height === null) {
+      document.documentElement.style.removeProperty("--fv-visual-viewport-height");
+      document.body.style.height = "";
+    } else {
+      const cssHeight = `${height}px`;
+      document.documentElement.style.setProperty("--fv-visual-viewport-height", cssHeight);
+      document.body.style.height = cssHeight;
+    }
+    // A multiline draft can already be large before the keyboard opens.
+    // Re-cap it even when the viewport changes without an input event.
+    if (composerInput && (composerInput.value || composerInput.style.height) &&
+        composerInput.scrollHeight > 0) autosize(composerInput);
+    if (followBottom && height !== null) scrollBottom();
   };
-  const schedule = () => { if (!pending) pending = raf(apply); };
+  const schedule = () => { if (!pending) { pending = true; raf(apply); } };
   vv.addEventListener("resize", schedule);
   vv.addEventListener("scroll", schedule);
-  // focus 那一下也走 schedule：键盘弹起的 resize 事件与这次补跑会撞在同一帧，
-  // 各自直接 apply 就是同帧双写 body 高度；进 rAF 合并路径后一帧最多执行一次，
-  // setTimeout 仍保证至少补跑一次（rAF 不触发的老 WebView 上兜底路径也在里面）。
-  $("input").addEventListener("focus", () => setTimeout(schedule, 120));
-  $("input").addEventListener("blur", () => {
-    setTimeout(() => { document.body.style.height = ""; }, 150);
-  });
+  window.addEventListener("resize", schedule); // 旋转/跨越桌面断点
+  window.addEventListener("pageshow", schedule); // Safari BFCache 返回
+  // 注册/设置/编辑消息也用系统键盘。blur 的补跑读取当时的实际视口，不再用旧定时器
+  // 清空高度（快速从一个输入框切到另一个时会突然把 composer 推到键盘下面）。
+  const afterFocusChange = () => { schedule(); setTimeout(schedule, 150); };
+  document.addEventListener("focusin", afterFocusChange);
+  document.addEventListener("focusout", afterFocusChange);
+  schedule();
 }
 
 /* ---------------- 启动 ---------------- */

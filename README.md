@@ -30,7 +30,7 @@ Fenver 提供 Android 原生客户端和网页版，支持自选模型、长期�
 
 ## 使用 Fenver
 
-- **在线使用：** 打开[网页版](https://ai.fenever.xyz/app/)或从 [Releases](https://github.com/abonla599/fenver/releases) 获取正式 Android 安装包。
+- **在线使用：** iPhone、iPad 或电脑可直接打开[网页版](https://ai.fenever.xyz/app/)；Android 也可从 [Releases](https://github.com/abonla599/fenver/releases) 获取正式安装包。各平台浏览器功能以实际权限和支持情况为准。
 - **自行部署：** 支持 Python 3.12 源码运行或 Docker Compose。详细配置见[安装指南](docs/INSTALL.md)。
 
 Windows 源码部署示例：

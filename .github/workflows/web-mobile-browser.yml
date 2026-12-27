@@ -1,0 +1,52 @@
+name: Web Mobile Browser QA
+on:
+  push:
+    paths:
+      - 'backend/app/web/static/**'
+      - 'backend/tests/test_web_mobile_visual_parity.py'
+      - '.github/workflows/web-mobile-browser.yml'
+  pull_request:
+    paths:
+      - 'backend/app/web/static/**'
+      - 'backend/tests/test_web_mobile_visual_parity.py'
+      - '.github/workflows/web-mobile-browser.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  responsive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install isolated browser QA tools
+        # Test-only, pinned; never add these browser dependencies to the app.
+        # pytest-related versions match backend/requirements.lock.
+        run: |
+          python -m pip install --only-binary=:all: --no-deps \
+            playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5 typing-extensions==4.15.0 \
+            pytest==9.0.3 iniconfig==2.3.0 packaging==26.2 pluggy==1.6.0 pygments==2.20.0
+          python -m playwright install --with-deps chromium webkit
+      - name: Verify actual Chromium and WebKit responsive layout
+        env:
+          FENVER_REQUIRE_WEB_BROWSER: '1'
+        # Browser requests are fulfilled by the synthetic fixture, no backend,
+        # no real credentials or model, and no production access. Linux WebKit
+        # is engine evidence only, not a physical iPhone or Safari acceptance.
+        run: python -m pytest --noconftest backend/tests/test_web_mobile_visual_parity.py -q --tb=short --basetemp "$RUNNER_TEMP/fenver-web-layout"
+      - name: Retain synthetic layout screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-web-browser-fixtures
+          path: ${{ runner.temp }}/fenver-web-layout/**/fenver-*.png
+          retention-days: 3
+          if-no-files-found: warn

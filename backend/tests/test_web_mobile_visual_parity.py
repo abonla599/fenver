@@ -1,0 +1,328 @@
+"""Fenver mobile visual contracts and optional offline browser acceptance.
+
+The source contracts always run. With Playwright and its Chromium/WebKit executables
+installed, the browser matrix runs real index.html/style.css/app.js with only
+synthetic, intercepted account and model/session responses. No live account,
+API key, external network, provider call, upload or paid chat is permitted.
+
+Chromium/WebKit mobile emulation and forced visual-viewport heights are evidence
+of layout behavior, not physical iOS/Safari or system keyboard verification.
+Set FENVER_REQUIRE_WEB_BROWSER=1 in browser-validation CI: missing dependencies
+or executables then fail, rather than skip, both engine cases.
+"""
+from html.parser import HTMLParser
+from pathlib import Path
+import json
+import mimetypes
+import os
+import re
+from urllib.parse import unquote, urlparse
+
+import pytest
+
+
+STATIC = Path(__file__).resolve().parents[1] / "app/web/static"
+HTML = (STATIC / "index.html").read_text(encoding="utf-8")
+CSS = (STATIC / "style.css").read_text(encoding="utf-8")
+CSS = re.sub(r"/\*.*?\*/", "", CSS, flags=re.S)
+
+
+class Elements(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids = {}
+
+    def handle_starttag(self, tag, attrs):
+        item = dict(attrs)
+        if "id" in item:
+            self.ids.setdefault(item["id"], []).append((tag, item))
+
+
+def one_element(elements, name):
+    matches = elements.ids.get(name, [])
+    assert len(matches) == 1, f"missing or duplicate control: {name}"
+    return matches[0]
+
+
+def test_real_controls_and_browser_attachment_paths_preserved():
+    elements = Elements()
+    elements.feed(HTML)
+    controls = {
+        "openSidebar": ("button", "打开侧栏"),
+        "input": ("textarea", "消息"),
+        "modelChip": ("button", "切换模型"),
+        "attachBtn": ("button", "添加附件"),
+        "stopBtn": ("button", "停止生成"),
+        "sendBtn": ("button", "发送"),
+    }
+    for control, (tag, name) in controls.items():
+        actual, attrs = one_element(elements, control)
+        assert actual == tag and attrs.get("aria-label") == name
+    for name in ("topTitle", "modelChipName", "whoRow", "userAvatar", "userName",
+                 "chatForm", "statusHint", "suggestions", "messages", "settings",
+                 "pickCamera", "pickImage", "pickFile", "authUser", "authPass", "authGo"):
+        one_element(elements, name)
+    for name in ("imageInput", "fileInput"):
+        tag, attrs = one_element(elements, name)
+        assert tag == "input" and attrs.get("type") == "file"
+        assert "multiple" in attrs and attrs.get("accept")
+    assert one_element(elements, "sendBtn")[1]["type"] == "submit"
+    assert one_element(elements, "attachBtn")[1]["type"] == "button"
+    assert one_element(elements, "statusHint")[1]["role"] == "status"
+    stop = re.search(r'<symbol id="fv-stop".*?</symbol>', HTML, re.S)
+    assert stop and '<rect x="6" y="6" width="12" height="12" rx="1.8"/>' in stop.group()
+
+
+def test_body_and_visual_viewport_shrink_the_app_not_just_its_backdrop():
+    app = re.search(r"(?<![\w.-])\.app\s*\{([^}]+)\}", CSS)
+    assert app and "height: 100%" in app.group(1)
+    assert "height: var(--fv-visual-viewport-height, 100%)" in app.group(1)
+    assert "min-height: 0" in app.group(1)
+    dvh = re.search(r"@supports\s*\(height: 100dvh\)\s*\{\s*([^{}]+)\{", CSS)
+    assert dvh and ".app" not in dvh.group(1)
+    message = re.search(r"\.app \.messages\s*\{([^}]+)\}", CSS)
+    composer = re.search(r"\.app \.composer\s*\{([^}]+)\}", CSS)
+    assert message and "min-height: 0" in message.group(1) and "flex: 1 1 0" in message.group(1)
+    assert composer and "flex: 0 0 auto" in composer.group(1)
+    assert "background: transparent" in composer.group(1)
+
+
+def test_home_pills_and_idle_composer_do_not_hide_nonempty_status_or_stop():
+    home = re.search(r"\.app \.empty-state\s*\{([^}]+)\}", CSS)
+    assert home and "text-align: center" in home.group(1) and "border: 0" in home.group(1)
+    assert ".app .empty-state img { display: none; }" in CSS
+    assert re.search(r"\.app \.suggestions button\s*\{[^}]*min-height: 44px", CSS)
+    assert re.search(r"\.app \.suggestions button\s*\{[^}]*border-radius: var\(--fv-radius-pill\)", CSS)
+    assert re.search(r"\.app \.input-card\s*\{[^}]*display: grid", CSS)
+    compact = ".app .input-card:has(#input:placeholder-shown:not(:focus)):has(#statusHint:empty):not(:has(#stopBtn:not(.hidden)))"
+    assert compact + " .input-foot" in CSS and compact + " #statusHint" in CSS
+    status = re.search(re.escape(compact + " #statusHint") + r"\s*\{([^}]+)\}", CSS)
+    assert status and "position: absolute" in status.group(1) and "display: none" not in status.group(1)
+    assert re.search(re.escape(compact) + r"\s*\{[^}]*grid-template-columns: 44px minmax\(0, 1fr\) 44px", CSS)
+    assert "@supports selector(.main:has(.empty-state))" in CSS
+    # No hidden queue/body/suggestion workaround in the new presentation.
+    assert not re.search(r"\.app \.queue-strip\s*\{[^}]*display\s*:\s*none", CSS)
+
+
+def test_safe_areas_dialog_scroll_and_iphone_editor_font():
+    for edge in ("top", "right", "bottom", "left"):
+        assert f"--safe-{edge}: env(safe-area-inset-{edge}, 0px)" in CSS
+    assert 'viewport-fit=cover' in HTML
+    assert re.search(r"#authModal\s*\{[^}]*height: var\(--fv-visual-viewport-height, 100%\)", CSS)
+    assert re.search(r"#authModal\s*\{[^}]*overflow: auto", CSS)
+    assert re.search(r"#authModal \.auth-inner\s*\{[^}]*margin-block: auto", CSS)
+    assert re.search(r"\.app \.sidebar\s*\{[^}]*overflow-y: auto", CSS)
+    assert ".app .sidebar .sb-list { min-height: 44px; }" in CSS
+    assert re.search(r"\.app #input\s*\{[^}]*font-size: 16px", CSS)
+    assert re.search(r"#authModal input[^{}]*\{ font-size: 16px; \}", CSS)
+    assert re.search(r"\.app \.btn-send, \.app \.icon-btn\.plus-btn, \.app #stopBtn\s*\{[^}]*min-width: 44px; min-height: 44px", CSS)
+    assert "color-scheme: dark" in CSS  # OS preferences never invent a second product theme.
+
+
+def test_pwa_manifest_splash_and_browser_theme_use_the_same_fenver_color():
+    manifest = json.loads((STATIC / "manifest.webmanifest").read_text(encoding="utf-8"))
+    meta = re.search(r'<meta name="theme-color" content="(#[0-9a-fA-F]+)">', HTML)
+    css_bg = re.search(r"--fv-bg:\s*(#[0-9a-fA-F]+);", CSS)
+    assert meta and css_bg
+    assert manifest["theme_color"] == manifest["background_color"] == meta.group(1) == css_bg.group(1)
+    assert manifest["display"] == "standalone" and manifest["start_url"] == "./"
+    assert 'rel="apple-touch-icon" href="icon.png"' in HTML
+    assert '<meta name="apple-mobile-web-app-capable" content="yes">' in HTML
+
+
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+
+    def unavailable(reason):
+        if required:
+            pytest.fail(f"Required {engine} layout validation unavailable: {reason}")
+        pytest.skip(f"{engine} layout validation remains unverified: {reason}")
+
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        unavailable("Playwright not installed")
+    executable_override = os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+    if not executable_override and not os.environ.get("PLAYWRIGHT_BROWSERS_PATH") and not (
+            Path.home() / ".cache/ms-playwright").is_dir():
+        unavailable("Playwright browser cache not installed")
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        executable = Path(executable_override or browser_type.executable_path)
+        if not executable.is_file():
+            unavailable(f"{engine} binary not installed")
+        browser = browser_type.launch(executable_path=str(executable), headless=True)
+        origin = "https://fenver-layout-fixture.invalid"
+        sid = "decd2e0e-a91c-4ddd-a17a-a645ad44eae8"
+        fixture_session = {"session_id": sid, "title": "新对话", "model": "synthetic-model",
+                           "created_at": "2026-12-27T00:00:00Z", "messages": []}
+
+        def fixture(context, authenticated):
+            unexpected, writes = [], []
+            saved_sessions = []
+
+            def route(request_route):
+                request = request_route.request
+                target = urlparse(request.url)
+                path = unquote(target.path)
+                if f"{target.scheme}://{target.netloc}" != origin:
+                    unexpected.append(request.url)
+                    request_route.abort()
+                    return
+                if path.startswith("/app/"):
+                    name = path[len("/app/"):] or "index.html"
+                    asset = (STATIC / name).resolve()
+                    if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                        request_route.fulfill(status=404, body="")
+                    elif name == "index.html":
+                        request_route.fulfill(status=200, content_type="text/html; charset=utf-8",
+                                              body=asset.read_text(encoding="utf-8").replace("__ASSET_TOKEN__", "fixture"))
+                    elif name == "sw.js":
+                        request_route.fulfill(status=200, content_type="application/javascript",
+                                              body='const V = "fixture";')
+                    else:
+                        typ = mimetypes.guess_type(name)[0] or "application/octet-stream"
+                        request_route.fulfill(status=200, content_type=typ, body=asset.read_bytes())
+                    return
+                if request.method not in ("GET", "HEAD"):
+                    writes.append((request.method, path))
+                if path == "/v1/auth/me" and request.method == "GET":
+                    payload = {"username": "合成验收", "user_id": "fixture-owner", "role": "user"}
+                    status = 200 if authenticated else 401
+                elif path == "/v1/models" and request.method == "GET":
+                    payload, status = {
+                        "models": [{"id": "synthetic-model", "name": "deepseek-flash",
+                                    "usable": True, "supports_vision": False}],
+                        "default": "synthetic-model", "presets": {}}, 200
+                elif path == "/v1/sessions" and request.method == "POST":
+                    saved_sessions[:] = [fixture_session]
+                    payload, status = fixture_session, 200
+                elif path == "/v1/sessions" and request.method == "GET":
+                    payload, status = {"sessions": saved_sessions}, 200
+                elif path == f"/v1/sessions/{sid}" and request.method == "GET":
+                    payload, status = fixture_session, 200
+                else:
+                    # No backend provider/action fallback, even if app boot changes.
+                    payload, status = {"detail": "fixture endpoint blocked"}, 404
+                request_route.fulfill(status=status, content_type="application/json",
+                                      body=json.dumps(payload, ensure_ascii=False))
+
+            context.route("**/*", route)
+            return unexpected, writes
+
+        def rect(page, selector):
+            value = page.locator(selector).bounding_box()
+            assert value, selector
+            return value
+
+        def fits(page, selector, width, height):
+            r = rect(page, selector)
+            assert r["x"] >= -1 and r["x"] + r["width"] <= width + 1, (selector, r, width)
+            assert r["y"] >= -1 and r["y"] + r["height"] <= height + 1, (selector, r, height)
+            return r
+
+        try:
+            for width, height in ((320, 568), (375, 667), (390, 844), (430, 932), (1280, 800)):
+                for color in ("dark", "light"):
+                    context = browser.new_context(viewport={"width": width, "height": height},
+                                                  is_mobile=width <= 860, has_touch=width <= 860,
+                                                  color_scheme=color, service_workers="block",
+                                                  reduced_motion="reduce")
+                    unexpected, writes = fixture(context, True)
+                    page = context.new_page()
+                    page.goto(origin + "/app/", wait_until="domcontentloaded")
+                    page.locator(".empty-state h2").wait_for()
+                    page.locator("#authModal").wait_for(state="hidden")
+                    page.locator("#modelChip").wait_for()
+                    assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
+                    assert page.evaluate("getComputedStyle(document.querySelector('.empty-state img')).display") == "none"
+                    assert page.evaluate("getComputedStyle(document.documentElement).colorScheme") == "dark"
+                    for selector in ("#attachBtn", "#sendBtn"):
+                        target = fits(page, selector, width, height)
+                        assert min(target["width"], target["height"]) >= 44
+                    assert page.locator("#suggestions button").count() > 0
+                    fits(page, "#modelChip", width, height)
+                    if width <= 860:
+                        menu = fits(page, "#openSidebar", width, height)
+                        assert min(menu["width"], menu["height"]) >= 44
+                        assert page.locator(".top-brand").is_visible()
+                        # The idle greeting and real prompts are now adjacent, while
+                        # the input card remains on the bottom edge of the viewport.
+                        header = rect(page, ".empty-state")
+                        prompts = rect(page, "#suggestions")
+                        assert prompts["y"] - (header["y"] + header["height"]) <= 32
+                        form = rect(page, "#chatForm")
+                        assert 0 <= height - form["y"] - form["height"] <= 40
+                    screenshot = tmp_path / f"fenver-{engine}-{width}-{color}-home.png"
+                    page.screenshot(path=str(screenshot))
+                    page.locator("#attachBtn").click()
+                    page.locator("#attachMenu").wait_for()
+                    for selector in ("#pickCamera", "#pickImage", "#pickFile"):
+                        fits(page, selector, width, height)
+                    page.locator("#attachBtn").click()
+                    page.locator("#attachMenu").wait_for(state="hidden")
+                    suggestion = page.locator("#suggestions button").first
+                    expected = suggestion.inner_text()
+                    suggestion.click()
+                    assert page.locator("#input").input_value() == expected
+                    assert not page.locator("#sendBtn").is_disabled()
+                    if width <= 860:
+                        # Force the existing visual-viewport sizing seam, not a
+                        # simulated physical keyboard. The real editor remains reachable.
+                        short = 320
+                        # The real app has a delayed focus/viewport resample.
+                        # Allow that explicit timer to settle before exercising
+                        # the independent CSS height fixture.
+                        page.wait_for_timeout(250)
+                        page.evaluate(
+                            """h => {
+                                document.body.style.height=h+'px';
+                                document.documentElement.style.setProperty('--fv-visual-viewport-height',h+'px');
+                            }""", short)
+                        page.wait_for_function(
+                            """h=>Math.abs(document.querySelector('.app').getBoundingClientRect().height-h)<2""",
+                            arg=short)
+                        for selector in ("#input", "#attachBtn", "#sendBtn"):
+                            fits(page, selector, width, short)
+                        page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-keyboard-fixture.png"))
+                        page.evaluate(
+                            """() => {
+                                document.documentElement.style.removeProperty('--fv-visual-viewport-height');
+                                document.body.style.height='';
+                                document.querySelector('#input').blur();
+                            }""")
+                        page.locator("#openSidebar").click()
+                        page.locator("#sidebar.open").wait_for()
+                    page.locator("#whoRow").click()
+                    page.locator("#settings").wait_for()
+                    fits(page, "#closeSettings", width, height)
+                    assert all(method == "POST" and path == "/v1/sessions" for method, path in writes), writes
+                    assert not unexpected, unexpected
+                    context.close()
+
+            # Unauthorized boot exercises the actual login/registration overlay,
+            # with no real credentials, registration or authentication submission.
+            for width in (320, 375, 390, 430):
+                context = browser.new_context(viewport={"width": width, "height": 667},
+                                              is_mobile=True, has_touch=True, service_workers="block",
+                                              reduced_motion="reduce")
+                unexpected, writes = fixture(context, False)
+                page = context.new_page()
+                page.goto(origin + "/app/", wait_until="domcontentloaded")
+                page.locator("#authUser").wait_for()
+                page.locator("#authSwitch").click()
+                page.locator("#authPass").wait_for()
+                assert page.evaluate("parseFloat(getComputedStyle(document.querySelector('#authPass')).fontSize)") >= 16
+                page.evaluate(
+                    """() => document.documentElement.style.setProperty('--fv-visual-viewport-height','280px')""")
+                page.locator("#authGo").scroll_into_view_if_needed()
+                fits(page, "#authGo", width, 280)
+                assert not unexpected, unexpected
+                # Anonymous boot may attempt renewal; mock denies it. No sign-in
+                # form or real account action is ever submitted by the fixture.
+                assert not any(path in ("/v1/auth/login", "/v1/auth/register") for _, path in writes)
+                page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-auth-fixture.png"))
+                context.close()
+        finally:
+            browser.close()

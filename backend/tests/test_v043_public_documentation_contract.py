@@ -66,3 +66,16 @@ def test_guides_distinguish_notification_denial_from_alarm_delay():
         assert "精准闹钟权限" in text
         assert "可能延迟" in text or "可能导致提醒延迟" in text
         assert "无法正常送达" in text or "无法正常收到提醒" in text or "不能正常收到提醒" in text
+
+
+def test_apple_web_is_an_explicit_access_route_not_native_release_claim():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    page = (root / "backend/app/web/site/index.html").read_text()
+    answer = page.split("是否支持 iOS？", 1)[1].split("</details>", 1)[0]
+    assert "暂未提供 iOS 客户端" in answer
+    assert "iPhone 和 iPad 可通过 Safari" in answer
+    assert 'href="https://ai.fenever.xyz/app/"' in answer
+    assert "取决于浏览器及设备权限" in answer
+    install = (root / "docs/INSTALL.md").read_text()
+    assert "iPhone、iPad 用户可用 Safari 直接访问网页版，无需下载 Android APK" in install
