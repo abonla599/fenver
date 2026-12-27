@@ -195,6 +195,73 @@ def test_current_chat_preview_only_explicit_nonproduction_flag(tmp_path):
 
 
 
+@pytest.mark.parametrize("stage", ["dev", "staging"])
+def test_history_revision_preview_only_explicit_nonproduction_flag(tmp_path, stage):
+    root = runner.prepare_root(tmp_path / "isolated", stage)
+    flag = "FENVER_HISTORY_REVISION_REQUIRED"
+    inherited = {flag: "1", "FENVER_DEVICE_CONTEXT_ENABLED": "1", "ACCESS_TOKEN": PROD_TOKEN}
+    normal = runner.clean_environment(inherited, stage, root, "127.0.0.1", TEST_TOKEN, {}, False)
+    assert flag not in normal
+    preview = runner.clean_environment(inherited, stage, root, "127.0.0.1", TEST_TOKEN, {}, False,
+                                       preview_history_revision_required=True)
+    assert preview == {**normal, flag: "1"}
+    assert "FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM" not in preview
+    assert not runner.parser().parse_args([stage]).preview_history_revision_required
+    assert runner.parser().parse_args([stage, "--preview-history-revision-required"]).preview_history_revision_required
+    with pytest.raises(SystemExit):
+        runner.parser().parse_args(["production", "--preview-history-revision-required"])
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_clean_history_policy_drives_real_session_routes(tmp_path, monkeypatch, strict):
+    """Exercise the sanitized policy at the real route/store boundary.
+
+    This is an isolated in-process HTTP test, not a full launcher or APK run.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.core.authz import Principal, current_principal
+    from app.session.session_router import HISTORY_POLICY_ENV, SessionRoutes
+    from app.session.session_store import SessionStore
+
+    root = runner.prepare_root(tmp_path / "test", "staging")
+    clean = runner.clean_environment({HISTORY_POLICY_ENV: "1"}, "staging", root,
+                                     "127.0.0.1", TEST_TOKEN, {}, False,
+                                     preview_history_revision_required=strict)
+    monkeypatch.delenv(HISTORY_POLICY_ENV, raising=False)
+    if HISTORY_POLICY_ENV in clean:
+        monkeypatch.setenv(HISTORY_POLICY_ENV, clean[HISTORY_POLICY_ENV])
+    owner = "synthetic-owner"
+    store = SessionStore(str(root / "data" / "sessions.json"))
+    app = FastAPI()
+    app.include_router(SessionRoutes(lambda: store).router)
+    app.dependency_overrides[current_principal] = lambda: Principal(owner, "synthetic", "user")
+    with TestClient(app) as client:
+        sid = client.post("/v1/sessions").json()["session_id"]
+        path = f"/v1/sessions/{sid}"
+        snapshot = client.get(path)
+        policy = "X-Fenver-History-Write-Policy"
+        revision = "X-Fenver-History-Revision"
+        assert snapshot.headers.get(policy) == ("revision-required" if strict else None)
+        modern = client.put(path + "/messages", json={
+            "messages": [{"role": "user", "content": "synthetic history canary"}],
+            "base_revision": snapshot.headers[revision],
+        })
+        assert modern.status_code == 200
+        fresh = client.get(path)
+        disk = Path(store.path).read_bytes()
+        old = client.put(path + "/messages", json={"messages": []})
+        after = client.get(path)
+        if strict:
+            assert old.status_code == 409
+            assert "请升级客户端" in old.json()["detail"]
+            assert after.headers[revision] == fresh.headers[revision]
+            assert after.json() == fresh.json() and Path(store.path).read_bytes() == disk
+        else:
+            assert old.status_code == 200
+            assert after.json()["messages"] == []
+
+
 def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     isolated = tmp_path / "new"
     env = {k: v for k, v in os.environ.items() if k.upper() in runner.OS_ENV}
@@ -209,8 +276,8 @@ def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     assert not (isolated / "staging/data/users.json").exists()
 
 
-@pytest.mark.parametrize("tls_enabled,preview", [(False, False), (True, True)])
-def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabled, preview):
+@pytest.mark.parametrize("tls_enabled,preview,strict", [(False, False, False), (True, True, True)])
+def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabled, preview, strict):
     import httpx
     probe = socket.socket()
     try:
@@ -247,10 +314,13 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
            "ACCESS_TOKEN": PROD_TOKEN, "FENVER_STAGING_ACCESS_TOKEN": TEST_TOKEN,
            "DEEPSEEK_API_KEY": "synthetic-do-not-use", "AUTH_MODE": "disabled",
            "FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM": "1",
-           "FENVER_EXPERIMENTAL_USER_EDIT_STREAM": "1"}
+           "FENVER_EXPERIMENTAL_USER_EDIT_STREAM": "1",
+           "FENVER_HISTORY_REVISION_REQUIRED": "1"}
     command = [sys.executable, "-I", str(SCRIPT), "staging", "--workspace", str(workspace), *tls_args]
     if preview:
         command.append("--preview-current-chat")
+    if strict:
+        command.append("--preview-history-revision-required")
     log = tmp_path / "launcher.log"
     with log.open("wb") as output:
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -296,6 +366,25 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
                         assert eligibility.json() == {"version": version, "eligible": False,
                             "base_revision": snapshot.headers["X-Fenver-History-Revision"],
                             "context_policy": "current-transcript-no-tools-no-memory"}
+                # Isolated strict-policy evidence: a new client's revision-bound
+                # write works; an old unversioned replacement cannot erase it.
+                policy = "X-Fenver-History-Write-Policy"
+                revision = "X-Fenver-History-Revision"
+                assert snapshot.headers.get(policy) == ("revision-required" if strict else None)
+                assert policy not in client.get(path).headers
+                rows = [{"role": "user", "content": "synthetic history canary"}]
+                modern = client.put(path + "/messages", headers=headers,
+                                    json={"messages": rows, "base_revision": snapshot.headers[revision]})
+                assert modern.status_code == 200
+                fresh = client.get(path, headers=headers)
+                old = client.put(path + "/messages", headers=headers, json={"messages": []})
+                assert old.status_code == (409 if strict else 200)
+                after = client.get(path, headers=headers)
+                if strict:
+                    assert after.headers[revision] == fresh.headers[revision]
+                    assert after.json() == fresh.json()
+                else:
+                    assert after.json()["messages"] == []
                 # Runtime sentinel prevents repository production manifest fallback.
                 assert client.get(origin + "/v1/update/info").status_code != 200
         finally:

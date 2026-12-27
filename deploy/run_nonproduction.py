@@ -228,7 +228,8 @@ def _record_test_digest(stage, root, digest, acquire, release):
         release(held)
 
 
-def clean_environment(inherited, stage, root, host, token, tls, real_memory, preview_current_chat=False):
+def clean_environment(inherited, stage, root, host, token, tls, real_memory, preview_current_chat=False,
+                      preview_history_revision_required=False):
     # Allowlist OS essentials only: no inherited app paths, proxy, provider,
     # embedding, redis, Cloudflare, Docker, model cache or credential variables.
     result = {k: v for k, v in inherited.items() if k.upper() in OS_ENV}
@@ -254,6 +255,10 @@ def clean_environment(inherited, stage, root, host, token, tls, real_memory, pre
     # carry any experiment flag from the launching machine's environment.
     if preview_current_chat:
         result["FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM"] = "1"
+    # Rehearse the mixed-client history migration in a separate test root.
+    # This is not production readiness evidence and never inherits the flag.
+    if preview_history_revision_required:
+        result["FENVER_HISTORY_REVISION_REQUIRED"] = "1"
     return result
 
 
@@ -320,7 +325,8 @@ def run(args):
     token, digest = stage_token(args.stage, root, inherited)
     host, port, tls = endpoints(root, args.stage, args.lan_host, args.tls_cert, args.tls_key)
     env = clean_environment(inherited, args.stage, root, host, token, tls, args.real_memory,
-                            preview_current_chat=args.preview_current_chat)
+                            preview_current_chat=args.preview_current_chat,
+                            preview_history_revision_required=args.preview_history_revision_required)
     os.environ.clear()
     os.environ.update(env)
     del inherited, env, token
@@ -371,6 +377,8 @@ def parser():
     result.add_argument("--real-memory", action="store_true", help="Use isolated persistent memory and offline local model cache.")
     result.add_argument("--preview-current-chat", action="store_true",
                         help="Opt in to current-transcript text-only editing/regeneration in this isolated test process.")
+    result.add_argument("--preview-history-revision-required", action="store_true",
+                        help="Rehearse strict history revisions only in this isolated test process; not a production release approval.")
     return result
 
 
