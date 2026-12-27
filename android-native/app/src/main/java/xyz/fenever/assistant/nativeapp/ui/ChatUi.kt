@@ -853,7 +853,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val fixed = Api.messageScope(identityId, navigationServer)
         val identity = fixed.renewal?.identity ?: return
         if (!fixed.current() || identity != catalogIdentity) return
-        val job = coroutineContext[Job]!!
+        val job = kotlin.coroutines.coroutineContext[Job]!!
         val lease = AnswerReplacementMenuLease(route, localId, ref, menuToken)
         replacementRead = lease
         replacementOffer = null
