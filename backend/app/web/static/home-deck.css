@@ -333,3 +333,16 @@
     transition: none;
   }
 }
+
+/* Give tablet and desktop the same reading column as the composer. */
+@media (min-width: 768px) {
+  .app .native-home-deck,
+  .app .native-home-active #suggestions { max-width: 780px; }
+}
+@media (min-width: 1024px) {
+  /* The vertical stack animation assumes one column throughout the drag. */
+  .app .native-home-deck { --home-motion: initial; }
+  .native-home-deck[data-expanded="true"] .home-deck-cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}

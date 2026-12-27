@@ -194,7 +194,12 @@ assert.equal(suggestionSyncs,2);assert.equal(suggestionRefreshes,1);
     assert HTML.count("data-profile-section") == 4
 
 
-@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+# Firefox has no Playwright mobile emulation. Opt in to desktop coverage
+# separately so the pinned Chromium/WebKit job keeps both engines mandatory.
+ENGINES = ("chromium", "webkit") + (("firefox",) if os.getenv("FENVER_QA_FIREFOX") == "1" else ())
+
+
+@pytest.mark.parametrize("engine", ENGINES)
 def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
     required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
 
@@ -221,6 +226,10 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
         sid = "decd2e0e-a91c-4ddd-a17a-a645ad44eae8"
         fixture_session = {"session_id": sid, "title": "新对话", "model": "synthetic-model",
                            "created_at": "2026-12-27T00:00:00Z", "messages": []}
+
+        task = {"task_id": "a9d25638-99be-401f-96f0-286f57243781", "user_id": "fixture-owner",
+                "status": "waiting_user", "can_resume": False, "goal": "合成任务",
+                "resume_cursor": {"question": "确认编号 " + "X" * 96}}
 
         def fixture(context, authenticated):
             unexpected, writes = [], []
@@ -257,6 +266,10 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 if path == "/v1/auth/me" and request.method == "GET":
                     payload = {"username": "合成验收", "user_id": "fixture-owner", "role": "user"}
                     status = 200 if authenticated else 401
+                elif path == "/v1/tasks" and request.method == "GET":
+                    payload, status = {"tasks": [task]}, 200
+                elif path == "/v1/tasks/" + task["task_id"] and request.method == "GET":
+                    payload, status = task, 200
                 elif path == "/v1/auth/avatar":
                     assert request.headers["x-fenver-expected-owner"] == "fixture-owner"
                     choice = "moon"
@@ -301,10 +314,11 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
             return r
 
         try:
-            for width, height in ((320, 568), (375, 667), (390, 844), (430, 932), (1280, 800)):
+            mobile = () if engine == "firefox" else ((320, 568), (375, 667), (390, 844), (430, 932), (768, 1024))
+            for width, height in mobile + ((1024, 768), (1280, 800), (1440, 900)):
                 for color in ("dark", "light"):
                     context = browser.new_context(viewport={"width": width, "height": height},
-                                                  is_mobile=width <= 860, has_touch=width <= 860,
+                                                  **({"is_mobile": True, "has_touch": True} if width <= 860 else {}),
                                                   color_scheme=color, service_workers="block",
                                                   reduced_motion="reduce")
                     unexpected, writes = fixture(context, True)
@@ -366,6 +380,14 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         assert prompts["y"] - (header["y"] + header["height"]) <= 32
                         form = rect(page, "#chatForm")
                         assert 0 <= height - form["y"] - form["height"] <= 40
+                    if width >= 768 or width == 390:
+                        form = fits(page, "#chatForm", width, height)
+                        for selector in (".messages-inner", ".native-home-deck", "#suggestions"):
+                            box = rect(page, selector)
+                            assert abs(box["x"] - form["x"]) <= 1 and abs(box["width"] - form["width"]) <= 1
+                        assert form["width"] <= 780
+                        if color == "dark":
+                            check_navigation(page, width, playwright.expect)
                     screenshot = tmp_path / f"fenver-{engine}-{width}-{color}-home.png"
                     page.screenshot(path=str(screenshot))
                     # Current native home deck, not a cosmetic placeholder.
@@ -380,7 +402,10 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     writes_before_deck = list(writes)
                     if width == 390 and color == "dark":
                         check_deck_motion(page)
-                    compact.click()
+                    if width >= 1024 and color == "dark":
+                        compact.press("Enter")
+                    else:
+                        compact.click()
                     playwright.expect(deck).to_have_attribute("data-expanded", "true")
                     assert compact.is_hidden() and page.locator("#suggestions").is_hidden()
                     widths, heights = page.evaluate("""() => {
@@ -388,6 +413,11 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         return [boxes.map(r => r.width), boxes.map(r => r.height)];
                     }""")
                     assert max(widths) - min(widths) <= 1 and max(heights) - min(heights) <= 1
+                    if width >= 1024:
+                        boxes = [card.bounding_box() for card in cards.all()]
+                        assert all(abs(b["y"] - boxes[0]["y"]) <= 1 for b in boxes)
+                        assert all(a["x"] + a["width"] < b["x"] for a, b in zip(boxes, boxes[1:]))
+                        assert boxes[-1]["x"] + boxes[-1]["width"] <= form["x"] + form["width"] + 1
                     page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-home-expanded.png"))
                     action = page.locator(".home-deck-action").first
                     # A current draft must never be silently replaced by a card.
@@ -532,9 +562,14 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         long = rect(page, ".msg.assistant .msg-body")
                         assert assistant["width"] < long["width"] <= min(available, 560) + 1
                         assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
+                    if color == "dark" and (width >= 768 or width == 390):
+                        check_workspace(page, width, height, fits, playwright.expect, tmp_path, engine)
+                        assert writes == writes_before_suggestion
                     assert not unexpected, unexpected
                     context.close()
 
+            if engine == "firefox":
+                return
             # Unauthorized boot exercises the actual login/registration overlay,
             # with no real credentials, registration or authentication submission.
             for width in (320, 375, 390, 430):
@@ -560,6 +595,74 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 context.close()
         finally:
             browser.close()
+
+
+def check_navigation(page, width, expect):
+    opener = page.locator("#openSidebar")
+    if width <= 860:
+        page.locator("#newChatBtn").focus()
+        expect(page.locator("#newChatBtn")).not_to_be_focused()
+        opener.press("Enter")
+        expect(page.locator("#closeSidebar")).to_be_focused()
+        page.locator("#input").focus()
+        expect(page.locator("#closeSidebar")).to_be_focused()
+        page.keyboard.press("Escape")
+        expect(opener).to_be_focused()
+        expect(opener).to_have_attribute("aria-expanded", "false")
+    else:
+        expect(opener).to_be_hidden()
+        page.evaluate("""() => {
+            for (let i = 0; i < 36; i++)
+                state.sessions.push({session_id: 'fixture-' + i, title: '合成会话' + i});
+            renderSessions();
+        }""")
+        row = page.locator(".sb-item:not(.active)").first
+        page.mouse.move(width - 10, 12)
+        row.locator(".ops button").focus()
+        expect(row.locator(".ops button")).to_be_focused()
+        expect(row.locator(".ops")).to_have_css("opacity", "1")
+        page.locator("#sessionGroups").hover()
+        page.mouse.wheel(0, 450)
+        page.wait_for_function("document.querySelector('#sessionGroups').scrollTop > 0")
+
+
+def check_workspace(page, width, height, fits, expect, tmp_path, engine):
+    if page.locator("#settings").is_visible():
+        page.locator("#closeSettings").click()
+    page.locator("#settings").wait_for(state="hidden")
+    if width <= 860:
+        page.locator("#openSidebar").tap()
+    page.locator("#navTask").click()
+    expect(page.locator("#taskQuestion")).to_contain_text("确认编号")
+    expect(page.locator("#taskAnswerBtn")).to_be_disabled()
+    page.locator("#taskAnswerBtn").scroll_into_view_if_needed()
+    for selector in ("#taskAnswerInput", "#taskAnswerBtn"):
+        fits(page, selector, width, height)
+    assert page.locator(".msg-task").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    page.locator("#setBack").click()
+    page.locator("#closeSettings").click()
+    page.locator("#settings").wait_for(state="hidden")
+    page.evaluate("""() => {
+        state.messages = Array.from({length: 16}, () => [
+            {role:'user', content:'合成问题'},
+            {role:'assistant', content:'长回复 ' + 'X'.repeat(160)}
+        ]).flat();
+        renderMessages();
+    }""")
+    messages = page.locator("#messages")
+    assert messages.evaluate("el => el.scrollHeight > el.clientHeight && el.scrollWidth <= el.clientWidth + 1")
+    before = fits(page, "#chatForm", width, height)
+    if width > 860:
+        sidebar = fits(page, "#sidebar", width, height)
+        assert sidebar["x"] + sidebar["width"] <= before["x"]
+        offset = page.locator("#sessionGroups").evaluate("el => el.scrollTop")
+        messages.evaluate("el => el.scrollTop = 0")
+        messages.hover()
+        page.mouse.wheel(0, 350)
+        page.wait_for_function("document.querySelector('#messages').scrollTop > 0")
+        assert page.locator("#sessionGroups").evaluate("el => el.scrollTop") == offset
+    assert fits(page, "#chatForm", width, height) == before
+    page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-workspace.png"))
 
 
 def check_avatar_transitions(page, expect):

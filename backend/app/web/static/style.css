@@ -234,7 +234,8 @@ button:focus-visible, a:focus-visible, select:focus-visible,
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .sb-item .ops { display: flex; opacity: 0; }
-.sb-item:hover .ops, .sb-item.active .ops { opacity: 1; }
+.sb-item:hover .ops, .sb-item:focus-within .ops, .sb-item.active .ops { opacity: 1; }
+@media (hover: none) { .sb-item .ops { opacity: 1; } }
 /* 侧栏底部这一行同时是"我是谁"与"进设置"：整行可点，所以它是个 button。
    主题按钮是低频动作，已经挪进设置弹层，不占这里。 */
 .sb-foot { padding-top: 10px; border-top: 1px solid var(--line); }
@@ -1042,6 +1043,7 @@ a.set-mini { text-decoration: none; }
    v0.30 改版后"进行中"的呼吸不再挂在箭头上，而是三处：步前的转弧、实时状态条的转圈、
    「正在思考」那三点轮亮——三条一起收，另外箭头那 180° 的过渡也收。 */
 @media (prefers-reduced-motion: reduce) {
+  .sidebar, .backdrop { transition: none; }
   .auth.intro-brand .auth-brand, .auth.intro-sheet .auth-sheet, .attach-menu,
   .update-sheet.show, .trace-tool-status.pending, .trace-status-spin,
   .trace-now-dots, .trace-now-dots::before, .trace-now-dots::after,
@@ -1404,7 +1406,7 @@ a.set-mini { text-decoration: none; }
   border-color: transparent; background: var(--fv-surface-2);
 }
 .app .model-chip .chip-name { min-width: 0; }
-.app .messages { flex: 1 1 0; min-height: 0; min-width: 0; padding: 24px 30px 12px;
+.app .messages { flex: 1 1 0; min-height: 0; min-width: 0; padding: 24px calc(26px + var(--safe-right)) 12px calc(26px + var(--safe-left));
   overscroll-behavior-y: contain; }
 .app .messages-inner { gap: 28px; }
 .app .msg { gap: 7px; }

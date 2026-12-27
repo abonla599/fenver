@@ -6060,15 +6060,36 @@ document.addEventListener("visibilitychange", () => {
 });
 
 /* ---------------- 侧栏开合 ---------------- */
+// A translated drawer can still receive Tab. Only isolate the chat while
+// the drawer overlays it, never beside the persistent desktop navigation.
+const sidebarQuery = window.matchMedia?.("(max-width: 860px)");
+function syncSidebarFocus() {
+  if (!sidebarQuery) return;
+  const drawer = sidebarQuery.matches;
+  const sidebar = $("sidebar");
+  const open = sidebar.classList.contains("open");
+  sidebar.inert = drawer && !open;
+  document.querySelector(".main").inert = drawer && open;
+  $("openSidebar").setAttribute("aria-expanded", String(open));
+  if (!drawer && open) closeSidebar();
+}
 function openSidebar() {
   $("sidebar").classList.add("open"); $("backdrop").classList.add("show");
   Layers.open("sidebar", hideSidebar);
+  syncSidebarFocus();
+  $("closeSidebar").focus({preventScroll: true});
   /* 他点名的补弹时机：首屏那一弹可能被登录层盖住（.auth 的 z 更高），也可能他正忙着
      打字直接划走了。拉开侧栏是一个"在看界面"的时刻，此时只要内存里已知有新版就再给一次
      机会——注意是 reoffer 而不是 maybeAsk：这里绝不发请求，☰ 一晚上按十次也不多出一次网络。 */
   reofferUpdate();
 }
-function hideSidebar() { $("sidebar").classList.remove("open"); $("backdrop").classList.remove("show"); }
+function hideSidebar() {
+  const restore = $("sidebar").contains(document.activeElement);
+  $("sidebar").classList.remove("open");
+  $("backdrop").classList.remove("show");
+  syncSidebarFocus();
+  if (restore) $("openSidebar").focus({preventScroll: true});
+}
 function closeSidebar() { Layers.close("sidebar"); }
 
 // iOS can leave innerHeight at the layout viewport height while the
@@ -6274,6 +6295,8 @@ function bindVoiceHold() {
 /* ---------------- 事件绑定 ---------------- */
 function bind() {
   initializePageModules();
+  syncSidebarFocus();
+  sidebarQuery?.addEventListener?.("change", syncSidebarFocus);
   $("openSidebar").onclick = openSidebar;
   $("closeSidebar").onclick = closeSidebar;
   $("backdrop").onclick = closeSidebar;
