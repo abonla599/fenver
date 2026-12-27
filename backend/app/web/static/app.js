@@ -2987,6 +2987,8 @@ async function switchSession(id) {
     renderSessions();
     renderQueueStrip();
     syncPersonaChip();
+    if (full.historyRevisionRequired && !full.historyRevision)
+      showHistoryVersionWarning();
   } catch (e) {
     if (!sameComposerRoute(scope)) return;
     state.composerReady = null;
@@ -3437,6 +3439,10 @@ function invalidateComposerAuth() {
   updateSendEnabled();
 }
 let historyWriteReceipt = null;
+function showHistoryVersionWarning() {
+  state.historyVersionWarning = "未能确认历史版本，暂时无法编辑或删除消息。请重新打开会话，若仍无效请刷新页面。";
+  setStatus(state.historyVersionWarning, true);
+}
 const answeredEditDrafts = new Map(); // in-memory drafts, keyed by owner/session/message
 // The token belongs to this exact owner/session/view and visible history, never just the session id.
 function historyWriteSignature(list) {
@@ -3906,6 +3912,8 @@ function clearReplyDraft() {
 function resetMessageScope() {
   if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;
+  if (state.historyVersionWarning && $("statusHint")?.textContent === state.historyVersionWarning) setStatus("");
+  state.historyVersionWarning = null;
   historyWriteReceipt = null;
   $("historyConflictRecovery")?.classList?.add("hidden");
   closeMessageMenu();
@@ -6774,7 +6782,7 @@ function setupKeyboardAware() {
 }
 
 /* ---------------- 启动 ---------------- */
-/* 读回这一条指针指向的历史。返回 null = 没什么要交代的；返回一个 Error = "这次没读回
+/* 读回这一条指针指向的历史。返回 null = 没什么要交代的；只读提示随 rows 返回；返回一个 Error = "这次没读回
    历史"，但**不自己写状态条**，交给 loadServerData 在三路都落定之后统一写。
    理由见那里：并发之后状态条是谁后回来谁抢，自己写就可能被 loadModels 那句
    setStatus("") 擦掉，症状从"空聊天区 + 一句实话"退化成"空聊天区 + 什么都没有"。 */
@@ -6793,6 +6801,7 @@ async function restore() {
     await hydrateImageUrls(rows.flatMap(m => m.attachments || []));
     if (!sameComposerRoute(scope) || state.messages !== rows) return null;
     markComposerReady(scope);
+    if (full.historyRevisionRequired && !full.historyRevision) return { historyWarningRows: rows };
   } catch (e) {
     if (!sameComposerRoute(scope)) return null;
     if (e.status === 404) {
@@ -6843,7 +6852,9 @@ async function loadServerData() {
       scope.owner !== state.me?.user_id || scope.epoch !== messageViewEpoch ||
       scope.authGen !== (state.composerAuthGeneration || 0)) return;
   const lost = history.status === "fulfilled" ? history.value : null;
-  if (lost && !needsAuth(lost)) setStatus("会话加载失败：" + lost.message, true);
+  if (lost?.historyWarningRows) {
+    if (lost.historyWarningRows === state.messages) showHistoryVersionWarning();
+  } else if (lost && !needsAuth(lost)) setStatus("会话加载失败：" + lost.message, true);
   const first = [models, sessions, history].find((r) => r.status === "rejected");
   if (first) throw first.reason;
   if (!pref.sessionId && currentProvider() && state.composerReady) await ensureSession(composerScope());
