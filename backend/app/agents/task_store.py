@@ -491,6 +491,8 @@ class _TaskStore(dict):
 
 
 task_store = _TaskStore()
+# A lossy restore cannot prove absence of references for pair editing.
+edit_dependency_restore_uncertain = False
 
 
 def save(task: "Task") -> "Task":
@@ -884,8 +886,10 @@ def _write_unlocked() -> None:
 
 def restore(path: str = None) -> int:
     """从盘上把任务读回来（启动时一次；测试用它等价于"重启进程"）。"""
+    global edit_dependency_restore_uncertain
     target = os.path.abspath(path or _default_path())
     with _lock:
+        edit_dependency_restore_uncertain = False
         task_store.clear()
         try:
             with open(target, "r", encoding="utf-8") as f:
@@ -893,6 +897,7 @@ def restore(path: str = None) -> int:
         except FileNotFoundError:
             return 0
         except (ValueError, OSError) as e:
+            edit_dependency_restore_uncertain = True
             # 读不懂不该让进程起不来，也不该悄悄当成"没有任务"：留一份备份，
             # 与 providers 那套同一形状——坏掉的东西要看得见，不能被当成空。
             backup = target + ".corrupt"
@@ -926,6 +931,7 @@ def restore(path: str = None) -> int:
                 # 直接塞进父类：这里逐条写盘毫无意义，恢复完再统一一次
                 dict.__setitem__(task_store, tid, task)
             except Exception as e:                       # 一条坏记录不许带走其余的
+                edit_dependency_restore_uncertain = True
                 print("⚠️ 跳过一条读不懂的任务记录")
         #  ：重启前还 PENDING/RUNNING 的任务，恢复即标注"被重启打断"，
         # 并把标注写回一次盘——不然内存里标了、盘上还是 RUNNING，下次重启

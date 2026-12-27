@@ -43,6 +43,21 @@ def _well_formed(key, value):
     # Additive, single-ledger migration. Upgrade all readers before enabling
     # replacement writes. Old readers reject the extended shape (fail closed).
     # Both kinds share operation IDs, capacity, run IDs and the blocking slot.
+    if isinstance(value, dict) and ("edit_digest" in value or "edited_user_ref" in value):
+        plain = value.copy()
+        edit_digest = plain.pop("edit_digest", None)
+        new_user = plain.pop("edited_user_ref", None)
+        terminal = plain.get("status") != "dispatched"
+        if (not _digest(edit_digest) or "assistant_message_ref" not in plain
+                or terminal != ("edited_user_ref" in value)):
+            return False
+        if plain.get("status") == "completed":
+            if not _uuid4(new_user) or new_user in (plain.get("user_message_ref"),
+                    plain.get("assistant_message_ref"), plain.get("answer_ref"), plain.get("message_id")):
+                return False
+        elif new_user is not None:
+            return False
+        return _well_formed(key, plain)
     if isinstance(value, dict) and "assistant_message_ref" in value:
         plain = value.copy()
         ref = plain.pop("assistant_message_ref")
@@ -126,13 +141,17 @@ def _result(operation_id, session_id, principal_id, row, acquired=False):
                                    row.get("run_id"), row.get("message_id"), row.get("answer_ref"))
 
 
-def _record(store, session, table, key, value, *, answer=None, replace_index=None):
+def _record(store, session, table, key, value, *, answer=None, replace_index=None, replacement_rows=None):
     """Caller holds store lock; answer and receipt are one atomic write."""
     had_field = FIELD in session
     old_messages = session["messages"]
     try:
         session[FIELD] = {**table, key: value}
-        if answer is not None:
+        if replacement_rows is not None:
+            if answer is not None or replace_index is not None:
+                raise RegenerationConflict
+            session["messages"] = replacement_rows
+        elif answer is not None:
             messages = old_messages.copy()
             if replace_index is None:
                 messages.append(answer)

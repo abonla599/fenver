@@ -104,7 +104,7 @@ def observe_answer_replacement(store, *, principal_id, session_id, operation_id,
         row = table.get(operation_id)
         if row is None:
             return None
-        if (row.get("assistant_message_ref") != assistant_ref
+        if ("edit_digest" in row or row.get("assistant_message_ref") != assistant_ref
                 or row["user_message_ref"] != user_ref or row["base_revision"] != base_revision):
             raise RegenerationConflict
         return _receipt(operation_id, row)
@@ -143,7 +143,7 @@ def begin_answer_replacement(store, *, principal_id, session_id, operation_id,
         session, table = _scope(store, session_id, principal_id)
         prior = table.get(operation_id)
         if prior is not None:
-            if any(prior.get(k) != v for k, v in identity.items()):
+            if "edit_digest" in prior or any(prior.get(k) != v for k, v in identity.items()):
                 raise RegenerationConflict
             return _receipt(operation_id, prior)
         if (len(table) >= MAX_CLAIMS or any(v["status"] in _BLOCKING for v in table.values())

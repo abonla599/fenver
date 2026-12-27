@@ -1489,6 +1489,26 @@ if os.environ.get("FENVER_EXPERIMENTAL_ANSWER_REPLACEMENT_STREAM") == "1":
     _answer_replacement_stream_version = ANSWER_REPLACEMENT_VERSION
 
 
+def user_edit_stream_router():
+    from app.session.answer_replacement_http import build_answer_replacement_stream_router
+    from app.session.user_edit_links import user_edit_dependency_guard
+    return build_answer_replacement_stream_router(
+        get_store=lambda: sessions_store, providers=provider_store,
+        prepare_chat=lambda *a, **kw: _prepare_chat(*a, **kw), chat_request=ChatRequest,
+        throttle=lambda *a: _throttle_chat(*a), shadow_gate=lambda *a: _shadow_gate(*a),
+        require_owner=lambda *a: _require_session_owner(*a),
+        launch=lambda *a, **kw: launch_reserved_regeneration(*a, **kw),
+        parse_cursor=_parse_last_event_id, plain_enabled=lambda: not USE_PIPELINE,
+        edit=True, dependency_guard=user_edit_dependency_guard)
+
+
+_user_edit_stream_version = None
+if os.environ.get("FENVER_EXPERIMENTAL_USER_EDIT_STREAM") == "1":
+    from app.session.answer_replacement_http import EDIT_VERSION
+    app.include_router(user_edit_stream_router())
+    _user_edit_stream_version = EDIT_VERSION
+
+
 # ---------- 审批层 ----------
 # 确认请求/票据字段/双端文案的契约定稿（安卓与网页端等这份）：
 # - 确认请求：{ticket_id, tool_name, plan_summary, created_at, expires_at, user_id}
@@ -1612,7 +1632,8 @@ from app.session.session_router import (MessageReactionRequest, SessionMessagesR
 
 _session_routes = SessionRoutes(lambda: sessions_store,
                                 regeneration_stream_version=_regeneration_stream_version,
-                                answer_replacement_stream_version=_answer_replacement_stream_version)
+                                answer_replacement_stream_version=_answer_replacement_stream_version,
+                                user_edit_stream_version=_user_edit_stream_version)
 app.include_router(_session_routes.router)
 # Prior Python imports keep pointing at the actual registered endpoints.
 create_session = _session_routes.create_session
