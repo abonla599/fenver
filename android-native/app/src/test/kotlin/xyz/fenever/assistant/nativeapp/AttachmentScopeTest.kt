@@ -8,6 +8,9 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
+import okio.Sink
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.*
 import org.junit.Test
 import xyz.fenever.assistant.nativeapp.ui.ExternalInputSlot
@@ -50,6 +53,86 @@ class AttachmentScopeTest {
         assertEquals(307, response.code)
         assertEquals(1, exchanges)
     }
+    @Test fun currentLargeMultipartRetainsExactBytesAndContentLength() {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart(
+            "file", "synthetic.jpg", ByteArray(512 * 1024) { (it % 251).toByte() }
+                .toRequestBody("image/jpeg".toMediaType())).build()
+        val expected = Buffer().also { body.writeTo(it) }.readByteArray()
+        var exchanges = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            exchanges++
+            val requestBody = chain.request().body!!
+            assertTrue(requestBody.isOneShot())
+            assertEquals(body.contentLength(), requestBody.contentLength())
+            assertEquals(body.contentType(), requestBody.contentType())
+            val received = Buffer()
+            requestBody.writeTo(received)
+            assertArrayEquals(expected, received.readByteArray())
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("fixture").body("fixture".toResponseBody()).build()
+        }.build()
+        val result = AttachmentTransport(client).exchange("/v1/uploads", body,
+            "https://fixture.invalid", "fixture-token") { true }
+        assertEquals(200, result.code)
+        assertEquals(1, exchanges)
+    }
+
+    @Test fun retiredSelectionAtBodyEntryNeverWritesMultipartBytes() {
+        var current = true
+        var exchanges = 0
+        val delivered = Buffer()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            exchanges++
+            current = false
+            chain.request().body!!.writeTo(delivered)
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("fixture").body("fixture".toResponseBody()).build()
+        }.build()
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart(
+            "file", "synthetic.jpg", ByteArray(128 * 1024).toRequestBody("image/jpeg".toMediaType())).build()
+        assertThrows(AttachmentScopeChanged::class.java) {
+            AttachmentTransport(client).exchange("/v1/uploads", body,
+                "https://fixture.invalid", "fixture-token") { current }
+        }
+        assertEquals(1, exchanges)
+        assertEquals(0L, delivered.size)
+    }
+
+    @Test fun retirementDuringLargeBodyStopsBeforeTheNextBoundedChunk() {
+        var current = true
+        var exchanges = 0
+        var delivered = 0L
+        var writes = 0
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            exchanges++
+            val downstream = object : Sink {
+                override fun write(source: Buffer, byteCount: Long) {
+                    writes++
+                    delivered += byteCount
+                    source.skip(byteCount)
+                    current = false
+                }
+                override fun flush() = Unit
+                override fun close() = Unit
+                override fun timeout() = Timeout.NONE
+            }.buffer()
+            chain.request().body!!.writeTo(downstream)
+            downstream.emit()
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("fixture").body("fixture".toResponseBody()).build()
+        }.build()
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM).addFormDataPart(
+            "file", "synthetic.jpg", ByteArray(512 * 1024).toRequestBody("image/jpeg".toMediaType())).build()
+        assertThrows(AttachmentScopeChanged::class.java) {
+            AttachmentTransport(client).exchange("/v1/uploads", body,
+                "https://fixture.invalid", "fixture-token") { current }
+        }
+        assertEquals(1, exchanges)
+        assertEquals(1, writes)
+        assertTrue("Only the already forwarded chunk may have been delivered: $delivered",
+            delivered in 1L..(64L * 1024))
+    }
+
     @Test fun staleScopeBeforeDispatchOrAfterResponseIsDiscarded() {
         var exchanges = 0
         var current = false
