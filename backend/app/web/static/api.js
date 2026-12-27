@@ -360,7 +360,7 @@ const API = (() => {
       res = await fetch(path, {
         method,
         signal,
-        ...(scopedWrite || deviceContext ? { redirect: "error" } : {}),
+        ...(scopedWrite || deviceContext || historyRead ? { redirect: "error" } : {}),
         ...(deviceContext || historyRead ? { cache: "no-store" } : {}),
         credentials: "same-origin",
         headers: {
@@ -417,7 +417,10 @@ const API = (() => {
       const data = await res.json();
       const revision = res.headers?.get("X-Fenver-History-Revision");
       // Never trust a revision embedded in the JSON or synthesize a token for older servers.
-      return { ...data, historyRevision: /^[0-9a-f]{64}$/.test(revision || "") ? revision : null };
+      const historyRevision = /^[0-9a-f]{64}$/.test(revision || "") ? revision : null;
+      const regenerationStream = res.status === 200 && historyRevision &&
+        res.headers?.get("X-Fenver-Regeneration-Stream") === "plain-text-v1";
+      return { ...data, historyRevision, regenerationStream: !!regenerationStream };
     }
     return res.status === 204 ? null : res.json();
   }

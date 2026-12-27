@@ -920,6 +920,7 @@ function clearQueue() {
 }
 
 function queueShowNow(item) {
+  if (state.regeneration) { setStatus("请先等重试结束，再发送队列消息"); return; }
   if (!window.confirm("会停止当前回答（已生成部分保留），并立即发送这条消息。")) return;
   const q = queueFor(pref.sessionId);
   q.items = q.items.filter((x) => x.id !== item.id);
@@ -2875,12 +2876,50 @@ let messageViewEpoch = 0;
 let historyWriteReceipt = null;
 // The token belongs to this exact owner/session/view and visible history, never just the session id.
 function historyWriteSignature(list) {
-  return JSON.stringify(list.map(m => [m.role,m.content,m.message_id,m.message_ref,m.memory_ids,m.model,m.trace,m.transient]));
+  return JSON.stringify(list.map(m => [m.role,m.content,m.message_id,m.message_ref,m.memory_ids,m.model,m.trace,m.transient,
+    m.task_result_id,m.automation_id,m.automation_event_id,m.reply_to,m.attachments?.length]));
 }
 function rememberHistoryRevision(scope, snapshot, full) {
   if (!sameMessageScope(scope) || snapshot !== state.messages) return;
   historyWriteReceipt = /^[0-9a-f]{64}$/.test(full?.historyRevision || "") && Array.isArray(full?.messages)
-    ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision } : null;
+    ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision,
+        retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
+          ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
+}
+// Mirror the visible plain-text-v1 limits. Only the server can verify private
+// task receipts and the original provider against the submitted revision.
+function unansweredTextIndex(rows, snapshot) {
+  if (rows.length !== snapshot.length) return -1;
+  const nonempty = value => typeof value === "string" && !!value.trim();
+  const refs = new Set();
+  let last = -1, count = 0;
+  for (const [i, row] of rows.entries()) {
+    const m = snapshot[i];
+    if (!row || m.transient || row.role !== m.role || row.content !== m.content ||
+        row.message_ref !== m.message_ref || row.message_id !== m.message_id ||
+        typeof row.content !== "string" || (row.message_ref && refs.has(row.message_ref))) return -1;
+    refs.add(row.message_ref);
+    if (isServerEvent(row)) {
+      const task = nonempty(row.task_result_id) && !("automation_id" in row || "automation_event_id" in row);
+      const automation = nonempty(row.automation_id) && nonempty(row.automation_event_id) && !("task_result_id" in row);
+      if (row.role !== "assistant" || !nonempty(row.message_ref) || row.message_ref !== row.message_id ||
+          !(task || automation)) return -1;
+      continue;
+    }
+    if (!["user","assistant"].includes(row.role) || ++count > 50 || [...row.content].length > 32000 ||
+        row.content.includes("[附件]") || m.attachments?.length || m.reply_to ||
+        ["reply_to","reply_user_ref","attachments","upload_ids","task_result_id","automation_id",
+          "automation_event_id"].some(key => key in row)) return -1;
+    last = i;
+  }
+  const target = rows[last];
+  return target?.role === "user" && target.content.trim() && nonempty(target.message_ref) &&
+    nonempty(target.source_provider_id) && target.source_provider_id.length <= 256 ? last : -1;
+}
+function canRetryAnswer(index) {
+  return !state.streaming && index >= 0 && historyWriteReceipt?.retryIndex === index &&
+    !!confirmedHistoryRevision(messageScope(), state.messages) && !hasUnsafeHistory() &&
+    typeof globalThis.crypto?.randomUUID === "function";
 }
 function confirmedHistoryRevision(scope, snapshot) {
   const receipt = historyWriteReceipt;
@@ -2894,6 +2933,7 @@ function clearReplyDraft() {
   $("replyDraftText").textContent = "";
 }
 function resetMessageScope() {
+  if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;
   historyWriteReceipt = null;
   closeMessageMenu();
@@ -3115,6 +3155,7 @@ function messageNode(m, index) {
     tools.querySelector('[data-act="edit"]').remove();
     tools.querySelector('[data-act="del"]').remove();
   }
+  if (m.role === "user" && !canEditLastUser(index)) tools.querySelector('[data-act="edit"]').remove();
   if (complete) bindMessageMenu(node, m, index, tools);
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
@@ -3134,8 +3175,9 @@ function messageNode(m, index) {
     quote.textContent = (m.reply_pending ? "引用待确认 · " : "回复 ") + (m.reply_to.role === "user" ? "我" : "助手") + "：" + m.reply_to.excerpt;
     node.insertBefore(quote,body);
   }
-  tools.querySelector('[data-act="regen"]').classList.toggle("hidden",
-    m.role === "user" || isServerEvent(m) || index !== state.messages.length - 1);
+  const retry = tools.querySelector('[data-act="regen"]');
+  retry.textContent = "重试回答";
+  retry.classList.toggle("hidden", !complete || !canRetryAnswer(index));
   tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   if (m.feedback === 1) tools.querySelector('[data-act="good"]').classList.add("on");
@@ -3158,7 +3200,7 @@ async function onTool(act, index, btn, expected, scope) {
   const m = state.messages[index];
   if (!m || (scope && !sameMessageScope(scope)) || (expected && expected !== m) || !btn.isConnected || state.streaming || m.transient) return;
   if ((act === "edit" || act === "del") && m.role !== "user") return;
-  if (act === "regen" && (m.role !== "assistant" || index !== state.messages.length - 1)) return;
+  if (act === "regen" && !canRetryAnswer(index)) return;
   if ((m.task_result_id || m.automation_id || m.automation_event_id) && ["regen","good","bad"].includes(act)) return;
   if (["edit","del","regen","reply"].includes(act) && !requireConfirmedHistory()) return;
   if (act === "reply") { quoteMessage(m, btn.closest(".msg")); }
@@ -3192,12 +3234,19 @@ async function onTool(act, index, btn, expected, scope) {
   }
 }
 
+// Editing is an explicit save only. Never truncate an answer or a task event.
+function canEditLastUser(index) {
+  const m = state.messages[index];
+  return index === state.messages.length - 1 && m?.role === "user" && !isServerEvent(m) &&
+    !m.attachments?.length && !m.content.includes("[附件]") && !m.reply_to;
+}
 async function editMessage(index, btn) {
   const expected = state.messages[index];
-  if (!expected || expected.role !== "user" || state.streaming || !requireConfirmedHistory()) return;
+  if (!canEditLastUser(index) || state.streaming || !requireConfirmedHistory()) return;
   const sid = pref.sessionId, owner = pref.userId;
   const node = $("messages").querySelector(`.msg[data-index="${index}"]`);
   if (!node) return;
+  node.querySelector('[data-act="regen"]')?.classList?.add("hidden");
   const body = node.querySelector(".msg-body");
   body.innerHTML = "";
   const box = document.createElement("textarea");
@@ -3214,8 +3263,9 @@ async function editMessage(index, btn) {
     if (!text || text === expected.content) { renderMessages(); return; }
     if (!requireConfirmedHistory()) return;
     const scope = messageScope();
-    const next = state.messages.slice(0, index);
-    next.push(editedUserMessage(expected,text));
+    if (!canEditLastUser(index)) return;
+    const next = state.messages.slice();
+    next[index] = editedUserMessage(expected,text);
     if (!await replaceMessages(next)) return;
     if (!sameMessageScope(scope) || state.messages[index] !== expected || pref.sessionId !== sid || pref.userId !== owner) return;
     clearReplyDraft();
@@ -3223,7 +3273,7 @@ async function editMessage(index, btn) {
     await refreshMessageMeta(scope,next);
     if (!sameMessageScope(scope) || state.messages !== next) return;
     renderMessages();
-    if (next[index].role === "user" && requireConfirmedHistory()) await streamInto();
+    setStatus("已保存修改，未发送");
   };
 
   box.onkeydown = (e) => {
@@ -3234,16 +3284,81 @@ async function editMessage(index, btn) {
   btn.onclick = () => commit(true);
 }
 
+function releaseRegeneration(job) {
+  if (state.regeneration !== job) return;
+  state.regeneration = null;
+  job.controller.abort();
+  job.node.remove();
+  if (state.controller !== job.controller) return;
+  state.controller = null;
+  state.streaming = false;
+  $("stopBtn").classList.add("hidden");
+  $("sendBtn").classList.remove("hidden");
+  updateSendEnabled();
+}
+
 async function regenerate(index) {
-  if (!requireConfirmedHistory()) return;
-  const target = state.messages[index];
-  if (!target || target.task_result_id || target.automation_id || target.automation_event_id) return;
-  const scope = messageScope(), snapshot = state.messages;
-  const keep = snapshot.slice(0, index);
-  if (!await replaceMessages(keep) || !sameMessageScope(scope) || snapshot !== state.messages) return;
-  state.messages = keep;
-  renderMessages();
-  await streamInto();
+  if (!requireConfirmedHistory() || !canRetryAnswer(index)) return;
+  const scope = messageScope(), snapshot = state.messages, target = snapshot[index];
+  const holder = { role: "assistant", content: "", transient: true };
+  const controller = new AbortController();
+  const node = messageNode(holder, snapshot.length);
+  const body = node.querySelector(".msg-body");
+  const job = { controller, node, lastEventId: "", stopping: false, finished: false };
+  const signature = historyWriteReceipt.signature;
+  const current = () => state.regeneration === job && state.controller === controller &&
+    sameMessageScope(scope) && !controller.signal.aborted && state.messages === snapshot;
+  const opts = {
+    sessionId: scope.sid, expectedOwner: scope.owner, userMessageRef: target.message_ref,
+    operationId: crypto.randomUUID(), baseRevision: confirmedHistoryRevision(scope, snapshot),
+    signal: controller.signal, scopeCurrent: current,
+    onCursor: cursor => {
+      job.lastEventId = cursor;
+      if (job.stopPending && current()) {
+        job.stopPending = false;
+        void stop();
+      }
+    },
+    onStatus: text => { if (current()) setStatus(text); },
+  };
+  job.opts = opts;
+  historyWriteReceipt = null;
+  state.regeneration = job;
+  state.controller = controller;
+  state.streaming = true;
+  closeMessageMenu();
+  $("sendBtn").classList.add("hidden");
+  $("stopBtn").classList.remove("hidden");
+  setStatus("正在重试回答…");
+  body.classList.add("is-streaming");
+  $("messages").querySelector(".messages-inner").appendChild(node);
+  scrollBottom();
+  let confirmed = false, cancelled = false;
+  try {
+    const done = await API.streamRegeneration(opts, text => {
+      if (!current()) return;
+      holder.content += text;
+      body.textContent = holder.content;
+      scrollBottom();
+    });
+    if (!current()) return;
+    if (signature !== historyWriteSignature(snapshot)) throw Error("历史已变化");
+    job.finished = true;
+    cancelled = done.status === "cancelled";
+    holder.content = body.textContent = done.full_text;
+    confirmed = await persistCurrent(scope, snapshot, holder, target,
+      { userRef: opts.userMessageRef, messageId: done.message_id }, done, { regeneration: true }, current);
+  } catch (_) {
+    // No new operation, ordinary send, or full-history write on uncertain delivery.
+  } finally {
+    const visible = current() || (confirmed && state.regeneration === job && sameMessageScope(scope));
+    releaseRegeneration(job);
+    if (visible) {
+      if (!confirmed) target.ref_unverified = true;
+      renderMessages();
+      setStatus(confirmed ? (cancelled ? "已停止重试" : "") : "重试结果未确认，请刷新会话；不要重发", !confirmed);
+    }
+  }
 }
 
 async function streamInto() {
@@ -3374,6 +3489,7 @@ async function send(text) {
   catch (e) { if (!needsAuth(e)) setStatus("会话创建失败：" + e.message, true); return false; }
   if (!requireConfirmedHistory()) return false;
 
+  if (state.regeneration) return false;
   const atts = state.pending.map((a) => ({ id: a.id, name: a.name, kind: a.kind, size: a.size, url: a.url }));
   if (draftAtSend && (replyDraft !== draftAtSend || !sameMessageScope(draftAtSend))) return false;
   const draft = draftAtSend;
@@ -3676,6 +3792,11 @@ async function persistCurrent(scope, snapshot, holder, lastUser, receipt, termin
           (terminal?.message_id && terminal.message_id !== receipt.messageId) ||
           (!emptyCancel && (answers.length !== 1 || answer.role !== "assistant" ||
             isServerEvent(answer) || !answer.message_ref || remote.indexOf(answer) <= remote.indexOf(user)))) return unresolved();
+      if (outcome.regeneration && (full.session_id !== scope.sid || !full.historyRevision ||
+          (!emptyCancel && (!terminal.full_text || answer.content !== terminal.full_text)) ||
+          remote.length < snapshot.length || snapshot.some((m,i) => m.message_ref !== remote[i].message_ref ||
+            m.message_id !== remote[i].message_id || m.role !== remote[i].role || m.content !== remote[i].content)))
+        return unresolved();
       const byRef = new Map(snapshot.filter(m=>m.message_ref).map(m=>[m.message_ref,m]));
       const projected = remote.map(m=>{
         const local = m === user ? lastUser : m === answer ? holder : byRef.get(m.message_ref);
@@ -3724,6 +3845,25 @@ async function stop() {
   // 显式停止 = 这一轮的结局不是"答完"：当前会话的接力队列原地暂停（Task 5），
   // 由人点「继续」再恢复。放在最前面，因为 cancel 成功会提前 return。
   pauseQueue(pref.sessionId, true);
+  const job = state.regeneration;
+  if (job) {
+    if (job.finished || job.stopping || !job.opts.scopeCurrent()) return;
+    setStatus("正在停止重试…");
+    // Wait for the reservation before cancelling. A premature POST can race
+    // admission and return 410 while the actual run keeps producing.
+    if (!job.lastEventId) { job.stopPending = true; return; }
+    job.stopping = true;
+    try {
+      const result = await API.cancelRegeneration({ ...job.opts, lastEventId: job.lastEventId });
+      if (!["cancelled","warning"].includes(result.status)) throw Error();
+    } catch (_) {
+      if (job.opts.scopeCurrent() && !job.finished) {
+        job.stopping = false;
+        setStatus("停止结果未确认，请刷新会话；不要重发", true);
+      }
+    }
+    return;
+  }
   const runId = state.currentRunId;
   if (runId) {
     try {
@@ -4555,6 +4695,7 @@ async function switchTo(userId) {
   if (!hit) return;
   state.switching = true;
   try {
+    if (state.regeneration) releaseRegeneration(state.regeneration);
     if (state.controller) state.controller.abort();
     state.controller = null;
     state.streaming = false;
