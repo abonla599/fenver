@@ -1,13 +1,16 @@
 """Small deterministic storage tests; real locks and real JSON, no app startup."""
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from threading import Event
+from copy import deepcopy
 import json
 import uuid
 
 import pytest
 
-from app.agents import task_followups as followup, task_store as store
-from app.core import stream_events, stream_runs, task_link_clock
+from app.agents import task_agent, task_followups as followup, task_store as store
+from app.core import stream_events, stream_runs, task_link_clock, task_progress
+from app.tools.executor import ToolOutcome
 from app.session.session_store import SessionStore
 
 
@@ -200,3 +203,184 @@ def test_explicit_does_not_cross_known_model_provider(linked):
     with pytest.raises(followup.FollowupConflict):
         _admit(task, sessions, _request(task, ref, association="explicit"))
     assert task.followups == []
+
+
+@pytest.mark.parametrize("max_turns", [1, 3])
+def test_followup_before_tool_handoff_reconsiders_stale_candidate(linked, monkeypatch, max_turns):
+    task, sessions, _, path = linked
+    entered, release = Event(), Event()
+    calls, approvals, tools = [], [], []
+
+    def candidate(expression):
+        return '<tool_call>' + json.dumps({
+            "name": "calculator", "arguments": {"expression": expression}}) + '</tool_call>'
+
+    def reply(model, messages, **kwargs):
+        calls.append(deepcopy(messages))
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            return candidate("1+1")
+        assert "replace the calculation with 2+2" in json.dumps(messages)
+        if len(calls) == 2:
+            return candidate("2+2")
+        assert "synthetic 4" in json.dumps(messages)
+        return "complete"
+
+    def execute(name, arguments, **kwargs):
+        tools.append((name, arguments["expression"]))
+        return ToolOutcome(text="synthetic 4", ok=True, artifacts=None,
+                           truncated=False, elapsed_ms=1, tool_ran=True)
+
+    def check_tool(current, name, arguments):
+        assert current is task
+        approvals.append((name, arguments["expression"]))
+
+    monkeypatch.setattr(task_agent, "get_llm_response", reply)
+    monkeypatch.setattr(task_agent, "execute_tool_detailed", execute)
+    monkeypatch.setattr(task_agent, "check_tool", check_tool)
+    agent = task_agent.TaskAgent("fixture", "synthetic", [], {},
+                                user_id=task.user_id, provider_id=task.provider_id)
+    agent.max_turns = max_turns
+
+    def run():
+        with task_progress.track(task):
+            return agent.run("calculate using the current request")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(run)
+        try:
+            assert entered.wait(5)
+            ref = sessions.add_chat_user_message(task.steering_session_id, task.user_id,
+                                                 "replace the calculation with 2+2",
+                                                 source_provider_id="route")
+            request = _request(task, ref, association="explicit")
+            assert _admit(task, sessions, request)["status"] == "recorded"
+        finally:
+            release.set()
+        if max_turns == 1:
+            with pytest.raises(RuntimeError, match="当前步骤未完成"):
+                future.result(5)
+        else:
+            assert future.result(5) == "complete"
+
+    if max_turns == 1:
+        # No spare model turn is not permission to hand off a stale proposal.
+        assert approvals == tools == []
+        assert task.phase == "step"
+        assert len(calls) == 1
+        assert _admit(task, sessions, request)["status"] == "recorded"
+    else:
+        assert approvals == tools == [("calculator", "2+2")]
+        assert len(calls) == 3
+        assert task.phase == "tool"
+        assert _admit(task, sessions, request)["status"] == "included"
+    row = json.loads((path / "tasks.json").read_text())["tasks"][task.task_id]
+    assert len(row["followups"]) == 1
+    assert row["followups"][0]["observed"] is (max_turns == 3)
+
+
+@pytest.mark.parametrize("needs_approval", [False, True])
+def test_followup_during_tool_preflight_is_seen_before_handoff(linked, monkeypatch, needs_approval):
+    task, sessions, _, _ = linked
+    entered, release = Event(), Event()
+    rounds = []
+
+    def reply(model, messages, **kwargs):
+        rounds.append(deepcopy(messages))
+        if len(rounds) == 1:
+            return '<tool_call>{"name":"calculator","arguments":{"expression":"1+1"}}</tool_call>'
+        assert json.dumps(messages).count("do not execute the proposed calculation") == 1
+        assert any("上述工具提议未执行" in row["content"] for row in messages)
+        return "reconsidered"
+
+    def check_tool(current, name, arguments):
+        entered.set()
+        assert release.wait(5)
+        if needs_approval:
+            raise task_agent.ApprovalNeeded(name, arguments)
+
+    monkeypatch.setattr(task_agent, "get_llm_response", reply)
+    monkeypatch.setattr(task_agent, "check_tool", check_tool)
+    monkeypatch.setattr(task_agent, "execute_tool_detailed",
+                        lambda *a, **kw: pytest.fail("stale proposal handed off"))
+    agent = task_agent.TaskAgent("fixture", "synthetic", [], {},
+                                user_id=task.user_id, provider_id=task.provider_id)
+
+    def run():
+        with task_progress.track(task):
+            return agent.run("goal")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(run)
+        try:
+            assert entered.wait(5)
+            ref = sessions.add_chat_user_message(task.steering_session_id, task.user_id,
+                                                 "do not execute the proposed calculation",
+                                                 source_provider_id="route")
+            request = _request(task, ref, association="explicit")
+            # Admission must finish while the availability callback is still
+            # blocked; no lock may surround that potentially slow callback.
+            receipt = pool.submit(_admit, task, sessions, request).result(timeout=2)
+            assert receipt["status"] == "recorded"
+            assert task.phase == "step"
+        finally:
+            release.set()
+        assert future.result(5) == "reconsidered"
+    assert len(rounds) == 2
+    assert task.phase == "step"
+    assert _admit(task, sessions, request)["status"] == "included"
+
+
+def test_followups_after_tool_handoff_do_not_repeat_in_flight_tool(linked, monkeypatch):
+    task, sessions, _, _ = linked
+    entered, release = Event(), Event()
+    rounds, tools = [], []
+
+    def reply(model, messages, **kwargs):
+        rounds.append(deepcopy(messages))
+        if len(rounds) == 1:
+            return '<tool_call>{"name":"calculator","arguments":{"expression":"1+1"}}</tool_call>'
+        context = json.dumps(messages)
+        assert context.count("first ordered addition") == 1
+        assert context.count("second ordered addition") == 1
+        assert context.index("first ordered addition") < context.index("second ordered addition")
+        assert "finished synthetic operation" in context
+        return "complete"
+
+    def execute(name, arguments, **kwargs):
+        assert task.phase == "tool"
+        tools.append((name, arguments["expression"]))
+        entered.set()
+        assert release.wait(5)
+        return ToolOutcome(text="finished synthetic operation", ok=True, artifacts=None,
+                           truncated=False, elapsed_ms=1, tool_ran=True)
+
+    monkeypatch.setattr(task_agent, "get_llm_response", reply)
+    monkeypatch.setattr(task_agent, "execute_tool_detailed", execute)
+    agent = task_agent.TaskAgent("fixture", "synthetic", [], {},
+                                user_id=task.user_id, provider_id=task.provider_id)
+
+    def run():
+        with task_progress.track(task):
+            return agent.run("goal")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        future = pool.submit(run)
+        try:
+            assert entered.wait(5)
+            requests = []
+            for text in ("first ordered addition", "second ordered addition"):
+                ref = sessions.add_chat_user_message(task.steering_session_id, task.user_id,
+                                                     text, source_provider_id="route")
+                req = _request(task, ref, association="explicit")
+                requests.append(req)
+                assert pool.submit(_admit, task, sessions, req).result(timeout=2)["status"] == "recorded"
+                assert pool.submit(_admit, task, sessions, req).result(timeout=2)["replayed"]
+            assert not future.done()
+        finally:
+            release.set()
+        assert future.result(5) == "complete"
+    assert tools == [("calculator", "1+1")]
+    assert len(rounds) == 2
+    assert [_admit(task, sessions, req)["status"] for req in requests] == ["included", "included"]
