@@ -543,6 +543,46 @@ const API = (() => {
       const streamDecoder = regeneration ? new TextDecoder("utf-8") : decoder;
       let terminal = null;
       try {
+        // A cursor is acknowledged only after its frame has been dispatched successfully.
+        function dispatchEvent(evt) {
+          const type = evt && evt.type;
+          // 非内容帧一律先交 onEvent 这一条缝（v0.29.0 的过程帧：thinking/tool_call/
+          // tool_result/search，以及 start/done）。两种情况都不能把流弄断：没传回调等于
+          // 没有这件事；回调自己炸了（界面在画一个已经摘掉的节点）也只是这一帧没画上，
+          // 正文与终帧照走下面的分发。
+          if (type !== "content" && onEvent) {
+            try { onEvent(evt); } catch (_) { /* 渲染失败不杀流 */ }
+          }
+          if (regeneration && !scopeCurrent()) throw scopeError();
+          if (type === "content") {
+            if (onChunk) onChunk(evt.text || "");
+          } else if (type === "done") {
+            terminal = evt;              // completed / cancelled / cannot_resume 都以 done 收尾
+          } else if (type === "cancelled") {
+            // 停止或宽限到点：半句已产出，后面紧跟一条 done 收尾，这里不单独终结。
+          } else if (type === "cannot_resume") {
+            resumable = false;
+          } else if (type === "error") {
+            const err = new Error(evt.message || "模型返回错误");
+            err.kind = regeneration ? "need-history" : "error";
+            if (regeneration) err.needHistory = true;
+            err.retryable = false;       // 原因已给出：不该再重发整轮去二次付费
+            throw err;
+          } else if (type === "start") {
+            // 带 message_id/model/run_id；run_id 已在上面捕获。
+          } else if (type === "thinking" || type === "tool_call"
+                     || type === "tool_result" || type === "search"
+                     || type === "approval_request") {
+            // v0.29.0 的过程帧与 v0.31 审批帧：上面那条 onEvent 缝已经把整帧交出去了，
+            // 这里只是别让它们掉进下面的 else——unknown 那一笔的语义是「契约之外冒出
+            // 的东西」，把已知帧记进去等于给上报加噪声。
+          } else {
+            // 认不出的帧：不静默丢——记下来上报，同时不打断正常收尾。
+            unknown.push(evt);
+            if (onUnknown) onUnknown(evt);
+          }
+        }
+
       readLoop:
       for (;;) {
         let read;
@@ -572,6 +612,7 @@ const API = (() => {
             if (!scopeCurrent()) throw scopeError();
             if (!evt || evt.type === "cannot_resume" || (evt.type === "done" && evt.status === "cannot_resume"))
               throw protocolError();
+            if (evt.type === "content" && typeof evt.text !== "string") throw protocolError();
             const frameId = idLine && idLine.slice(3).trim();
             const cursor = strictCursor(frameId);
             if (!cursor || cursor.run !== evt.run_id || cursor.seq !== evt.seq ||
@@ -596,49 +637,12 @@ const API = (() => {
             if (onRun) onRun(runId);
           }
           if (regeneration && !scopeCurrent()) throw scopeError();
-          const type = evt && evt.type;
-          // 非内容帧一律先交 onEvent 这一条缝（v0.29.0 的过程帧：thinking/tool_call/
-          // tool_result/search，以及 start/done）。两种情况都不能把流弄断：没传回调等于
-          // 没有这件事；回调自己炸了（界面在画一个已经摘掉的节点）也只是这一帧没画上，
-          // 正文与终帧照走下面的分发。
-          if (type !== "content" && onEvent) {
-            try { onEvent(evt); } catch (_) { /* 渲染失败不杀流 */ }
-          }
-          if (regeneration && !scopeCurrent()) throw scopeError();
-          if (type === "content") {
-            if (regeneration && typeof evt.text !== "string") throw protocolError();
-            if (onChunk) onChunk(evt.text || "");
-          } else if (type === "done") {
-            terminal = evt;              // completed / cancelled / cannot_resume 都以 done 收尾
-            if (regeneration && regeneration.onCursor) regeneration.onCursor(lastEventId);
-            break readLoop;
-          } else if (type === "cancelled") {
-            // 停止或宽限到点：半句已产出，后面紧跟一条 done 收尾，这里不单独终结。
-          } else if (type === "cannot_resume") {
-            resumable = false;
-          } else if (type === "error") {
-            const err = new Error(evt.message || "模型返回错误");
-            err.kind = regeneration ? "need-history" : "error";
-            if (regeneration) err.needHistory = true;
-            err.retryable = false;       // 原因已给出：不该再重发整轮去二次付费
-            throw err;
-          } else if (type === "start") {
-            // 带 message_id/model/run_id；run_id 已在上面捕获。
-          } else if (type === "thinking" || type === "tool_call"
-                     || type === "tool_result" || type === "search"
-                     || type === "approval_request") {
-            // v0.29.0 的过程帧与 v0.31 审批帧：上面那条 onEvent 缝已经把整帧交出去了，
-            // 这里只是别让它们掉进下面的 else——unknown 那一笔的语义是「契约之外冒出
-            // 的东西」，把已知帧记进去等于给上报加噪声。
-          } else {
-            // 认不出的帧：不静默丢——记下来上报，同时不打断正常收尾。
-            unknown.push(evt);
-            if (onUnknown) onUnknown(evt);
-          }
+          dispatchEvent(evt);
           if (regeneration) {
             if (!scopeCurrent()) throw scopeError();
             if (regeneration.onCursor) regeneration.onCursor(lastEventId);
           }
+          if (terminal) break readLoop;
         }
       }
       } finally {

@@ -203,3 +203,24 @@ def test_cancel_reply_is_bound_to_captured_run_and_owner(tmp_path):
  assert.equal(calls.length,3);check(calls[2],target+'/cancel');
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
+
+
+def test_content_validation_and_unknown_dispatch_before_cursor_ack(tmp_path):
+    run(tmp_path, """
+(async()=>{
+ for(const text of [undefined,null,0,{},[]]) {
+   const seen=[];
+   install(()=>response(start+sse(2,{type:'content',text})+done));
+   await assert.rejects(API.streamRegeneration({...opts,onCursor:id=>seen.push(id)},
+     x=>seen.push(x),evt=>seen.push(evt.type)),rejected);
+   assert.deepEqual(seen,['start',runId+':1']);
+ }
+ const seen=[];
+ install(()=>response(start+sse(2,{type:'future_frame',text:42})+sse(3,{type:'content',text:'中文'})
+   +sse(4,{type:'done',status:'completed',message_id:messageId,full_text:'中文'})));
+ await API.streamRegeneration({...opts,onCursor:id=>seen.push(id),onUnknown:e=>seen.push('unknown:'+e.type)},
+   x=>seen.push(x),evt=>seen.push(evt.type));
+ assert.deepEqual(seen,['start',runId+':1','future_frame','unknown:future_frame',runId+':2',
+   '中文',runId+':3','done',runId+':4']);
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
