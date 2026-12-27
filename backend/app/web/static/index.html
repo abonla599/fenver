@@ -333,9 +333,17 @@
         </div>
         <div class="set-scroll">
           <div class="set-card set-me">
-            <span class="set-av" id="setAvatar">·</span>
+            <button type="button" class="set-av" id="setAvatar" disabled aria-label="选择头像"
+                    aria-expanded="false" aria-controls="avatarPicker">·</button>
             <span class="set-me-name" id="setMe">未登录</span>
             <span class="set-tag" id="setRole"></span>
+          </div>
+
+          <div class="set-card hidden" id="avatarPicker" role="group" aria-label="选择头像">
+            <div id="avatarOptions"></div>
+            <p id="avatarNote" role="status"></p>
+            <button class="btn btn-ghost" id="avatarCancel" type="button">取消</button>
+            <button class="btn btn-primary" id="avatarSave" type="button" disabled>保存头像</button>
           </div>
 
           <p class="set-group">账户</p>
@@ -1016,6 +1024,7 @@
   <script src="settings-feedback.js"></script>
   <script src="schedule-page.js"></script>
   <script src="device-context-page.js"></script>
+  <script src="profile-avatar.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

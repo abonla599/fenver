@@ -179,6 +179,9 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
 
             def route(request_route):
                 request = request_route.request
+                if request.url.startswith(f"blob:{origin}/"):
+                    request_route.continue_()
+                    return
                 target = urlparse(request.url)
                 path = unquote(target.path)
                 if f"{target.scheme}://{target.netloc}" != origin:
@@ -205,6 +208,17 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 if path == "/v1/auth/me" and request.method == "GET":
                     payload = {"username": "合成验收", "user_id": "fixture-owner", "role": "user"}
                     status = 200 if authenticated else 401
+                elif path == "/v1/auth/avatar":
+                    assert request.headers["x-fenver-expected-owner"] == "fixture-owner"
+                    choice = "moon"
+                    if request.method == "PUT":
+                        assert request.headers["x-csrf"] == "1"
+                        assert request.post_data_json == {"preset_id": "rabbit"}
+                        choice = "rabbit"
+                    request_route.fulfill(headers={"X-Fenver-Avatar-Owner": "fixture-owner"},
+                                          json={"preset_id": choice, "editable": True, "custom": False,
+                                                "revision": "r-" + "a" * 32})
+                    return
                 elif path == "/v1/models" and request.method == "GET":
                     payload, status = {
                         "models": [{"id": "synthetic-model", "name": "deepseek-flash",
@@ -337,6 +351,21 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     page.locator("#settings").wait_for()
                     fits(page, "#closeSettings", width, height)
                     assert all(method == "POST" and path == "/v1/sessions" for method, path in writes), writes
+                    if width == 320:
+                        page.set_default_timeout(3500)
+                        avatar = page.locator("#setAvatar")
+                        playwright.expect(avatar).to_be_enabled()
+                        avatar.tap()
+                        rabbit = page.get_by_role("button", name="兔子")
+                        assert fits(page, "#avatarSave", width, height)["height"] >= 44
+                        assert rect(page, "#avatarOptions button:first-child")["width"] >= 44
+                        rabbit.tap()
+                        assert not any(method == "PUT" for method, _ in writes)
+                        page.locator("#avatarSave").evaluate("el => {el.click(); el.click()}")
+                        page.locator('#setAvatar [data-preset="rabbit"]').wait_for()
+                        assert writes.count(("PUT", "/v1/auth/avatar")) == 1
+                        if color == "dark":
+                            check_avatar_transitions(page, playwright.expect)
                     assert not unexpected, unexpected
                     context.close()
 
@@ -365,3 +394,84 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 context.close()
         finally:
             browser.close()
+
+
+def check_avatar_transitions(page, expect):
+    # Keep the real entry point, loadWho, generation invalidation and DOM handlers.
+    # Delay parsed responses even after abort to exercise the final scope check.
+    page.evaluate("""() => {
+      const original = window.fetch;
+      window.fetch = async (path, opts) => {
+        if (!String(path).startsWith('/v1/auth/avatar')) return original(path, opts);
+        const {owner, preset, status, hold, custom} = window.fixtureAvatar;
+        if (opts.headers['X-Fenver-Expected-Owner'] !== owner) throw Error('wrong owner');
+        const revision = 'r-' + '1'.repeat(32);
+        const headers = {'X-Fenver-Avatar-Owner':owner, 'X-Fenver-Avatar-Revision':revision};
+        if (path.endsWith('/image?revision=' + revision)) {
+          const png = await new Promise(done => document.createElement('canvas').toBlob(done));
+          return new Response(await png.arrayBuffer(), {headers: {...headers, "Content-Type":"image/png"}});
+        }
+        const response = new Response(null, {headers, status});
+        response.json = async () => {
+          if (hold) await new Promise(done => window.releaseAvatar = done);
+          return {preset_id:preset, custom, editable:true, revision};
+        };
+        return response;
+      };
+      window.changeOwner = async (owner, preset, status=200, hold=false, custom=false) => {
+        invalidateComposerAuth();
+        if (document.querySelector('#setAvatar > *, #userAvatar > *')) throw Error('old avatar');
+        window.fixtureAvatar = {owner, preset, status, hold, custom};
+        addIdentity({user_id:owner, username:owner, role:'user'});
+        API.me = async () => ({user_id:owner, username:owner, role:'user'});
+        await loadWho();
+      };
+    }""")
+    avatar = page.locator("#setAvatar")
+    page.evaluate("changeOwner('A', 'star', 200, true)")
+    page.wait_for_function("!!window.releaseAvatar")
+    page.evaluate("changeOwner('B', 'sun')")
+    page.locator('#setAvatar [data-preset="sun"]').wait_for()
+    page.evaluate("changeOwner('A', 'whale')")
+    page.locator('#setAvatar [data-preset="whale"]').wait_for()
+    page.evaluate("releaseAvatar()")
+    avatar.tap()
+    page.get_by_role("button", name="月亮").tap()
+    page.evaluate("fixtureAvatar.status = 503")
+    page.locator("#avatarSave").tap()
+    expect(page.locator("#avatarNote")).to_contain_text("重试")
+    assert page.locator('[data-preset="whale"]:is(#setAvatar > *, #userAvatar > *)').count() == 2
+    page.locator("#avatarCancel").tap()
+    page.evaluate("""() => {
+      delete window.releaseAvatar;
+      Object.assign(fixtureAvatar, {status:200, hold:true, preset:'rabbit'});
+    }""")
+    avatar.tap()
+    page.get_by_role("button", name="兔子").tap()
+    page.locator("#avatarSave").tap()
+    page.wait_for_function("!!window.releaseAvatar")
+    page.evaluate("changeOwner('B', 'cloud')")
+    page.locator('#setAvatar [data-preset="cloud"]').wait_for()
+    page.evaluate("releaseAvatar()")
+    expect(page.locator('#setAvatar [data-preset="cloud"]')).to_be_visible()
+    for status in (401, 404):
+        page.evaluate("status => changeOwner('B', 'sun', status)", status)
+        expect(avatar).to_be_disabled()
+        assert not page.locator("#setAvatar > *, #userAvatar > *").count()
+    page.evaluate("changeOwner('A', 'moon', 200, false, true)")
+    page.locator("#setAvatar img").wait_for()
+    assert page.locator("#setAvatar img").get_attribute("src").startswith("blob:")
+    page.evaluate("changeOwner('B', 'mountain')")
+    page.locator('#setAvatar [data-preset="mountain"]').wait_for()
+    assert not page.locator("#setAvatar img, #userAvatar img").count()
+    # Another tab changes the locally selected owner before the storage event
+    # is delivered. Even a fake delayed valid old-owner response cannot paint.
+    page.evaluate("delete window.releaseAvatar")
+    page.evaluate("changeOwner('A', 'star', 200, true)")
+    page.wait_for_function("!!window.releaseAvatar")
+    page.evaluate("setCurrent('B'); releaseAvatar()")
+    page.wait_for_timeout(30)
+    expect(avatar).to_be_disabled()
+    assert not page.locator("#setAvatar svg, #userAvatar svg, #setAvatar img, #userAvatar img").count()
+    page.evaluate("changeOwner('B', 'mountain')")
+    page.locator('#setAvatar [data-preset="mountain"]').wait_for()

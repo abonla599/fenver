@@ -18,7 +18,7 @@ client = TestClient(app)
 
 STATIC = Path(STATIC_DIR)
 PAGE_MODULES = ("app.js", "task-center.js", "chat-trace.js", "settings-feedback.js", "schedule-page.js")
-JS_FILES = ("api.js", *PAGE_MODULES, "markdown.js", "sw.js")
+JS_FILES = ("api.js", *PAGE_MODULES, "profile-avatar.js", "markdown.js", "sw.js")
 
 # 「检查更新」那颗退路的两个去向，都是**同源相对路径**：与官网「安卓版」那颗同一个口径
 # （tests/test_website.py::test_the_android_button_downloads_through_our_own_endpoint），
@@ -42,7 +42,7 @@ def test_app_serves_html_shell():
 
 
 def test_static_assets_reachable():
-    assets = ("style.css", *PAGE_MODULES, "api.js", "markdown.js", "sw.js",
+    assets = ("style.css", *PAGE_MODULES, "profile-avatar.js", "api.js", "markdown.js", "sw.js",
               "manifest.webmanifest", "icon.png",
               "vendor/marked.min.js", "vendor/purify.min.js",
               "vendor/highlight.min.js", "vendor/hljs-github-dark.min.css")
@@ -102,6 +102,7 @@ def test_all_js_element_ids_exist_in_html():
     html = _html()
     defined = set(re.findall(r'id="([^"]+)"', html))
     referenced = set(re.findall(r'\$\("([^"]+)"\)', js))
+    referenced.update(re.findall(r'\bel\("([^"]+)"\)', _js("profile-avatar.js")))
     missing = sorted(referenced - defined)
     assert not missing, f"app.js 引用了 HTML 中不存在的元素 id: {missing}"
 
@@ -668,7 +669,7 @@ def test_success_erases_the_stale_red_line():
     """
     js = _js()
     who = _function_body(js, "loadWho")
-    assert re.search(r'state\.me = await API\.me\(\);\s*setStatus\(""\);', who), \
+    assert re.search(r'const me = await API\.me\(\);\s*if \(generation !== state\.composerAuthGeneration\) return null;\s*state\.me = me;\s*setStatus\(""\);', who), \
         "认出人之后没人擦那句红的"
     models = _function_body(js, "loadModels")
     assert re.search(r'\}\s*else\s*\{\s*setStatus\(""\);', models), \

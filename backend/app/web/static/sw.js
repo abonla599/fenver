@@ -15,6 +15,7 @@ const NAV = ["./", "index.html"];
 const ASSETS = [
   "style.css",
   "app.js",
+  "profile-avatar.js",
   "task-center.js",
   "chat-trace.js",
   "settings-feedback.js",

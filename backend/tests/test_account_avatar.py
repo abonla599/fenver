@@ -298,3 +298,18 @@ def test_avatar_key_collision_and_corrupted_duplicate_fail_closed(tmp_path, monk
         bad.avatar_profile(one.user_id)
     with pytest.raises(avatar.AvatarError):
         bad.set_avatar_preset(two.user_id, "star")
+
+
+def test_web_avatar_rejects_changed_cookie_owner(client, enforced):
+    a, b = enforced("Alice"), enforced("Bob")
+    owner = client.get("/v1/auth/me", headers=a).json()["user_id"]
+    before = client.get(PATH, headers=b).json()
+    stale = {**b, "X-Fenver-Expected-Owner": owner}
+    assert client.get(PATH, headers=stale).status_code == 409
+    assert client.get(PATH + "/image", headers=stale).status_code == 409
+    assert client.put(PATH, headers=stale, json={"preset_id": "moon"}).status_code == 409
+    assert client.get(PATH, headers=b).json() == before
+    current = {**a, "X-Fenver-Expected-Owner": owner}
+    saved = client.put(PATH, headers=current, json={"preset_id": "moon"})
+    assert saved.headers["X-Fenver-Avatar-Owner"] == owner
+    assert saved.json() == client.get(PATH, headers=current).json()

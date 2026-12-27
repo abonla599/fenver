@@ -994,8 +994,14 @@ def _avatar_failure(status: int, detail: str):
     return HTTPException(status_code=status, detail=detail, headers=_AVATAR_HEADERS)
 
 
-def _avatar_result(profile):
-    return JSONResponse(profile.public(), headers=_AVATAR_HEADERS)
+def _avatar_headers(request: Request, principal: Principal):
+    # Web cookies can change in another tab. Legacy clients omit this precondition.
+    expected = request.headers.getlist("x-fenver-expected-owner")
+    if not expected:
+        return _AVATAR_HEADERS
+    if expected != [principal.user_id]:
+        raise _avatar_failure(409, "账户已切换")
+    return {**_AVATAR_HEADERS, "X-Fenver-Avatar-Owner": principal.user_id}
 
 
 def _avatar_call(operation, *args):
@@ -1047,12 +1053,15 @@ def _avatar_json_object(pairs):
 
 
 @router.get("/v1/auth/avatar")
-def avatar_metadata(principal: Principal = CurrentPrincipal):
-    return _avatar_result(_avatar_call(_store().avatar_profile, principal.user_id))
+def avatar_metadata(request: Request, principal: Principal = CurrentPrincipal):
+    headers = _avatar_headers(request, principal)
+    profile = _avatar_call(_store().avatar_profile, principal.user_id)
+    return JSONResponse(profile.public(), headers=headers)
 
 
 @router.put("/v1/auth/avatar")
 async def avatar_choose_preset(request: Request, principal: Principal = CurrentPrincipal):
+    headers = _avatar_headers(request, principal)
     if principal.user_id == "default_user":
         raise _avatar_failure(403, "此账号不可修改头像")
     if _avatar_media_type(request) != "application/json":
@@ -1066,11 +1075,12 @@ async def avatar_choose_preset(request: Request, principal: Principal = CurrentP
         raise _avatar_failure(422, "头像请求格式不正确") from None
     profile = await run_in_threadpool(_avatar_call, _store().set_avatar_preset,
                                     principal.user_id, payload["preset_id"])
-    return _avatar_result(profile)
+    return JSONResponse(profile.public(), headers=headers)
 
 
 @router.put("/v1/auth/avatar/image")
 async def avatar_upload_image(request: Request, principal: Principal = CurrentPrincipal):
+    headers = _avatar_headers(request, principal)
     if principal.user_id == "default_user":
         raise _avatar_failure(403, "此账号不可修改头像")
     mime = _avatar_media_type(request)
@@ -1079,11 +1089,12 @@ async def avatar_upload_image(request: Request, principal: Principal = CurrentPr
     body = await _avatar_read_body(request, avatar.MAX_INPUT)
     profile = await run_in_threadpool(_avatar_call, _store().set_avatar_image,
                                     principal.user_id, body, mime)
-    return _avatar_result(profile)
+    return JSONResponse(profile.public(), headers=headers)
 
 
 @router.get("/v1/auth/avatar/image")
 def avatar_get_image(request: Request, principal: Principal = CurrentPrincipal):
+    headers = _avatar_headers(request, principal)
     supplied = request.query_params.getlist("revision")
     if len(supplied) > 1:
         raise _avatar_failure(400, "头像版本不正确")
@@ -1093,7 +1104,7 @@ def avatar_get_image(request: Request, principal: Principal = CurrentPrincipal):
     if profile.image is None:
         raise _avatar_failure(404, "没有自定义头像")
     return Response(profile.image, media_type="image/png", headers={
-        **_AVATAR_HEADERS, "X-Fenver-Avatar-Revision": profile.revision,
+        **headers, "X-Fenver-Avatar-Revision": profile.revision,
     })
 
 

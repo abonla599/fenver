@@ -1411,8 +1411,11 @@ function isAdmin() {
 }
 
 async function loadWho() {
+  const generation = state.composerAuthGeneration;
   try {
-    state.me = await API.me();
+    const me = await API.me();
+    if (generation !== state.composerAuthGeneration) return null;
+    state.me = me;
     setStatus("");      // 认出人了：上一轮"还没登录/连不上"那句已经过期
     ensureIdentityFromMe(state.me);   // 清单还空着就先把他记进来，否则下面三行全是空转
     touchIdentity(state.me);
@@ -1420,6 +1423,7 @@ async function loadWho() {
     // 与分享件。身份只多这一处出口，是因为清单里的 userId 只是本机记的，可能已作废。
     SHELL.setOwner(state.me.user_id);
   } catch (e) {
+    if (generation !== state.composerAuthGeneration) return null;
     state.me = null;
     // 401/403 是"这台设备还没登录"这一种正常状态；其余（连不上、服务端没配凭据
     // 的 503）得照原样抛出去，由 boot 说成后端连接问题。
@@ -1435,10 +1439,9 @@ function applyRole() {
     .forEach((el) => el.classList.toggle("hidden", !admin));
   const name = (state.me || {}).username || "";
   $("userName").textContent = name || "未登录";
-  /* 头像只取首字母：真实头像要么上传照片（多一处可写文件），要么引外部服务，
-     都不值这一行的信息量 */
   $("userAvatar").textContent = name ? name[0] : "·";
   syncSetIdentity();
+  globalThis.profileAvatar?.load(state.me?.user_id, state.composerAuthGeneration);
   // 首登强制改密的旗子只在服务端（login 与 me 都报），这里负责"认出人时顺手看一眼"：
   // 冷启动、刚登录后、换身份后三条路都汇在这一个出口，不必各自再判一遍。
   if ((state.me || {}).must_change_password) showPwChange();
@@ -3192,6 +3195,8 @@ function restoreComposerText(scope) {
   autosize($("input"));
 }
 function onComposerStorageChanged(e) {
+  if ((e.key === CURRENT_KEY || e.key === ID_KEY) && pref.userId !== state.me?.user_id)
+    globalThis.profileAvatar?.reset();
   if (e.key !== ID_KEY && e.key !== CURRENT_KEY) return;
   const ready = state.composerReady;
   if (!ready || sameComposerRoute(ready)) return;
@@ -3225,6 +3230,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  globalThis.profileAvatar?.reset();
   state.composerAuthBlocked = true;
   state.composerAuthGeneration = (state.composerAuthGeneration || 0) + 1;
   resetMessageScope();
@@ -4789,6 +4795,7 @@ function openSettings(page) {
   if (page) openSetPage(page);
 }
 function hideSettings() {
+  globalThis.profileAvatar?.close();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   $("settings").classList.add("hidden");
 }
@@ -4801,6 +4808,7 @@ function showSetList() {
 }
 
 function openSetPage(name) {
+  globalThis.profileAvatar?.close();
   const page = document.querySelector(`.set-page[data-page="${name}"]`);
   if (!page) { showSetList(); return; }
   // 从日程页换去别的二级页同样是"离开这一页"：先问一句，别让人以为改动还在。
