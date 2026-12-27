@@ -715,6 +715,22 @@ def check_navigation(page, width, expect):
         page.keyboard.press("Escape")
         expect(opener).to_be_focused()
         expect(opener).to_have_attribute("aria-expanded", "false")
+        # Keyboard users need the visible focus indicator, including on a
+        # touch device with an external keyboard. Ordinary touch navigation
+        # must not leave that ring behind or produce a misleading home capture.
+        expect(opener).to_have_css("outline-style", "solid")
+        opener.tap()
+        expect(opener).to_have_attribute("aria-expanded", "true")
+        page.locator("#closeSidebar").tap()
+        expect(opener).to_have_attribute("aria-expanded", "false")
+        expect(opener).to_have_css("outline-style", "none")
+        assert not opener.evaluate("el => el.matches(':focus-visible')")
+        # Also validate dismissal via the empty backdrop, not just the button.
+        opener.tap()
+        expect(opener).to_have_attribute("aria-expanded", "true")
+        page.locator("#backdrop").tap(position={"x": width - 8, "y": 80})
+        expect(opener).to_have_attribute("aria-expanded", "false")
+        expect(opener).to_have_css("outline-style", "none")
     else:
         expect(opener).to_be_hidden()
         page.evaluate("""() => {
