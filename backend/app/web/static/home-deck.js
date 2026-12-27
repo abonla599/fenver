@@ -149,11 +149,23 @@
     deck.id = "homeRecommendationDeck";
     const cards = [];
     const previews = node(doc, "div", "home-deck-previews");
+    // app.js owns browser Back and Escape. Like the attachment menu, a
+    // mobile preview yields its history entry to the next sheet or drawer.
+    const layers = typeof Layers === "undefined" ? null : Layers;
+    const layer = "homePreview";
     let pinned = null, visible = null;
+    function renderCopy({description, action, trigger}, i, focused) {
+      const row = rows[i];
+      description.textContent = row[focused ? 4 : 2];
+      action.textContent = desktop || focused ? "填入建议" : row[3];
+      action.setAttribute("aria-label", desktop || focused ? "填入建议，" + row[1] : row[3] + "，填入输入框");
+      trigger.setAttribute("aria-label", (focused ? "退出预览，" : "预览建议，") + row[1]);
+    }
     function preview(selected) {
       visible = selected;
       cards.forEach(({card, text, trigger}, i) => {
-        text.setAttribute("aria-hidden", String(i !== selected));
+        if (!desktop) renderCopy(cards[i], i, i === selected);
+        text.setAttribute("aria-hidden", String(!desktop || i !== selected));
         card.classList.toggle("previewing", i === selected);
         trigger.setAttribute("aria-pressed", String(i === pinned));
       });
@@ -164,11 +176,17 @@
       if (restore && previous !== null) cards[previous].trigger.focus({preventScroll:true});
       preview(null);
     }
+    function closeMobile() {
+      if (desktop || pinned === null) return;
+      if (layers?.top() === layer) layers.close(layer);
+      else dismiss(false);
+    }
     rows.forEach((row, index) => {
       const card = node(doc, "article", "home-deck-card");
       card.dataset.cardId = row[0];
       card.dataset.depth = String(index);
       const detail = node(doc, "div", "home-deck-detail");
+      const description = node(doc, "p", "home-deck-description", row[2]);
       const line = node(doc, "div", "home-deck-title");
       line.append(icon(doc, row[5]), node(doc,"h3", "", row[1]));
       const action = node(doc, "button", "home-deck-action", row[3]);
@@ -181,7 +199,14 @@
       trigger.setAttribute("aria-describedby", text.id);
       previews.append(text);
       trigger.onclick = () => {
-        if (!desktop || !current()) return;
+        if (motion || !current() || (!desktop && !lease.expanded)) return;
+        if (!desktop) {
+          if (pinned === index) return closeMobile();
+          notice.textContent = "";
+          layers?.open(layer, () => {
+            if (!desktop) dismiss(current() && deck.contains(doc.activeElement));
+          });
+        }
         trigger.focus({preventScroll:true});
         pinned = pinned === index ? null : index;
         preview(pinned);
@@ -200,7 +225,7 @@
       card.addEventListener("focusin", reveal);
       card.addEventListener("mouseleave", leave);
       card.addEventListener("focusout", leave);
-      detail.append(trigger, line, node(doc, "p", "home-deck-description", row[2]), action);
+      detail.append(trigger, line, description, action);
       card.append(detail);
       action.onclick = () => {
         if (motion || !current() || (!desktop && !lease.expanded)) return;
@@ -210,7 +235,7 @@
           if (!desktop && root.isConnected && last === lease) change(false, false);
         } else notice.textContent = "请先处理当前输入或附件，再选择推荐";
       };
-      cards.push({card, detail, action, trigger, text});
+      cards.push({card, detail, action, trigger, text, description});
       deck.append(card);
     });
     const compact = node(doc, "button", "home-deck-compact");
@@ -235,10 +260,9 @@
       compact.setAttribute("aria-expanded", String(expanded));
       toggle.hidden = desktop || !expanded;
       toggle.setAttribute("aria-expanded", String(expanded));
-      cards.forEach(({card, detail, trigger, action}, i) => {
-        trigger.hidden = !desktop;
-        action.textContent = desktop ? "填入建议" : rows[i][3];
-        action.setAttribute("aria-label", desktop ? "填入建议，" + rows[i][1] : rows[i][3] + "，填入输入框");
+      cards.forEach(({card, detail, trigger}, i) => {
+        trigger.hidden = !expanded;
+        renderCopy(cards[i], i, !desktop && i === pinned);
         detail.hidden = !expanded;
         card.setAttribute("aria-hidden", String(!expanded));
       });
@@ -341,6 +365,7 @@
     }
 
     function change(expanded, focus) {
+      if (!expanded) closeMobile();
       if (expanded !== lease.expanded) {
         notice.textContent = "";
         prepare();
@@ -359,10 +384,12 @@
     // claimed. Pointer capture is only needed for mouse/pen outside the deck.
     function begin(event, point, id) {
       suppressClick = false;
-      if (desktop || start || !current() || editing() || host.scrollTop > 2 ||
+      if (desktop || start || !current()) return;
+      // Track even native scrolls and horizontal swipes for click rejection.
+      const passive = editing() || host.scrollTop > 2 ||
           event.target?.closest?.(".home-deck-action, .home-deck-collapse") ||
-          (!lease.expanded && host.scrollHeight > host.clientHeight + 2)) return;
-      start = {id, x:point.clientX, y:point.clientY, expanded:lease.expanded, peak:0};
+          (!lease.expanded && host.scrollHeight > host.clientHeight + 2);
+      start = {id, passive, x:point.clientX, y:point.clientY, expanded:lease.expanded, peak:0};
     }
     function cancel() {
       if (start?.claimed) change(start.expanded, false);
@@ -370,7 +397,7 @@
     }
     function track(event, point, end) {
       if (!start) return;
-      if (!point || !current() || editing() || start.expanded !== lease.expanded ||
+      if (!point || !current() || start.expanded !== lease.expanded ||
           (!start.claimed && win?.getSelection()?.isCollapsed === false)) return cancel();
       const dx = Math.abs(point.clientX - start.x);
       const travel = (point.clientY - start.y) * (start.expanded ? 1 : -1);
@@ -379,9 +406,9 @@
           if (end) cancel();
           return;
         }
-        if (travel <= dx * 1.5 || host.scrollTop > 2 || (!end && !event.cancelable)) return cancel();
-        start.claimed = true;
         suppressClick = true;
+        if (start.passive || editing() || travel <= dx * 1.5 || host.scrollTop > 2 || (!end && !event.cancelable)) return cancel();
+        start.claimed = true;
         if (!end && event.pointerId != null && root.setPointerCapture) {
           try { root.setPointerCapture(event.pointerId); }
           catch { return cancel(); } // Pointer already left the document.
@@ -411,15 +438,15 @@
       }
     }, true);
     root.addEventListener("touchstart", event => {
-      if (event.touches.length !== 1) return cancel();
+      if (event.touches.length !== 1) { suppressClick = true; return cancel(); }
       const t = event.touches[0];
       begin(event, t, t.identifier);
     }, {passive:true});
     root.addEventListener("touchmove", event => {
-      if (event.touches.length !== 1) return cancel();
+      if (event.touches.length !== 1) { suppressClick = true; return cancel(); }
       if (event.touches[0].identifier === start?.id) track(event, event.touches[0], false);
     }, {passive:false});
-    root.addEventListener("touchcancel", cancel, {passive:true});
+    root.addEventListener("touchcancel", () => { suppressClick = true; cancel(); }, {passive:true});
     root.addEventListener("touchend", event => {
       if (event.touches.length) return cancel();
       track(event, Array.from(event.changedTouches).find(t => t.identifier === start?.id), true);
@@ -438,6 +465,7 @@
     function switchLayout() {
       if (!root.isConnected || last !== lease) return;
       const focused = root.contains(doc.activeElement);
+      closeMobile();
       desktop = desktopQuery.matches;
       suppressClick = false;
       dismiss(false);
@@ -446,7 +474,12 @@
         (desktop ? cards[0].trigger : lease.expanded ? toggle : compact).focus({preventScroll:true});
     }
     function outside(event) {
-      if (!desktop || pinned === null || !root.isConnected || deck.contains(event.target)) return;
+      if (pinned === null || !root.isConnected) return;
+      if (!desktop) {
+        if (!event.target.closest?.(".home-deck-card, .home-deck-collapse")) closeMobile();
+        return;
+      }
+      if (deck.contains(event.target)) return;
       dismiss(root.contains(event.target) || event.target === host);
     }
     function escape(event) {
@@ -461,6 +494,7 @@
     desktopQuery?.addEventListener?.("change", switchLayout);
     doc.addEventListener?.("click", outside);
     unbind = () => {
+      closeMobile();
       desktopQuery?.removeEventListener?.("change", switchLayout);
       doc.removeEventListener?.("click", outside);
       doc.removeEventListener?.("keydown", escape, true);

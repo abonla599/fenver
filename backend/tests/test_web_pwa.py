@@ -3701,7 +3701,7 @@ def test_the_update_card_stays_out_of_the_stack():
     """
     js = _js()
     assert 'Layers.open("update"' not in js, "卡片进栈了：被顶掉也会写下「今天问过了」"
-    assert 'const YIELDS = ["sidebar", "attachMenu"]' in _js("layers.js"), \
+    assert 'const YIELDS = ["sidebar", "attachMenu", "homePreview"]' in _js("layers.js"), \
         "让位层名单改了：这条锁与 app.js 里那段理由必须同时改，否则注释与代码各说一遍"
     assert "hideUpdateSheet" in _handler_of(js, "updateLaterBtn"), "「稍后」不再走那份收尾：日期戳没人写"
 

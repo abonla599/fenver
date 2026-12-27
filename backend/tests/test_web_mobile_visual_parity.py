@@ -421,6 +421,8 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         assert all(a["x"] + a["width"] < b["x"] for a, b in zip(boxes, boxes[1:]))
                         assert boxes[-1]["x"] + boxes[-1]["width"] <= form["x"] + form["width"] + 1
                     page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-home-expanded.png"))
+                    if not desktop and color == "dark":
+                        check_mobile_preview(page, playwright.expect, tmp_path, engine, width)
                     action = page.locator(".home-deck-action").first
                     # A current draft must never be silently replaced by a card.
                     page.locator("#input").fill("请保留草稿")
@@ -433,7 +435,9 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         playwright.expect(deck).to_have_attribute("data-expanded", "true")
                         assert page.locator("#input").input_value() == page.locator(".home-deck-prompt").first.text_content()
                     else:
-                        action.click()
+                        cards.first.locator(".home-deck-preview").press("Enter")
+                        playwright.expect(action).to_have_text("填入建议")
+                        action.tap()
                         playwright.expect(deck).to_have_attribute("data-expanded", "false")
                     playwright.expect(page.locator("#input")).to_be_focused()
                     assert len(page.locator("#input").input_value()) > 20
@@ -589,7 +593,7 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
             check_deck_motion(page)
             page.locator(".home-deck-compact").tap()
             page.locator(".home-deck-collapse").wait_for()
-            assert page.locator(".home-deck-preview").first.is_hidden()
+            check_mobile_preview(page, playwright.expect, tmp_path, engine, 1280)
             assert not unexpected and writes == [("POST", "/v1/sessions")]
             context.close()
 
@@ -618,6 +622,52 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                 context.close()
         finally:
             browser.close()
+
+
+def check_mobile_preview(page, expect, tmp_path, engine, width):
+    trigger = page.locator(".home-deck-preview").first
+    selected = page.locator(".home-deck-card.previewing")
+    editor = page.locator("#input")
+    body = {"x": 35, "y": 26}
+    # A native scroll or sideways drag can still produce a compatibility click.
+    trigger.evaluate("""el => {
+        const fire = (name, x) => {
+            const touch = {identifier: 7, clientX: x, clientY: 30};
+            const event = new Event(name, {bubbles: true, cancelable: true});
+            el.dispatchEvent(Object.assign(event, {
+                touches: name === 'touchend' ? [] : [touch], changedTouches: [touch]}));
+        };
+        fire('touchstart', 30);
+        fire('touchmove', 54);
+        fire('touchend', 54);
+        el.dispatchEvent(new MouseEvent('click', {bubbles: true, detail: 1}));
+    }""")
+    expect(selected).to_have_count(0)
+    trigger.tap(position=body)
+    expect(selected).to_have_count(1)
+    expect(trigger).to_have_attribute("aria-pressed", "true")
+    expect(selected.locator(".home-deck-description")).to_have_text(
+        page.locator(".home-deck-prompt").first.text_content())
+    expect(editor).to_have_value("")
+    page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-focus.png"))
+    if width == 390:
+        page.set_viewport_size({"width": 844, "height": 390})
+        expect(selected).to_be_visible()
+        page.set_viewport_size({"width": 390, "height": 844})
+    page.go_back()
+    expect(selected).to_have_count(0)
+    trigger.press("Enter")
+    expect(selected).to_have_count(1)
+    page.keyboard.press("Escape")
+    expect(selected).to_have_count(0)
+    expect(trigger).to_be_focused()
+    trigger.tap(position=body)
+    page.locator(".home-deck-heading h2").tap()
+    expect(selected).to_have_count(0)
+    trigger.tap(position=body)
+    trigger.tap(position=body)
+    expect(selected).to_have_count(0)
+    expect(editor).to_have_value("")
 
 
 def check_desktop_deck(page, width, height, expect, tmp_path, engine, color):

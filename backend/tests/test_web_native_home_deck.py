@@ -117,6 +117,11 @@ assert.equal(root.dataset.expanded,"false");
 compact.onclick();
 assert.equal(root.dataset.expanded,"true");
 assert.equal(compact.hidden,true);
+const body=find(root,"home-deck-preview");
+body.onclick();
+assert.equal(body.attrs["aria-pressed"],"true");
+assert.equal(input.value,""); assert.equal(input.event,undefined);
+assert.equal(find(root,"home-deck-description").textContent,find(root,"home-deck-prompt").textContent);
 assert.equal(main.classList.contains("native-home-expanded"),true);
 for(const condition of ["text","attachment","upload","reply","unready"]){
   input.value=condition==="text"?"draft":"";
@@ -137,7 +142,10 @@ assert.deepEqual(input.selection,[input.value.length,input.value.length]);
 assert.equal(root.dataset.expanded,"false");
 assert.equal(main.classList.contains("native-home-expanded"),false);
 // Stale old account/session controls do nothing, even if the stale DOM remains attached.
-input.value=""; compact.onclick();owner="B"; authGen++;
+input.value=""; compact.onclick();
+sid="two";body.onclick();assert.equal(body.attrs["aria-pressed"],"false");
+sid="one";owner="B"; authGen++;
+body.onclick();assert.equal(body.attrs["aria-pressed"],"false");
 action.onclick(); assert.equal(input.value,"");
 const newer=emptyState(); assert.equal(newer.dataset.expanded,"false");
 const newCompact=find(newer,"home-deck-compact"),newAction=find(newer,"home-deck-action");

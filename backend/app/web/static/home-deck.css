@@ -415,3 +415,24 @@
   justify-content: center;
   max-height: 100px;
 }
+
+/* The selected surface supplies its own touch feedback. */
+.native-home-deck[data-desktop="false"] .home-deck-preview {
+  -webkit-tap-highlight-color: transparent;
+}
+/* Keep the mobile preview in the tapped card, above its separate action. */
+.native-home-deck[data-desktop="false"] .home-deck-card,
+.native-home-deck[data-desktop="false"] .home-deck-action {
+  position: relative;
+}
+.native-home-deck[data-desktop="false"] .home-deck-cards:has(.previewing) {
+  grid-auto-rows: auto;
+}
+.native-home-deck[data-desktop="false"] .previewing .home-deck-description {
+  color: var(--fv-text);
+}
+.native-home-deck[data-desktop="false"] .previewing .home-deck-title::after {
+  content: "×";
+  margin-left: auto;
+  font-size: 1.25rem;
+}
