@@ -347,15 +347,26 @@ def test_handler_landing_after_suspend_is_epoch_guarded():
     body = _block(c, anchor)
     assert "live && drawerCurrent() && actionEpoch == sessionEpoch" in body
     assert "card.sid == sessionId" in body
-    assert body.count("applyHistoryMutation(") >= 3
-    for marker, end in (("onSaveEdit = {", "reactionPending ="), ("onDelete = {", "onRegen ="), ("onRegen = {", "onFeedback =")):
-        action = body.split(marker, 1)[1].split(end, 1)[0]
-        assert "requestIdentity == Prefs.requestIdentity()" in action and "currentRow()" in action
-        assert "runScope.current()" in action
-        assert "applyHistoryMutation(" in action
+    # User edit has no verified server route yet; keep its release blocker
+    # in the dedicated user-edit contract. Delete retains the same scope.
+    delete = body.split("onDelete = {", 1)[1].split("onRegen =", 1)[0]
+    assert "requestIdentity == Prefs.requestIdentity()" in delete and "currentRow()" in delete
+    assert "runScope.current()" in delete and "applyHistoryMutation(" in delete
+    retry = body.split("onRegen = {", 1)[1].split("onRequestReplacement =", 1)[0]
+    assert "retryOffer === offer && editableRow()" in retry
+    replacement = body.split("onReplaceAnswer = {", 1)[1].split("feedbackAvailable =", 1)[0]
+    assert "replacementOffer === answered && replacementRow()" in replacement
+    assert "replaceAnswered(answered, answered.lease.ref, ::currentRow)" in replacement
+    request = _block(c, "suspend fun requestReplacementMenu(")
+    assert "replacementRead === lease" in request and "fixed.current() && turnScope() == route" in request
+    assert "if (!selected() || historyRows() != snapshot)" in request
+    replace = _block(c, "fun replaceAnswered(")
+    assert "fixed.current() && turnScope() == route" in replace and "routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()" in replace
+    assert replace.index("Api.getMessageMetadata(sid, fixed)") < replace.index("if (!selected() || historyRows() != offer.snapshot)") < replace.index("confirmedAnswerReplacementRows(") < replace.index("messages = rows")
+    assert "if (released && routeCurrent()" in replace
     mutation = _block(c, "suspend fun applyHistoryMutation(")
     assert mutation.index("if (!persist(next, runScope)) return false") < mutation.index("if (!stillHere() || !outgoingPreflight.canPublish", mutation.index("persist(next, runScope)")) < mutation.index("publish()")
-    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
+    assert "streamInto(" not in mutation and "persist(" not in replace
     fb = _block(c, "fun sendFeedback(rendered: UiMsg, rating: Int) {")
     assert "navigation.capture()" in fb and "captureModelFeedback(" in fb
     assert "target.current(messages, Prefs.requestIdentity(), navigation.capture())" in fb

@@ -48,8 +48,17 @@ def test_proven_disagreement_blocks_all_history_replacements_and_sends():
     assert "!historyWritesBlocked()" in send
     assert "!awaitingReplySync && !historyWritesBlocked()" in UI  # editableRow gate
     regen = UI.split("onRegen = {", 1)[1].split("onFeedback =", 1)[0]
-    assert "if (!allowHistoryWrite()) return@launch" in regen
-    assert "applyHistoryMutation(keep, requestIdentity, runScope, ::stillHere" in regen
+    assert "retryOffer === offer && editableRow()" in regen
+    assert "replaceAnswered(answered, answered.lease.ref, ::currentRow)" in regen
+    v1 = UI.split("fun retryUnanswered(", 1)[1].split("fun replaceAnswered(", 1)[0]
+    v2 = UI.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
+    for route in (v1, v2):
+        assert "!allowHistoryWrite()" in route
+        assert "outgoingPreflight.lockHistoryAfterMutation(ticket)" in route
+        assert "persist(" not in route and "streamInto(" not in route
+    assert "historyRows() != offer.snapshot" in v2
+    assert v2.index("confirmedAnswerReplacementRows(") < v2.index("messages = rows")
+    assert "if (rows == null)" in v2 and "historyWriteStatus()" in v2
     mutation = UI.split("suspend fun applyHistoryMutation(", 1)[1].split("/* app.js stop()", 1)[0]
     assert "if (!persist(next, runScope)) return false" in mutation
     assert "outgoingPreflight.lockHistoryAfterMutation(operation)" in mutation

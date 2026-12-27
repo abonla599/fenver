@@ -126,14 +126,28 @@ def assert_generation_scope(chat):
     create = chat.split("suspend fun ensureSession(", 1)[1].split("/* app.js pullFromHistory", 1)[0]
     assert create.count("if (!requestCurrent() || !navigation.current(") >= 3
     assert "requestCurrent() && navigation.current(createdTicket, ::identityCurrent)" in create
-    for begin, end in (("onSaveEdit = {", "reactionPending ="), ("onRegen = {", "onFeedback =")):
-        action = chat.split(begin, 1)[1].split(end, 1)[0]
-        assert action.index("val requestIdentity = Prefs.requestIdentity()") < action.index("applyHistoryMutation(")
-        assert action.count("Prefs.requestIdentity()") >= 2
-        assert "runScope.current()" in action
+    # User edits remain unimplemented, not an ordinary-send fallback.
+    delete = chat.split("onDelete = {", 1)[1].split("onRegen =", 1)[0]
+    assert delete.index("val requestIdentity = Prefs.requestIdentity()") < delete.index("applyHistoryMutation(")
+    assert delete.count("Prefs.requestIdentity()") >= 2
+    assert "runScope.current()" in delete
+    read = chat.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
+    assert read.index("val fixed = Api.messageScope(identityId, navigationServer)") < read.index("Api.getMessageMetadata(route.sessionId, fixed)")
+    assert "identity != catalogIdentity" in read
+    assert "replacementRead === lease" in read and "drawerCurrent() && fixed.current() && turnScope() == route" in read
+    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected)" in read
+    replace = chat.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
+    assert replace.index("val fixed = Api.messageScope(identityId, navigationServer)") < replace.index("outgoingPreflight.reserve(route")
+    assert "identity != catalogIdentity" in replace
+    assert "job.isActive && drawerCurrent() && fixed.current() && turnScope() == route" in replace
+    assert "fun selected() = routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()" in replace
+    assert replace.index("Api.answerReplacement.prepare(sid, grant, fixed, ::selected)") < replace.index("call.readTerminal") < replace.index("Api.getMessageMetadata(sid, fixed)")
+    assert "if (!selected() || historyRows() != offer.snapshot)" in replace
+    assert "if (released && routeCurrent()" in replace
+    assert "persist(" not in replace and "streamInto(" not in replace
     mutation = chat.split("suspend fun applyHistoryMutation(", 1)[1].split("/* app.js stop()", 1)[0]
     assert mutation.index("outgoingPreflight.reserve(turnScope()") < mutation.index("persist(next, runScope)")
-    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
+    assert "streamInto(" not in mutation
 
 
 def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
@@ -148,6 +162,10 @@ def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
         ("settledScope.renewal?.identity == requestIdentity && settledScope.current()", "settledScope.current()"),
         ("persist(messages, settledScope) && mine()", "persist(messages)"),
         ("refreshMessageMetadata(scopedRead = settledScope)", "refreshMessageMetadata()"),
+        ("job.isActive && drawerCurrent() && fixed.current() && turnScope() == route", "job.isActive && drawerCurrent()"),
+        ("Api.answerReplacement.readEligibility(detail, fixed, ::selected)", "Api.answerReplacement.readEligibility(detail, fixed) { true }"),
+        ("if (!selected() || historyRows() != offer.snapshot)", "if (false)"),
+        ("if (released && routeCurrent()", "if (released"),
     ):
         assert before in CHAT
         with pytest.raises((AssertionError, ValueError)):

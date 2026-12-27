@@ -115,7 +115,11 @@ def test_parent_composition_reads_never_touch_stream_text_directly():
     assert "StreamingBubble(streamText.orEmpty()" in code, \
         "streamText 的读取没挪进 item 体内：气泡拿不到最新快照"
     assert "(!busy && !streamVisible)" in code, "空态英雄的闸门没换派生量"
-    assert "(!live || !streamVisible)" in code, "isLastAssistant 的判据没换派生量"
+    # v2 server-confirmed action uses derived stream visibility, not a
+    # local last-assistant heuristic or direct token state.
+    replace_row = code.split("fun replacementRow(): Boolean =", 1)[1].split("MessageRow(", 1)[0]
+    assert "!streamVisible" in replace_row and "streamText" not in replace_row
+    assert "replacementOffer?.takeIf" in replace_row and "it.grant.assistantRef == m.messageRef" in replace_row
     assert "busy || streamVisible" in code, "streaming 标记没换派生量"
     # streamText == null 这一读法只许活在两条 effect 的协程体内（落定判据/跟随条件），
     # 把这两块摘掉后，剩下的（组合期）文本里不许再出现这一读。

@@ -1,6 +1,7 @@
 package xyz.fenever.assistant.nativeapp
 
 import org.junit.Assert.*
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Test
 import xyz.fenever.assistant.nativeapp.ui.*
 
@@ -19,6 +20,23 @@ class TaskResultHistoryTest {
     private val result2 = StoredMessage("assistant", "result two", message_id = ref2,
         message_ref = ref2, task_result_id = tid2)
     private val snapshot = listOf(user, answer)
+
+    @Test fun unansweredRetrySkipsOnlyVerifiedEvents() {
+        val route = TaskResultScope("owner", tid1)
+        val eventRef = checkNotNull(route.expectedRef(tid2))
+        val event = result2.copy(message_ref = eventRef, message_id = eventRef)
+        val question = serverUser.copy(message_ref = tid2, source_provider_id = JsonPrimitive("fixture-provider"))
+        fun receipt(vararg rows: StoredMessage): String? {
+            projectCanonicalHistory(rows.toList(), route)
+            return SessionDetail(session_id = tid1, messages = rows.toList()).apply {
+                historyRevision = "a".repeat(64)
+                retrySession = tid1
+            }.retryRef()
+        }
+        assertEquals(tid2, receipt(question, event))
+        assertNull(receipt(question, serverAnswer, event))
+        assertThrows(CanonicalHistoryIntegrityException::class.java) { receipt(question, result2) }
+    }
 
     @Test fun serverUuid5ProtocolVectorsAreScopeBound() {
         // Independent Python-side uuid.uuid5 namespace + JSON fixtures.

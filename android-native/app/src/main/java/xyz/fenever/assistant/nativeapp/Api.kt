@@ -85,11 +85,16 @@ internal class MessageScope(val owner: String, val server: String,
                                        val reply_user_ref: String? = null,
                                        val automation_id: String? = null,
                                        val automation_event_id: String? = null,
-                                       val created_at: String? = null)
+                                       val created_at: String? = null,
+                                       val source_provider_id: JsonElement? = null,
+                                       val upload_ids: JsonElement? = null,
+                                       val memory_ids: JsonElement? = null)
 @Serializable data class SessionDetail(val session_id: String = "", val title: String = "新对话",
                                        val created_at: String = "", val model: String = "",
                                        val messages: List<StoredMessage> = emptyList()) {
     @kotlinx.serialization.Transient internal var historyRevision: String? = null
+    @kotlinx.serialization.Transient internal var retrySession: String? = null
+    @kotlinx.serialization.Transient internal var replacementSession: String? = null
 }
 /* 模型卡字段。思考参数带默认值；旧服务端 /v1/models 可能不含这些键，缺省必须解得开、且不能
  * 替服务端说话：默认态只能是「不支持思考 + 改不动」。这与 Done.usage 同一容错纪律
@@ -262,7 +267,7 @@ object Api {
     private suspend fun call(path: String, method: String = "GET", body: String? = null,
                              tokenOverride: String? = null,
                              expectedIdentity: RenewalIdentity? = null,
-                             revision: ((String?) -> Unit)? = null): String {
+                             revision: ((HistoryHeaders) -> Unit)? = null): String {
         // Capture before dispatch. A 401 may heal only the original request's
         // identity, never the account selected while the old response was in flight.
         if (expectedIdentity != null && Prefs.requestIdentity() != expectedIdentity)
@@ -346,7 +351,7 @@ object Api {
 
     private suspend fun callOnce(path: String, method: String, body: String?,
                                  origin: String, token: String, scope: RenewalScope?,
-                                 current: (RenewalScope?) -> Boolean, revision: (String?) -> Unit): String =
+                                 current: (RenewalScope?) -> Boolean, revision: (HistoryHeaders) -> Unit): String =
         withContext(Dispatchers.IO) {
             if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
             val rb = Request.Builder().url(origin.trimEnd('/') + path).apply {
@@ -406,7 +411,7 @@ object Api {
     /* Existing idempotent metadata GET network retry, fixed origin and token.
      * HTTP 401 is handled only by call(), not by this retry loop. */
     private fun getMeta(req: Request, scope: RenewalScope?,
-                        current: (RenewalScope?) -> Boolean, revision: (String?) -> Unit): String {
+                        current: (RenewalScope?) -> Boolean, revision: (HistoryHeaders) -> Unit): String {
         var last: java.io.IOException? = null
         for (attempt in 0 until 2) {
             if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
@@ -415,7 +420,7 @@ object Api {
                     val text = res.body?.string() ?: ""
                     if (!res.isSuccessful) throw ApiException(res.code, failDetail(text, res.code))
                     if (scope != null) SessionRenew.noteExpiry(scope, res.header("X-Token-Expires-In"), res.code)
-                    revision(res.historyRevision())
+                    revision(res.historyHeaders())
                     return text
                 }
             } catch (e: java.io.IOException) {
@@ -483,8 +488,10 @@ object Api {
         call("/v1/auth/logout", "POST", "{}", tokenOverride, expectedIdentity)
     }
 
-    // Dormant explicit regeneration transport. No ordinary stream fallback/UI caller.
+    // Dedicated unanswered-user retry only.
     internal val regeneration = RegenerationApi(client)
+    // Dormant answered replacement, separate capability and one-use grant.
+    internal val answerReplacement = AnswerReplacementApi(client)
 
     // ---------- 会话 ----------
     // Preserve public and scoped entry points; SessionApi owns only the wire shapes.
@@ -499,9 +506,13 @@ object Api {
     internal suspend fun createSession(model: String?, identity: RenewalIdentity): SessionDetail =
         sessionApi.createSession(model, identity)
     internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail {
-        var revision: String? = null
+        var revision: HistoryHeaders? = null
         val text = call("/v1/sessions/" + enc(id), expectedIdentity = identity, revision = { revision = it })
-        return json.decodeFromString<SessionDetail>(text).also { it.historyRevision = revision }
+        return json.decodeFromString<SessionDetail>(text).also {
+            it.historyRevision = revision?.revision
+            it.retrySession = revision?.retrySession
+            it.replacementSession = revision?.replacementSession
+        }
     }
     internal fun messageScope(owner: String, server: String): MessageScope {
         val capture = Prefs.requestCapture()
@@ -514,7 +525,7 @@ object Api {
                                        scope: MessageScope): String = messageExchange(path, body, method, scope, null)
 
     private suspend fun messageExchange(path: String, body: String?, method: String, scope: MessageScope,
-                                        revision: ((String?) -> Unit)?): String {
+                                        revision: ((HistoryHeaders) -> Unit)?): String {
         if (ScopedMetadataRead.admits(path, body, method)) {
             val metadata = try {
                 withContext(Dispatchers.IO) {
@@ -525,7 +536,7 @@ object Api {
             }
             if (!scope.current()) throw ApiException(409, "账号或服务器已变化，请刷新会话。")
             if (metadata.code !in 200..299) throw ApiException(metadata.code, failDetail(metadata.text, metadata.code))
-            revision?.invoke(metadata.revision)
+            revision?.invoke(metadata.headers)
             return metadata.text
         }
         val response = try {
@@ -608,9 +619,13 @@ object Api {
     }
 
     internal suspend fun getMessageMetadata(id: String, scope: MessageScope): SessionDetail {
-        var revision: String? = null
+        var revision: HistoryHeaders? = null
         val text = messageExchange("/v1/sessions/" + enc(id), null, "GET", scope) { revision = it }
-        return json.decodeFromString<SessionDetail>(text).also { it.historyRevision = revision }
+        return json.decodeFromString<SessionDetail>(text).also {
+            it.historyRevision = revision?.revision
+            it.retrySession = revision?.retrySession
+            it.replacementSession = revision?.replacementSession
+        }
     }
 
     internal suspend fun followUpSuggestions(sessionId: String, messageRef: String,

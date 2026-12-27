@@ -193,6 +193,11 @@ import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.HistoryRevision
+import xyz.fenever.assistant.nativeapp.RegenerationCall
+import xyz.fenever.assistant.nativeapp.AnswerReplacementCall
+import xyz.fenever.assistant.nativeapp.AnswerReplacementIntent
+import xyz.fenever.assistant.nativeapp.SessionDetail
+import xyz.fenever.assistant.nativeapp.retryRef
 import xyz.fenever.assistant.nativeapp.ReplyTarget
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
@@ -804,8 +809,102 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // switchSession：getSession 拉全量消息（含服务端留存的附件条目）
     val history = remember(navigationStore) { HistoryRevision<UiMsg>() }
+    var retryOffer by remember(navigationStore) { mutableStateOf<HistoryRevision.Retry?>(null) }
+    var retryActive by remember(navigationStore) { mutableStateOf<Pair<TurnTicket, RegenerationCall>?>(null) }
+    var retryStop by remember(navigationStore) { mutableStateOf<RegenerationCall?>(null) }
+    var replacementCapability by remember(navigationStore) { mutableStateOf<TurnScope?>(null) }
+    var replacementRead by remember(navigationStore) { mutableStateOf<AnswerReplacementMenuLease?>(null) }
+    var replacementOffer by remember(navigationStore) { mutableStateOf<AnsweredReplacementOffer?>(null) }
+    var replacementActive by remember(navigationStore) { mutableStateOf<Pair<TurnTicket, AnswerReplacementCall>?>(null) }
+    var replacementStop by remember(navigationStore) { mutableStateOf<AnswerReplacementCall?>(null) }
+    DisposableEffect(navigationStore, sessionId, sessionEpoch) {
+        val route = turnScope()
+        onDispose {
+            retryActive?.takeIf { it.first.scope == route }?.second?.retire()
+            replacementActive?.takeIf { it.first.scope == route }?.second?.retire()
+            if (replacementRead?.route == route) replacementRead = null
+            if (replacementOffer?.lease?.route == route) replacementOffer = null
+            if (replacementCapability == route) replacementCapability = null
+        }
+    }
     fun historyRows() = messages.filterNot { it.transient }.map {
         it.copy(feedback = null, traceExpanded = false)
+    }
+
+    fun retireReplacementMenu() {
+        replacementRead = null
+        replacementOffer = null
+    }
+    fun dismissReplacementMenu(menuToken: Any) {
+        if (replacementRead?.menuToken === menuToken) replacementRead = null
+        if (replacementOffer?.lease?.menuToken === menuToken) replacementOffer = null
+    }
+
+    // Only a long-pressed assistant on an advertised session can request
+    // eligibility. Refresh the canonical history and ask the real owner/revision
+    // endpoint; no local row order is a permission. No paid request here.
+    suspend fun requestReplacementMenu(menuToken: Any, localId: Long, ref: String,
+                                       stillHere: () -> Boolean) {
+        val route = turnScope()
+        if (replacementCapability != route || !stillHere() || !foreground ||
+            !drawerCurrent() || !allowHistoryWrite() || busy || preparingSend || streamVisible ||
+            awaitingReplySync || sessionLoading || reactionsPending.isNotEmpty() ||
+            messages.any { it.transient || it.localSend != null }) return
+        val fixed = Api.messageScope(identityId, navigationServer)
+        val identity = fixed.renewal?.identity ?: return
+        if (!fixed.current() || identity != catalogIdentity) return
+        val job = coroutineContext[Job]!!
+        val lease = AnswerReplacementMenuLease(route, localId, ref, menuToken)
+        replacementRead = lease
+        replacementOffer = null
+        retryOffer = null
+        val read = history.beginRead()
+        val snapshot = historyRows()
+        val visibleAtRead = messages.filterNot { it.transient }
+        fun selected() = job.isActive && replacementRead === lease && stillHere() && foreground &&
+            drawerCurrent() && fixed.current() && turnScope() == route && !busy && !preparingSend &&
+            !streamVisible && !awaitingReplySync && !sessionLoading && reactionsPending.isEmpty() &&
+            outgoingPreflight.activeTicket == null
+        try {
+            val detail = Api.getMessageMetadata(route.sessionId, fixed)
+            if (!selected() || historyRows() != snapshot) return
+            val taskScope = TaskResultScope(fixed.owner, route.sessionId)
+            if (!replacementCanonicalSnapshotMatches(detail, snapshot, taskScope)) {
+                // An exact-scope but disagreeing read is not authority to
+                // replace the visible transcript or retarget its metadata.
+                val comparison = reconcileMessageMetadata(visibleAtRead, messages, detail.messages, taskScope)
+                if (comparison is MetadataReconciliation.Conflict) {
+                    metadataRefreshBlocked = true
+                    historyWriteStatus()
+                    messages = comparison.rows
+                    composerVm.reply.clearCurrent(currentQuoteOrigin())
+                }
+                // A newly arrived verified task/event alone is not a conflict;
+                // leave it to the idle authoritative metadata reconciliation.
+                return
+            }
+            retryOffer = history.reconcile(read, identity, route.sessionId, route.epoch,
+                snapshot, detail.historyRevision, detail.retryRef())
+            replacementCapability = route.takeIf { detail.replacementSession == route.sessionId &&
+                detail.historyRevision != null }
+            if (replacementCapability != route || !history.ready(identity, route.sessionId, route.epoch, snapshot))
+                return
+            val receipt = Api.answerReplacement.readEligibility(detail, fixed, ::selected) ?: return
+            if (!selected() || historyRows() != snapshot || !receipt.eligible ||
+                receipt.assistantRef != ref || snapshot.none { it.localId == localId &&
+                    it.messageRef == receipt.assistantRef && it.role == "assistant" && !it.isServerEvent } ||
+                snapshot.none { it.role == "user" && it.messageRef == receipt.userRef }) return
+            val grant = history.bindReplacement(read, identity, route.sessionId, route.epoch,
+                snapshot, receipt) ?: return
+            replacementOffer = AnsweredReplacementOffer(lease, grant, detail, snapshot)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A missing capability, stale proof or network failure only hides
+            // the optional action. Other long-press actions stay available.
+        } finally {
+            if (replacementRead === lease) replacementRead = null
+        }
     }
 
     fun openSession(id: String) {
@@ -820,11 +919,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         Prefs.lastSessionId = id
         editingLocalId = null; editingDraft = null
         // Correct original generation and preserve confirmed-401 recovery.
+        retryOffer = null
+        retireReplacementMenu()
+        replacementCapability = null
         val read = history.beginRead()
         var revision: String? = null
+        var retryRef: String? = null
+        var replacementAdvertised = false
         val repository = SessionReadRepository<UiMsg> { request ->
             val d = Api.getSession(request.sessionId, catalogIdentity)
             revision = d.historyRevision
+            retryRef = d.retryRef()
+            replacementAdvertised = d.replacementSession == request.sessionId && revision != null
             SessionReadResult(d.session_id, projectCanonicalHistory(d.messages,
                 TaskResultScope(catalogIdentity.owner, request.sessionId)))
         }
@@ -834,8 +940,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // A read begun while a PUT is pending cannot settle that operation.
                     if (mayResolveMutationLock && drawerCurrent() &&
                         navigation.current(ticket, ::identityCurrent)) {
-                        history.reconcile(read, catalogIdentity, id, ticket.epoch, historyRows(), revision)
+                        retryOffer = history.reconcile(read, catalogIdentity, id, ticket.epoch, historyRows(), revision, retryRef)
                         val current = turnScope()
+                        replacementCapability = current.takeIf { replacementAdvertised &&
+                            history.ready(catalogIdentity, id, ticket.epoch, historyRows()) }
                         outgoingPreflight.resolveHistory(current, current, id, verifiedSettled = true)
                     }
                     followUps.recordReopened(id, ticket.epoch, messages.lastOrNull())
@@ -1088,6 +1196,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (list === messages) return true
         val ticket = navigation.capture()
         val identity = messageScope.renewal?.identity ?: return false
+        retryOffer = null
+        retireReplacementMenu()
+        replacementCapability = null
         val permit = history.consume(identity, ticket.sessionId, ticket.epoch, historyRows()) ?: return false
         val writeScope = MessageScope(messageScope.owner, messageScope.server, messageScope.renewal, permit)
         return try {
@@ -1145,6 +1256,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val requestScope = canonicalReplyScope ?: scopedRead ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
+        retryOffer = null
+        retireReplacementMenu()
+        replacementCapability = null
         val read = history.beginRead()
         val detail = try {
             Api.getMessageMetadata(sid, requestScope)
@@ -1169,7 +1283,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     rows[i].copy(localId = canonical[i].localId, localSend = null) == canonical[i]
                 }
             }
-            history.reconcile(read, readIdentity, sid, epoch, rows, revision)
+            retryOffer = history.reconcile(read, readIdentity, sid, epoch, rows, revision, detail.retryRef())
+            replacementCapability = turnScope().takeIf { detail.replacementSession == sid &&
+                revision != null && history.ready(readIdentity, sid, epoch, rows) }
         }
         // A quoted turn is already persisted by the server, including attachment text.
         // Take canonical history directly rather than replacing it with the local approximation.
@@ -1241,7 +1357,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             navigation.current(pollTicket, ::identityCurrent) && !sessionLoading &&
             outgoingPreflight.activeTicket == null && !busy && !preparingSend && !streamVisible &&
             !awaitingReplySync && !historyWritesBlocked() && reactionsPending.isEmpty() &&
-            editingLocalId == null && settingsPage == null
+            editingLocalId == null && settingsPage == null && replacementRead == null && replacementOffer == null
         while (true) {
             delay(8_000)
             if (!hostCurrent() || !navigation.current(pollTicket, ::identityCurrent)) break
@@ -1845,11 +1961,165 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         return prelaunch.started
     }
 
-    /** One existing PREPARING reservation excludes both write and paid send.
-     * A confirmed edit/regen hands the same ticket to the stream boundary. */
+    // Regeneration never writes the transcript. Only a new canonical GET
+    // publishes an answer. A transport failure leaves the original rows locked.
+    fun retryUnanswered(offer: HistoryRevision.Retry, ref: String) {
+        if (retryOffer !== offer || !foreground || !drawerCurrent() || !allowHistoryWrite() || awaitingReplySync ||
+            busy || preparingSend || streamVisible || reactionsPending.isNotEmpty() ||
+            sessionLoading || messages.any { it.transient || it.localSend != null }) return
+        val route = turnScope()
+        val sid = route.sessionId
+        val fixed = Api.messageScope(identityId, navigationServer)
+        if (!fixed.current() || fixed.renewal?.identity != catalogIdentity) return
+        val ticket = outgoingPreflight.reserve(route, historyReady = true, foreground = true) ?: return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val job = coroutineContext[Job]!!
+            fun selected() = job.isActive && drawerCurrent() && turnScope() == route
+            var operation: RegenerationCall? = null
+            var settled = false
+            try {
+                val grant = history.consumeRetry(offer, catalogIdentity, sid, route.epoch, historyRows(), ref)
+                    ?: return@launch
+                retryOffer = null
+                retireReplacementMenu()
+                replacementCapability = null
+                val call = Api.regeneration.prepare(sid, grant, fixed, ::selected)
+                operation = call
+                if (!outgoingPreflight.lockHistoryAfterMutation(ticket)) return@launch
+                retryActive = ticket to call
+                relayQueue.pause(queueKeyOf(sid))
+                setStatus("正在重试未回答的消息…")
+                val terminal = withContext(Dispatchers.IO) {
+                    call.readTerminal {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (selected() && fixed.current()) retryStop = call
+                        }
+                    }
+                }
+                if (selected() && fixed.current()) {
+                    settled = true
+                    setStatus(if (terminal == "cancelled") "已停止生成，正在核对会话。" else "")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (selected()) setStatus(when ((e as? ApiException)?.status) {
+                    410 -> "重试已过期，请重新打开会话。"
+                    409 -> "会话已变化，请重新打开会话。"
+                    404 -> "当前服务不支持重试，请重新打开会话。"
+                    else -> "重试结果未确认，请重新打开会话。"
+                }, true)
+            } finally {
+                operation?.retire()
+                if (retryActive?.first == ticket) { retryActive = null; retryStop = null }
+                outgoingPreflight.abandonPreparation(ticket)
+                if (settled && selected() && fixed.current()) openSession(sid)
+            }
+        }
+    }
+
+    /** A separate paid v2 operation. Keep the old answer on screen while
+     * generating, on cancel/failure or any unknown terminal. Only a confirmed
+     * fresh canonical GET can publish a replacement. */
+    fun replaceAnswered(offer: AnsweredReplacementOffer, ref: String, stillHere: () -> Boolean) {
+        if (replacementOffer !== offer || !stillHere() || !foreground || !drawerCurrent() ||
+            !allowHistoryWrite() || awaitingReplySync || busy || preparingSend || streamVisible ||
+            sessionLoading || reactionsPending.isNotEmpty() || editingLocalId != null ||
+            messages.any { it.transient || it.localSend != null } || historyRows() != offer.snapshot ||
+            offer.lease.ref != ref || offer.lease.route != turnScope()) return
+        val route = turnScope()
+        val sid = route.sessionId
+        val fixed = Api.messageScope(identityId, navigationServer)
+        val identity = fixed.renewal?.identity ?: return
+        if (!fixed.current() || identity != catalogIdentity) return
+        val ticket = outgoingPreflight.reserve(route, historyReady = true, foreground = true) ?: return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val job = coroutineContext[Job]!!
+            fun routeCurrent() = job.isActive && drawerCurrent() && fixed.current() && turnScope() == route
+            fun selected() = routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()
+            var operation: AnswerReplacementCall? = null
+            var confirmed: Pair<Long, SessionDetail>? = null
+            var cancelled = false
+            try {
+                if (!selected()) return@launch
+                val grant = history.consumeReplacement(offer.grant, identity, sid, route.epoch,
+                    historyRows(), ref) ?: return@launch
+                retireReplacementMenu()
+                replacementCapability = null
+                retryOffer = null
+                val call = Api.answerReplacement.prepare(sid, grant, fixed, ::selected)
+                operation = call
+                if (call.target.baseRevision != offer.before.historyRevision ||
+                    !outgoingPreflight.lockHistoryAfterMutation(ticket)) return@launch
+                replacementActive = ticket to call
+                relayQueue.pause(queueKeyOf(sid))
+                val terminal = withContext(Dispatchers.IO) {
+                    call.readTerminal {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (selected()) replacementStop = call
+                        }
+                    }
+                }
+                if (!selected()) return@launch
+                // Stop is not available once the transport has a terminal.
+                replacementStop = null
+                if (terminal === AnswerReplacementIntent.Terminal.Unknown) {
+                    historyWriteStatus()
+                    return@launch
+                }
+                val read = history.beginRead()
+                val fresh = Api.getMessageMetadata(sid, fixed)
+                if (!selected() || historyRows() != offer.snapshot) return@launch
+                val rows = confirmedAnswerReplacementRows(offer.before, fresh, call.target, terminal,
+                    TaskResultScope(fixed.owner, sid), messages, ::selected)
+                if (rows == null) {
+                    historyWriteStatus()
+                    return@launch
+                }
+                // Unchanged rows retain local keys and presentation; new answer
+                // gets its own server identity and a new UI key.
+                messages = rows
+                confirmed = read to fresh
+                cancelled = terminal === AnswerReplacementIntent.Terminal.Cancelled
+                currentReply()?.let { quote ->
+                    if (rows.none { it.messageRef == quote.target.message_ref }) composerVm.reply.clear(quote)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (routeCurrent()) setStatus(when ((e as? ApiException)?.status) {
+                    410 -> "重新生成状态无法确认，请刷新会话。"
+                    409 -> "回答上下文已变化，请刷新会话。"
+                    404 -> "当前服务不支持安全重新生成。"
+                    else -> "重新生成结果未确认，请刷新会话。"
+                }, true)
+            } finally {
+                operation?.retire()
+                if (replacementActive?.first == ticket) {
+                    replacementActive = null
+                    replacementStop = null
+                }
+                val released = outgoingPreflight.abandonPreparation(ticket)
+                confirmed?.let { (read, fresh) ->
+                    if (released && routeCurrent() &&
+                        outgoingPreflight.resolveHistory(route, turnScope(), sid, verifiedSettled = true)) {
+                        metadataRefreshBlocked = false
+                        retryOffer = history.reconcile(read, identity, sid, route.epoch,
+                            historyRows(), fresh.historyRevision, fresh.retryRef())
+                        replacementCapability = route.takeIf { fresh.replacementSession == sid &&
+                            fresh.historyRevision != null &&
+                            history.ready(identity, sid, route.epoch, historyRows()) }
+                        setStatus(if (cancelled) "原回答已保留。" else "")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Only explicit deletion uses a whole-history write. */
     suspend fun applyHistoryMutation(next: List<UiMsg>, requestIdentity: RenewalIdentity,
                                      runScope: MessageScope, stillHere: () -> Boolean,
-                                     regenerate: Boolean, publish: () -> Unit): Boolean {
+                                     publish: () -> Unit): Boolean {
         if (!stillHere() || !drawerCurrent() || requestIdentity != catalogIdentity ||
             runScope.renewal?.identity != requestIdentity || !runScope.current() ||
             !allowHistoryWrite() || sessionId.isBlank() || reactionsPending.isNotEmpty()) return false
@@ -1868,10 +2138,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (!stillHere() || !outgoingPreflight.canPublish(operation, turnScope())) return false
             publish()
             published = true
-            if (regenerate && !streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)) {
-                if (drawerCurrent() && operation.scope == turnScope())
-                    setStatus("修改已保存，本轮生成未启动，请核对会话后再发送。", true)
-            }
             return true
         } finally {
             if (attempted && !published && outgoingPreflight.lockHistoryAfterMutation(operation)) {
@@ -3081,11 +3347,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 fun editableRow(): Boolean = currentRow() && m.role == "user" &&
                                     !m.transient && !busy && !preparingSend && reactionsPending.isEmpty() &&
                                     !streamVisible && !awaitingReplySync && !historyWritesBlocked()
+                                val offer = retryOffer?.takeIf { foreground && editableRow() &&
+                                    m.messageRef == it.ref && m.localSend == null && !sessionLoading }
+                                fun replacementRow(): Boolean = currentRow() && m.role == "assistant" &&
+                                    !m.isServerEvent && !m.transient && !busy && !preparingSend &&
+                                    !streamVisible && !awaitingReplySync && !historyWritesBlocked() &&
+                                    reactionsPending.isEmpty() && editingLocalId == null && !sessionLoading
+                                val answered = replacementOffer?.takeIf { foreground && replacementRow() &&
+                                    it.lease.route == turnScope() && it.lease.localId == m.localId &&
+                                    it.lease.ref == m.messageRef && it.grant.assistantRef == m.messageRef }
                                 MessageRow(
                                     m = m,
                                     active = live && !voice.listening && focusMessage == null,
-                                    isLastAssistant = m.role == "assistant" && !m.isServerEvent &&
-                                        index == card.msgs.lastIndex && (!live || !streamVisible),
+                                    retryUnanswered = offer != null,
+                                    replaceAnswered = answered != null,
                                     editing = live && m.role == "user" && editingLocalId == m.localId,
                                     streaming = live && (busy || preparingSend || streamVisible || awaitingReplySync || historyWritesBlocked()),
                                     seedDraft = if (live) editingDraft else null,
@@ -3098,41 +3373,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         live && drawerCurrent() && actionEpoch == sessionEpoch && card.sid == sessionId &&
                                             messages.any { it.localId == m.localId && it.attachments == m.attachments }
                                     },
-                                    onStartEdit = { if (editableRow()) { editingDraft = null; editingLocalId = m.localId } },
-                                    onCancelEdit = { if (currentRow() && m.role == "user" && editingLocalId == m.localId) { editingLocalId = null; editingDraft = null } },
-                                    onSaveEdit = { text ->
-                                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                            // 旧卡退场中：index 是快照的 index，拿它动全局
-                                            // messages 会删错行——点不动才对。
-                                            if (!editableRow() || editingLocalId != m.localId) return@launch
-                                            // persist 是挂起点；回包后编辑态、列表写入与流启动均核验发起身份与会话。
-                                            val epochAtAction = sessionEpoch
-                                            val sidAtAction = sessionId
-                                            val requestIdentity = Prefs.requestIdentity()
-                                            val runScope = Api.messageScope(identityId, navigationServer)
-                                            if (!runScope.current()) return@launch
-                                            fun stillHere() =
-                                                requestIdentity == Prefs.requestIdentity() && runScope.current() &&
-                                                epochAtAction == sessionEpoch &&
-                                                    sidAtAction == sessionId && currentRow()
-                                            val next = messages.take(index).toMutableList()
-                                            next.add(editedUserMessage(messages[index], text))
-                                            //  AC-3：先落服务端，失败就退回编辑态且草稿原样保留
-                                            // 写入结果不明时保留编辑内容，禁止自动重放。
-                                            if (!applyHistoryMutation(next, requestIdentity, runScope, ::stillHere,
-                                                    regenerate = true, publish = {
-                                                        editingLocalId = null; editingDraft = null
-                                                        messages = next
-                                                    })) {
-                                                if (stillHere()) {
-                                                    if (index <= messages.lastIndex) {
-                                                        editingLocalId = m.localId; editingDraft = text
-                                                    } else { editingLocalId = null; editingDraft = null }
-                                                }
-                                                return@launch
-                                            }
-                                        }
-                                    },
+                                    onCancelEdit = { editingLocalId = null; editingDraft = null },
+                                    onSaveEdit = { setStatus("暂不支持安全编辑，请保留原消息。", true) },
                                     reactionPending = m.messageRef?.let { reactionsPending[it] == true } ?: false,
                                     onReply = {
                                         if (currentRow() && !busy && !preparingSend && !streamVisible && !awaitingReplySync && !m.transient &&
@@ -3206,27 +3448,23 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 runScope.current() && currentRow()
                                             val next = messages.filterIndexed { i, _ -> i != index }
                                             applyHistoryMutation(next, requestIdentity, runScope, ::stillHere,
-                                                regenerate = false, publish = { messages = next })
+                                                publish = { messages = next })
                                         }
                                     },
                                     onRegen = {
-                                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                            if (!live || awaitingReplySync || !currentRow()) return@launch
-                                            if (!allowHistoryWrite()) return@launch
-                                            if (busy || preparingSend || streamVisible || m.role != "assistant" ||
-                                                m.isServerEvent || index != messages.lastIndex) return@launch
-                                            val epochAtAction = sessionEpoch
-                                            val sidAtAction = sessionId
-                                            val requestIdentity = Prefs.requestIdentity()
-                                            val runScope = Api.messageScope(identityId, navigationServer)
-                                            if (!runScope.current()) return@launch
-                                            fun stillHere() = epochAtAction == sessionEpoch &&
-                                                sidAtAction == sessionId && requestIdentity == Prefs.requestIdentity() &&
-                                                runScope.current() && currentRow()
-                                            val keep = messages.take(index)
-                                            applyHistoryMutation(keep, requestIdentity, runScope, ::stillHere,
-                                                regenerate = true, publish = { messages = keep })
-                                        }
+                                        if (offer != null && retryOffer === offer && editableRow() &&
+                                            messages.getOrNull(index)?.messageRef == offer.ref)
+                                            retryUnanswered(offer, offer.ref)
+                                    },
+                                    onRequestReplacement = { menuToken ->
+                                        val ref = m.messageRef
+                                        if (ref != null && replacementRow())
+                                            requestReplacementMenu(menuToken, m.localId, ref, ::replacementRow)
+                                    },
+                                    onDismissReplacement = ::dismissReplacementMenu,
+                                    onReplaceAnswer = {
+                                        if (answered != null && replacementOffer === answered && replacementRow())
+                                            replaceAnswered(answered, answered.lease.ref, ::currentRow)
                                     },
                                     feedbackAvailable = live && feedbackMessageShape(m) &&
                                         m.messageId in feedbackIds && !historyWritesBlocked(),
@@ -3510,6 +3748,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             onSuggestion = { text -> chooseTurnSuggestion(text) })
                     }
                     val composerFocusAtRender = homeRecommendationFocus
+                    val stopRetry = retryStop?.takeIf { retryActive?.first?.scope == turnScope() }
+                    val stopReplacement = replacementStop?.takeIf { replacementActive?.first?.scope == turnScope() }
                     val composerStopTicket = outgoingPreflight.activeTicket
                     val composerStopOwner = actions.active?.takeIf {
                         composerOwnsStop(composerStopTicket, outgoingPreflight.phase, turnScope()) &&
@@ -3568,12 +3808,41 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         // The render must still own this same live run at click time.
                         // In particular, a stale button cannot stop the next run.
                         onStop = {
-                            if (composerStopOwner != null && composerStopTicket == outgoingPreflight.activeTicket &&
+                            if (stopRetry != null && retryStop === stopRetry &&
+                                retryActive?.first?.scope == turnScope() && drawerCurrent()) {
+                                retryStop = null
+                                setStatus("正在请求停止重试…")
+                                scope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) { stopRetry.cancel() }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        if (retryActive?.second === stopRetry && drawerCurrent() &&
+                                            retryActive?.first?.scope == turnScope())
+                                            setStatus("停止请求未确认，等待服务端结果。", true)
+                                    }
+                                }
+                            } else if (stopReplacement != null && replacementStop === stopReplacement &&
+                                replacementActive?.first?.scope == turnScope() && drawerCurrent()) {
+                                replacementStop = null
+                                scope.launch {
+                                    try {
+                                        withContext(Dispatchers.IO) { stopReplacement.cancel() }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        if (replacementActive?.second === stopReplacement && drawerCurrent() &&
+                                            replacementActive?.first?.scope == turnScope())
+                                            setStatus("停止请求未确认，等待服务端结果。", true)
+                                    }
+                                }
+                            } else if (composerStopOwner != null && composerStopTicket == outgoingPreflight.activeTicket &&
                                 actions.current(composerStopOwner) &&
                                 composerOwnsStop(composerStopTicket, outgoingPreflight.phase, turnScope()))
                                 stopNow()
                         },
-                        showStop = composerStopOwner != null,
+                        showStop = stopRetry != null || stopReplacement != null || composerStopOwner != null,
                         sendLane = sendLane,
                         onSend = {
                             if (composerRenderCurrent())

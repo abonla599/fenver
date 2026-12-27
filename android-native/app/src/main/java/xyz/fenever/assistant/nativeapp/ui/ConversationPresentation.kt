@@ -46,11 +46,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -106,17 +108,20 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
  * 正在编辑时保留保存/取消，退回阅读态后不再占用消息下面的空间。 */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, editing: Boolean,
+internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
+                       replaceAnswered: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
                        showMessageTime: Boolean, copyTip: String?,
                        thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
                        thumbnailIdentity: RenewalIdentity, thumbnailEligible: Boolean,
                        thumbnailCurrent: () -> Boolean,
-                       onStartEdit: () -> Unit, onCancelEdit: () -> Unit,
+                       onCancelEdit: () -> Unit,
                        onSaveEdit: (String) -> Unit,
                        reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
                        onCopy: (Boolean) -> Unit, onDelete: () -> Unit,
-                       onRegen: () -> Unit, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
+                       onRegen: () -> Unit, onRequestReplacement: suspend (Any) -> Unit,
+                       onDismissReplacement: (Any) -> Unit, onReplaceAnswer: () -> Unit,
+                       feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                        onFeedback: (Int) -> Unit,
                        onToggleTrace: () -> Unit, onOpenUrl: (String) -> Unit) {
     val mine = m.role == "user"
@@ -244,16 +249,24 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
         })
     }
     if (active && menuOpen && !editing) {
-        MessageActionsDialog(m, streaming, reactionPending, isLastAssistant,
+        if (!mine && !m.transient && !m.isServerEvent) {
+            val menuToken = remember(m.localId, menuOpen) { Any() }
+            val latestRequest by rememberUpdatedState(onRequestReplacement)
+            val latestDismiss by rememberUpdatedState(onDismissReplacement)
+            LaunchedEffect(menuToken) { latestRequest(menuToken) }
+            DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }
+        }
+        MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered,
             feedbackAvailable, feedbackEnabled,
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
             onClose = { menuOpen = false },
             onSelect = { menuOpen = false; selectionOpen = true },
             onCopy = { menuOpen = false; copyText() },
-            onEdit = { menuOpen = false; onStartEdit() },
             onDelete = { menuOpen = false; onDelete() },
             onRegen = { menuOpen = false; onRegen() },
+            // Consume the exact menu lease synchronously before retiring the dialog.
+            onReplaceAnswer = { onReplaceAnswer(); menuOpen = false },
             onFeedback = { rating -> menuOpen = false; onFeedback(rating) })
     }
     if (active && selectionOpen && !editing) {
@@ -277,11 +290,13 @@ internal fun MessageRow(m: UiMsg, active: Boolean, isLastAssistant: Boolean, edi
 
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
-                                 isLastAssistant: Boolean, feedbackAvailable: Boolean, feedbackEnabled: Boolean,
+                                 retryUnanswered: Boolean, replaceAnswered: Boolean,
+                                 feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
-                                 onCopy: () -> Unit, onEdit: () -> Unit,
+                                 onCopy: () -> Unit,
                                  onDelete: () -> Unit, onRegen: () -> Unit,
+                                 onReplaceAnswer: () -> Unit,
                                  onFeedback: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val supported = !m.transient && !m.messageRef.isNullOrBlank()
@@ -311,12 +326,13 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         MessageMenuAction("选择文本", onClick = onSelect)
                     }
                     if (m.role == "user" && !m.transient) {
-                        MessageMenuAction("编辑", enabled = !streaming, icon = FenverIcon.Edit, onClick = onEdit)
+                        if (retryUnanswered) MessageMenuAction("重试未回答的消息", enabled = !streaming,
+                            icon = FenverIcon.Refresh, onClick = onRegen)
                         MessageMenuAction("删除", enabled = !streaming, icon = FenverIcon.Trash, onClick = onDelete)
                     }
                     if (m.role == "assistant") {
-                        if (isLastAssistant) MessageMenuAction("重新生成", enabled = !streaming,
-                            icon = FenverIcon.Refresh, onClick = onRegen)
+                        if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming,
+                            icon = FenverIcon.Refresh, onClick = onReplaceAnswer)
                         if (feedbackAvailable) {
                             // Model feedback is not the same as an emoji reaction.
                             Row(Modifier.padding(horizontal = 8.dp),

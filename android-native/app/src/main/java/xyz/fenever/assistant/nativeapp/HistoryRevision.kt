@@ -25,13 +25,55 @@ internal class HistoryRevision<Row> {
     private class Base<Row>(val identity: RenewalIdentity, val id: String, val epoch: Int,
                             val rows: List<Row>, val revision: String)
 
-    fun beginRead() = ++generation
+    private var retry: Retry? = null
+    class Retry(val ref: String)
+    private var replacement: Replacement? = null
+    class Replacement internal constructor(val userRef: String, val assistantRef: String)
+
+    fun beginRead(): Long {
+        retry = null
+        replacement = null
+        return ++generation
+    }
 
     fun reconcile(read: Long, identity: RenewalIdentity, id: String, epoch: Int,
-                  rows: List<Row>, revision: String?) {
-        if (read != generation) return
+                  rows: List<Row>, revision: String?, retryRef: String? = null): Retry? {
+        if (read != generation) return null
+        replacement = null
         base = revision?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let {
             Base(identity, id, epoch, rows.toList(), it)
+        }
+        retry = retryRef?.takeIf { base != null }?.let { Retry(it) }
+        return retry
+    }
+
+    class RetryPermit(val ref: String, val permit: HistoryPermit)
+
+    fun consumeRetry(expected: Retry, identity: RenewalIdentity, id: String, epoch: Int,
+                     rows: List<Row>, ref: String): RetryPermit? {
+        if (retry !== expected || expected.ref != ref) return null
+        return consume(identity, id, epoch, rows)?.let { RetryPermit(ref, it) }
+    }
+
+    /** Bind an independently authenticated v2 eligibility reply to the exact
+     * already-published canonical GET and its shared one-use write grant. */
+    fun bindReplacement(read: Long, identity: RenewalIdentity, id: String, epoch: Int,
+                        rows: List<Row>, receipt: AnswerReplacementEligibility): Replacement? {
+        if (read != generation) return null
+        replacement = null
+        if (!receipt.eligible || receipt.sessionId != id || receipt.baseRevision != base?.revision ||
+            !ready(identity, id, epoch, rows)) return null
+        return Replacement(checkNotNull(receipt.userRef), checkNotNull(receipt.assistantRef))
+            .also { replacement = it }
+    }
+
+    class ReplacementPermit(val userRef: String, val assistantRef: String, val permit: HistoryPermit)
+
+    fun consumeReplacement(expected: Replacement, identity: RenewalIdentity, id: String, epoch: Int,
+                           rows: List<Row>, assistantRef: String): ReplacementPermit? {
+        if (replacement !== expected || expected.assistantRef != assistantRef) return null
+        return consume(identity, id, epoch, rows)?.let {
+            ReplacementPermit(expected.userRef, expected.assistantRef, it)
         }
     }
 
@@ -42,6 +84,8 @@ internal class HistoryRevision<Row> {
         val saved = base ?: return null
         if (!ready(identity, id, epoch, rows)) return null
         ++generation
+        retry = null
+        replacement = null
         base = null
         return HistoryPermit(identity, id, saved.revision)
     }

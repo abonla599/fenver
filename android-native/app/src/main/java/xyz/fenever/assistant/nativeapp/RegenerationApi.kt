@@ -13,20 +13,23 @@ import okhttp3.Response
 import java.io.Closeable
 import java.util.concurrent.TimeUnit
 
-/** Dormant versioned transport. It cannot be activated by a normal send or
+/** Dedicated versioned transport. It cannot be activated by a normal send or
  * fallback. Callers must opt in after capability + canonical GET validation.
  * All blocking methods (open/read/cancel) are intended for Dispatchers.IO. */
 internal class RegenerationApi(base: OkHttpClient) {
     private val transport = RegenerationTransport(base)
 
-    fun prepare(sessionId: String, userMessageRef: String, scope: MessageScope): RegenerationCall {
+    fun prepare(sessionId: String, grant: HistoryRevision.RetryPermit, scope: MessageScope,
+                selected: () -> Boolean): RegenerationCall {
+        val userMessageRef = grant.ref
         // Validate IDs before consuming a one-use history grant. No optimistic
         // local token, different owner's permit, or stale projection is usable.
         require(RegenerationIntent.canonicalUuid(sessionId) &&
                 RegenerationIntent.canonicalUuid(userMessageRef))
-        check(scope.current())
-        val revision = scope.consumeHistoryRevision(sessionId)
-        return RegenerationCall(transport, RegenerationIntent(sessionId, userMessageRef, revision), scope)
+        check(scope.current() && selected())
+        val revision = grant.permit.take(scope, sessionId)
+        return RegenerationCall(transport, RegenerationIntent(sessionId, userMessageRef, revision),
+            scope.server, scope.owner, scope.token) { scope.current() && selected() }
     }
 }
 
@@ -44,7 +47,7 @@ internal class RegenerationTransport(base: OkHttpClient) {
         }.build()
 
     fun exchange(wire: RegenerationIntent.Request, origin: String, owner: String, token: String,
-                 current: () -> Boolean): Response {
+                 current: () -> Boolean, track: (okhttp3.Call) -> Unit = {}): Response {
         if (!current() || token.isBlank()) throw TaskWriteScopeChanged()
         require(owner.isNotBlank() && owner.all { it.code in 0x21..0x7e })
         val bytes = wire.body.toRequestBody("application/json".toMediaType())
@@ -65,7 +68,7 @@ internal class RegenerationTransport(base: OkHttpClient) {
             .tag(ScopeGuard::class.java, ScopeGuard(current))
             .post(oneShot).build()
         if (!current()) throw TaskWriteScopeChanged()
-        val response = client.newCall(request).execute()
+        val response = client.newCall(request).also(track).execute()
         if (!current()) {
             response.close()
             throw TaskWriteScopeChanged()
@@ -80,18 +83,34 @@ internal class RegenerationTransport(base: OkHttpClient) {
 internal class RegenerationCall(
     private val transport: RegenerationTransport,
     private val intent: RegenerationIntent,
-    private val scope: MessageScope,
+    private val server: String,
+    private val owner: String,
+    private val token: String,
+    private val selected: () -> Boolean,
 ) {
+    @Volatile private var retired = false
+    @Volatile private var reader: okhttp3.Call? = null
+    private fun current() = !retired && selected()
+
+    // Local disposal is never a server cancellation acknowledgement.
+    fun retire() {
+        retired = true
+        reader?.cancel()
+    }
+
     fun open(): RegenerationStream = open(intent.start())
     fun resume(): RegenerationStream = open(intent.resume())
 
     private fun exchange(wire: RegenerationIntent.Request): Response {
-        if (!scope.current()) {
+        if (!current()) {
             intent.seal()
             throw ApiException(409, "账号或服务器已变化，请刷新会话。")
         }
         val response = try {
-            transport.exchange(wire, scope.server, scope.owner, scope.token, scope::current)
+            transport.exchange(wire, server, owner, token, ::current) { call ->
+                if (!wire.path.endsWith("/cancel")) reader = call
+                if (!current()) call.cancel()
+            }
         } catch (_: TaskWriteScopeChanged) {
             intent.seal()
             throw ApiException(409, "账号或服务器已变化，请刷新会话。")
@@ -112,11 +131,25 @@ internal class RegenerationCall(
                 intent.seal()
                 throw StreamNeedHistoryException("重生成接口不可用，请刷新会话。")
             }
-            return RegenerationStream(response, intent, wire, scope::current)
+            return RegenerationStream(response, intent, wire, ::current)
         } catch (e: Throwable) {
             intent.release(wire)
             throw e
         }
+    }
+
+    /** UI observes progress but only a later canonical GET supplies stored rows. */
+    suspend fun readTerminal(onStart: suspend () -> Unit): String = open().use { stream ->
+        var terminal: String? = null
+        while (terminal == null) {
+            val frame = stream.nextFrame() ?: throw StreamNeedHistoryException("重试结果未确认。")
+            when ((frame["type"] as JsonPrimitive).content) {
+                "start" -> onStart()
+                "error" -> throw StreamNeedHistoryException("重试失败，请核对会话。")
+                "done" -> terminal = (frame["status"] as JsonPrimitive).content
+            }
+        }
+        terminal
     }
 
     fun cancel() {
@@ -128,7 +161,7 @@ internal class RegenerationCall(
             if (body.contentLength() > 8192 || body.source().request(8193)) invalidCancel()
             val ack = strictPrivateObject(Json, body.string(), 8192) ?: invalidCancel()
             fun text(key: String) = (ack[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
-            if (!scope.current() || !intent.acceptCancelAck(text("status"), text("run_id")))
+            if (!current() || !intent.acceptCancelAck(text("status"), text("run_id")))
                 invalidCancel()
         }
     }
@@ -173,7 +206,7 @@ internal class RegenerationStream(
                     if (id != null) fail()
                     continue
                 }
-                val payload = data ?: fail()
+                val payload = data
                 val frame = strictPrivateObject(Json, payload, 512 * 1024) ?: fail()
                 fun string(key: String): String? = (frame[key] as? JsonPrimitive)
                     ?.takeIf { it.isString }?.content

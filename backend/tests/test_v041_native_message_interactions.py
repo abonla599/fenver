@@ -33,7 +33,14 @@ def test_completed_message_menu_and_text_selection():
                    'ToolBtn(icon = FenverIcon.ThumbDown', 'ToolBtn(emoji'):
         assert action not in row
     dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
-    assert 'if (isLastAssistant) MessageMenuAction("重新生成"' in dialog
+    assert 'if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming' in dialog
+    assert "LaunchedEffect(menuToken) { latestRequest(menuToken) }" in row
+    assert "DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }" in row
+    assert "replaceAnswered = answered != null" in UI
+    request = UI.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
+    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected)" in request
+    assert "receipt.assistantRef != ref" in request
+    assert "history.bindReplacement(read, identity" in request
     assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
     assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog

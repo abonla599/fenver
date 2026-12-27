@@ -12,7 +12,18 @@ def test_manual_history_write_uses_existing_preparation_and_scoped_transport():
     assert "runScope.renewal?.identity != requestIdentity" in mutation
     assert mutation.index("outgoingPreflight.reserve(turnScope()") < mutation.index("persist(next, runScope)")
     assert mutation.index("persist(next, runScope)") < mutation.index("outgoingPreflight.canPublish", mutation.index("persist(next, runScope)")) < mutation.index("publish()")
-    assert "streamInto(preparation = operation, requestIdentity = requestIdentity, runScope = runScope)" in mutation
+    # Editing via destructive PUT-then-ordinary-send is no longer admissible.
+    # Manual deletion keeps the exact scoped reservation; v2 uses its own
+    # atomic server replacement path and never rewrites/truncates history.
+    assert "streamInto(" not in mutation
+    v2 = CHAT.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
+    assert v2.index("outgoingPreflight.reserve(route") < v2.index("history.consumeReplacement(")
+    assert v2.index("history.consumeReplacement(") < v2.index("Api.answerReplacement.prepare(")
+    assert v2.index("lockHistoryAfterMutation(ticket)") < v2.index("call.readTerminal")
+    assert v2.index("call.readTerminal") < v2.index("Api.getMessageMetadata(sid, fixed)") < v2.index("confirmedAnswerReplacementRows(") < v2.index("messages = rows")
+    assert "persist(" not in v2 and "streamInto(" not in v2 and "sendNow(" not in v2
+    assert v2.index("outgoingPreflight.abandonPreparation(ticket)") < v2.index("outgoingPreflight.resolveHistory(")
+    assert "verifiedSettled = true" in v2 and "confirmed?.let" in v2
     assert "if (attempted && !published && outgoingPreflight.lockHistoryAfterMutation(operation))" in mutation
     assert mutation.index("lockHistoryAfterMutation(operation)") < mutation.index("outgoingPreflight.abandonPreparation(operation)")
     assert "relayQueue.pause(queueKeyOf(operation.scope.sessionId))" in mutation
