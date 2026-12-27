@@ -33,6 +33,8 @@ const pref={userId:owner,sessionId:sid};
 let body={tagName:'BODY'},input={tagName:'TEXTAREA',value:'',selectionStart:0,selectionEnd:0};
 const authModal={classList:{contains:()=>true}};
 const suggestions={replaceChildren(){this.cleared=true;}};
+const recoveryClasses=new Set(['hidden']), recoveryAttrs={}, recoveryButton={classList:{toggle:(k,v)=>v?recoveryClasses.add(k):recoveryClasses.delete(k)},setAttribute:(k,v)=>recoveryAttrs[k]=v};
+const statuses=[]; const setStatus=(...args)=>statuses.push(args);
 const document={visibilityState:'visible',activeElement:body,events:{},addEventListener(k,cb){this.events[k]=cb;},
  createDocumentFragment:()=>({nodes:[],appendChild(n){this.nodes.push(n);}})};
 global.document=document; global.location={origin:'https://example.invalid'};
@@ -45,12 +47,13 @@ const inner={querySelectorAll:()=>nodes,querySelector:()=>empty?{remove(){empty=
  appendChild(fragment){nodes.push(...fragment.nodes);host.scrollHeight+=100*fragment.nodes.length;}};
 const host={scrollTop:150,scrollHeight:1000,clientHeight:400,querySelector:q=>q===' .bad' ? null :
  q==='.messages-inner'?inner:q==='.edit-box'&&editOpen?{}:null};
-const $=k=>({messages:host,input,authModal,suggestions}[k]);
+const $=k=>({messages:host,input,authModal,suggestions,historyConflictRecovery:recoveryButton}[k]);
 const voice={armed:false,active:false},cam={scope:null,stream:null};
 const pendingChatRows=()=>[],attachmentOperationsBusy=()=>attachmentBusy,attachmentDraftReady=()=>attachmentReady;
 const canEditLastUser=()=>false;
 const messageNode=(m,i)=>{const n={dataset:{index:String(i)},row:m,querySelector:()=>null};made.push(n);return n;};
-const renderMessages=()=>{renderCalls++;throw Error('no history rerender')};
+let allowRecoveryRender=false;
+const renderMessages=(recovery)=>{renderCalls++;if (!allowRecoveryRender || recovery!==true) throw Error('no history rerender');};
 const renderContextRing=()=>{renderCalls++;throw Error('no provider context call')};
 const state={me:{user_id:owner},messages:[],pending:[],composerAuthGeneration:0,compactingBySession:{}};
 const cardRefreshes=[];
@@ -296,3 +299,70 @@ release();await switched;
 assert.deepEqual(currentRows(),['old']);
 assert.equal(made.length,0);
 """ % json.dumps([initial, question, latest]), owner, sid)
+
+
+def test_known_idle_conflict_cannot_authorize_writes(tmp_path):
+    execute(tmp_path, """
+setup(); input.value='synthetic draft'; const attach=state.pending[0];
+remote.messages=[{...remote.messages[0],content:'remote edit'},...remote.messages.slice(1)];
+await pollIdleEvents(); expectUnchanged(); assert.equal(historyWriteReceipt.idleConflict,true);
+assert.equal(input.value,'synthetic draft'); assert.equal(state.pending[0],attach);
+assert.equal(confirmedHistoryRevision(messageScope(),state.messages),null,'known conflict cannot offer old revision');
+""")
+
+
+def test_explicit_recovery_is_read_only_preserves_draft_and_rejects_bad_or_late_reads(tmp_path):
+    execute(tmp_path, """
+setup(); input.value='未发送草稿'; input.selectionStart=1;input.selectionEnd=3;
+const attach=state.pending[0], old=state.messages;
+remote.messages=[{...remote.messages[0],content:'remote edit'},...remote.messages.slice(1)];
+await pollIdleEvents(); assert.equal(recoveryClasses.has('hidden'),false); assert(!requireConfirmedHistory());
+assert.equal(requests.length,1); assert.equal(renderCalls,0);
+const good=remote;
+for (const bad of [
+ {...good,session_id:'other'}, {...good,historyRevision:'bad'},
+ {...good,historyRevision:'a'.repeat(64)}, {...good,messages:[...good.messages,wrongOwner]},
+ {...good,messages:[{...good.messages[0],created_at:'not a date'},...good.messages.slice(1)]},
+ {...good,messages:[...good.messages,{...task}]}
+]) {
+ remote=bad;assert.equal(await refreshKnownHistoryConflict(),false);
+ assert.equal(state.messages,old);assert.equal(historyWriteReceipt.idleConflict,true);
+ assert.equal(input.value,'未发送草稿');assert.equal(state.pending[0],attach);
+ assert.equal(recoveryClasses.has('hidden'),false);assert.equal(renderCalls,0);
+}
+remote=good;delayed=true;const pending=refreshKnownHistoryConflict();
+assert.equal(recoveryAttrs['aria-disabled'],'true');
+assert.equal(await refreshKnownHistoryConflict(),false,'duplicate click must not fetch');
+input.value+='new';release();await pending;assert.equal(state.messages,old);
+assert.equal(historyWriteReceipt.idleConflict,true);assert.equal(state.pending[0],attach);
+assert.equal(input.value,'未发送草稿new');
+delayed=false;allowRecoveryRender=true;
+assert.equal(await refreshKnownHistoryConflict(),true);
+assert.equal(state.pending[0],attach);assert.equal(input.value,'未发送草稿new');
+assert.equal(input.selectionStart,1);assert.equal(input.selectionEnd,3);
+assert.equal(host.scrollTop,150);assert.equal(renderCalls,1);
+assert.deepEqual(currentRows(),['remote edit','answer',task.content,automation.content]);
+assert.equal(recoveryClasses.has('hidden'),true);assert.equal(historyWriteReceipt.idleConflict,undefined);
+assert.equal(confirmedHistoryRevision(messageScope(),state.messages),'b'.repeat(64));
+assert.equal(await refreshKnownHistoryConflict(),false);
+""")
+
+
+def test_explicit_recovery_rejects_active_work_and_stale_owner(tmp_path):
+    execute(tmp_path, """
+setup(); remote.messages=[{...remote.messages[0],content:'remote edit'},...remote.messages.slice(1)];
+await pollIdleEvents(); const before=state.messages, oldReceipt=historyWriteReceipt;
+for (const [block,unblock] of [
+ [()=>state.streaming=true,()=>state.streaming=false],
+ [()=>attachmentBusy=true,()=>attachmentBusy=false],
+ [()=>editOpen=true,()=>editOpen=false],
+ [()=>layer=1,()=>layer=0],
+]) {
+ block();assert.equal(await refreshKnownHistoryConflict(),false);unblock();
+}
+assert.equal(requests.length,1);
+delayed=true; const pending=refreshKnownHistoryConflict();
+pref.userId='other'; state.me={user_id:'other'};release();await pending;
+assert.equal(state.messages,before);assert.equal(historyWriteReceipt,oldReceipt);
+assert.equal(recoveryClasses.has('hidden'),true);assert.equal(renderCalls,0);
+""")

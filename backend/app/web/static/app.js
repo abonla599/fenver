@@ -658,6 +658,7 @@ async function compactWithModel(msgs, budgetTokens, scope) {
 }
 
 function ensureContextFits() {
+  if (typeof activeIdleHistoryConflict === "function" && activeIdleHistoryConflict()) return;
   const scope = composerScope();
   if (!sameComposerScope(scope)) return;
   const cm = currentProvider();
@@ -2805,7 +2806,8 @@ function clearPending() {
 
 function updateSendEnabled() {
   const text = $("input").value.trim();
-  const ready = attachmentDraftReady(composerScope()) && !attachmentOperationsBusy();
+  const ready = attachmentDraftReady(composerScope()) && !attachmentOperationsBusy() &&
+    !(typeof activeIdleHistoryConflict === "function" && activeIdleHistoryConflict());
   $("sendBtn").disabled = !ready || (!state.streaming && !(text || state.pending.length));
   const microphone = $("voiceComposeBtn");
   if (microphone) microphone.disabled = !ready || !!text;
@@ -3030,7 +3032,7 @@ function syncTopTitle() {
   $("openSidebar")?.setAttribute?.("aria-label", "打开会话列表，当前会话：" + $("topTitle").textContent);
 }
 
-function renderMessages() {
+function renderMessages(historyRecovery = false) {
   closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
@@ -3043,18 +3045,17 @@ function renderMessages() {
   if (!state.messages.length && !pendingChatRows(composerScope()).length) {
     inner.appendChild(emptyState());
     mountOrphanedAnsweredEditDrafts(inner);
-    renderSuggestions(true);
-    renderContextRing();
+    if (!historyRecovery) { renderSuggestions(true); renderContextRing(); }
     return;
   }
-  renderSuggestions(false);
+  if (!historyRecovery) renderSuggestions(false);
   state.messages.forEach((m, i) => inner.appendChild(messageNode(m, i)));
   if (typeof scheduledChatCards !== "undefined" && scheduledChatCards)
     void scheduledChatCards.refresh(inner,composerScope(),state.messages);
   mountOrphanedAnsweredEditDrafts(inner);
   renderPendingChatRows(inner);
   host.scrollTop = host.scrollHeight;
-  renderContextRing();   // 消息增减（含切会话/发送/回落）是环读数最频繁的变化源
+  if (!historyRecovery) renderContextRing();   // Explicit history reload must not auto-compact or invoke a model.
 }
 
 function emptyState() {
@@ -3449,6 +3450,7 @@ function rememberHistoryRevision(scope, snapshot, full) {
         retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
           ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
   if (historyWriteReceipt && typeof bindIdleEventBaseline === "function") bindIdleEventBaseline(historyWriteReceipt,full);
+  renderHistoryConflictRecovery();
   if (historyWriteReceipt && (full.answerReplacementStream === true || full.userEditStream === true ||
       full.currentChatStream === true) &&
       full.session_id === scope.sid && scope.owner && canonicalPairRows(full.messages, snapshot)) {
@@ -3493,6 +3495,31 @@ function canonicalPairRows(rows, snapshot) {
 // The raw canonical prefix is ephemeral, bound to the last proven history receipt.
 const IDLE_EVENT_POLL_MS = 12000, IDLE_EVENT_TIMEOUT_MS = 6000, IDLE_EVENT_MAX_ROWS = 500;
 let idleEventFlight = null, idleEventTimer = null, idleEventStarted = false, idleEventPageActive = true;
+
+function activeIdleHistoryConflict() {
+  const receipt = historyWriteReceipt;
+  return !!(receipt?.idleConflict && receipt.idleConflictScope &&
+      sameComposerRoute(receipt.idleConflictScope));
+}
+function renderHistoryConflictRecovery() {
+  // The element is optional for older cached shell/test fixtures.
+  if (typeof $ !== "function") return;
+  const button = $("historyConflictRecovery");
+  if (!button?.classList?.toggle || typeof button.setAttribute !== "function") return;
+  const visible = activeIdleHistoryConflict();
+  const recovering = visible && !!idleEventFlight?.explicitRefresh;
+  button.classList.toggle("hidden", !visible);
+  button.setAttribute("aria-disabled", String(recovering));
+  button.textContent = recovering ? "正在刷新会话…" : "会话已更新，刷新并保留草稿";
+}
+function markIdleHistoryConflict(receipt, scope) {
+  if (!receipt || historyWriteReceipt !== receipt || !sameComposerScope(scope)) return;
+  receipt.idleConflict = true;
+  receipt.idleConflictScope = scope;
+  renderHistoryConflictRecovery();
+  if (typeof updateSendEnabled === "function") updateSendEnabled();
+}
+
 function idleEventFingerprint(rows, inFlight = false) {
   return historyWriteSignature(rows) + canonicalRowString(rows.map(m =>
     [m.reaction,m.created_at,m.reply_pending,m.ref_unverified,
@@ -3505,7 +3532,7 @@ function bindIdleEventBaseline(receipt, full) {
   receipt.idleCanonicalRows = full.messages.map(canonicalRowString);
   receipt.idleFingerprint = idleEventFingerprint(receipt.snapshot);
 }
-function idleEventAllowed(scope) {
+function idleEventAllowed(scope, explicitRefresh = false) {
   const input = $("input"), focus = document.activeElement, vv = window.visualViewport;
   const keyboard = vv && (vv.scale > 1.02 || window.innerHeight - vv.height > 100);
   const touchInput = focus === input && window.matchMedia?.("(pointer: coarse)").matches;
@@ -3517,7 +3544,7 @@ function idleEventAllowed(scope) {
       state.compactingBySession?.[scope.sid] || attachmentOperationsBusy() || !attachmentDraftReady(scope) ||
       voice.armed || voice.active || cam.scope || cam.stream || pendingReactions.size || pendingModelFeedback.size ||
       openMessageMenu || replyDraft || Array.from(answeredEditDrafts.values()).some(d=>d.owner===scope.owner && d.sid===scope.sid) ||
-      $("messages").querySelector(".edit-box") || hasUnsafeHistory() ||
+      $("messages").querySelector(".edit-box") || hasUnsafeHistory(state.messages,explicitRefresh) ||
       state.messages.some(m=>m.transient || (m._approval && !m._approval.resolved))) return false;
   return !!globalThis.crypto?.subtle;
 }
@@ -3642,7 +3669,7 @@ async function pollIdleEvents() {
     const rows = full.messages;
     if (rows.length < snapshot.length || rows.length > IDLE_EVENT_MAX_ROWS ||
         snapshot.length && !receipt.idleCanonicalRows.every((r,i)=>r===canonicalRowString(rows[i]))) {
-      if(receipt) receipt.idleConflict = true;
+      markIdleHistoryConflict(receipt,scope);
       return;
     }
     if (rows.length === snapshot.length) {
@@ -3652,12 +3679,111 @@ async function pollIdleEvents() {
     const suffix = await idleEventSuffix(rows,scope,snapshot.length,
       ()=>!controller.signal.aborted && sameComposerScope(scope));
     if (!current()) return;
-    if (!suffix) { if(receipt) receipt.idleConflict=true; return; }
+    if (!suffix) { markIdleHistoryConflict(receipt,scope); return; }
     appendIdleEventSuffix(scope,snapshot,suffix,full,current);
   } catch (_) { /* silent bounded read, no auth recovery or paid call */ }
   finally {
     clearTimeout(timeout);
     if (idleEventFlight===flight) idleEventFlight=null;
+  }
+}
+// Explicit recovery shares the idle GET slot: a switch, hidden page or timeout
+// aborts it, and no late result can target the next account or conversation.
+async function refreshKnownHistoryConflict() {
+  const receipt = historyWriteReceipt, scope = receipt?.idleConflictScope, snapshot = state.messages;
+  if (idleEventFlight || !activeIdleHistoryConflict()) return false;
+  if (receipt.snapshot !== snapshot || !idleEventAllowed(scope,true) || receipt.signature !== historyWriteSignature(snapshot)) {
+    if (typeof setStatus === "function") setStatus("请先完成当前操作，再刷新会话",true);
+    return false;
+  }
+  const draft = idleEventDraftSnapshot(), original = snapshot.slice(), fingerprint = idleEventFingerprint(snapshot,true);
+  const controller = new AbortController(), flight = {controller,explicitRefresh:true};
+  idleEventFlight = flight;
+  renderHistoryConflictRecovery();
+  const current = () => idleEventFlight === flight && !controller.signal.aborted &&
+    activeIdleHistoryConflict() && idleEventAllowed(scope,true) && historyWriteReceipt === receipt &&
+    state.messages === snapshot && snapshot.length === original.length &&
+    snapshot.every((m,i)=>m===original[i]) && idleEventFingerprint(snapshot,true) === fingerprint &&
+    idleEventDraftCurrent(draft);
+  const timeout = setTimeout(()=>controller.abort(),IDLE_EVENT_TIMEOUT_MS);
+  try {
+    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,
+      signal:controller.signal,scopeCurrent:current});
+    if (!current()) return false;
+    if (full?.session_id !== scope.sid || !Array.isArray(full.messages) ||
+        !/^[0-9a-f]{64}$/.test(full.historyRevision || "") || full.messages.length > IDLE_EVENT_MAX_ROWS)
+      throw Error("unverified history");
+    // This is a full authoritative GET, not an append or an inferred write
+    // receipt. Still verify every ref and every server-owned event's proof.
+    if (full.historyRevision === receipt.revision &&
+        (full.messages.length !== receipt.idleCanonicalRows.length ||
+          full.messages.some((row,i)=>canonicalRowString(row)!==receipt.idleCanonicalRows[i])))
+      throw Error("inconsistent revision");
+    if (!await idleEventSuffix(full.messages,scope,full.messages.length,current))
+      throw Error("invalid history");
+    if (!current()) return false;
+    const byRef = new Map(snapshot.map(m=>[m.message_ref,m]));
+    const rows = full.messages.map(row=>{
+      if (("created_at" in row && (typeof row.created_at !== "string" ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/.test(row.created_at) ||
+          !Number.isFinite(Date.parse(row.created_at.replace(/(\.\d{3})\d+(?=\+00:00$)/,"$1"))))) ||
+          ("reaction" in row && row.reaction !== null && !MESSAGE_REACTIONS.includes(row.reaction)) ||
+          (row.reply_to != null && (typeof row.reply_to.message_ref !== "string" || !row.reply_to.message_ref ||
+            typeof row.reply_to.excerpt !== "string" || !["user","assistant"].includes(row.reply_to.role))))
+        throw Error("invalid history metadata");
+      if (row.attachments != null && (!Array.isArray(row.attachments) ||
+          row.attachments.some(a=>!a || typeof a !== "object" || typeof a.name !== "string")))
+        throw Error("invalid attachment projection");
+      // Retain only local feedback and in-memory previews for unchanged rows.
+      // Never hydrate extra attachment URLs across an owner/view transition.
+      const old = byRef.get(row.message_ref);
+      const local = old && old.role === row.role && old.content === row.content &&
+        old.message_id === row.message_id ? old : null;
+      const projected = projectCanonicalWebRow(row,local);
+      projected.attachments = row.attachments?.map(a=>{
+        const previous = typeof a.id === "string" && a.id && local?.attachments?.find(x=>x.id === a.id && x.name === a.name &&
+          x.kind === a.kind && x.size === a.size);
+        return {...a, url:previous?.url};
+      });
+      return projected;
+    });
+    if (!current()) return false;
+    const host = $("messages"), top = host.scrollTop;
+    const atBottom = host.scrollHeight - host.clientHeight - top <= 32;
+    const oldNodes = Array.from(host.childNodes || []);
+    // Publish once. No send, replacement, compression or suggestion request.
+    // If rendering unexpectedly fails, restore the original view and lock.
+    state.messages = rows;
+    try {
+      rememberHistoryRevision(scope,rows,full);
+      renderMessages(true);
+    } catch (error) {
+      state.messages = snapshot;
+      historyWriteReceipt = receipt;
+      host.replaceChildren(...oldNodes);
+      host.scrollTop = top;
+      throw error;
+    }
+    if (state.contextDropBySession) delete state.contextDropBySession[scope.sid];
+    if (state.contextSummaryBySession) delete state.contextSummaryBySession[scope.sid];
+    if (typeof completedSuggestionTurn !== "undefined") {
+      completedSuggestionTurn?.controller?.abort();
+      completedSuggestionTurn = null;
+      suggestionRenderKey = null;
+      $("suggestions").replaceChildren();
+    }
+    host.scrollTop = atBottom ? host.scrollHeight : top;
+    if (typeof setStatus === "function") setStatus("会话已刷新，草稿已保留");
+    return true;
+  } catch (_) {
+    if (sameComposerScope(scope) && historyWriteReceipt === receipt && activeIdleHistoryConflict() &&
+        typeof setStatus === "function") setStatus("刷新未完成，原会话和草稿已保留",true);
+    return false;
+  } finally {
+    clearTimeout(timeout);
+    if (idleEventFlight === flight) idleEventFlight = null;
+    renderHistoryConflictRecovery();
+    if (typeof updateSendEnabled === "function") updateSendEnabled();
   }
 }
 function cancelIdleEventPoll() { idleEventFlight?.controller.abort(); }
@@ -3684,7 +3810,7 @@ function startIdleEventPolling() {
 }
 
 function currentReplacementReceipt(receipt) {
-  return historyWriteReceipt === receipt && sameMessageScope(receipt.scope) &&
+  return historyWriteReceipt === receipt && !receipt.idleConflict && sameMessageScope(receipt.scope) &&
     receipt.snapshot === state.messages && receipt.replacementSignature === answerReplacementSignature(state.messages) &&
     !hasUnsafeHistory();
 }
@@ -3768,7 +3894,7 @@ function canRetryAnswer(index) {
 }
 function confirmedHistoryRevision(scope, snapshot) {
   const receipt = historyWriteReceipt;
-  return receipt && sameMessageScope(receipt.scope) && sameMessageScope(scope) &&
+  return receipt && !receipt.idleConflict && sameMessageScope(receipt.scope) && sameMessageScope(scope) &&
     receipt.snapshot === snapshot && receipt.signature === historyWriteSignature(snapshot)
     ? receipt.revision : null;
 }
@@ -3781,6 +3907,7 @@ function resetMessageScope() {
   if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;
   historyWriteReceipt = null;
+  $("historyConflictRecovery")?.classList?.add("hidden");
   closeMessageMenu();
   clearReplyDraft();
 }
@@ -3793,11 +3920,19 @@ function sameMessageScope(scope) {
 function hasUnconfirmedReply(list = state.messages) {
   return list.some(m => m.reply_pending === true);
 }
-function hasUnsafeHistory(list = state.messages) {
-  return hasUnconfirmedReply(list) || list.some(m => m.ref_unverified === true);
+function hasUnsafeHistory(list = state.messages, explicitRefresh = false) {
+  // The only exception is a verified, user-initiated read recovery; ordinary
+  // sends, edits, retries and suggestions cannot use a known conflict receipt.
+  return (!explicitRefresh && list === state.messages && historyWriteReceipt?.idleConflict &&
+    sameMessageScope(historyWriteReceipt.scope)) || hasUnconfirmedReply(list) ||
+    list.some(m => m.ref_unverified === true);
 }
 function requireConfirmedHistory() {
   if (!hasUnsafeHistory()) return true;
+  if (historyWriteReceipt?.idleConflict && sameMessageScope(historyWriteReceipt.scope)) {
+    setStatus("会话已更新，请刷新并保留草稿后再继续",true);
+    return false;
+  }
   setStatus(hasUnconfirmedReply() ? "上一条引用尚未确认，请重新打开会话后再继续"
     : "消息历史尚未核对，请重新打开会话后再继续", true);
   return false;
@@ -3840,7 +3975,8 @@ function paintReaction(node, m) {
   node.querySelectorAll("[data-emoji]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.emoji === m.reaction)));
 }
 async function reactToMessage(m, index, node, emoji, renderedScope) {
-  if (!sameMessageScope(renderedScope) || !node.isConnected || state.messages[index] !== m || state.streaming || !m.message_ref || !MESSAGE_REACTIONS.includes(emoji)) return;
+  if ((typeof activeIdleHistoryConflict === "function" && activeIdleHistoryConflict()) ||
+      !sameMessageScope(renderedScope) || !node.isConnected || state.messages[index] !== m || state.streaming || !m.message_ref || !MESSAGE_REACTIONS.includes(emoji)) return;
   const scope = messageScope(), ref = m.message_ref;
   const key = JSON.stringify([scope.epoch,scope.sid,scope.owner,ref]);
   if (pendingReactions.has(key)) return;
@@ -4960,7 +5096,8 @@ async function stop() {
 
 async function sendFeedback(index, rating, btn) {
   const m = state.messages[index], scope = messageScope();
-  if (!m || m.role !== "assistant" || isServerEvent(m) || m.transient || m.ref_unverified ||
+  if ((typeof activeIdleHistoryConflict === "function" && activeIdleHistoryConflict()) ||
+      !m || m.role !== "assistant" || isServerEvent(m) || m.transient || m.ref_unverified ||
       !scope.sid || !scope.owner || !m.message_id || !m.message_ref ||
       (rating !== 1 && rating !== -1) || state.streaming) {
     setStatus("这条回复尚无已确认的模型反馈身份，请刷新会话", true); return;
@@ -6363,6 +6500,7 @@ function bind() {
   $("exportBtn").onclick = exportCurrent;
 
   $("replyCancel").onclick = clearReplyDraft;
+  $("historyConflictRecovery")?.addEventListener("click", () => void refreshKnownHistoryConflict());
   $("chatForm").onsubmit = (e) => {
     e.preventDefault();
     const el = $("input");

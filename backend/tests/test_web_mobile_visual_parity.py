@@ -1038,3 +1038,146 @@ def check_deck_motion(page):
     page.locator(".home-deck-collapse").click()
     assert deck.get_attribute("data-moving") is None
     assert page.evaluate(measure) == initial
+
+
+def test_explicit_recovery_real_browser(tmp_path):
+    """Actual page and native click/tap; interception keeps all data synthetic."""
+    import mimetypes
+    import os
+    import uuid
+    from urllib.parse import unquote, urlparse
+
+    import pytest
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Chromium recovery verification requires Playwright")
+        pytest.skip("Playwright not installed")
+    override = os.environ.get("FENVER_QA_CHROMIUM_EXECUTABLE")
+    origin = "https://fenver-conflict-fixture.invalid"
+    sid = "11111111-1111-4111-8111-111111111111"
+    OWNER = "account-a"
+    initial = [
+        dict(role=role, content=("old question" if n == 0 else "synthetic answer") + " x" * 120,
+             message_ref=str(uuid.uuid4()), reaction=None, created_at="2026-12-27T01:02:03+00:00",
+             **({"message_id": str(uuid.uuid4())} if role == "assistant" else {}))
+        for n, role in enumerate(("user", "assistant") * 8)
+    ]
+    changed = [{**initial[0], "content": initial[0]["content"].replace("old", "new")}, *initial[1:]]
+    summary = {"session_id": sid, "title": "合成会话", "model": "synthetic-model",
+               "created_at": "2026-12-27T00:00:00Z"}
+    with playwright.sync_playwright() as pw:
+        executable = Path(override or pw.chromium.executable_path)
+        if not executable.is_file():
+            if required:
+                pytest.fail("Required Chromium executable unavailable")
+            pytest.skip("Chromium executable unavailable")
+        browser = pw.chromium.launch(executable_path=str(executable), headless=True)
+        try:
+            for width, height in [(390, 844), (1440, 900)]:
+                current = {"rows": initial, "rev": "a" * 64, "fail": False}
+                writes, history_reads, errors = [], [], []
+                context = browser.new_context(viewport={"width": width, "height": height},
+                                              **({"is_mobile": True, "has_touch": True} if width < 860 else {}),
+                                              service_workers="block", reduced_motion="reduce")
+                context.add_init_script("""
+localStorage.setItem('currentId', 'account-a');
+localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username:'合成验收',
+ role:'user', lastSessionId:'11111111-1111-4111-8111-111111111111', providerId:'synthetic-model'}]));
+""")
+
+                def route(rr):
+                    request = rr.request
+                    target = urlparse(request.url)
+                    path = unquote(target.path)
+                    if f"{target.scheme}://{target.netloc}" != origin:
+                        rr.abort()
+                        return
+                    if path.startswith("/app/"):
+                        name = path[len("/app/"):] or "index.html"
+                        asset = (STATIC / name).resolve()
+                        if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                            rr.fulfill(status=404, body="")
+                        elif name == "index.html":
+                            rr.fulfill(content_type="text/html; charset=utf-8",
+                                       body=asset.read_text().replace("__ASSET_TOKEN__", "fixture"))
+                        else:
+                            rr.fulfill(content_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                                       body=asset.read_bytes())
+                        return
+                    if request.method not in ("GET", "HEAD"):
+                        writes.append((request.method, path))
+                    if path == "/v1/auth/me":
+                        rr.fulfill(json={"username": "合成验收", "user_id": OWNER, "role": "user"})
+                    elif path == "/v1/models":
+                        rr.fulfill(json={"models": [{"id": "synthetic-model", "name": "fixture model", "usable": True,
+                                                     "supports_vision": False}], "default": "synthetic-model", "presets": {}})
+                    elif path == "/v1/sessions":
+                        rr.fulfill(json={"sessions": [summary]})
+                    elif path == f"/v1/sessions/{sid}":
+                        history_reads.append((request.method, request.headers.get("x-fenver-expected-owner")))
+                        rr.fulfill(status=503 if current["fail"] else 200,
+                                   headers={"X-Fenver-History-Revision": current["rev"]},
+                                   json={**summary, "messages": current["rows"]})
+                    elif path == "/v1/uploads" and request.method == "POST":
+                        assert request.headers.get("x-fenver-expected-owner") == OWNER
+                        rr.fulfill(json={"id": "synthetic-file", "name": "draft.txt", "kind": "file", "size": 5})
+                    else:
+                        rr.fulfill(status=404, json={"detail": "fixture only"})
+
+                context.route("**/*", route)
+                page = context.new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.goto(origin + "/app/", wait_until="domcontentloaded")
+                playwright.expect(page.locator("#authModal")).to_be_hidden()
+                playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
+                button = page.locator("#historyConflictRecovery")
+                playwright.expect(button).to_be_hidden()
+                # Actual synthetic file selection exercises picker scope and uploader.
+                page.locator("#attachBtn").click()
+                with page.expect_file_chooser() as chooser:
+                    page.locator("#pickFile").click()
+                chooser.value.set_files({"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"})
+                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                editor = page.locator("#input")
+                editor.fill("保留草稿")
+                editor.blur()
+                page.evaluate("document.querySelector('#messages').scrollTop=150")
+                current.update(rows=changed, rev="b" * 64)
+                page.evaluate("pollIdleEvents()")
+                playwright.expect(button).to_be_visible()
+                playwright.expect(page.locator("#sendBtn")).to_be_disabled()
+                playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
+                assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
+                snapshot = list(writes)
+                current["fail"] = True
+                if width < 860:
+                    button.tap()
+                else:
+                    button.focus()
+                    button.press("Enter")
+                playwright.expect(page.locator("#statusHint")).to_contain_text("刷新未完成")
+                playwright.expect(button).to_be_visible()
+                playwright.expect(editor).to_have_value("保留草稿")
+                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                current["fail"] = False
+                if width < 860:
+                    button.tap()
+                else:
+                    button.click()
+                playwright.expect(button).to_be_hidden()
+                playwright.expect(page.locator(".msg-body").first).to_contain_text("new question")
+                playwright.expect(editor).to_have_value("保留草稿")
+                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                playwright.expect(page.locator("#sendBtn")).to_be_enabled()
+                assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") == "b" * 64
+                assert page.evaluate("document.querySelector('#messages').scrollTop") == 150
+                assert len(history_reads) >= 4 and all(m == "GET" and owner == OWNER for m, owner in history_reads)
+                assert writes == snapshot, writes
+                assert not errors, errors
+                page.screenshot(path=str(tmp_path / f"recovery-{width}.png"))
+                context.close()
+        finally:
+            browser.close()

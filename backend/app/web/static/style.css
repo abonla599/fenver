@@ -613,6 +613,11 @@ a.trace-result-title:hover { text-decoration: underline; }
 .input-foot { display: flex; align-items: center; gap: 6px; padding-top: 4px; }
 .hint { flex: 1; font-size: 12px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hint.err { color: var(--danger); }
+.history-conflict-recovery { display: block; width: 100%; min-height: 44px; margin-bottom: 6px;
+  padding: 6px 12px; border: 1px solid var(--fv-line, var(--text-2)); border-radius: 12px;
+  color: var(--fv-text, var(--text)); background: transparent; font: inherit; cursor: pointer; }
+.history-conflict-recovery:focus-visible { outline: 2px solid var(--fv-accent, var(--accent)); outline-offset: 2px; }
+.history-conflict-recovery[aria-disabled="true"] { cursor: wait; }
 
 /* 按钮：主按钮与发送键都是实心 accent，不再吃双色渐变与光晕 */
 .btn { border: 1px solid var(--line); background: var(--surface); color: var(--text); border-radius: var(--fv-radius-pill); padding: 8px 16px; cursor: pointer; font-size: 14px;
