@@ -95,7 +95,7 @@ _CONTROLS = (
 # 手抄的两份账，与判据各算各的，才分得出"面变窄了"与"命中变了"两种病。
 _WORKFLOWS_SCANNED_BY_THE_BAN = ("build-native-apk.yml", "gitleaks.yml",
                                  "release-apk.yml", "tests.yml",
-                                 "windows-guardian-rehearsal.yml")
+                                 "web-mobile-browser.yml", "windows-guardian-rehearsal.yml")
 # 应当命中 `WF_TOKEN` 的文件——今天为空表：那份教学命令只在 YAML 注释里，而注释在 `safe_load`
 # 那一层就不存在。哪天它真被抄回 `run:` 或被抄进 `with:` 的可执行字段，这里必须跟着变，
 # 而 v0331 那把禁当场红。
@@ -336,3 +336,18 @@ def test_the_two_token_surfaces_cannot_diverge_in_silence(tmp_path):
         "两把禁在同一批合成文件上没有命中同一批：分歧从第一格就存在")
     assert _surface_hits(both, withs=False) == ["run.yml"], (
         "关掉 withs 之后命中没变：这个反例演不出面变窄，上面那条等式没有牙")
+
+
+def test_web_mobile_browser_ci_is_read_only_and_requires_both_engines():
+    import yaml
+    rendered = (WORKFLOWS_DIR / "web-mobile-browser.yml").read_text()
+    workflow = yaml.safe_load(rendered)
+    assert workflow["permissions"] == {"contents": "read"}
+    jobs = workflow["jobs"]
+    assert set(jobs) == {"responsive"}
+    steps = jobs["responsive"]["steps"]
+    assert steps[0]["with"]["persist-credentials"] is False
+    assert "python -m playwright install --with-deps chromium webkit" in steps[2]["run"]
+    assert steps[3]["env"]["FENVER_REQUIRE_WEB_BROWSER"] == "1"
+    assert "python -m pytest --noconftest backend/tests/test_web_mobile_visual_parity.py" in steps[3]["run"]
+    assert "secrets." not in rendered and "deploy" not in rendered.lower()
