@@ -5,6 +5,8 @@ atomic write. A second task-store checkpoint merely acknowledges publication.
 A crash between files retries against the session's durable receipt, never a
 new model call or a freshly generated conversation.
 """
+from bisect import bisect_right
+
 from app.agents import task_store as store
 from app.core.limits import MAX_MESSAGE_CHARS
 
@@ -42,6 +44,13 @@ def publish(task_id, sessions):
         return status
 
 
-def pending_ids(limit=50):
+def pending_ids(limit=50, *, after=None):
+    """A bounded, cyclic batch independent of insertion order and deleted cursors."""
+    if limit <= 0:
+        return []
     with store._lock:
-        return [task.task_id for task in store.task_store.values() if pending(task)][:limit]
+        ids = sorted(task.task_id for task in store.task_store.values() if pending(task))
+        start = bisect_right(ids, after) if after is not None else 0
+        batch = ids[start:start + limit]
+        # Wrap at most once, without copying the entire pending list again.
+        return batch + ids[:min(start, limit - len(batch))]
