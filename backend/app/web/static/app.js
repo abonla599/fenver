@@ -6316,10 +6316,6 @@ function bind() {
   document.addEventListener("pointerdown", () => {
     if ($("sidebar").classList.contains("open")) sidebarKeyboardNavigation = false;
   }, true);
-  document.addEventListener("keydown", (event) => {
-    if (event.target === $("openSidebar")) sidebarPointerOpening = false;
-    if ($("sidebar").classList.contains("open")) sidebarKeyboardNavigation = true;
-  }, true);
   $("openSidebar").onclick = openSidebar;
   $("closeSidebar").onclick = closeSidebar;
   $("backdrop").onclick = closeSidebar;
@@ -6558,6 +6554,9 @@ function bind() {
     if (openMessageMenu && !openMessageMenu.node.contains(e.target)) closeMessageMenu();
   });
   document.addEventListener("keydown", (e) => {
+    // Record keyboard modality before the single layer-stack Escape dispatch.
+    if (e.target === $("openSidebar")) sidebarPointerOpening = false;
+    if ($("sidebar").classList.contains("open")) sidebarKeyboardNavigation = true;
     if (e.key !== "Escape") return;
     if (closeMessageMenu(true)) { e.preventDefault(); return; }
     Layers.closeTop();
