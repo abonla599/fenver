@@ -24,12 +24,19 @@ internal class AnswerReplacementApi(base: OkHttpClient) {
                                 selected: () -> Boolean, edit: Boolean = false): AnswerReplacementEligibility? {
         val sid = detail.session_id
         val revision = detail.historyRevision ?: return null
-        if ((if (edit) detail.editSession else detail.replacementSession) != sid || !RegenerationIntent.canonicalUuid(sid) ||
+        val exact = (if (edit) detail.editSession else detail.replacementSession) == sid
+        val fresh = detail.currentChatSession == sid
+        if ((!exact && !fresh) || !RegenerationIntent.canonicalUuid(sid) ||
             !revision.matches(Regex("[0-9a-f]{64}"))) return null
         val result = withContext(Dispatchers.IO) {
-            eligibility.read(sid, revision, scope.server, scope.owner, scope.token, edit = edit) {
-                scope.current() && selected()
-            }
+            fun read(freshContext: Boolean) = eligibility.read(sid, revision, scope.server, scope.owner,
+                scope.token, edit = edit, fresh = freshContext) { scope.current() && selected() }
+            // Fresh is a separate advertised, read-only offer, never fallback
+            // after an ambiguous error or a paid attempt.
+            if (exact) {
+                val exactReceipt = read(false)
+                if (fresh && exactReceipt?.eligible == false) read(true) else exactReceipt
+            } else read(true)
         }
         if (!scope.current() || !selected()) throw TaskWriteScopeChanged()
         return result
@@ -43,10 +50,12 @@ internal class AnswerReplacementApi(base: OkHttpClient) {
             RegenerationIntent.canonicalUuid(grant.userRef) &&
             RegenerationIntent.canonicalUuid(grant.assistantRef) && grant.userRef != grant.assistantRef)
         check(scope.current() && selected())
-        require(grant.version == if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION)
+        require(grant.version == replacementVersion(editedContent != null, grant.contextPolicy != null))
+        require(grant.contextPolicy == null || grant.contextPolicy == CURRENT_CHAT_POLICY)
         val revision = grant.permit.take(scope, sessionId)
         return AnswerReplacementCall(transport,
-            AnswerReplacementIntent(sessionId, grant.userRef, grant.assistantRef, revision, editedContent = editedContent),
+            AnswerReplacementIntent(sessionId, grant.userRef, grant.assistantRef, revision,
+                editedContent = editedContent, contextPolicy = grant.contextPolicy),
             scope.server, scope.owner, scope.token) { scope.current() && selected() }
     }
 }
@@ -64,11 +73,11 @@ internal class AnswerReplacementEligibilityTransport(base: OkHttpClient) {
         }.build()
 
     fun read(sid: String, revision: String, origin: String, owner: String, token: String,
-             edit: Boolean = false, current: () -> Boolean): AnswerReplacementEligibility? {
+             edit: Boolean = false, fresh: Boolean = false, current: () -> Boolean): AnswerReplacementEligibility? {
         require(RegenerationIntent.canonicalUuid(sid) && revision.matches(Regex("[0-9a-f]{64}")))
         require(owner.isNotBlank() && owner.all { it.code in 0x21..0x7e })
         if (!current() || token.isBlank()) throw TaskWriteScopeChanged()
-        val version = if (edit) USER_EDIT_VERSION else ANSWER_REPLACEMENT_VERSION
+        val version = replacementVersion(edit, fresh)
         val path = "/v1/sessions/$sid/regeneration/$version/eligibility?base_revision=$revision"
         val request = Request.Builder().url(origin.trimEnd('/') + path)
             .header("Authorization", "Bearer $token")
@@ -98,10 +107,12 @@ internal fun parseAnswerReplacementEligibility(sid: String, revision: String,
     fun string(key: String) = (frame[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
     val eligible = (frame["eligible"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     val keys = setOf("version", "eligible", "base_revision") +
-        if (eligible == true) setOf("user_message_ref", "assistant_message_ref") else emptySet()
+        (if (eligible == true) setOf("user_message_ref", "assistant_message_ref") else emptySet()) +
+        (if (isCurrentChatVersion(expectedVersion)) setOf("context_policy") else emptySet())
     if (frame.keys != keys) return null
     return AnswerReplacementEligibility.checked(sid, revision, string("version"), eligible,
-        string("base_revision"), string("user_message_ref"), string("assistant_message_ref"), expectedVersion)
+        string("base_revision"), string("user_message_ref"), string("assistant_message_ref"),
+        expectedVersion, string("context_policy"))
 }
 
 /** Fixed captured owner/origin/token and immutable v2 body. No ordinary

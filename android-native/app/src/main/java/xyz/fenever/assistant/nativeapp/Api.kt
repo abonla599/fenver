@@ -96,6 +96,7 @@ internal class MessageScope(val owner: String, val server: String,
     @kotlinx.serialization.Transient internal var retrySession: String? = null
     @kotlinx.serialization.Transient internal var replacementSession: String? = null
     @kotlinx.serialization.Transient internal var editSession: String? = null
+    @kotlinx.serialization.Transient internal var currentChatSession: String? = null
 }
 /* 模型卡字段。思考参数带默认值；旧服务端 /v1/models 可能不含这些键，缺省必须解得开、且不能
  * 替服务端说话：默认态只能是「不支持思考 + 改不动」。这与 Done.usage 同一容错纪律
@@ -514,6 +515,7 @@ object Api {
             it.retrySession = revision?.retrySession
             it.replacementSession = revision?.replacementSession
             it.editSession = revision?.editSession
+            it.currentChatSession = revision?.currentChatSession
         }
     }
     internal fun messageScope(owner: String, server: String): MessageScope {
@@ -628,6 +630,7 @@ object Api {
             it.retrySession = revision?.retrySession
             it.replacementSession = revision?.replacementSession
             it.editSession = revision?.editSession
+            it.currentChatSession = revision?.currentChatSession
         }
     }
 

@@ -4,6 +4,14 @@ import java.util.UUID
 
 internal const val ANSWER_REPLACEMENT_VERSION = "plain-text-sse-v2"
 internal const val USER_EDIT_VERSION = "plain-text-edit-sse-v1"
+internal const val CURRENT_CHAT_VERSION = "current-chat-text-sse-v1"
+internal const val CURRENT_CHAT_EDIT_VERSION = "current-chat-edit-text-sse-v1"
+internal const val CURRENT_CHAT_POLICY = "current-transcript-no-tools-no-memory"
+internal fun isCurrentChatVersion(version: String) =
+    version == CURRENT_CHAT_VERSION || version == CURRENT_CHAT_EDIT_VERSION
+internal fun replacementVersion(edit: Boolean, fresh: Boolean): String =
+    if (fresh) (if (edit) CURRENT_CHAT_EDIT_VERSION else CURRENT_CHAT_VERSION)
+    else (if (edit) USER_EDIT_VERSION else ANSWER_REPLACEMENT_VERSION)
 
 internal fun isSafeEditedText(content: String): Boolean {
     if (content.isBlank() || content != content.trim() || "[附件]" in content ||
@@ -41,10 +49,12 @@ internal class AnswerReplacementEligibility private constructor(
     companion object {
         fun checked(sessionId: String, requestedRevision: String, version: String?,
                     eligible: Boolean?, returnedRevision: String?,
-                    userRef: String?, assistantRef: String?, expectedVersion: String = ANSWER_REPLACEMENT_VERSION): AnswerReplacementEligibility? {
+                    userRef: String?, assistantRef: String?, expectedVersion: String = ANSWER_REPLACEMENT_VERSION,
+                    contextPolicy: String? = null): AnswerReplacementEligibility? {
             if (!RegenerationIntent.canonicalUuid(sessionId) ||
                 !requestedRevision.matches(Regex("[0-9a-f]{64}")) ||
-                expectedVersion !in setOf(ANSWER_REPLACEMENT_VERSION, USER_EDIT_VERSION) ||
+                expectedVersion !in setOf(ANSWER_REPLACEMENT_VERSION, USER_EDIT_VERSION, CURRENT_CHAT_VERSION, CURRENT_CHAT_EDIT_VERSION) ||
+                (if (isCurrentChatVersion(expectedVersion)) contextPolicy != CURRENT_CHAT_POLICY else contextPolicy != null) ||
                 version != expectedVersion || eligible == null ||
                 returnedRevision != requestedRevision) return null
             if (eligible) {
@@ -67,6 +77,7 @@ internal class AnswerReplacementIntent(
     val baseRevision: String,
     operationId: String = UUID.randomUUID().toString(),
     val editedContent: String? = null,
+    val contextPolicy: String? = null,
 ) {
     init {
         require(listOf(sessionId, userMessageRef, assistantMessageRef, operationId)
@@ -74,12 +85,14 @@ internal class AnswerReplacementIntent(
         require(userMessageRef != assistantMessageRef)
         require(baseRevision.matches(Regex("[0-9a-f]{64}")))
         require(editedContent == null || isSafeEditedText(editedContent))
+        require(contextPolicy == null || contextPolicy == CURRENT_CHAT_POLICY)
     }
 
     val target = AnswerReplacementTarget(sessionId, userMessageRef, assistantMessageRef, baseRevision)
     val body = "{\"operation_id\":\"$operationId\",\"user_message_ref\":\"$userMessageRef\",\"assistant_message_ref\":\"$assistantMessageRef\",\"base_revision\":\"$baseRevision\"" +
-        (editedContent?.let { ",\"content\":" + quotedEditedText(it) } ?: "") + "}"
-    val path = "/v1/sessions/$sessionId/regeneration/${if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION}/stream"
+        (editedContent?.let { ",\"content\":" + quotedEditedText(it) } ?: "") +
+        (contextPolicy?.let { ",\"context_policy\":" + quotedEditedText(it) } ?: "") + "}"
+    val path = "/v1/sessions/$sessionId/regeneration/${replacementVersion(editedContent != null, contextPolicy != null)}/stream"
 
     class Frame(
         val type: String,

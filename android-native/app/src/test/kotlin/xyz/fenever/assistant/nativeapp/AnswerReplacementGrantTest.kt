@@ -84,4 +84,29 @@ class AnswerReplacementGrantTest {
         val v2 = checkNotNull(history.bindReplacement(nextRead, who, sid, 4, rows, receipt()))
         assertNull(history.consumeEdit(v2, who, sid, 4, rows, user))
     }
+    @Test fun freshGrantCannotBeConsumedWithoutExplicitPolicyOrForWrongOperation() {
+        for (edit in listOf(false, true)) {
+            val history = HistoryRevision<String>()
+            val read = history.beginRead()
+            history.reconcile(read, who, sid, 4, rows, rev)
+            val version = if (edit) CURRENT_CHAT_EDIT_VERSION else CURRENT_CHAT_VERSION
+            val receipt = checkNotNull(AnswerReplacementEligibility.checked(sid, rev, version,
+                true, rev, user, assistant, version, CURRENT_CHAT_POLICY))
+            val offer = checkNotNull(history.bindReplacement(read, who, sid, 4, rows, receipt))
+            assertNull(history.consumeReplacement(offer, who, sid, 4, rows, assistant))
+            assertNull(history.consumeEdit(offer, who, sid, 4, rows, user))
+            if (edit) {
+                assertNull(history.consumeReplacement(offer, who, sid, 4, rows, assistant, CURRENT_CHAT_POLICY))
+                assertNull(history.consumeEdit(offer, who, sid, 4, rows, user, "exact"))
+            } else {
+                assertNull(history.consumeEdit(offer, who, sid, 4, rows, user, CURRENT_CHAT_POLICY))
+                assertNull(history.consumeReplacement(offer, who, sid, 4, rows, assistant, "exact"))
+            }
+            val permit = checkNotNull(if (edit) history.consumeEdit(offer, who, sid, 4, rows, user, CURRENT_CHAT_POLICY)
+                else history.consumeReplacement(offer, who, sid, 4, rows, assistant, CURRENT_CHAT_POLICY))
+            assertEquals(version, permit.version)
+            assertEquals(CURRENT_CHAT_POLICY, permit.contextPolicy)
+            assertNull(history.consume(who, sid, 4, rows))
+        }
+    }
 }

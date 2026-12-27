@@ -14,7 +14,7 @@ CHAT = (NATIVE / "ui/ChatUi.kt").read_text()
 
 def test_dedicated_v2_wire_is_opt_in_and_no_ordinary_fallback():
     assert 'ANSWER_REPLACEMENT_VERSION = "plain-text-sse-v2"' in INTENT
-    assert 'val path = "/v1/sessions/$sessionId/regeneration/${if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION}/stream"' in INTENT
+    assert 'val path = "/v1/sessions/$sessionId/regeneration/${replacementVersion(editedContent != null, contextPolicy != null)}/stream"' in INTENT
     assert 'val body =' in INTENT and r'\"assistant_message_ref\"' in INTENT
     assert 'RegenerationIntent.Request(path, body, null)' in INTENT
     assert 'RegenerationIntent.Request(path, body, "$runId:$sequence")' in INTENT
@@ -34,7 +34,16 @@ def test_exact_capability_eligibility_read_and_shared_revision_guard():
     assert 'request.method == "GET" && cacheResponse == null' in HEADERS
     assert "val retry = authorizedSession" in HEADERS
     assert "@kotlinx.serialization.Transient internal var replacementSession: String? = null" in API
-    assert "(if (edit) detail.editSession else detail.replacementSession) != sid" in WIRE
+    assert "val exact = (if (edit) detail.editSession else detail.replacementSession) == sid" in WIRE
+    assert "val fresh = detail.currentChatSession == sid" in WIRE
+    assert "if ((!exact && !fresh)" in WIRE
+    assert "if (fresh && exactReceipt?.eligible == false) read(true) else exactReceipt" in WIRE
+    assert 'headers("X-Fenver-Current-Chat-Text-Stream").singleOrNull() == CURRENT_CHAT_VERSION' in HEADERS
+    assert "grant.version == replacementVersion(editedContent != null, grant.contextPolicy != null)" in WIRE
+    assert "grant.contextPolicy == null || grant.contextPolicy == CURRENT_CHAT_POLICY" in WIRE
+    assert "expected.version != replacementVersion(false, contextPolicy != null)" in HISTORY
+    assert "expected.version != replacementVersion(true, contextPolicy != null)" in HISTORY
+    assert "contextPolicy != null && contextPolicy != CURRENT_CHAT_POLICY" in HISTORY
     assert '/regeneration/$version/eligibility?base_revision=$revision' in WIRE
     assert '.header("X-Fenver-Expected-Owner", owner)' in WIRE
     assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in WIRE

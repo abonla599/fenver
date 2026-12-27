@@ -193,6 +193,8 @@ import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.HistoryRevision
+import xyz.fenever.assistant.nativeapp.CURRENT_CHAT_POLICY
+import xyz.fenever.assistant.nativeapp.isCurrentChatVersion
 import xyz.fenever.assistant.nativeapp.RegenerationCall
 import xyz.fenever.assistant.nativeapp.AnswerReplacementCall
 import xyz.fenever.assistant.nativeapp.AnswerReplacementIntent
@@ -819,6 +821,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var editCapability by remember(navigationStore) { mutableStateOf<TurnScope?>(null) }
     var replacementRead by remember(navigationStore) { mutableStateOf<AnswerReplacementMenuLease?>(null) }
     var replacementOffer by remember(navigationStore) { mutableStateOf<AnsweredReplacementOffer?>(null) }
+    var currentChatConsent by remember(navigationStore) { mutableStateOf<CurrentChatConsentRequest?>(null) }
     var replacementActive by remember(navigationStore) { mutableStateOf<Pair<TurnTicket, AnswerReplacementCall>?>(null) }
     var replacementStop by remember(navigationStore) { mutableStateOf<AnswerReplacementCall?>(null) }
     DisposableEffect(navigationStore, sessionId, sessionEpoch) {
@@ -828,6 +831,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             replacementActive?.takeIf { it.first.scope == route }?.second?.retire()
             if (replacementRead?.route == route) replacementRead = null
             if (replacementOffer?.lease?.route == route) replacementOffer = null
+            if (currentChatConsent?.offer?.lease?.route == route) currentChatConsent = null
             if (replacementCapability == route) replacementCapability = null
             if (editCapability == route) editCapability = null
         }
@@ -839,6 +843,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun retireReplacementMenu() {
         replacementRead = null
         replacementOffer = null
+        currentChatConsent = null
     }
     fun dismissReplacementMenu(menuToken: Any) {
         if (replacementRead?.menuToken === menuToken) replacementRead = null
@@ -862,6 +867,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val lease = AnswerReplacementMenuLease(route, localId, ref, menuToken, edit)
         replacementRead = lease
         replacementOffer = null
+        currentChatConsent = null
         retryOffer = null
         val read = history.beginRead()
         val snapshot = historyRows()
@@ -890,9 +896,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             retryOffer = history.reconcile(read, identity, route.sessionId, route.epoch,
                 snapshot, detail.historyRevision, detail.retryRef())
-            replacementCapability = route.takeIf { detail.replacementSession == route.sessionId &&
+            replacementCapability = route.takeIf { (detail.replacementSession == route.sessionId || detail.currentChatSession == route.sessionId) &&
                 detail.historyRevision != null }
-            editCapability = route.takeIf { detail.editSession == route.sessionId && detail.historyRevision != null }
+            editCapability = route.takeIf { (detail.editSession == route.sessionId || detail.currentChatSession == route.sessionId) && detail.historyRevision != null }
             if ((if (edit) editCapability else replacementCapability) != route || !history.ready(identity, route.sessionId, route.epoch, snapshot))
                 return
             val receipt = Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit) ?: return
@@ -940,8 +946,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val d = Api.getSession(request.sessionId, catalogIdentity)
             revision = d.historyRevision
             retryRef = d.retryRef()
-            replacementAdvertised = d.replacementSession == request.sessionId && revision != null
-            editAdvertised = d.editSession == request.sessionId && revision != null
+            replacementAdvertised = (d.replacementSession == request.sessionId || d.currentChatSession == request.sessionId) && revision != null
+            editAdvertised = (d.editSession == request.sessionId || d.currentChatSession == request.sessionId) && revision != null
             SessionReadResult(d.session_id, projectCanonicalHistory(d.messages,
                 TaskResultScope(catalogIdentity.owner, request.sessionId)))
         }
@@ -1298,9 +1304,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }
             }
             retryOffer = history.reconcile(read, readIdentity, sid, epoch, rows, revision, detail.retryRef())
-            replacementCapability = turnScope().takeIf { detail.replacementSession == sid &&
+            replacementCapability = turnScope().takeIf { (detail.replacementSession == sid || detail.currentChatSession == sid) &&
                 revision != null && history.ready(readIdentity, sid, epoch, rows) }
-            editCapability = turnScope().takeIf { detail.editSession == sid &&
+            editCapability = turnScope().takeIf { (detail.editSession == sid || detail.currentChatSession == sid) &&
                 revision != null && history.ready(readIdentity, sid, epoch, rows) }
         }
         // A quoted turn is already persisted by the server, including attachment text.
@@ -1373,7 +1379,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             navigation.current(pollTicket, ::identityCurrent) && !sessionLoading &&
             outgoingPreflight.activeTicket == null && !busy && !preparingSend && !streamVisible &&
             !awaitingReplySync && !historyWritesBlocked() && reactionsPending.isEmpty() &&
-            editingLocalId == null && settingsPage == null && replacementRead == null && replacementOffer == null
+            editingLocalId == null && settingsPage == null && replacementRead == null && replacementOffer == null &&
+            currentChatConsent == null
         while (true) {
             delay(8_000)
             if (!hostCurrent() || !navigation.current(pollTicket, ::identityCurrent)) break
@@ -2038,9 +2045,14 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
      * generating, on cancel/failure or any unknown terminal. Only a confirmed
      * fresh canonical GET can publish a replacement. */
     fun replaceAnswered(offer: AnsweredReplacementOffer, ref: String, stillHere: () -> Boolean,
-                        editedContent: String? = null) {
+                        editedContent: String? = null, consent: CurrentChatConsentRequest? = null) {
         val edit = editedContent != null
-        if (offer.lease.edit != edit || (if (edit) editingOffer else replacementOffer) !== offer || !stillHere() || !foreground || !drawerCurrent() ||
+        val fresh = isCurrentChatVersion(offer.grant.version)
+        val accepted = fresh && consent != null && currentChatConsent === consent &&
+            consent.offer === offer && consent.ref == ref && consent.editedContent == editedContent
+        if (consent != null && !accepted) return
+        val selectedOffer = if (edit) editingOffer === offer else replacementOffer === offer || accepted
+        if (offer.lease.edit != edit || !selectedOffer || !stillHere() || !foreground || !drawerCurrent() ||
             !allowHistoryWrite() || awaitingReplySync || busy || preparingSend || streamVisible ||
             sessionLoading || reactionsPending.isNotEmpty() || (!edit && editingLocalId != null) ||
             messages.any { it.transient || it.localSend != null } || historyRows() != offer.snapshot ||
@@ -2054,6 +2066,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 }?.content.let { it == null || it == editedContent }) return
             retainedEditDrafts[draftKey] = editedContent
         }
+        if (fresh && !accepted) {
+            if (currentChatConsent == null)
+                currentChatConsent = CurrentChatConsentRequest(offer, ref, stillHere, editedContent)
+            return
+        }
+        val contextPolicy = if (accepted) CURRENT_CHAT_POLICY else null
+        if (accepted) currentChatConsent = null
         val fixed = Api.messageScope(identityId, navigationServer)
         val identity = fixed.renewal?.identity ?: return
         if (!fixed.current() || identity != catalogIdentity) return
@@ -2068,8 +2087,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             try {
                 if (!selected()) return@launch
                 val grant = (if (edit) history.consumeEdit(offer.grant, identity, sid, route.epoch,
-                    historyRows(), ref) else history.consumeReplacement(offer.grant, identity, sid, route.epoch,
-                    historyRows(), ref)) ?: return@launch
+                    historyRows(), ref, contextPolicy) else history.consumeReplacement(offer.grant, identity, sid, route.epoch,
+                    historyRows(), ref, contextPolicy)) ?: return@launch
                 if (edit) {
                     editingLocalId = null; editingDraft = null; editingOffer = null
                 }
@@ -2137,10 +2156,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         metadataRefreshBlocked = false
                         retryOffer = history.reconcile(read, identity, sid, route.epoch,
                             historyRows(), fresh.historyRevision, fresh.retryRef())
-                        replacementCapability = route.takeIf { fresh.replacementSession == sid &&
+                        replacementCapability = route.takeIf { (fresh.replacementSession == sid || fresh.currentChatSession == sid) &&
                             fresh.historyRevision != null &&
                             history.ready(identity, sid, route.epoch, historyRows()) }
-                        editCapability = route.takeIf { fresh.editSession == sid &&
+                        editCapability = route.takeIf { (fresh.editSession == sid || fresh.currentChatSession == sid) &&
                             fresh.historyRevision != null &&
                             history.ready(identity, sid, route.epoch, historyRows()) }
                         setStatus(if (cancelled && edit) "原消息和编辑草稿已保留。"
@@ -3162,6 +3181,28 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val ringInfo = remember(ringCtx, ringInputTokens, ringTick, sessionId, sessionEpoch,
         providers, ringProviderId, ringBudget, ringPersona, ringUsage, ringClientK,
         ringDrop) { contextRingInfo(ringCtx, ringInputTokens) }
+    LaunchedEffect(foreground, identityId, navigationServer, sessionId, sessionEpoch, settingsPage) {
+        val waiting = currentChatConsent
+        if (waiting != null && (!foreground || settingsPage != null ||
+                waiting.offer.lease.route != turnScope() || !drawerCurrent())) currentChatConsent = null
+    }
+    currentChatConsent?.takeIf { foreground && settingsPage == null &&
+        it.offer.lease.route == turnScope() && drawerCurrent() }?.let { waiting ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { if (currentChatConsent === waiting) currentChatConsent = null },
+            title = { Text("按当前对话重新生成") },
+            text = { Text("仅根据当前对话文字生成新回答，不读取长期记忆和个人偏好，也不调用工具。") },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = {
+                if (currentChatConsent === waiting) {
+                    replaceAnswered(waiting.offer, waiting.ref, waiting.stillHere, waiting.editedContent, waiting)
+                    if (currentChatConsent === waiting) currentChatConsent = null
+                }
+            }) { Text("继续") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = {
+                if (currentChatConsent === waiting) currentChatConsent = null
+            }) { Text("取消") } }
+        )
+    }
     ModalNavigationDrawer(
         drawerState = drawerState,
         // 录音占有手势期间禁止抽屉滑动，结束后恢复；使用当前 Material3 版本参数名。
@@ -3401,6 +3442,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     active = live && !voice.listening && focusMessage == null,
                                     retryUnanswered = offer != null,
                                     replaceAnswered = answered != null,
+                                    currentChatReplacement = answered?.grant?.version?.let(::isCurrentChatVersion) == true,
                                     editAnswered = editOffer != null,
                                     editing = live && m.role == "user" && editingLocalId == m.localId,
                                     streaming = live && (busy || preparingSend || streamVisible || awaitingReplySync || historyWritesBlocked()),

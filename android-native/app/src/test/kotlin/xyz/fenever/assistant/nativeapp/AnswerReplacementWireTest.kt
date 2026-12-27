@@ -149,4 +149,45 @@ data: {"type":"done","run_id":"$run","seq":3,"message_id":"$mid","full_text":"ne
             assertTrue(runCatching { call.open() }.isFailure)
         }
     }
+    @Test fun freshEligibilityAndCancellationNeverMixExactPolicy() {
+        val currentRoute = "/v1/sessions/$sid/regeneration/$CURRENT_CHAT_EDIT_VERSION"
+        val seen = CopyOnWriteArrayList<LoopbackHttp.Request>()
+        val response = trueBody.replace(version, CURRENT_CHAT_EDIT_VERSION).dropLast(1) +
+            ",\"context_policy\":\"$CURRENT_CHAT_POLICY\"}"
+        LoopbackHttp { request ->
+            seen += request
+            when {
+                request.method == "GET" -> LoopbackHttp.Reply(200, response, eligibilityHeaders)
+                request.path.endsWith("/cancel") -> LoopbackHttp.Reply(200, """{"status":"warning","run_id":"$run"}""", eligibilityHeaders)
+                else -> LoopbackHttp.Reply(200, start + content + done, sse)
+            }
+        }.use { server ->
+            val proof = AnswerReplacementEligibilityTransport(client).read(sid, rev, server.origin,
+                "owner", "fixture", edit = true, fresh = true) { true }
+            assertEquals(CURRENT_CHAT_EDIT_VERSION, proof?.version)
+            val intent = AnswerReplacementIntent(sid, user, assistant, rev, op,
+                editedContent = "new question", contextPolicy = CURRENT_CHAT_POLICY)
+            val call = AnswerReplacementCall(RegenerationTransport(client), intent, server.origin, "owner", "fixture") { true }
+            assertTrue(runBlocking { call.readTerminal { call.cancel() } } is AnswerReplacementIntent.Terminal.Completed)
+            assertEquals(listOf("$currentRoute/eligibility?base_revision=$rev", "$currentRoute/stream",
+                "$currentRoute/stream/cancel"), seen.map { it.path })
+            assertTrue(seen.drop(1).all { it.method == "POST" && it.body == intent.body &&
+                it.headers["X-Fenver-Expected-Owner"] == "owner" })
+        }
+    }
+    @Test fun currentChatHeaderCannotBeSynthesizedFromJsonOrRepeatedHeader() {
+        for (values in listOf(emptyList(), listOf("wrong"), listOf(CURRENT_CHAT_VERSION, CURRENT_CHAT_VERSION),
+            listOf(CURRENT_CHAT_VERSION))) {
+            val headers = Headers.Builder().add("X-Fenver-History-Revision", rev).apply {
+                values.forEach { add("X-Fenver-Current-Chat-Text-Stream", it) }
+            }.build()
+            LoopbackHttp { LoopbackHttp.Reply(200, """{"session_id":"$sid","messages":[],"currentChatSession":"$sid"}""",
+                headers) }.use { server ->
+                val detailRead = ScopedMetadataRead(client).read("/v1/sessions/$sid", server.origin, "fixture") { true }
+                val decoded = Json { ignoreUnknownKeys = true }.decodeFromString<SessionDetail>(detailRead.text)
+                assertNull(decoded.currentChatSession)
+                assertEquals(if (values == listOf(CURRENT_CHAT_VERSION)) sid else null, detailRead.headers.currentChatSession)
+            }
+        }
+    }
 }

@@ -11,3 +11,9 @@ internal class AnsweredReplacementOffer(val lease: AnswerReplacementMenuLease,
                                        val grant: HistoryRevision.Replacement,
                                        val before: SessionDetail,
                                        val snapshot: List<UiMsg>)
+
+
+// The menu may close while the user makes this separate policy decision.
+// Keep the exact captured offer, row and draft; no transport/grant yet.
+internal class CurrentChatConsentRequest(val offer: AnsweredReplacementOffer, val ref: String,
+                                        val stillHere: () -> Boolean, val editedContent: String?)

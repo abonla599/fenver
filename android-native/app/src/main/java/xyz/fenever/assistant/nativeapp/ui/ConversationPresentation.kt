@@ -109,7 +109,7 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
-                       replaceAnswered: Boolean, editAnswered: Boolean, editing: Boolean,
+                       replaceAnswered: Boolean, currentChatReplacement: Boolean, editAnswered: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
                        showMessageTime: Boolean, copyTip: String?,
                        thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
@@ -257,7 +257,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
             LaunchedEffect(menuToken) { latestRequest(menuToken) }
             DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }
         }
-        MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered, editAnswered,
+        MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered, currentChatReplacement, editAnswered,
             feedbackAvailable, feedbackEnabled,
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
@@ -292,7 +292,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
 
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
-                                 retryUnanswered: Boolean, replaceAnswered: Boolean, editAnswered: Boolean,
+                                 retryUnanswered: Boolean, replaceAnswered: Boolean, currentChatReplacement: Boolean, editAnswered: Boolean,
                                  feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
@@ -335,7 +335,9 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         MessageMenuAction("删除", enabled = !streaming, icon = FenverIcon.Trash, onClick = onDelete)
                     }
                     if (m.role == "assistant") {
-                        if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming,
+                        if (replaceAnswered && currentChatReplacement) MessageMenuAction("按当前对话重新生成", enabled = supported && !streaming,
+                            icon = FenverIcon.Refresh, onClick = onReplaceAnswer)
+                        else if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming,
                             icon = FenverIcon.Refresh, onClick = onReplaceAnswer)
                         if (feedbackAvailable) {
                             // Model feedback is not the same as an emoji reaction.

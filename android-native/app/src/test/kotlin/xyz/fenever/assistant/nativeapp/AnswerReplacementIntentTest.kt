@@ -151,4 +151,29 @@ class AnswerReplacementIntentTest {
         assertSame(AnswerReplacementIntent.Terminal.Unknown, j.outcome())
         j.release(w); fail { j.resume() }
     }
+    @Test fun currentChatRequiresExactDifferentPolicyAndPreservesWireOnCancel() {
+        for (edit in listOf(false, true)) {
+            val version = if (edit) CURRENT_CHAT_EDIT_VERSION else CURRENT_CHAT_VERSION
+            val question = if (edit) "fresh question" else null
+            assertNull(AnswerReplacementEligibility.checked(sid, revision, version, true, revision,
+                user, assistant, version))
+            assertNull(AnswerReplacementEligibility.checked(sid, revision, version, true, revision,
+                user, assistant, version, "exact"))
+            assertNull(AnswerReplacementEligibility.checked(sid, revision, ANSWER_REPLACEMENT_VERSION,
+                true, revision, user, assistant, ANSWER_REPLACEMENT_VERSION, CURRENT_CHAT_POLICY))
+            assertNotNull(AnswerReplacementEligibility.checked(sid, revision, version, true, revision,
+                user, assistant, version, CURRENT_CHAT_POLICY))
+            val fresh = AnswerReplacementIntent(sid, user, assistant, revision, op,
+                editedContent = question, contextPolicy = CURRENT_CHAT_POLICY)
+            val wire = fresh.start()
+            assertEquals("/v1/sessions/$sid/regeneration/$version/stream", wire.path)
+            assertTrue(wire.body.contains("\"context_policy\":\"$CURRENT_CHAT_POLICY\""))
+            assertEquals(edit, wire.body.contains("\"content\":"))
+            assertTrue(start(fresh, wire))
+            val cancel = fresh.cancel()
+            assertEquals(wire.body, cancel.body)
+            assertEquals(wire.path + "/cancel", cancel.path)
+            fail { AnswerReplacementIntent(sid, user, assistant, revision, op, contextPolicy = "exact") }
+        }
+    }
 }

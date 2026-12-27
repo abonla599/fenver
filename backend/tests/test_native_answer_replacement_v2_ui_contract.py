@@ -23,7 +23,13 @@ def assert_ui_contract(chat: str, presentation: str, canon: str):
     assert "messages = comparison.rows" in read  # metadata conflict invalidation only
     assert "if (comparison is MetadataReconciliation.Conflict)" in read
     assert "persist(" not in read and "streamInto(" not in read and "sendNow(" not in read
-    assert "(if (edit) editingOffer else replacementOffer) !== offer" in replace and "offer.lease.route != turnScope()" in replace
+    assert "val selectedOffer = if (edit) editingOffer === offer else replacementOffer === offer || accepted" in replace
+    assert "!selectedOffer" in replace and "offer.lease.route != turnScope()" in replace
+    assert "val accepted = fresh && consent != null && currentChatConsent === consent" in replace
+    assert "consent.offer === offer && consent.ref == ref && consent.editedContent == editedContent" in replace
+    assert "if (consent != null && !accepted) return" in replace
+    assert replace.index("if (fresh && !accepted)") < replace.index("outgoingPreflight.reserve(")
+    assert "val contextPolicy = if (accepted) CURRENT_CHAT_POLICY else null" in replace
     assert "routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()" in replace
     assert replace.index("history.consumeReplacement(") < replace.index("Api.answerReplacement.prepare(")
     assert replace.index("lockHistoryAfterMutation(ticket)") < replace.index("call.readTerminal")
@@ -58,7 +64,12 @@ def test_v2_source_negative_controls_preserve_guards():
     for before, after in (
         ("(if (edit) editCapability else replacementCapability) != route", "false"),
         ("(if (edit) receipt.userRef else receipt.assistantRef) != ref", "false"),
-        ("(if (edit) editingOffer else replacementOffer) !== offer", "false"),
+        ("val selectedOffer = if (edit) editingOffer === offer else replacementOffer === offer || accepted", "val selectedOffer = true"),
+        ("val accepted = fresh && consent != null && currentChatConsent === consent", "val accepted = true"),
+        ("consent.offer === offer && consent.ref == ref && consent.editedContent == editedContent", "true"),
+        ("if (consent != null && !accepted) return", ""),
+        ("if (fresh && !accepted)", "if (false)"),
+        ("val contextPolicy = if (accepted) CURRENT_CHAT_POLICY else null", "val contextPolicy = CURRENT_CHAT_POLICY"),
         ("offer.lease.route != turnScope()", "false"),
         ("if (released && routeCurrent()", "if (released"),
         ("call.readTerminal {\n                        withContext(Dispatchers.Main.immediate) {\n                            if (selected()) replacementStop = call", "call.startAgain {\n                        withContext(Dispatchers.Main.immediate) {\n                            if (selected()) replacementStop = call"),

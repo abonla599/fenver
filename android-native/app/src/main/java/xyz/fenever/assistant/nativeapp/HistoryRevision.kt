@@ -68,22 +68,25 @@ internal class HistoryRevision<Row> {
     }
 
     class ReplacementPermit(val userRef: String, val assistantRef: String, val permit: HistoryPermit,
-                            val version: String = ANSWER_REPLACEMENT_VERSION)
+                            val version: String = ANSWER_REPLACEMENT_VERSION, val contextPolicy: String? = null)
 
     fun consumeReplacement(expected: Replacement, identity: RenewalIdentity, id: String, epoch: Int,
-                           rows: List<Row>, assistantRef: String): ReplacementPermit? {
+                           rows: List<Row>, assistantRef: String, contextPolicy: String? = null): ReplacementPermit? {
         if (replacement !== expected || expected.assistantRef != assistantRef ||
-            expected.version != ANSWER_REPLACEMENT_VERSION) return null
+            expected.version != replacementVersion(false, contextPolicy != null) ||
+            (contextPolicy != null && contextPolicy != CURRENT_CHAT_POLICY)) return null
         return consume(identity, id, epoch, rows)?.let {
-            ReplacementPermit(expected.userRef, expected.assistantRef, it)
+            ReplacementPermit(expected.userRef, expected.assistantRef, it, expected.version, contextPolicy)
         }
     }
 
     fun consumeEdit(expected: Replacement, identity: RenewalIdentity, id: String, epoch: Int,
-                    rows: List<Row>, userRef: String): ReplacementPermit? {
-        if (replacement !== expected || expected.userRef != userRef || expected.version != USER_EDIT_VERSION) return null
+                    rows: List<Row>, userRef: String, contextPolicy: String? = null): ReplacementPermit? {
+        if (replacement !== expected || expected.userRef != userRef ||
+            expected.version != replacementVersion(true, contextPolicy != null) ||
+            (contextPolicy != null && contextPolicy != CURRENT_CHAT_POLICY)) return null
         return consume(identity, id, epoch, rows)?.let {
-            ReplacementPermit(expected.userRef, expected.assistantRef, it, USER_EDIT_VERSION)
+            ReplacementPermit(expected.userRef, expected.assistantRef, it, expected.version, contextPolicy)
         }
     }
 
