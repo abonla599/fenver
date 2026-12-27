@@ -46,6 +46,22 @@ def test_recognizer_can_bind_chosen_engine():
     assert "ComponentName(p, c)" in CHAT, "ChatUi 冷启动要把存的引擎装回 voice.engine"
 
 
+def test_engine_selection_survives_recomposition_and_recorder_replacement():
+    # The recorder belongs to a navigation origin, but the explicit engine
+    # selection belongs to the mounted screen. A cached initial Prefs value
+    # must not overwrite a successful switch on the next recomposition.
+    wiring = CHAT.split("// 引擎连接失败时展示候选切换入口", 1)[1].split("voice.onEngineDead = dead@", 1)[0]
+    assert "var selectedVoiceEngine by remember(ctx)" in wiring
+    assert "mutableStateOf(" in wiring and "ComponentName(p, c)" in wiring
+    assert "voice.engine = remember(ctx)" not in wiring
+    assert "voice.engine = selectedVoiceEngine" in wiring
+    apply = wiring.split("fun applyEngine(", 1)[1]
+    assert apply.index("selectedVoiceEngine =") < apply.index("voice.engine = selectedVoiceEngine")
+    assert apply.index("voice.engine = selectedVoiceEngine") < apply.index("voice.destroy()")
+    assert "Prefs.voiceEnginePkg = info?.pkg.orEmpty()" in apply
+    assert "Prefs.voiceEngineCls = info?.cls.orEmpty()" in apply
+
+
 def test_auto_rotation_and_manual_picker():
     assert re.search(r"engineDeadStreak >= 2[\s\S]{0,200}applyEngine\(nxt\)", CHAT), \
         "连续两次引擎死且不止一个候选：自动轮换到下一个，别让用户干按"
