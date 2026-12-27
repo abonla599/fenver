@@ -337,6 +337,16 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         send = fits(page, "#sendBtn", width, height)
                         assert min(send["width"], send["height"]) >= 44
                     assert page.locator("#suggestions button").count() == 3
+                    if 375 <= width <= 860 and height >= 650:
+                        # Three native-height starter rows fit without that extra
+                        # scrollbar. A short prompt does not own the blank row.
+                        assert page.evaluate("""() => {
+                            const box = document.querySelector('#suggestions');
+                            const rows = [...box.querySelectorAll('button')];
+                            return box.scrollHeight <= box.clientHeight + 1 &&
+                              rows.every(b => b.getBoundingClientRect().height <= 49) &&
+                              rows.some(b => b.getBoundingClientRect().width < box.clientWidth - 12);
+                        }""")
                     fits(page, "#modelChip", width, height)
                     if width <= 860:
                         menu = fits(page, "#openSidebar", width, height)

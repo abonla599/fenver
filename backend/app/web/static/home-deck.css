@@ -275,8 +275,8 @@
 }
 .app .native-home-active #suggestions:empty { display: none; }
 .app .native-home-active #suggestions button {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
+  position: relative;
   flex: 0 0 auto;
   width: max-content;
   max-width: 100%;
@@ -285,16 +285,20 @@
   line-height: 1.25rem;
   font-size: .875rem;
   font-weight: 400;
-  padding: 5px 8px;
+  padding: 5px 8px 5px 36px;
   background: transparent;
   border-radius: 12px;
   border: 1px solid transparent;
 }
 .app .native-home-active #suggestions button::before {
-  flex: 0 0 18px;
+  position: absolute;
+  inset-inline-start: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 18px;
+  text-align: center;
   display: block;
   content: "✧";
-  margin-right: 10px;
   color: var(--fv-text-2);
   font-size: 18px;
 }
