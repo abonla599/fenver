@@ -182,6 +182,7 @@ def stream_chat_events(
     trace_out: Optional[List[Dict[str, Any]]] = None,
     usage_out: Optional[Dict[str, int]] = None,
     thinking_index: int = None,
+    *, plain_replay_guard=None,
 ) -> Generator[Dict[str, Any], None, None]:
     """唯一的流式引擎：产出**帧 dict**（类型一律来自 stream_events，绝不在这里手写字面量）。
 
@@ -206,8 +207,13 @@ def stream_chat_events(
     execute_tool_detailed 那一份实现（纯文本消费者只投影它的 .text），因为只读文本分不出
     "失败"和"停在断点问用户"，记账判据必须是结构化那一格。两条都真跑、都带 user_id，绝不双跑。
     """
+    strict_plain_replay = plain_replay_guard is not None
+    if strict_plain_replay and (not callable(plain_replay_guard) or tools is not None
+            or thinking_index is not None or temperature != 0.7 or max_tokens != 4096):
+        raise ValueError("invalid plain replacement admission")
     provider = resolve_call_provider(store, provider_id, legacy_model=model, user_id=user_id)
-    client = build_client(provider)
+    # The opt-in replacement cannot silently retry a paid/indeterminate call.
+    client = build_client(provider, max_retries=0) if strict_plain_replay else build_client(provider)
 
     sink = _sink()
     rich = (trace_out is not None) or (sink is not None)
@@ -218,6 +224,7 @@ def stream_chat_events(
 
     billed: Dict[str, int] = empty_usage()
     rounds = 0
+    plain_attempted = False
     ok = True
     guard = RoundGuard()
 
@@ -267,6 +274,11 @@ def stream_chat_events(
             kwargs.update(thinking_kwargs_for(provider, thinking_index))
 
             require_current_route(store)
+            if strict_plain_replay:
+                plain_replay_guard(provider, msgs)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StreamCancelled()
+                plain_attempted = True
             stream = client.chat.completions.create(**kwargs)
             # 把手里的连接交给要停它的人（交接失败不影响本轮内容，吞掉即可）；
             # create 与首块之间也可能正好被取消，交完句柄立刻查一次。
@@ -280,6 +292,7 @@ def stream_chat_events(
                 raise StreamCancelled()
 
             text = ""
+            plain_finished = False
             # 工具调用在流式里是按 index 分片回来的：id/name 通常只在第一片，
             # arguments 一串 JSON 被切成任意多片，所以必须按 index 累积再解析。
             calls: Dict[int, Dict[str, str]] = {}
@@ -325,7 +338,21 @@ def stream_chat_events(
                         guard.record_tokens(getattr(u, "total_tokens", 0) or 0)
                     if not getattr(chunk, "choices", None):
                         continue
-                    delta = getattr(chunk.choices[0], "delta", None)
+                    choice = chunk.choices[0]
+                    delta = getattr(choice, "delta", None)
+                    if strict_plain_replay:
+                        reason = getattr(choice, "finish_reason", None)
+                        piece = getattr(delta, "content", None)
+                        if (len(chunk.choices) != 1 or plain_finished
+                                or reason not in (None, "stop")
+                                or getattr(choice, "message", None) is not None
+                                or getattr(delta, "role", None) not in (None, "assistant")
+                                or (piece is not None and not isinstance(piece, str))
+                                or any(getattr(delta, key, None) for key in
+                                       ("tool_calls", "function_call", "reasoning_content", "refusal", "audio"))):
+                            raise ValueError("non-plain or incomplete replacement output")
+                        if reason == "stop":
+                            plain_finished = True
                     if delta is None:
                         continue
                     # 先收思考再收正文：思考帧排在它引出的正文之前，面板读起来才是
@@ -388,6 +415,10 @@ def stream_chat_events(
             if cancel_event is not None and cancel_event.is_set():
                 raise StreamCancelled()
 
+            if strict_plain_replay:
+                if calls or not plain_finished:
+                    raise ValueError("plain replacement completion unconfirmed")
+                return
             if not calls:
                 return
 
@@ -529,10 +560,13 @@ def stream_chat_events(
         # 是真花出去了，只记跑完的那一次会系统性低估，也永远看不见故障率。
         if usage_out is not None:
             usage_out.update(billed)
-        usage.record_call(user_id=user_id or "unattributed",
-                          provider_id=provider["id"],
-                          paid_by=provider.get("paid_by") or "operator",
-                          tool_rounds=max(0, rounds - 1), ok=ok, **billed)
+        # A strict guard may refuse before any upstream attempt. Never fabricate
+        # a paid call; any attempt that did reach create remains counted once.
+        if not strict_plain_replay or plain_attempted:
+            usage.record_call(user_id=user_id or "unattributed",
+                              provider_id=provider["id"],
+                              paid_by=provider.get("paid_by") or "operator",
+                              tool_rounds=max(0, rounds - 1), ok=ok, **billed)
 
 def _run_tool(name: str, raw_arguments: str, user_id: str = None) -> ToolOutcome:
     """执行一个工具调用，产出 **ToolOutcome**（非富路径：调用方只取 `.text` 给模型）。

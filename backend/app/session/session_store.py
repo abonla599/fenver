@@ -27,6 +27,9 @@ from app.session.message_time import message_created_now, public_message_created
 REACTION_EMOJI = frozenset(("❤️", "👍", "👎", "‼️", "😂", "✅"))
 REPLY_EXCERPT_CHARS = 500
 MAX_TASK_RESULT_RECEIPTS = 2000
+# Internal association, deliberately absent from the public message projection.
+ORDINARY_ANSWER_BINDING = "_ordinary_answer_binding"
+ORDINARY_REPLAY_CONTEXT = "_ordinary_replay_context"
 
 
 class SessionLimitError(ValueError):
@@ -215,7 +218,7 @@ class SessionStore:
                 messages.append(message)
                 continue
             row = {k: v for k, v in message.items()
-                   if k not in ("source_epoch", "source_tick", "created_at")}
+                   if k not in ("source_epoch", "source_tick", "created_at", ORDINARY_ANSWER_BINDING, ORDINARY_REPLAY_CONTEXT)}
             row["reaction"] = message.get("reaction")
             # Only an existing durable user/assistant row can expose its time.
             # Missing or malformed legacy times are omitted rather than guessed.
@@ -260,19 +263,23 @@ class SessionStore:
 
     def add_chat_assistant_message(self, session_id, owner, content, message_id,
                                    memory_ids=None, trace=None, *, user_message_ref=None,
-                                   reply_to=None):
-        """Persist an actual model reply with its server-admitted quote, if the
-        exact durable user receipt and quote target still exist unchanged.
+                                   reply_to=None, ordinary_status=None, ordinary_replay_admission=None):
+        """Persist actual output; only trusted producers may declare ordinary_status.
 
-        Missing proof never fabricates an association or loses reply text.
+        A quote retains its existing public relation. For ordinary plain user
+        input, keep the exact admitted user receipt and actual terminal status
+        privately. This proves association, not the complete model context or
+        permission to replace an answer. Missing proof never loses reply text.
         """
         return bool(self._append_message(
             session_id, owner, "assistant", content, message_id, memory_ids, trace,
-            reply_to=reply_to, reply_user_ref=user_message_ref))
+            reply_to=reply_to, reply_user_ref=user_message_ref,
+            ordinary_status=ordinary_status, ordinary_replay_admission=ordinary_replay_admission))
 
     def _append_message(self, session_id, owner, role, content, message_id=None,
                         memory_ids=None, trace=None, *, reply_to=None,
-                        source_provider_id=None, reply_user_ref=None):
+                        source_provider_id=None, reply_user_ref=None, ordinary_status=None,
+                        ordinary_replay_admission=None):
         entry = self._entry(role, content, message_id, memory_ids, trace)
         if entry is None:
             return False
@@ -307,6 +314,19 @@ class SessionStore:
             previous_title = session.get("title")
             if role in ("user", "assistant"):
                 entry["created_at"] = message_created_now()
+            if (role == "assistant" and reply_to is None
+                    and ordinary_status in ("completed", "cancelled")):
+                proof = self._make_ordinary_answer_binding(
+                    session_id, owner, [*session["messages"], entry], entry,
+                    reply_user_ref, ordinary_status)
+                if proof is not None:
+                    entry[ORDINARY_ANSWER_BINDING] = proof
+                    if ordinary_replay_admission is not None:
+                        from .ordinary_replay import make_proof
+                        replay = make_proof(self, session_id, {**session, "messages": [*session["messages"], entry]},
+                                            entry, ordinary_replay_admission)
+                        if replay is not None:
+                            entry[ORDINARY_REPLAY_CONTEXT] = replay
             session["messages"].append(entry)
             if len(session["messages"]) == 1 and entry["content"]:
                 session["title"] = entry["content"][:20]
@@ -362,6 +382,108 @@ class SessionStore:
             return None
         canonical = cls._quote_for_ref(session, target_ref)
         return canonical if canonical == admitted_quote else None
+
+    @staticmethod
+    def _make_ordinary_answer_binding(session_id, owner, messages, answer, user_ref, status):
+        """Called under the owner lock (append/read) or on a private PUT snapshot.
+
+        The digest is a consistency check over private server-owned metadata,
+        not a signature supplied by a client. Source and answer must both be
+        intact, uniquely identified durable rows. Interleaving is permitted;
+        adjacency, text matches, and client message IDs alone prove nothing.
+        """
+        if (status not in ("completed", "cancelled") or not isinstance(user_ref, str)
+                or not user_ref or answer.get("role") != "assistant"):
+            return None
+        answer_ref, message_id = answer.get("message_ref"), answer.get("message_id")
+        if (not isinstance(answer_ref, str) or not answer_ref or answer_ref == user_ref
+                or not isinstance(message_id, str) or not message_id):
+            return None
+        source_matches = [(i, row) for i, row in enumerate(messages)
+                          if isinstance(row, dict) and row.get("message_ref") == user_ref]
+        answer_matches = [(i, row) for i, row in enumerate(messages)
+                          if isinstance(row, dict) and row.get("message_ref") == answer_ref]
+        if (len(source_matches) != 1 or len(answer_matches) != 1
+                or answer_matches[0][1] is not answer
+                or source_matches[0][0] >= answer_matches[0][0]
+                or sum(isinstance(row, dict) and row.get("message_id") == message_id
+                       for row in messages) != 1):
+            return None
+        source = source_matches[0][1]
+        provider, epoch, tick = (source.get("source_provider_id"), source.get("source_epoch"),
+                                 source.get("source_tick"))
+        excluded = ("reply_to", "reply_user_ref", "task_result_id", "automation_id",
+                    "automation_event_id", "attachments", "upload_ids")
+        if (source.get("role") != "user" or not isinstance(provider, str) or not provider
+                or not isinstance(epoch, str) or not epoch or type(tick) is not int or tick < 0
+                or any(key in row for row in (source, answer) for key in excluded)
+                or any(not isinstance(row.get("content"), str) or not row["content"].strip()
+                       for row in (source, answer))
+                or "[附件]" in source["content"]
+                or any(public_message_created_at(row.get("created_at")) is None
+                       for row in (source, answer))):
+            return None
+        for row in messages:
+            if not isinstance(row, dict) or row is answer:
+                continue
+            other = row.get(ORDINARY_ANSWER_BINDING)
+            if isinstance(other, dict) and other.get("user_message_ref") == user_ref:
+                return None
+        payload = ["ordinary-answer-association-v1", session_id, owner, status,
+                   user_ref, provider, epoch, tick, source["content"], source["created_at"],
+                   answer_ref, message_id, answer["content"], answer["created_at"]]
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True,
+                                separators=(",", ":")).encode("utf-8")).hexdigest()
+        return {"version": 1, "user_message_ref": user_ref, "status": status,
+                "binding_digest": digest}
+
+    @classmethod
+    def _verified_ordinary_answer_binding(cls, session_id, owner, messages, answer):
+        """Revalidate exact private association; do not reconstruct old rows."""
+        saved = answer.get(ORDINARY_ANSWER_BINDING)
+        if not isinstance(saved, dict) or type(saved.get("version")) is not int:
+            return None
+        expected = cls._make_ordinary_answer_binding(
+            session_id, owner, messages, answer, saved.get("user_message_ref"), saved.get("status"))
+        return expected if expected is not None and saved == expected else None
+
+    def get_ordinary_answer_provenance(self, session_id, owner, assistant_ref, *, base_revision):
+        """Internal owner/CAS read only. Complete re-generation admission is separate.
+
+        Cancelled answers are identified as partial, never completed. Historical
+        rows without a genuine stored receipt remain unknown; reading cannot
+        invent or upgrade their relation.
+        """
+        if not all(isinstance(value, str) and value for value in
+                   (session_id, owner, assistant_ref, base_revision)):
+            return None
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if (not isinstance(session, dict) or session.get("owner") != owner
+                    or session.get("session_id") not in (None, session_id)
+                    or self.history_revision(session_id, session) != base_revision):
+                return None
+            messages = session.get("messages", [])
+            if not isinstance(messages, list):
+                return None
+            answer = self._find_ref(session, assistant_ref)
+            proof = (self._verified_ordinary_answer_binding(session_id, owner, messages, answer)
+                     if answer is not None else None)
+            if proof is None:
+                return None
+            source = self._find_ref(session, proof["user_message_ref"])
+            return {"user_message_ref": proof["user_message_ref"], "status": proof["status"],
+                    "source_provider_id": source["source_provider_id"]}
+
+    @classmethod
+    def _prune_ordinary_answer_bindings(cls, session_id, owner, messages):
+        # Decide from the same pre-prune snapshot: two conflicting proofs must
+        # not become valid merely because the first invalid entry was removed.
+        invalid = [row for row in messages if isinstance(row, dict)
+                   and ORDINARY_ANSWER_BINDING in row
+                   and cls._verified_ordinary_answer_binding(session_id, owner, messages, row) is None]
+        for row in invalid:
+            row.pop(ORDINARY_ANSWER_BINDING, None)
 
     def resolve_reply(self, session_id: str, owner: str, message_ref: str):
         """Resolve an immutable, bounded quote in the caller's own conversation."""
@@ -650,6 +772,10 @@ class SessionStore:
             self._preserve_task_results(previous, cleaned)
             self._preserve_automation_notices(previous, cleaned)
             self._prune_assistant_quote_links(cleaned)
+            self._prune_ordinary_answer_bindings(session_id, owner, cleaned)
+            if any(ORDINARY_REPLAY_CONTEXT in row for row in cleaned):
+                from .ordinary_replay import prune_proofs
+                prune_proofs(self, session_id, {**session, "messages": cleaned})
             if len(cleaned) > MAX_SESSION_MESSAGES:
                 raise SessionLimitError(f"messages 最多 {MAX_SESSION_MESSAGES} 条")
             session["messages"] = cleaned
@@ -749,7 +875,7 @@ class SessionStore:
             if prior:
                 for key in ("reaction", "reply_to", "reply_user_ref", "source_provider_id", "source_epoch", "source_tick",
                             "task_result_id", "automation_id", "automation_event_id", "created_at",
-                            "memory_ids", "trace"):
+                            "memory_ids", "trace", ORDINARY_ANSWER_BINDING, ORDINARY_REPLAY_CONTEXT):
                     # A legacy client may omit these fields, and a matching
                     # unchanged durable identity is not a new model receipt.
                     if key in prior:

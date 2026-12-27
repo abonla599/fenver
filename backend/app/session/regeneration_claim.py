@@ -40,6 +40,28 @@ def _digest(value):
 
 
 def _well_formed(key, value):
+    # Additive, single-ledger migration. Upgrade all readers before enabling
+    # replacement writes. Old readers reject the extended shape (fail closed).
+    # Both kinds share operation IDs, capacity, run IDs and the blocking slot.
+    if isinstance(value, dict) and "assistant_message_ref" in value:
+        plain = value.copy()
+        ref = plain.pop("assistant_message_ref")
+        return (_uuid4(ref) and _valid_claim(key, plain)
+                and plain["status"] != "reserved"
+                and ref not in (plain["user_message_ref"], plain.get("answer_ref"))
+                and (plain["status"] in ("completed", "dispatched")
+                     or plain["answer_ref"] is None))
+    return _valid_claim(key, value)
+
+
+def _v1_row(table, operation_id):
+    row = table.get(operation_id)
+    if row is not None and "assistant_message_ref" in row:
+        raise RegenerationConflict
+    return row
+
+
+def _valid_claim(key, value):
     if (not _uuid4(key) or not isinstance(value, dict) or
             not _BASE_KEYS.issubset(value) or not _uuid4(value["user_message_ref"]) or
             not _digest(value["base_revision"]) or not _digest(value["context_digest"])):
@@ -104,14 +126,19 @@ def _result(operation_id, session_id, principal_id, row, acquired=False):
                                    row.get("run_id"), row.get("message_id"), row.get("answer_ref"))
 
 
-def _record(store, session, table, key, value, *, answer=None):
+def _record(store, session, table, key, value, *, answer=None, replace_index=None):
     """Caller holds store lock; answer and receipt are one atomic write."""
     had_field = FIELD in session
     old_messages = session["messages"]
-    session[FIELD] = {**table, key: value}
-    if answer is not None:
-        session["messages"] = [*old_messages, answer]
     try:
+        session[FIELD] = {**table, key: value}
+        if answer is not None:
+            messages = old_messages.copy()
+            if replace_index is None:
+                messages.append(answer)
+            else:
+                messages[replace_index] = answer
+            session["messages"] = messages
         store._flush()
     except BaseException:
         session["messages"] = old_messages
@@ -144,7 +171,7 @@ def claim_regeneration(store: SessionStore, *, principal_id: str, session_id: st
     with store._lock:
         session, table = _scope(store, session_id, principal_id)
         if operation_id in table:
-            row = table[operation_id]
+            row = _v1_row(table, operation_id)
             if any(row[k] != proposed[k] for k in ("user_message_ref", "base_revision", "context_digest")):
                 raise RegenerationConflict
             return _result(operation_id, session_id, principal_id, row)
@@ -165,7 +192,7 @@ def dispatch_regeneration(store: SessionStore, *, principal_id: str, session_id:
         raise RegenerationConflict
     with store._lock:
         session, table = _scope(store, session_id, principal_id)
-        row = table.get(operation_id)
+        row = _v1_row(table, operation_id)
         if row is None or row["context_digest"] != context_digest:
             raise RegenerationConflict
         if row["status"] != "reserved":
@@ -203,7 +230,7 @@ def settle_regeneration(store: SessionStore, *, principal_id: str, session_id: s
     answer_digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if content is not None else None
     with store._lock:
         session, table = _scope(store, session_id, principal_id)
-        row = table.get(operation_id)
+        row = _v1_row(table, operation_id)
         if (row is None or row["context_digest"] != context_digest
                 or row.get("run_id") != run_id):
             raise RegenerationConflict
@@ -242,7 +269,7 @@ def observe_regeneration(store: SessionStore, *, principal_id: str, session_id: 
         raise RegenerationConflict
     with store._lock:
         _, table = _scope(store, session_id, principal_id)
-        row = table.get(operation_id)
+        row = _v1_row(table, operation_id)
         if row is None:
             return None
         if row["user_message_ref"] != user_message_ref or row["base_revision"] != base_revision:
@@ -265,7 +292,7 @@ def begin_regeneration(store: SessionStore, *, principal_id: str, session_id: st
         raise RegenerationConflict
     with store._lock:
         session, table = _scope(store, session_id, principal_id)
-        row = table.get(operation_id)
+        row = _v1_row(table, operation_id)
         if row is not None:
             if (row["user_message_ref"] != user_message_ref or row["base_revision"] != base_revision
                     or row["context_digest"] != context_digest):

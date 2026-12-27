@@ -766,6 +766,19 @@ def _with_reply_context(messages, quote):
     return [*messages[:-1], {**last, "content": content}]
 
 
+def _ordinary_plain_user_input(messages, user_text, quote):
+    """Recognize the server-prepared final user input, not a client receipt.
+
+    Attachment expansion, quote injection or a legacy non-user final role
+    may still produce a reply, but must not mint a plain-answer association.
+    Upload preparation trims boundary whitespace before sending.
+    """
+    return (quote is None and isinstance(user_text, str) and bool(user_text.strip())
+            and "[附件]" not in user_text and isinstance(messages, list) and bool(messages)
+            and isinstance(messages[-1], dict) and messages[-1].get("role") == "user"
+            and messages[-1].get("content") == user_text.strip())
+
+
 def _shadow_gate(principal: Principal) -> None:
     """影子护栏的请求入口前置判定：在第一个付费轮出网之前先看线。
 
@@ -885,6 +898,7 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
     except (ProviderError, UploadError) as e:
         raise HTTPException(status_code=400, detail=hide_paths(str(e)))
 
+    ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, quote)
     message_id = str(uuid.uuid4())
     try:
         used_memory_ids = []
@@ -926,7 +940,8 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         sessions_store.add_chat_assistant_message(
             request.session_id, principal.user_id, reply,
             message_id, used_memory_ids, trace=compacted,
-            user_message_ref=user_message_ref, reply_to=quote)
+            user_message_ref=user_message_ref, reply_to=quote,
+            ordinary_status="completed" if ordinary_plain_input else None)
     out = {"reply": reply, "message_id": message_id,
            "provider": provider["id"], "model": provider["model"]}
     # 只加字段，不动既有键：老客户端读 reply 照旧，新客户端据 trace 还原过程面板。
@@ -1190,10 +1205,17 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     usage_out: dict = {}
     user_message_ref = None
     reply_to = getattr(run, "reply_to", None) if run.session_id else None
+    ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, reply_to)
 
     # Every ordinary run has no private regeneration binding. Only the
     # explicit durable launch path writes it before starting the thread.
     regeneration = getattr(run, "_regeneration_binding", None)
+    ordinary_replay_admission = None
+    if regeneration is None and run.session_id and ordinary_plain_input:
+        from app.session.ordinary_replay import capture_stream_admission
+        ordinary_replay_admission = capture_stream_admission(
+            provider, messages, pipe=pipe, used_memory_ids=used_memory_ids,
+            thinking_index=thinking_index, quote=reply_to)
 
     begin_trace()
     try:
@@ -1228,7 +1250,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                                             on_upstream_start=run.attach_upstream,  # 供当场关闭
                                             before_round=before_round,       # R3b 轮次边界的钱闸
                                             usage_out=usage_out,             # done 帧回传 usage
-                                            thinking_index=thinking_index):   # 档位序号（12B）
+                                            thinking_index=thinking_index,
+                                            **({"plain_replay_guard": run._replacement_plain_guard}
+                                               if getattr(run, "_replacement_plain_guard", None) is not None
+                                               else {})):   # 档位序号（12B）
                 if frame.get("type") == se.FRAME_CONTENT:
                     full_text += frame.get("text") or ""
                 run.append(frame)
@@ -1247,7 +1272,9 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
             sessions_store.add_chat_assistant_message(
                 run.session_id, principal.user_id, full_text,
                 run.message_id, used_memory_ids, trace=trace,
-                user_message_ref=user_message_ref, reply_to=reply_to)
+                user_message_ref=user_message_ref, reply_to=reply_to,
+                ordinary_status="completed" if ordinary_plain_input else None,
+                ordinary_replay_admission=ordinary_replay_admission)
 
         # 按信号写长期记忆，判据与非流式路径同一处（pipeline.save_interaction）
         if pipe is not None and regeneration is None:
@@ -1278,7 +1305,8 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
             sessions_store.add_chat_assistant_message(
                 run.session_id, principal.user_id, full_text,
                 run.message_id, used_memory_ids, trace=trace,
-                user_message_ref=user_message_ref, reply_to=reply_to)
+                user_message_ref=user_message_ref, reply_to=reply_to,
+                ordinary_status="cancelled" if ordinary_plain_input else None)
         # 到线的成因决定那句话：影子护栏停在「等待你确认是否继续」上（卡片 §3-2），
         # 断线仍停在原来那句上——同一个出口、两条实话，不许合并成一句含糊的"已取消"。
         stop_message = (credits.SHADOW_STOP_MESSAGE
@@ -1441,6 +1469,26 @@ if os.environ.get("FENVER_EXPERIMENTAL_REGENERATION_STREAM") == "1":
     _regeneration_stream_version = STREAM_VERSION
 
 
+def answer_replacement_stream_router():
+    from app.session.answer_replacement_http import build_answer_replacement_stream_router
+    return build_answer_replacement_stream_router(
+        get_store=lambda: sessions_store, providers=provider_store,
+        prepare_chat=lambda *a, **kw: _prepare_chat(*a, **kw), chat_request=ChatRequest,
+        throttle=lambda *a: _throttle_chat(*a), shadow_gate=lambda *a: _shadow_gate(*a),
+        require_owner=lambda *a: _require_session_owner(*a),
+        launch=lambda *a, **kw: launch_reserved_regeneration(*a, **kw),
+        parse_cursor=_parse_last_event_id, plain_enabled=lambda: not USE_PIPELINE)
+
+
+# Independent default-off preview. The capability header indicates actual
+# startup route registration, never an assumption about a session's context.
+_answer_replacement_stream_version = None
+if os.environ.get("FENVER_EXPERIMENTAL_ANSWER_REPLACEMENT_STREAM") == "1":
+    from app.session.ordinary_replay import VERSION as ANSWER_REPLACEMENT_VERSION
+    app.include_router(answer_replacement_stream_router())
+    _answer_replacement_stream_version = ANSWER_REPLACEMENT_VERSION
+
+
 # ---------- 审批层 ----------
 # 确认请求/票据字段/双端文案的契约定稿（安卓与网页端等这份）：
 # - 确认请求：{ticket_id, tool_name, plan_summary, created_at, expires_at, user_id}
@@ -1563,7 +1611,8 @@ from app.session.session_router import (MessageReactionRequest, SessionMessagesR
                                         SessionRoutes)
 
 _session_routes = SessionRoutes(lambda: sessions_store,
-                                regeneration_stream_version=_regeneration_stream_version)
+                                regeneration_stream_version=_regeneration_stream_version,
+                                answer_replacement_stream_version=_answer_replacement_stream_version)
 app.include_router(_session_routes.router)
 # Prior Python imports keep pointing at the actual registered endpoints.
 create_session = _session_routes.create_session
