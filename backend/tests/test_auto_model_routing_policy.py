@@ -163,7 +163,3 @@ class AutoRoutingTests(unittest.TestCase):
         self.assertEqual(req, request())
         self.assertEqual(originals, (candidate(), candidate(B)))
         self.assert_blocked(request(), ())
-
-
-if __name__ == "__main__":
-    unittest.main()
