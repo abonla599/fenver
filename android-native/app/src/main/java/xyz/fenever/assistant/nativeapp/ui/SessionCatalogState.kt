@@ -44,6 +44,7 @@ internal class SessionCatalogState<M>(
 
     fun provenFor(current: RenewalIdentity): Boolean = mounted && proof == identity && current == identity
     fun creationBusy(): Boolean = creation != null
+    fun deletionBusy(): Boolean = pendingDelete != null || activeDelete != null
 
     fun beginCreation(current: RenewalIdentity): SessionCreationTicket? {
         if (!mounted || current != identity || identity.owner.isBlank() || identity.server.isBlank() ||

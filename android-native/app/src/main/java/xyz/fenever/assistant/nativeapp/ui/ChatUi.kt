@@ -368,6 +368,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     var awaitingReplySync by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
     var metadataRefreshBlocked by remember(identityId, Prefs.baseUrl, sessionEpoch, sessionId) { mutableStateOf(false) }
+    var historyConflict by remember(navigationStore, sessionEpoch, sessionId) { mutableStateOf<SessionReadTicket?>(null) }
+    var refreshingConflict by remember(navigationStore, sessionEpoch, sessionId) { mutableStateOf(false) }
     // A reopen is only authoritative after its GET succeeds, not when the drawer is tapped.
     var historyAwaitingLoad by navigation.historyAwaitingLoad
     val reactionsPending = remember(identityId, navigationServer, sessionEpoch, sessionId) { mutableStateMapOf<String, Boolean>() }
@@ -887,6 +889,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 val comparison = reconcileMessageMetadata(visibleAtRead, messages, detail.messages, taskScope)
                 if (comparison is MetadataReconciliation.Conflict) {
                     metadataRefreshBlocked = true
+                    historyConflict = navigation.capture()
                     historyWriteStatus()
                     messages = comparison.rows
                     composerVm.reply.clearCurrent(currentQuoteOrigin())
@@ -1367,6 +1370,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 // whole-history PUT until an authoritative reopen.
                 metadataRefreshBlocked = true
                 historyWriteStatus()
+                if (idleRead) historyConflict = navigation.capture()
                 messages = projection.rows
                 composerVm.reply.clearCurrent(currentQuoteOrigin())
                 return false
@@ -3908,6 +3912,61 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             if (composerRenderCurrent() && latestTyping && !voiceMode &&
                                 settingsPage == null && foreground) {
                                 runCatching { inputFocus.requestFocus() }
+                            }
+                        }
+                    }
+                    val conflict = historyConflict
+                    if (conflict != null) {
+                        fun safeToRefresh() = historyConflict === conflict && metadataRefreshBlocked &&
+                            composerRenderCurrent() && drawerCurrent() && foreground &&
+                            navigation.current(conflict, ::identityCurrent) && conflict.sessionId.isNotBlank() &&
+                            !sessionLoading && historyAwaitingLoad == null && !sessionCatalog.creationBusy() &&
+                            !sessionCatalog.deletionBusy() && drawerState.currentValue == DrawerValue.Closed &&
+                            drawerState.targetValue == DrawerValue.Closed && settingsPage == null &&
+                            fileMetadataRoute == null && !attachOpen && !modelMenuOpen &&
+                            !busy && !preparingSend && !streamVisible && !streamActive && !awaitingReplySync &&
+                            outgoingPreflight.activeTicket == null && !outgoingPreflight.historyLocked(turnScope()) &&
+                            streamApproval == null && taskCard == null && selectedTaskFollowup == null &&
+                            currentReply() == null && editingLocalId == null && editingDraft == null &&
+                            replacementRead == null && replacementOffer == null && currentChatConsent == null &&
+                            retryActive == null && replacementActive == null && reactionsPending.isEmpty() &&
+                            modelFeedbackPending.isEmpty() && relayDispatch.active == null &&
+                            relayQueue.items(queueKeyOf(sessionId)).isEmpty() &&
+                            !voice.listening && !voice.finalizing && !micSlot.occupied && !pressSlot.occupied &&
+                            !systemVoiceSlot.occupied && !pickerSlot.occupied && !cameraSlot.occupied &&
+                            messages.none { it.transient || (it.localSend != null && it.localSend.phase != LocalSendPhase.CANONICAL) }
+                        if (safeToRefresh()) {
+                            androidx.compose.material3.TextButton(onClick = {
+                                if (refreshingConflict || !safeToRefresh()) return@TextButton
+                                val original = messages
+                                refreshingConflict = true
+                                scope.launch {
+                                    try {
+                                        val result = recoverHistoryConflict(navigation, conflict, catalogIdentity, history,
+                                            current = { safeToRefresh() && messages === original },
+                                            fetch = { Api.getSession(it, catalogIdentity) }) { detail, retry ->
+                                            if (listState.canScrollForward && original.size != messages.size)
+                                                readingAboveIdleTail = messages.lastOrNull()?.localId
+                                            retryOffer = retry
+                                            val sid = conflict.sessionId
+                                            replacementCapability = turnScope().takeIf {
+                                                detail.replacementSession == sid || detail.currentChatSession == sid }
+                                            editCapability = turnScope().takeIf {
+                                                detail.editSession == sid || detail.currentChatSession == sid }
+                                            followUps.recordReopened(sid, conflict.epoch, messages.lastOrNull())
+                                            metadataRefreshBlocked = false
+                                            historyConflict = null
+                                            setStatus("已刷新会话，草稿已保留。")
+                                        }
+                                        if (result is SessionReadOutcome.Failed && logoutIf401(result.error)) return@launch
+                                        if (result is SessionReadOutcome.Failed || result == SessionReadOutcome.MismatchedSession)
+                                            setStatus("刷新失败，已保留原内容和草稿。", true)
+                                    } finally {
+                                        refreshingConflict = false
+                                    }
+                                }
+                            }, enabled = !refreshingConflict, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (refreshingConflict) "正在刷新会话…" else "历史不一致，刷新会话并保留草稿")
                             }
                         }
                     }
