@@ -14,7 +14,7 @@ CHAT = (NATIVE / "ui/ChatUi.kt").read_text()
 
 def test_dedicated_v2_wire_is_opt_in_and_no_ordinary_fallback():
     assert 'ANSWER_REPLACEMENT_VERSION = "plain-text-sse-v2"' in INTENT
-    assert 'val path = "/v1/sessions/$sessionId/regeneration/$ANSWER_REPLACEMENT_VERSION/stream"' in INTENT
+    assert 'val path = "/v1/sessions/$sessionId/regeneration/${if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION}/stream"' in INTENT
     assert 'val body =' in INTENT and r'\"assistant_message_ref\"' in INTENT
     assert 'RegenerationIntent.Request(path, body, null)' in INTENT
     assert 'RegenerationIntent.Request(path, body, "$runId:$sequence")' in INTENT
@@ -24,8 +24,8 @@ def test_dedicated_v2_wire_is_opt_in_and_no_ordinary_fallback():
     assert "/v1/chat" not in WIRE and "replaceMessages(" not in WIRE
     request = CHAT.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
     replace = CHAT.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
-    assert "replacementCapability != route" in request and "Api.answerReplacement.readEligibility(detail, fixed, ::selected)" in request
-    assert "Api.answerReplacement.prepare(sid, grant, fixed, ::selected)" in replace
+    assert "(if (edit) editCapability else replacementCapability) != route" in request and "Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)" in request
+    assert "Api.answerReplacement.prepare(sid, grant, fixed, ::selected, editedContent)" in replace
     assert "persist(" not in replace and "sendNow(" not in replace and "streamInto(" not in replace
 
 
@@ -34,8 +34,8 @@ def test_exact_capability_eligibility_read_and_shared_revision_guard():
     assert 'request.method == "GET" && cacheResponse == null' in HEADERS
     assert "val retry = authorizedSession" in HEADERS
     assert "@kotlinx.serialization.Transient internal var replacementSession: String? = null" in API
-    assert "detail.replacementSession != sid" in WIRE
-    assert '/regeneration/$ANSWER_REPLACEMENT_VERSION/eligibility?base_revision=$revision' in WIRE
+    assert "(if (edit) detail.editSession else detail.replacementSession) != sid" in WIRE
+    assert '/regeneration/$version/eligibility?base_revision=$revision' in WIRE
     assert '.header("X-Fenver-Expected-Owner", owner)' in WIRE
     assert ".followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)" in WIRE
     assert "if (frame.keys != keys) return null" in WIRE

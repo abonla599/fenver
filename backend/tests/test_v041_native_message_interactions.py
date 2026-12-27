@@ -10,14 +10,18 @@ SESSION_API = (NATIVE / "SessionApi.kt").read_text()
 
 def test_assistant_messages_cannot_edit_or_delete():
     assert 'fun editableRow(): Boolean = currentRow() && m.role == "user"' in UI
-    assert 'if (!editableRow() || editingLocalId != m.localId) return@launch' in UI
+    save = UI.split("onSaveEdit = { text ->", 1)[1].split("onStartEdit = {", 1)[0]
+    assert "editing != null && editableRow() && editingLocalId == m.localId" in save
+    assert "editing.lease.route == turnScope()" in save
+    assert "else replaceAnswered(editing, editing.lease.ref, ::currentRow, text)" in save
+    assert "if (!isSafeEditedText(text) || text == m.content)" in save
     assert 'if (!editableRow()) return@launch' in UI
     row = PRESENTATION.split("internal fun MessageRow(", 1)[1].split("private fun MessageActionsDialog(", 1)[0]
     dialog = PRESENTATION.split("private fun MessageActionsDialog(", 1)[1].split("private fun WorkspaceResponse", 1)[0]
     assert 'ToolBtn("编辑"' not in row and 'ToolBtn("删除"' not in row
     assert 'if (m.role == "user" && !m.transient) {' in dialog
     own_actions = dialog.split('if (m.role == "user" && !m.transient) {', 1)[1].split('}', 1)[0]
-    assert 'MessageMenuAction("编辑"' in own_actions and 'MessageMenuAction("删除"' in own_actions
+    assert 'if (editAnswered) MessageMenuAction("编辑"' in own_actions and 'MessageMenuAction("删除"' in own_actions
 
 
 def test_completed_message_menu_and_text_selection():
@@ -38,8 +42,8 @@ def test_completed_message_menu_and_text_selection():
     assert "DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }" in row
     assert "replaceAnswered = answered != null" in UI
     request = UI.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
-    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected)" in request
-    assert "receipt.assistantRef != ref" in request
+    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)" in request
+    assert "(if (edit) receipt.userRef else receipt.assistantRef) != ref" in request
     assert "history.bindReplacement(read, identity" in request
     assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
     assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog

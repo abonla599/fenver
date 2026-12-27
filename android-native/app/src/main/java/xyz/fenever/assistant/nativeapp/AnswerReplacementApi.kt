@@ -14,20 +14,20 @@ import okhttp3.Response
 import java.io.Closeable
 import java.util.concurrent.TimeUnit
 
-/** Dormant v2 transport. UI intentionally has no caller until exact
- * capability, answer replacement and physical device integration is verified. */
+/** Opt-in plain replacement and user-edit streams. Each version has its own
+ * authenticated eligibility and grant; neither is a fallback for the other. */
 internal class AnswerReplacementApi(base: OkHttpClient) {
     private val transport = RegenerationTransport(base)
     private val eligibility = AnswerReplacementEligibilityTransport(base)
 
     suspend fun readEligibility(detail: SessionDetail, scope: MessageScope,
-                                selected: () -> Boolean): AnswerReplacementEligibility? {
+                                selected: () -> Boolean, edit: Boolean = false): AnswerReplacementEligibility? {
         val sid = detail.session_id
         val revision = detail.historyRevision ?: return null
-        if (detail.replacementSession != sid || !RegenerationIntent.canonicalUuid(sid) ||
+        if ((if (edit) detail.editSession else detail.replacementSession) != sid || !RegenerationIntent.canonicalUuid(sid) ||
             !revision.matches(Regex("[0-9a-f]{64}"))) return null
         val result = withContext(Dispatchers.IO) {
-            eligibility.read(sid, revision, scope.server, scope.owner, scope.token) {
+            eligibility.read(sid, revision, scope.server, scope.owner, scope.token, edit = edit) {
                 scope.current() && selected()
             }
         }
@@ -38,14 +38,15 @@ internal class AnswerReplacementApi(base: OkHttpClient) {
     /** The same one-use HistoryRevision grant also excludes concurrent v1
      * retry and manual history mutation; no code manufactures a grant here. */
     fun prepare(sessionId: String, grant: HistoryRevision.ReplacementPermit, scope: MessageScope,
-                selected: () -> Boolean): AnswerReplacementCall {
+                selected: () -> Boolean, editedContent: String? = null): AnswerReplacementCall {
         require(RegenerationIntent.canonicalUuid(sessionId) &&
             RegenerationIntent.canonicalUuid(grant.userRef) &&
             RegenerationIntent.canonicalUuid(grant.assistantRef) && grant.userRef != grant.assistantRef)
         check(scope.current() && selected())
+        require(grant.version == if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION)
         val revision = grant.permit.take(scope, sessionId)
         return AnswerReplacementCall(transport,
-            AnswerReplacementIntent(sessionId, grant.userRef, grant.assistantRef, revision),
+            AnswerReplacementIntent(sessionId, grant.userRef, grant.assistantRef, revision, editedContent = editedContent),
             scope.server, scope.owner, scope.token) { scope.current() && selected() }
     }
 }
@@ -63,11 +64,12 @@ internal class AnswerReplacementEligibilityTransport(base: OkHttpClient) {
         }.build()
 
     fun read(sid: String, revision: String, origin: String, owner: String, token: String,
-             current: () -> Boolean): AnswerReplacementEligibility? {
+             edit: Boolean = false, current: () -> Boolean): AnswerReplacementEligibility? {
         require(RegenerationIntent.canonicalUuid(sid) && revision.matches(Regex("[0-9a-f]{64}")))
         require(owner.isNotBlank() && owner.all { it.code in 0x21..0x7e })
         if (!current() || token.isBlank()) throw TaskWriteScopeChanged()
-        val path = "/v1/sessions/$sid/regeneration/$ANSWER_REPLACEMENT_VERSION/eligibility?base_revision=$revision"
+        val version = if (edit) USER_EDIT_VERSION else ANSWER_REPLACEMENT_VERSION
+        val path = "/v1/sessions/$sid/regeneration/$version/eligibility?base_revision=$revision"
         val request = Request.Builder().url(origin.trimEnd('/') + path)
             .header("Authorization", "Bearer $token")
             .header("X-Fenver-Expected-Owner", owner)
@@ -86,20 +88,20 @@ internal class AnswerReplacementEligibilityTransport(base: OkHttpClient) {
                 body.contentLength() > 8192 || body.source().request(8193)) return@use null
             val parsed = strictPrivateObject(Json, body.string(), 8192) ?: return@use null
             if (!current()) throw TaskWriteScopeChanged()
-            parseAnswerReplacementEligibility(sid, revision, parsed)
+            parseAnswerReplacementEligibility(sid, revision, parsed, version)
         }
     }
 }
 
 internal fun parseAnswerReplacementEligibility(sid: String, revision: String,
-                                               frame: JsonObject): AnswerReplacementEligibility? {
+                                               frame: JsonObject, expectedVersion: String = ANSWER_REPLACEMENT_VERSION): AnswerReplacementEligibility? {
     fun string(key: String) = (frame[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
     val eligible = (frame["eligible"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
     val keys = setOf("version", "eligible", "base_revision") +
         if (eligible == true) setOf("user_message_ref", "assistant_message_ref") else emptySet()
     if (frame.keys != keys) return null
     return AnswerReplacementEligibility.checked(sid, revision, string("version"), eligible,
-        string("base_revision"), string("user_message_ref"), string("assistant_message_ref"))
+        string("base_revision"), string("user_message_ref"), string("assistant_message_ref"), expectedVersion)
 }
 
 /** Fixed captured owner/origin/token and immutable v2 body. No ordinary
@@ -114,6 +116,7 @@ internal class AnswerReplacementCall(
     private val selected: () -> Boolean,
 ) {
     val target get() = intent.target
+    val editedContent get() = intent.editedContent
     @Volatile private var retired = false
     @Volatile private var reader: okhttp3.Call? = null
     private fun current() = !retired && selected()

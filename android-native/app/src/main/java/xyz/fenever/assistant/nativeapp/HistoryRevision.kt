@@ -28,7 +28,7 @@ internal class HistoryRevision<Row> {
     private var retry: Retry? = null
     class Retry(val ref: String)
     private var replacement: Replacement? = null
-    class Replacement internal constructor(val userRef: String, val assistantRef: String)
+    class Replacement internal constructor(val userRef: String, val assistantRef: String, val version: String)
 
     fun beginRead(): Long {
         retry = null
@@ -63,17 +63,27 @@ internal class HistoryRevision<Row> {
         replacement = null
         if (!receipt.eligible || receipt.sessionId != id || receipt.baseRevision != base?.revision ||
             !ready(identity, id, epoch, rows)) return null
-        return Replacement(checkNotNull(receipt.userRef), checkNotNull(receipt.assistantRef))
+        return Replacement(checkNotNull(receipt.userRef), checkNotNull(receipt.assistantRef), receipt.version)
             .also { replacement = it }
     }
 
-    class ReplacementPermit(val userRef: String, val assistantRef: String, val permit: HistoryPermit)
+    class ReplacementPermit(val userRef: String, val assistantRef: String, val permit: HistoryPermit,
+                            val version: String = ANSWER_REPLACEMENT_VERSION)
 
     fun consumeReplacement(expected: Replacement, identity: RenewalIdentity, id: String, epoch: Int,
                            rows: List<Row>, assistantRef: String): ReplacementPermit? {
-        if (replacement !== expected || expected.assistantRef != assistantRef) return null
+        if (replacement !== expected || expected.assistantRef != assistantRef ||
+            expected.version != ANSWER_REPLACEMENT_VERSION) return null
         return consume(identity, id, epoch, rows)?.let {
             ReplacementPermit(expected.userRef, expected.assistantRef, it)
+        }
+    }
+
+    fun consumeEdit(expected: Replacement, identity: RenewalIdentity, id: String, epoch: Int,
+                    rows: List<Row>, userRef: String): ReplacementPermit? {
+        if (replacement !== expected || expected.userRef != userRef || expected.version != USER_EDIT_VERSION) return null
+        return consume(identity, id, epoch, rows)?.let {
+            ReplacementPermit(expected.userRef, expected.assistantRef, it, USER_EDIT_VERSION)
         }
     }
 

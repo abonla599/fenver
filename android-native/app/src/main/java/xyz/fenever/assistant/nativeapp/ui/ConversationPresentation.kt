@@ -109,7 +109,7 @@ import xyz.fenever.assistant.nativeapp.theme.text3Color
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
-                       replaceAnswered: Boolean, editing: Boolean,
+                       replaceAnswered: Boolean, editAnswered: Boolean, editing: Boolean,
                        streaming: Boolean, seedDraft: String?,
                        showMessageTime: Boolean, copyTip: String?,
                        thumbnailCache: android.util.LruCache<AttachmentPreviewKey, android.graphics.Bitmap>,
@@ -117,6 +117,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
                        thumbnailCurrent: () -> Boolean,
                        onCancelEdit: () -> Unit,
                        onSaveEdit: (String) -> Unit,
+                       onDraftEdit: (String) -> Unit, onStartEdit: () -> Unit,
                        reactionPending: Boolean, onReply: () -> Unit, onReaction: (String) -> Unit,
                        onCopy: (Boolean) -> Unit, onDelete: () -> Unit,
                        onRegen: () -> Unit, onRequestReplacement: suspend (Any) -> Unit,
@@ -165,7 +166,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
                     PopupTextToolbar(editView, editTbBg, editTbFg)
                 }) {
             BasicTextField(
-                value = draft, onValueChange = { draft = it },
+                value = draft, onValueChange = { draft = it; onDraftEdit(it) },
                 textStyle = TextStyle(fontSize = 15.sp, lineHeight = 24.sp,
                     color = scheme.onSurface),
                 cursorBrush = SolidColor(scheme.primary),
@@ -249,14 +250,14 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
         })
     }
     if (active && menuOpen && !editing) {
-        if (!mine && !m.transient && !m.isServerEvent) {
+        if (!m.transient && !m.isServerEvent) {
             val menuToken = remember(m.localId, menuOpen) { Any() }
             val latestRequest by rememberUpdatedState(onRequestReplacement)
             val latestDismiss by rememberUpdatedState(onDismissReplacement)
             LaunchedEffect(menuToken) { latestRequest(menuToken) }
             DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }
         }
-        MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered,
+        MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered, editAnswered,
             feedbackAvailable, feedbackEnabled,
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
@@ -267,6 +268,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
             onRegen = { menuOpen = false; onRegen() },
             // Consume the exact menu lease synchronously before retiring the dialog.
             onReplaceAnswer = { onReplaceAnswer(); menuOpen = false },
+            onEdit = { onStartEdit(); menuOpen = false },
             onFeedback = { rating -> menuOpen = false; onFeedback(rating) })
     }
     if (active && selectionOpen && !editing) {
@@ -290,13 +292,13 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
 
 @Composable
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
-                                 retryUnanswered: Boolean, replaceAnswered: Boolean,
+                                 retryUnanswered: Boolean, replaceAnswered: Boolean, editAnswered: Boolean,
                                  feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
                                  onCopy: () -> Unit,
                                  onDelete: () -> Unit, onRegen: () -> Unit,
-                                 onReplaceAnswer: () -> Unit,
+                                 onReplaceAnswer: () -> Unit, onEdit: () -> Unit,
                                  onFeedback: (Int) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val supported = !m.transient && !m.messageRef.isNullOrBlank()
@@ -326,6 +328,8 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         MessageMenuAction("选择文本", onClick = onSelect)
                     }
                     if (m.role == "user" && !m.transient) {
+                        if (editAnswered) MessageMenuAction("编辑", enabled = supported && !streaming,
+                            icon = FenverIcon.Edit, onClick = onEdit)
                         if (retryUnanswered) MessageMenuAction("重试未回答的消息", enabled = !streaming,
                             icon = FenverIcon.Refresh, onClick = onRegen)
                         MessageMenuAction("删除", enabled = !streaming, icon = FenverIcon.Trash, onClick = onDelete)

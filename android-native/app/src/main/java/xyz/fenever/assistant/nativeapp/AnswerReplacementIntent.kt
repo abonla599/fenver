@@ -3,6 +3,29 @@ package xyz.fenever.assistant.nativeapp
 import java.util.UUID
 
 internal const val ANSWER_REPLACEMENT_VERSION = "plain-text-sse-v2"
+internal const val USER_EDIT_VERSION = "plain-text-edit-sse-v1"
+
+internal fun isSafeEditedText(content: String): Boolean {
+    if (content.isBlank() || content != content.trim() || "[附件]" in content ||
+        content.codePointCount(0, content.length) > 32_000) return false
+    var i = 0
+    while (i < content.length) {
+        val ch = content[i++]
+        if (Character.isHighSurrogate(ch)) {
+            if (i >= content.length || !Character.isLowSurrogate(content[i++])) return false
+        } else if (Character.isLowSurrogate(ch)) return false
+    }
+    return true
+}
+
+private fun quotedEditedText(content: String): String = buildString {
+    append('"')
+    for (ch in content) when (ch) {
+        '"' , 92.toChar() -> { append(92.toChar()); append(ch) }
+        else -> if (ch.code < 32) append("\\u" + ch.code.toString(16).padStart(4, '0')) else append(ch)
+    }
+    append('"')
+}
 
 internal data class AnswerReplacementTarget(val sessionId: String, val userMessageRef: String,
                                             val assistantMessageRef: String, val baseRevision: String)
@@ -11,48 +34,52 @@ internal data class AnswerReplacementTarget(val sessionId: String, val userMessa
  * constructed from the exact scoped eligibility response, with the same
  * canonical history revision. The server remains the sole proof authority. */
 internal class AnswerReplacementEligibility private constructor(
-    val sessionId: String, val baseRevision: String, val userRef: String?, val assistantRef: String?
+    val sessionId: String, val baseRevision: String, val userRef: String?, val assistantRef: String?, val version: String
 ) {
     val eligible: Boolean get() = userRef != null && assistantRef != null
 
     companion object {
         fun checked(sessionId: String, requestedRevision: String, version: String?,
                     eligible: Boolean?, returnedRevision: String?,
-                    userRef: String?, assistantRef: String?): AnswerReplacementEligibility? {
+                    userRef: String?, assistantRef: String?, expectedVersion: String = ANSWER_REPLACEMENT_VERSION): AnswerReplacementEligibility? {
             if (!RegenerationIntent.canonicalUuid(sessionId) ||
                 !requestedRevision.matches(Regex("[0-9a-f]{64}")) ||
-                version != ANSWER_REPLACEMENT_VERSION || eligible == null ||
+                expectedVersion !in setOf(ANSWER_REPLACEMENT_VERSION, USER_EDIT_VERSION) ||
+                version != expectedVersion || eligible == null ||
                 returnedRevision != requestedRevision) return null
             if (eligible) {
                 if (userRef == null || assistantRef == null || userRef == assistantRef ||
                     !RegenerationIntent.canonicalUuid(userRef) ||
                     !RegenerationIntent.canonicalUuid(assistantRef)) return null
             } else if (userRef != null || assistantRef != null) return null
-            return AnswerReplacementEligibility(sessionId, requestedRevision, userRef, assistantRef)
+            return AnswerReplacementEligibility(sessionId, requestedRevision, userRef, assistantRef, expectedVersion)
         }
     }
 }
 
-/** One opt-in answer replacement. The immutable identifiers are the whole
- * body; no original or edited text, context, provider, or credential is in it.
- * V1 is a distinct protocol and is not a fallback for v2. */
+/** One opt-in operation. V2 contains exactly four identifiers; the independently
+ * authorized edit route adds only the exact new user content. Neither can carry
+ * old transcript, provider, or credentials, or fall back to ordinary send. */
 internal class AnswerReplacementIntent(
     val sessionId: String,
     val userMessageRef: String,
     val assistantMessageRef: String,
     val baseRevision: String,
     operationId: String = UUID.randomUUID().toString(),
+    val editedContent: String? = null,
 ) {
     init {
         require(listOf(sessionId, userMessageRef, assistantMessageRef, operationId)
             .all { RegenerationIntent.canonicalUuid(it) })
         require(userMessageRef != assistantMessageRef)
         require(baseRevision.matches(Regex("[0-9a-f]{64}")))
+        require(editedContent == null || isSafeEditedText(editedContent))
     }
 
     val target = AnswerReplacementTarget(sessionId, userMessageRef, assistantMessageRef, baseRevision)
-    val body = "{\"operation_id\":\"$operationId\",\"user_message_ref\":\"$userMessageRef\",\"assistant_message_ref\":\"$assistantMessageRef\",\"base_revision\":\"$baseRevision\"}"
-    val path = "/v1/sessions/$sessionId/regeneration/$ANSWER_REPLACEMENT_VERSION/stream"
+    val body = "{\"operation_id\":\"$operationId\",\"user_message_ref\":\"$userMessageRef\",\"assistant_message_ref\":\"$assistantMessageRef\",\"base_revision\":\"$baseRevision\"" +
+        (editedContent?.let { ",\"content\":" + quotedEditedText(it) } ?: "") + "}"
+    val path = "/v1/sessions/$sessionId/regeneration/${if (editedContent == null) ANSWER_REPLACEMENT_VERSION else USER_EDIT_VERSION}/stream"
 
     class Frame(
         val type: String,

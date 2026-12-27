@@ -109,8 +109,28 @@ def test_leaving_card_interactions_are_all_live_gated():
     assert c.count(anchor) == 1
     assert c.index("val live = card.sid == sessionId") < c.index(anchor)
     body = _block(c, anchor)
-    assert "if (!live || awaitingReplySync || !currentRow()) return@launch" in body and body.count("if (!editableRow()") >= 2 and "fun currentRow(): Boolean = live &&" in body, \
-        "保存/删除/重生成的落地不再被 live 闸门拦住（旧卡一点就按快照 index 动全局）"
+    assert "fun currentRow(): Boolean = live &&" in body
+    reply = body.split("onReply = {", 1)[1].split("onReaction = {", 1)[0]
+    assert "currentRow() && !busy && !preparingSend && !streamVisible && !awaitingReplySync" in reply
+    reaction = body.split("onReaction = {", 1)[1].split("onCopy = {", 1)[0]
+    assert "if (currentRow() && !preparingSend && target != null" in reaction
+    assert "navigation.current(ticket, ::identityCurrent) && target.current(messages)" in reaction
+    assert reaction.count("if (!stillHere()) return@launch") >= 2
+    assert "!streamVisible && !awaitingReplySync && !historyWritesBlocked()" in body
+    assert 'fun editableRow(): Boolean = currentRow() && m.role == "user"' in body
+    assert 'fun replacementRow(): Boolean = currentRow() && m.role == "assistant"' in body
+    save = body.split("onSaveEdit = { text ->", 1)[1].split("onStartEdit = {", 1)[0]
+    assert "editing != null && editableRow() && editingLocalId == m.localId" in save
+    assert "editing.lease.route == turnScope()" in save and "::currentRow, text" in save
+    cancel = body.split("onCancelEdit = {", 1)[1].split("onDraftEdit = {", 1)[0]
+    assert "if (currentRow() && editingLocalId == m.localId" in cancel
+    assert "editingOffer?.lease?.route == turnScope()" in cancel
+    delete = body.split("onDelete = {", 1)[1].split("onRegen = {", 1)[0]
+    assert "if (!editableRow()) return@launch" in delete and "runScope.current() && currentRow()" in delete
+    regen = body.split("onRegen = {", 1)[1].split("onRequestReplacement = {", 1)[0]
+    assert "retryOffer === offer && editableRow()" in regen
+    answered = body.split("onReplaceAnswer = {", 1)[1].split("feedbackAvailable", 1)[0]
+    assert "replacementOffer === answered && replacementRow()" in answered and "::currentRow" in answered
     # 性能 A 包：挂载条件吃派生量 streamVisible（组合期不读正文），
     # streamText 的字符串读取挪进 item 体内交给 StreamingBubble。
     assert "if (live && streamVisible) item {" in body, \

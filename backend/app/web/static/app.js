@@ -2737,12 +2737,14 @@ function renderMessages() {
 
   if (!state.messages.length) {
     inner.appendChild(emptyState());
+    mountOrphanedAnsweredEditDrafts(inner);
     renderSuggestions(true);
     renderContextRing();
     return;
   }
   renderSuggestions(false);
   state.messages.forEach((m, i) => inner.appendChild(messageNode(m, i)));
+  mountOrphanedAnsweredEditDrafts(inner);
   host.scrollTop = host.scrollHeight;
   renderContextRing();   // 消息增减（含切会话/发送/回落）是环读数最频繁的变化源
 }
@@ -2874,6 +2876,7 @@ const pendingReactions = new Set();
 const pendingModelFeedback = new Set();
 let messageViewEpoch = 0;
 let historyWriteReceipt = null;
+const answeredEditDrafts = new Map(); // in-memory drafts, keyed by owner/session/message
 // The token belongs to this exact owner/session/view and visible history, never just the session id.
 function historyWriteSignature(list) {
   return JSON.stringify(list.map(m => [m.role,m.content,m.message_id,m.message_ref,m.memory_ids,m.model,m.trace,m.transient,
@@ -2885,12 +2888,13 @@ function rememberHistoryRevision(scope, snapshot, full) {
     ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision,
         retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
           ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
-  if (historyWriteReceipt && full.answerReplacementStream === true && full.session_id === scope.sid &&
-      scope.owner && canonicalPairRows(full.messages, snapshot)) {
+  if (historyWriteReceipt && (full.answerReplacementStream === true || full.userEditStream === true) &&
+      full.session_id === scope.sid && scope.owner && canonicalPairRows(full.messages, snapshot)) {
     const receipt = historyWriteReceipt;
     receipt.replacementRows = JSON.parse(JSON.stringify(full.messages));
     receipt.replacementSignature = answerReplacementSignature(snapshot);
-    void rememberAnswerReplacementEligibility(receipt);
+    if (full.answerReplacementStream === true) void rememberAnswerReplacementEligibility(receipt);
+    if (full.userEditStream === true) void rememberAnswerReplacementEligibility(receipt, true);
   }
 }
 // Deterministic comparison of complete public server rows, not adjacency or
@@ -2924,10 +2928,10 @@ function currentReplacementReceipt(receipt) {
     receipt.snapshot === state.messages && receipt.replacementSignature === answerReplacementSignature(state.messages) &&
     !hasUnsafeHistory();
 }
-async function rememberAnswerReplacementEligibility(receipt) {
+async function rememberAnswerReplacementEligibility(receipt, edit = false) {
   const scope = receipt.scope;
   try {
-    const result = await API.answerReplacementEligibility({
+    const result = await (edit ? API.userEditEligibility : API.answerReplacementEligibility)({
       sessionId:scope.sid, expectedOwner:scope.owner, baseRevision:receipt.revision,
       scopeCurrent:()=>currentReplacementReceipt(receipt),
     });
@@ -2938,13 +2942,17 @@ async function rememberAnswerReplacementEligibility(receipt) {
     if (userIndex < 0 || answerIndex <= userIndex || rows[userIndex].role !== "user" ||
         rows[answerIndex].role !== "assistant" || isServerEvent(rows[userIndex]) ||
         isServerEvent(rows[answerIndex])) return;
-    receipt.replacementOffer = Object.freeze({userIndex,answerIndex,
+    const offer = Object.freeze({userIndex,answerIndex,
       userRef:result.user_message_ref,answerRef:result.assistant_message_ref});
+    if (edit) receipt.editOffer = offer;
+    else receipt.replacementOffer = offer;
     // No whole-history rerender here: it closes an open menu and scrolls to
     // the bottom. Initial mounting also reads this offer from messageNode.
     if (!state.streaming) {
-      const button=$("messages").querySelector(`.msg[data-index="${answerIndex}"] [data-act="regen"]`);
-      if(button){button.textContent="重新生成";button.classList.remove("hidden");}
+      const button=$("messages").querySelector(edit
+        ? `.msg[data-index="${userIndex}"] [data-act="edit"]`
+        : `.msg[data-index="${answerIndex}"] [data-act="regen"]`);
+      if(button){button.textContent=edit ? "编辑" : "重新生成";button.classList.remove("hidden");}
     }
   } catch (_) { /* unavailable / stale / old server: do not show action */ }
 }
@@ -2952,6 +2960,11 @@ function canReplaceAnswer(index) {
   const receipt = historyWriteReceipt;
   return !state.streaming && index >= 0 && receipt?.replacementOffer?.answerIndex===index &&
     currentReplacementReceipt(receipt) && typeof globalThis.crypto?.randomUUID==="function";
+}
+function canEditAnsweredUser(index) {
+  const receipt = historyWriteReceipt;
+  return !state.streaming && index >= 0 && receipt?.editOffer?.userIndex === index &&
+    currentReplacementReceipt(receipt) && typeof globalThis.crypto?.randomUUID === "function";
 }
 // Mirror the visible plain-text-v1 limits. Only the server can verify private
 // task receipts and the original provider against the submitted revision.
@@ -3222,7 +3235,8 @@ function messageNode(m, index) {
     tools.querySelector('[data-act="edit"]').remove();
     tools.querySelector('[data-act="del"]').remove();
   }
-  if (m.role === "user" && !canEditLastUser(index)) tools.querySelector('[data-act="edit"]').remove();
+  if (m.role === "user") tools.querySelector('[data-act="edit"]').classList.toggle("hidden",
+    !complete || !(canEditLastUser(index) || canEditAnsweredUser(index)));
   if (complete) bindMessageMenu(node, m, index, tools);
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
@@ -3255,6 +3269,10 @@ function messageNode(m, index) {
   });
 
   node.dataset.index = String(index);
+  if (m.role === "user" && m.message_ref) {
+    const draft = answeredEditDrafts.get(answeredEditKey(messageScope(), m.message_ref));
+    if (draft) mountAnsweredEditDraft(node, index, m, draft);
+  }
   return node;
 }
 
@@ -3269,6 +3287,7 @@ async function onTool(act, index, btn, expected, scope) {
   if (!m || (scope && !sameMessageScope(scope)) || (expected && expected !== m) || !btn.isConnected || state.streaming || m.transient) return;
   if ((act === "edit" || act === "del") && m.role !== "user") return;
   if (act === "regen" && !canRetryAnswer(index) && !canReplaceAnswer(index)) return;
+  if (act === "edit" && !canEditLastUser(index) && !canEditAnsweredUser(index)) return;
   if ((m.task_result_id || m.automation_id || m.automation_event_id) && ["regen","good","bad"].includes(act)) return;
   if (["edit","del","regen","reply"].includes(act) && !requireConfirmedHistory()) return;
   if (act === "reply") { quoteMessage(m, btn.closest(".msg")); }
@@ -3297,7 +3316,8 @@ async function onTool(act, index, btn, expected, scope) {
     if (canReplaceAnswer(index)) await regenerateAnswered(index);
     else await regenerate(index);
   } else if (act === "edit") {
-    await editMessage(index, btn);
+    if (canEditAnsweredUser(index)) openAnsweredEdit(index);
+    else await editMessage(index, btn);
   } else if (act === "good" || act === "bad") {
     await sendFeedback(index, act === "good" ? 1 : -1, btn);
   }
@@ -3308,6 +3328,89 @@ function canEditLastUser(index) {
   const m = state.messages[index];
   return index === state.messages.length - 1 && m?.role === "user" && !isServerEvent(m) &&
     !m.attachments?.length && !m.content.includes("[附件]") && !m.reply_to;
+}
+function answeredEditKey(scope, ref) {
+  return JSON.stringify([scope.owner, scope.sid, ref]);
+}
+function validAnsweredEdit(text, previous) {
+  return typeof text === "string" && !!text && text === text.trim() && text !== previous &&
+    [...text].length <= 32000 && !text.includes("[附件]") && !/[\uD800-\uDFFF]/u.test(text);
+}
+function mountAnsweredEditDraft(node, index, expected, draft) {
+  const scope = messageScope(), key = answeredEditKey(scope, expected.message_ref);
+  const panel = document.createElement("div");
+  panel.className = "answered-edit-draft";
+  const box = document.createElement("textarea");
+  box.className = "edit-box";
+  box.rows = 3;
+  box.value = draft.text;
+  box.setAttribute("aria-label","编辑消息草稿");
+  const save = document.createElement("button"), dismiss = document.createElement("button");
+  save.type = dismiss.type = "button";
+  save.className = "btn btn-small btn-primary";
+  dismiss.className = "btn btn-small btn-ghost";
+  save.textContent = "保存并重新生成"; dismiss.textContent = "取消编辑";
+  const current = () => sameMessageScope(scope) && state.messages[index] === expected &&
+    answeredEditDrafts.get(key) === draft && !state.streaming && node.isConnected;
+  box.readOnly = state.streaming;
+  box.oninput = () => { if(current()) draft.text = box.value; };
+  const commit = async () => {
+    if (!current()) return;
+    draft.text = box.value; // retain even if the offer or operation fails
+    if (!canEditAnsweredUser(index) || !requireConfirmedHistory()) {
+      setStatus("编辑资格未确认，请刷新会话后再继续",true); return;
+    }
+    if (!validAnsweredEdit(draft.text.trim(), expected.content)) {
+      setStatus("请输入不同的有效纯文本",true); return;
+    }
+    box.readOnly = save.disabled = dismiss.disabled = true;
+    await regenerateAnswered(historyWriteReceipt.editOffer.answerIndex, draft);
+    if (current()) box.readOnly = save.disabled = dismiss.disabled = false;
+  };
+  save.onclick = commit;
+  dismiss.onclick = () => { if(current()){answeredEditDrafts.delete(key);panel.remove();} };
+  box.onkeydown = e => { if(e.key === "Escape"){e.preventDefault();dismiss.onclick();} };
+  panel.appendChild(box);panel.appendChild(save);panel.appendChild(dismiss);
+  node.appendChild(panel);
+  return box;
+}
+// When an uncertain operation is later refreshed to a different canonical ref,
+// keep the user's unsent text reachable without turning it into a new send.
+function mountOrphanedAnsweredEditDrafts(host) {
+  const scope = messageScope();
+  for (const draft of answeredEditDrafts.values()) {
+    if (draft.owner !== scope.owner || draft.sid !== scope.sid ||
+        state.messages.some(m=>m.message_ref===draft.userRef)) continue;
+    const panel = document.createElement("div"), box = document.createElement("textarea");
+    const dismiss = document.createElement("button"), label = document.createElement("div");
+    panel.className = "answered-edit-draft";
+    label.textContent = "未确认的编辑草稿";
+    box.className = "edit-box"; box.rows = 3; box.value = draft.text;
+    box.setAttribute("aria-label","未确认的编辑草稿"); box.readOnly = true;
+    dismiss.type = "button"; dismiss.className = "btn btn-small btn-ghost";
+    dismiss.textContent = "丢弃草稿";
+    dismiss.onclick = () => {
+      if (sameMessageScope(scope) && answeredEditDrafts.get(draft.key)===draft) {
+        answeredEditDrafts.delete(draft.key);panel.remove();
+      }
+    };
+    panel.appendChild(label);panel.appendChild(box);panel.appendChild(dismiss);
+    host.appendChild(panel);
+  }
+}
+function openAnsweredEdit(index) {
+  if (!canEditAnsweredUser(index) || !requireConfirmedHistory()) return;
+  const scope = messageScope(), user = state.messages[index];
+  const key = answeredEditKey(scope,user.message_ref);
+  closeMessageMenu();
+  if (!answeredEditDrafts.has(key)) {
+    answeredEditDrafts.set(key,{key, owner:scope.owner,sid:scope.sid,userRef:user.message_ref,text:user.content});
+  }
+  const node = $("messages").querySelector(`.msg[data-index="${index}"]`);
+  if (!node) { renderMessages(); return; }
+  const box = node.querySelector(".answered-edit-draft textarea") ||
+    mountAnsweredEditDraft(node,index,user,answeredEditDrafts.get(key));
+  box.focus?.({preventScroll:true});
 }
 async function editMessage(index, btn) {
   const expected = state.messages[index];
@@ -3433,21 +3536,29 @@ async function regenerate(index) {
 // A V2 operation consumes one exact read-only eligibility offer. The old
 // answer remains in state and on screen until a fresh canonical GET proves
 // replacement of that same slot. Never PUT history or send a new user turn.
-async function regenerateAnswered(index) {
-  if (!requireConfirmedHistory() || !canReplaceAnswer(index)) return;
-  const receipt = historyWriteReceipt, offer = receipt.replacementOffer;
+async function regenerateAnswered(index, editDraft = null) {
+  const edit = editDraft !== null;
+  if (!requireConfirmedHistory() || (edit
+      ? !canEditAnsweredUser(historyWriteReceipt?.editOffer?.userIndex)
+      : !canReplaceAnswer(index))) return;
+  const receipt = historyWriteReceipt, offer = edit ? receipt.editOffer : receipt.replacementOffer;
   const scope = receipt.scope, snapshot = receipt.snapshot, target = snapshot[index];
   const before = receipt.replacementRows;
+  const editedContent = edit ? editDraft.text.trim() : null;
+  if (edit && (offer.answerIndex !== index || offer.userRef !== editDraft.userRef ||
+      answeredEditDrafts.get(answeredEditKey(scope,offer.userRef)) !== editDraft ||
+      !validAnsweredEdit(editedContent,before[offer.userIndex].content))) return;
   const controller = new AbortController();
   const holder = {role:"assistant",content:"",transient:true};
   const node = messageNode(holder, snapshot.length);
   const body = node.querySelector(".msg-body");
-  const job = {controller,node,lastEventId:"",stopping:false,finished:false,replacement:true};
+  const job = {controller,node,lastEventId:"",stopping:false,finished:false,replacement:true,userEdit:edit};
   const current = () => state.regeneration===job && state.controller===controller &&
     sameMessageScope(scope) && !controller.signal.aborted && state.messages===snapshot &&
     receipt.replacementSignature===answerReplacementSignature(snapshot);
   const opts = {sessionId:scope.sid, expectedOwner:scope.owner, userMessageRef:offer.userRef,
     assistantMessageRef:offer.answerRef, operationId:crypto.randomUUID(), baseRevision:receipt.revision,
+    ...(edit ? {content:editedContent} : {}),
     signal:controller.signal,scopeCurrent:current,
     onCursor:cursor=>{job.lastEventId=cursor; if(job.stopPending && current()){
       job.stopPending=false; void stop();
@@ -3458,13 +3569,13 @@ async function regenerateAnswered(index) {
   state.regeneration=job;state.controller=controller;state.streaming=true;
   closeMessageMenu();
   $("sendBtn").classList.add("hidden");$("stopBtn").classList.remove("hidden");
-  setStatus("正在重新生成回答…");
+  setStatus(edit ? "正在保存并重新生成…" : "正在重新生成回答…");
   body.classList.add("is-streaming");
   $("messages").querySelector(".messages-inner").appendChild(node);
   scrollBottom();
   let confirmed=false,cancelled=false;
   try {
-    const done=await API.streamAnswerReplacement(opts,text=>{
+    const done=await (edit ? API.streamUserEdit : API.streamAnswerReplacement)(opts,text=>{
       if(!current())return;
       holder.content+=text;body.textContent=holder.content;scrollBottom();
     });
@@ -3483,6 +3594,14 @@ async function regenerateAnswered(index) {
       const newAnswer=rows[index];
       const uuid4=v=>typeof v==="string" &&
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+      const newUser = edit ? rows[offer.userIndex] : null;
+      if (edit && (!newUser || newUser.role !== "user" || isServerEvent(newUser) ||
+          newUser.content !== editedContent || !uuid4(newUser.message_ref) ||
+          newUser.message_id != null || newUser.source_provider_id !== before[offer.userIndex].source_provider_id ||
+          before.some(r=>[r.message_ref,r.message_id].includes(newUser.message_ref)) ||
+          newUser.message_ref === newAnswer?.message_ref || newUser.message_ref === newAnswer?.message_id ||
+          newUser.reply_to || newUser.reply_user_ref || newUser.attachments || newUser.reaction))
+        throw Error("编辑未确认");
       if(full.historyRevision===receipt.revision || !newAnswer || newAnswer.role!=="assistant" ||
           isServerEvent(newAnswer) || newAnswer.message_id!==done.message_id ||
           !uuid4(newAnswer.message_id) || !uuid4(newAnswer.message_ref) ||
@@ -3490,14 +3609,17 @@ async function regenerateAnswered(index) {
             [r.message_ref,r.message_id].includes(newAnswer.message_id)) ||
           newAnswer.content!==done.full_text || !done.full_text.trim() ||
           newAnswer.reply_to || newAnswer.reply_user_ref || newAnswer.attachments || newAnswer.reaction ||
-          rows.some((r,i)=>i!==index && canonicalRowString(r)!==canonicalRowString(before[i])))
+          rows.some((r,i)=>i!==index && (!edit || i!==offer.userIndex) &&
+            canonicalRowString(r)!==canonicalRowString(before[i])))
         throw Error("替换未确认");
       const projected=snapshot.slice();
       projected[index]=projectCanonicalWebRow(newAnswer);
+      if(edit) projected[offer.userIndex]=projectCanonicalWebRow(newUser);
       if(!current())return;
       state.messages=projected;
+      if(edit) answeredEditDrafts.delete(editDraft.key);
       confirmed=true;
-      if(replyDraft?.ref===offer.answerRef)clearReplyDraft(); // old target no longer exists
+      if(replyDraft?.ref===offer.answerRef || (edit && replyDraft?.ref===offer.userRef))clearReplyDraft(); // old target no longer exists
       rememberHistoryRevision(scope,projected,full);
     }
   } catch (_) { /* do not retry with a new operation or modify old history */ }
@@ -3505,10 +3627,13 @@ async function regenerateAnswered(index) {
     const visible=current() || (confirmed && state.regeneration===job && sameMessageScope(scope));
     releaseRegeneration(job);
     if(visible){
-      if(!confirmed)target.ref_unverified=true;
+      if(!confirmed){
+        target.ref_unverified=true;
+        if(edit) snapshot[offer.userIndex].ref_unverified=true;
+      }
       renderMessages();
-      setStatus(confirmed ? (cancelled?"已停止重新生成":"") :
-        "重新生成结果未确认，请刷新会话；不要重发",!confirmed);
+      setStatus(confirmed ? (cancelled ? (edit ? "已取消保存，草稿保留" : "已停止重新生成") : "") :
+        (edit ? "编辑结果未确认，草稿保留，请刷新会话；不要重发" : "重新生成结果未确认，请刷新会话；不要重发"),!confirmed);
     }
   }
 }
@@ -4006,7 +4131,7 @@ async function stop() {
     if (!job.lastEventId) { job.stopPending = true; return; }
     job.stopping = true;
     try {
-      const result = await (job.replacement ? API.cancelAnswerReplacement : API.cancelRegeneration)(
+      const result = await (job.userEdit ? API.cancelUserEdit : job.replacement ? API.cancelAnswerReplacement : API.cancelRegeneration)(
         { ...job.opts, lastEventId: job.lastEventId });
       if (!["cancelled","warning"].includes(result.status)) throw Error();
     } catch (_) {

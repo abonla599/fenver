@@ -4,6 +4,7 @@ import xyz.fenever.assistant.nativeapp.AnswerReplacementIntent
 import xyz.fenever.assistant.nativeapp.AnswerReplacementTarget
 import xyz.fenever.assistant.nativeapp.AnswerReplacementReconciliation
 import xyz.fenever.assistant.nativeapp.SessionDetail
+import kotlinx.serialization.json.JsonPrimitive
 
 /** The only publication criterion for a future answered replacement action:
  * both histories must be canonical owner-scoped GETs with validated event
@@ -13,7 +14,7 @@ internal fun confirmedAnswerReplacementHistory(before: SessionDetail, fresh: Ses
                                                 target: AnswerReplacementTarget,
                                                 outcome: AnswerReplacementIntent.Terminal,
                                                 scope: TaskResultScope,
-                                                stillCurrent: () -> Boolean): Boolean {
+                                                editedContent: String? = null, stillCurrent: () -> Boolean): Boolean {
     if (!stillCurrent() || scope.owner.isBlank() || scope.sessionId != target.sessionId ||
         before.session_id != target.sessionId || fresh.session_id != target.sessionId ||
         before.historyRevision != target.baseRevision) return false
@@ -21,7 +22,7 @@ internal fun confirmedAnswerReplacementHistory(before: SessionDetail, fresh: Ses
         !validTaskResultRows(fresh.messages, scope) || !validAutomationRows(fresh.messages, scope)) return false
     val confirmed = AnswerReplacementReconciliation.confirmed(before.messages, fresh.messages,
             target.userMessageRef, target.assistantMessageRef, target.baseRevision, fresh.historyRevision,
-            outcome) { row ->
+            outcome, editedContent) { row ->
             val event = row.task_result_id != null || row.automation_id != null ||
                 row.automation_event_id != null
             AnswerReplacementReconciliation.Identity(row.role, row.content, row.message_ref,
@@ -29,7 +30,12 @@ internal fun confirmedAnswerReplacementHistory(before: SessionDetail, fresh: Ses
                 plainReplacement = !event && row.role == "assistant" && row.reply_to == null &&
                     row.reply_user_ref == null && row.attachments == null && row.upload_ids == null &&
                     row.trace == null && row.memory_ids == null && row.source_provider_id == null &&
-                    row.reaction == null && row.model == null && "[附件]" !in row.content)
+                    row.reaction == null && row.model == null && "[附件]" !in row.content,
+                plainUser = !event && row.role == "user" && row.message_id == null && row.reply_to == null &&
+                    row.reply_user_ref == null && row.attachments == null && row.upload_ids == null &&
+                    row.trace == null && row.memory_ids == null && row.reaction == null && row.model == null &&
+                    "[附件]" !in row.content,
+                provider = (row.source_provider_id as? JsonPrimitive)?.takeIf { it.isString }?.content)
         }
     return confirmed && stillCurrent()
 }
@@ -55,9 +61,9 @@ internal fun confirmedAnswerReplacementRows(before: SessionDetail, fresh: Sessio
                                             target: AnswerReplacementTarget,
                                             outcome: AnswerReplacementIntent.Terminal,
                                             scope: TaskResultScope, visible: List<UiMsg>,
-                                            stillCurrent: () -> Boolean): List<UiMsg>? {
+                                            editedContent: String? = null, stillCurrent: () -> Boolean): List<UiMsg>? {
     if (!stillCurrent() || !replacementCanonicalSnapshotMatches(before, visible, scope) ||
-        !confirmedAnswerReplacementHistory(before, fresh, target, outcome, scope, stillCurrent)) return null
+        !confirmedAnswerReplacementHistory(before, fresh, target, outcome, scope, editedContent, stillCurrent)) return null
     val projected = try { projectCanonicalHistory(fresh.messages, scope) }
         catch (_: CanonicalHistoryIntegrityException) { return null }
     val rows = AnswerReplacementReconciliation.retainVerifiedRows(visible, projected) { it.messageRef } ?: return null

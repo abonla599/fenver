@@ -63,4 +63,25 @@ class AnswerReplacementGrantTest {
         assertNotNull(history.consumeReplacement(pair.second, who, sid, 4, rows, assistant))
         assertNull(history.consumeRetry(pair.first, who, sid, 4, rows, user))
     }
+    @Test fun editReceiptCannotSpendV2OrV1AndOnlyExactUserCanSpendEdit() {
+        val history = HistoryRevision<String>()
+        val read = history.beginRead()
+        val v1 = checkNotNull(history.reconcile(read, who, sid, 4, rows, rev, user))
+        val editReceipt = checkNotNull(AnswerReplacementEligibility.checked(sid, rev,
+            USER_EDIT_VERSION, true, rev, user, assistant, USER_EDIT_VERSION))
+        val edit = checkNotNull(history.bindReplacement(read, who, sid, 4, rows, editReceipt))
+        assertNull(history.consumeReplacement(edit, who, sid, 4, rows, assistant))
+        assertNull(history.consumeEdit(edit, who, sid, 4, rows, assistant))
+        assertNull(history.consumeEdit(edit, who.copy(generation = 8), sid, 4, rows, user))
+        assertNull(history.consumeEdit(edit, who, sid, 5, rows, user))
+        assertNull(history.consumeEdit(edit, who, sid, 4, rows.reversed(), user))
+        val grant = checkNotNull(history.consumeEdit(edit, who, sid, 4, rows, user))
+        assertEquals(USER_EDIT_VERSION, grant.version)
+        assertNull(history.consumeRetry(v1, who, sid, 4, rows, user))
+        assertNull(history.consumeEdit(edit, who, sid, 4, rows, user))
+        val nextRead = history.beginRead()
+        history.reconcile(nextRead, who, sid, 4, rows, rev)
+        val v2 = checkNotNull(history.bindReplacement(nextRead, who, sid, 4, rows, receipt()))
+        assertNull(history.consumeEdit(v2, who, sid, 4, rows, user))
+    }
 }

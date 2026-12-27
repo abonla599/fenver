@@ -83,4 +83,39 @@ class AnswerReplacementCanonicalUiTest {
         assertNull(confirmedAnswerReplacementRows(before, detail(fresh.messages, rev), target,
             completed, scope, visible) { true })
     }
+    @Test fun editedPairRequiresDistinctNewUserRefProviderAndTerminalAssistant() {
+        val before = detail(listOf(question, existing, old))
+        val visible = projectCanonicalHistory(before.messages, scope)
+        val edited = question.copy(content = "edited question", message_ref = "6b306514-a960-43ec-89bb-784447422062")
+        val fresh = detail(listOf(edited, existing, new), later)
+        val rows = checkNotNull(confirmedAnswerReplacementRows(before, fresh, target, completed,
+            scope, visible, "edited question") { true })
+        assertEquals(edited.message_ref, rows[0].messageRef)
+        assertNotEquals(visible[0].localId, rows[0].localId)
+        assertSame(visible[1], rows[1])
+        assertNotEquals(visible[2].localId, rows[2].localId)
+        for (bad in listOf(edited.copy(source_provider_id = JsonPrimitive("other")),
+            edited.copy(message_id = newId), edited.copy(message_ref = user), edited.copy(content = "wrong"))) {
+            assertNull(confirmedAnswerReplacementRows(before, detail(listOf(bad, existing, new), later),
+                target, completed, scope, visible, "edited question") { true })
+        }
+        assertNull(confirmedAnswerReplacementRows(before, fresh, target, completed, scope, visible, "edited question") { false })
+        assertNull(confirmedAnswerReplacementRows(before, fresh, target,
+            AnswerReplacementIntent.Terminal.Cancelled, scope, visible, "edited question") { true })
+    }
+    @Test fun newEditedRowsUseOnlyCanonicalTimestampsAndNeverKeepOldTimes() {
+        val oldQuestionWithTime = question.copy(created_at = "2026-12-01T00:00:00Z")
+        val oldAnswerWithTime = old.copy(created_at = "2026-12-01T00:01:00Z")
+        val before = detail(listOf(oldQuestionWithTime, oldAnswerWithTime))
+        val visible = projectCanonicalHistory(before.messages, scope)
+        assertNotNull(visible[0].createdAtMillis)
+        assertNotNull(visible[1].createdAtMillis)
+        val edited = question.copy(content = "edited", message_ref = "6b306514-a960-43ec-89bb-784447422062")
+        val fresh = detail(listOf(edited, new.copy(created_at = "2026-12-27T12:00:00Z")), later)
+        val rows = checkNotNull(confirmedAnswerReplacementRows(before, fresh, target, completed,
+            scope, visible, "edited") { true })
+        assertNull(rows[0].createdAtMillis)
+        assertNotNull(rows[1].createdAtMillis)
+        assertNotEquals(visible[1].createdAtMillis, rows[1].createdAtMillis)
+    }
 }

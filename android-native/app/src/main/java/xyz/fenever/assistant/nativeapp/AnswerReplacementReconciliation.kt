@@ -10,11 +10,13 @@ internal object AnswerReplacementReconciliation {
         val role: String, val content: String, val ref: String?, val messageId: String?,
         val serverEvent: Boolean = false,
         val plainReplacement: Boolean = false,
+        val plainUser: Boolean = false,
+        val provider: String? = null,
     )
 
     fun <Row> confirmed(before: List<Row>, after: List<Row>, userRef: String, oldAssistantRef: String,
                         oldRevision: String, returnedRevision: String?,
-                        outcome: AnswerReplacementIntent.Terminal, identity: (Row) -> Identity): Boolean {
+                        outcome: AnswerReplacementIntent.Terminal, editedContent: String? = null, identity: (Row) -> Identity): Boolean {
         if (outcome === AnswerReplacementIntent.Terminal.Unknown ||
             !RegenerationIntent.canonicalUuid(userRef) ||
             !RegenerationIntent.canonicalUuid(oldAssistantRef) || userRef == oldAssistantRef ||
@@ -34,9 +36,12 @@ internal object AnswerReplacementReconciliation {
         val target = ordinary.lastOrNull() ?: return false
         if (origin.role != "user" || origin.ref != userRef || target.role != "assistant" ||
             target.ref != oldAssistantRef || !target.plainReplacement) return false
+        if (editedContent != null && (!isSafeEditedText(editedContent) || editedContent == origin.content ||
+            !origin.plainUser || origin.provider.isNullOrBlank())) return false
         val oldIds = old.mapNotNull { it.messageId }.toSet()
         val oldRefs = old.mapNotNull { it.ref }.toSet()
 
+        var newUserRef: String? = null
         val newRef = when (outcome) {
             is AnswerReplacementIntent.Terminal.Completed -> {
                 if (returnedRevision == oldRevision || outcome.messageId in oldIds || outcome.messageId in oldRefs ||
@@ -47,6 +52,17 @@ internal object AnswerReplacementReconciliation {
                 if (answer.role != "assistant" || answer.serverEvent || !answer.plainReplacement ||
                     answer.content != outcome.text || !RegenerationIntent.canonicalUuid(ref) ||
                     ref == outcome.messageId || ref in oldRefs || ref in oldIds || fresh.any { it.ref == oldAssistantRef }) return false
+                if (editedContent != null) {
+                    val newOrigin = fresh.filterNot { it.serverEvent }.let { it.getOrNull(it.size - 2) } ?: return false
+                    val replacementUserRef = newOrigin.ref ?: return false
+                    if (!newOrigin.plainUser || newOrigin.role != "user" || newOrigin.messageId != null ||
+                        newOrigin.provider != origin.provider || newOrigin.content != editedContent ||
+                        !RegenerationIntent.canonicalUuid(replacementUserRef) ||
+                        replacementUserRef in oldRefs || replacementUserRef in oldIds ||
+                        replacementUserRef == ref || replacementUserRef == outcome.messageId ||
+                        fresh.any { it.ref == userRef }) return false
+                    newUserRef = replacementUserRef
+                }
                 ref
             }
             AnswerReplacementIntent.Terminal.Cancelled -> oldAssistantRef
@@ -64,6 +80,7 @@ internal object AnswerReplacementReconciliation {
             val (actual, actualIdentity) = relevant[i]
             if (row.ref == oldAssistantRef && outcome is AnswerReplacementIntent.Terminal.Completed)
                 actualIdentity.ref == newRef
+            else if (row.ref == userRef && newUserRef != null) actualIdentity.ref == newUserRef
             else before[i] == actual
         }
     }

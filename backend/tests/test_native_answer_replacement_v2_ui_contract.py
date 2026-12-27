@@ -14,16 +14,16 @@ CANON = (NATIVE / "ui/AnswerReplacementCanonical.kt").read_text()
 def assert_ui_contract(chat: str, presentation: str, canon: str):
     read = chat.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
     replace = chat.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
-    assert "if (replacementCapability != route || !stillHere() || !foreground" in read
+    assert "if ((if (edit) editCapability else replacementCapability) != route || !stillHere() || !foreground" in read
     assert "replacementRead === lease && stillHere() && foreground" in read
     assert read.index("Api.getMessageMetadata(route.sessionId, fixed)") < read.index("replacementCanonicalSnapshotMatches(")
-    assert read.index("replacementCanonicalSnapshotMatches(") < read.index("Api.answerReplacement.readEligibility(detail, fixed, ::selected)")
-    assert read.index("receipt.assistantRef != ref") < read.index("history.bindReplacement(read, identity")
+    assert read.index("replacementCanonicalSnapshotMatches(") < read.index("Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)")
+    assert read.index("(if (edit) receipt.userRef else receipt.assistantRef) != ref") < read.index("history.bindReplacement(read, identity")
     assert "snapshot.none { it.role == \"user\" && it.messageRef == receipt.userRef }" in read
     assert "messages = comparison.rows" in read  # metadata conflict invalidation only
     assert "if (comparison is MetadataReconciliation.Conflict)" in read
     assert "persist(" not in read and "streamInto(" not in read and "sendNow(" not in read
-    assert "replacementOffer !== offer" in replace and "offer.lease.route != turnScope()" in replace
+    assert "(if (edit) editingOffer else replacementOffer) !== offer" in replace and "offer.lease.route != turnScope()" in replace
     assert "routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()" in replace
     assert replace.index("history.consumeReplacement(") < replace.index("Api.answerReplacement.prepare(")
     assert replace.index("lockHistoryAfterMutation(ticket)") < replace.index("call.readTerminal")
@@ -45,7 +45,7 @@ def assert_ui_contract(chat: str, presentation: str, canon: str):
     assert 'if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming' in presentation
     assert "onReplaceAnswer = { onReplaceAnswer(); menuOpen = false }" in presentation
     assert "replacementCanonicalSnapshotMatches(before, visible, scope)" in canon
-    assert "confirmedAnswerReplacementHistory(before, fresh, target, outcome, scope, stillCurrent)" in canon
+    assert "confirmedAnswerReplacementHistory(before, fresh, target, outcome, scope, editedContent, stillCurrent)" in canon
     assert "AnswerReplacementReconciliation.retainVerifiedRows(visible, projected) { it.messageRef } ?: return null" in canon
     assert "return rows.takeIf { stillCurrent() }" in canon
 
@@ -56,9 +56,9 @@ def test_v2_long_press_replacement_uses_only_current_server_proof_and_fresh_term
 
 def test_v2_source_negative_controls_preserve_guards():
     for before, after in (
-        ("replacementCapability != route", "false"),
-        ("receipt.assistantRef != ref", "false"),
-        ("replacementOffer !== offer", "false"),
+        ("(if (edit) editCapability else replacementCapability) != route", "false"),
+        ("(if (edit) receipt.userRef else receipt.assistantRef) != ref", "false"),
+        ("(if (edit) editingOffer else replacementOffer) !== offer", "false"),
         ("offer.lease.route != turnScope()", "false"),
         ("if (released && routeCurrent()", "if (released"),
         ("call.readTerminal {\n                        withContext(Dispatchers.Main.immediate) {\n                            if (selected()) replacementStop = call", "call.startAgain {\n                        withContext(Dispatchers.Main.immediate) {\n                            if (selected()) replacementStop = call"),

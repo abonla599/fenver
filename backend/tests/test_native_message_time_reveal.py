@@ -19,7 +19,17 @@ def test_without_scoped_canonical_time_no_ui_time_or_outbound_timestamp():
     assert "createdAtMillis = remote?.message_ref?.takeIf { it.isNotBlank() }" in PROJECTION
     assert "parseCanonicalMessageTime(remote.created_at)" in PROJECTION
     assert "replyUserRef = null, createdAtMillis = null" in PROJECTION
-    assert "editedUserMessage(messages[index], text)" in CHAT
+    # Edited questions no longer get an optimistic local row at all. Both
+    # new rows receive a timestamp only via a fresh canonical projection.
+    edit = CHAT.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
+    assert edit.index("Api.getMessageMetadata(sid, fixed)") < edit.index("confirmedAnswerReplacementRows(") < edit.index("messages = rows")
+    assert edit.count("messages =") == 1 and "editedUserMessage(" not in edit
+    assert "currentTimeMillis" not in edit and "createdAtMillis =" not in edit
+    canonical = (NATIVE / "ui/AnswerReplacementCanonical.kt").read_text()
+    assert "projectCanonicalHistory(fresh.messages, scope)" in canonical
+    assert "retainVerifiedRows(visible, projected) { it.messageRef }" in canonical
+    intent = (NATIVE / "AnswerReplacementIntent.kt").read_text()
+    assert "created_at" not in intent and "createdAtMillis" not in intent
     assert "invalidateMessageReactionTarget(messages, target)" in CHAT
     replace = SESSION_API.split("suspend fun replaceMessages(", 1)[1].split("\n    }", 1)[0]
     assert 'm.message_ref?.let' in replace and 'created_at' not in replace

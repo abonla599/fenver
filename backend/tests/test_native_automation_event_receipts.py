@@ -31,7 +31,19 @@ def test_automation_results_do_not_prove_or_regenerate_ordinary_response():
     assert "val isServerEvent: Boolean get() = taskResultId != null || automationId != null || automationEventId != null" in HOST
     assert "val latestCanonical = messages.lastOrNull { !it.transient && !it.isServerEvent }" in HOST
     assert "canonicalHistoryMatchesThisTurn(doneId," in HOST
-    assert "m.isServerEvent || index != messages.lastIndex" in HOST
-    assert 'm.role == "assistant" && !m.isServerEvent' in HOST
+    # Server eligibility is authoritative; a validated event may follow the
+    # latest ordinary pair, but is never itself a model edit/replay target.
+    replacement = HOST.split("fun replacementRow(): Boolean =", 1)[1].split("val answered =", 1)[0]
+    assert 'm.role == "assistant" &&\n                                    !m.isServerEvent' in replacement
+    assert 'fun editRow(): Boolean = editableRow() && !m.isServerEvent' in replacement
+    assert 'it.grant.userRef == m.messageRef' in replacement
+    assert 'it.grant.assistantRef == m.messageRef' in HOST
+    request = HOST.split("suspend fun requestReplacementMenu(", 1)[1].split("fun openSession(", 1)[0]
+    assert "(if (edit) receipt.userRef else receipt.assistantRef) != ref" in request
+    assert 'it.role == (if (edit) "user" else "assistant") && !it.isServerEvent' in request
+    canon = (NATIVE / "ui/AnswerReplacementCanonical.kt").read_text()
+    assert "validTaskResultRows(fresh.messages, scope)" in canon and "validAutomationRows(fresh.messages, scope)" in canon
+    recon = (NATIVE / "AnswerReplacementReconciliation.kt").read_text()
+    assert "val ordinary = old.filterNot { it.serverEvent }" in recon
     assert "if (feedbackAvailable)" in PRESENTATION
     assert "!row.isServerEvent" in (NATIVE / "ui/ModelFeedbackPolicy.kt").read_text()

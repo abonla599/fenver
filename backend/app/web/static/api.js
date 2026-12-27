@@ -422,8 +422,10 @@ const API = (() => {
         res.headers?.get("X-Fenver-Regeneration-Stream") === "plain-text-v1";
       const answerReplacementStream = res.status === 200 && historyRevision &&
         res.headers?.get("X-Fenver-Answer-Replacement-Stream") === "plain-text-sse-v2";
+      const userEditStream = res.status === 200 && historyRevision &&
+        res.headers?.get("X-Fenver-User-Edit-Stream") === "plain-text-edit-sse-v1";
       return { ...data, historyRevision, regenerationStream: !!regenerationStream,
-        answerReplacementStream: !!answerReplacementStream };
+        answerReplacementStream: !!answerReplacementStream, userEditStream: !!userEditStream };
     }
     return res.status === 204 ? null : res.json();
   }
@@ -480,7 +482,7 @@ const API = (() => {
     let lastEventId = initialCursor ? regeneration.lastEventId : "";       // "<run_id>:<seq>"，续播时放进 Last-Event-ID
     let strictSeq = initialCursor ? initialCursor.seq : 0;
     let strictMessageId = null;
-    const answerReplacement = regeneration?.version === "plain-text-sse-v2";
+    const answerReplacement = ["plain-text-sse-v2","plain-text-edit-sse-v1"].includes(regeneration?.version);
     let replacementText = "", replacementCancelled = false;
     let resumable = true;       // 收到 cannot_resume 置 false：这一轮续不上了
     let attempt = 0;            // 已经续播过几次
@@ -786,10 +788,16 @@ const API = (() => {
       catch (_) { return false; }
     };
     if (!current()) throw scopeError();
-    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + "/regeneration/" +
-      (replacement ? "plain-text-sse-v2" : "plain-text-v1") + "/stream";
+    const edit = replacement === "edit";
+    const content = opts.content;
+    if (edit && (typeof content !== "string" || !content || content !== content.trim() ||
+        [...content].length > 32000 || content.includes("[附件]") ||
+        /[\uD800-\uDFFF]/u.test(content))) throw scopeError();
+    const version = edit ? "plain-text-edit-sse-v1" : replacement ? "plain-text-sse-v2" : "plain-text-v1";
+    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + "/regeneration/" + version + "/stream";
     const body = JSON.stringify({ operation_id: operationId, user_message_ref: userMessageRef,
-      ...(replacement ? {assistant_message_ref: opts.assistantMessageRef} : {}), base_revision: baseRevision });
+      ...(replacement ? {assistant_message_ref: opts.assistantMessageRef} : {}), base_revision: baseRevision,
+      ...(edit ? {content} : {}) });
     return { current, scopeError, userMessageRef, async open(lastEventId, cancel = false) {
       if (!current()) throw scopeError();
       const headers = { "Content-Type": "application/json", ...csrfHeaders("POST"),
@@ -817,7 +825,7 @@ const API = (() => {
         sleep: defaultSleep, maxAttempts: STREAM_RESUME_MAX_ATTEMPTS,
         resumeStatus: STREAM_RESUME_STATUS,
         regeneration: { userMessageRef: binding.userMessageRef, lastEventId, onCursor,
-          ...(replacement ? {version: "plain-text-sse-v2"} : {}) },
+          ...(replacement ? {version: replacement === "edit" ? "plain-text-edit-sse-v1" : "plain-text-sse-v2"} : {}) },
       });
       return out.done;
     } catch (e) {
@@ -854,7 +862,7 @@ const API = (() => {
   }
 
   // No auth healing/redirect or ordinary chat on these owner-bound reads.
-  async function answerReplacementRead(opts, eligibility) {
+  async function answerReplacementRead(opts, eligibility, edit = false) {
     const uuid4 = v => typeof v === "string" &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
     const {sessionId, expectedOwner, baseRevision, signal, scopeCurrent} = opts || {};
@@ -864,8 +872,9 @@ const API = (() => {
     const current = () => !signal?.aborted && scopeCurrent?.(expectedOwner, sessionId) === true;
     if (!uuid4(sessionId) || typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner) ||
         (eligibility && !/^[0-9a-f]{64}$/.test(baseRevision || "")) || !current()) throw invalid();
+    const version = edit ? "plain-text-edit-sse-v1" : "plain-text-sse-v2";
     const path = "/v1/sessions/" + encodeURIComponent(sessionId) + (eligibility
-      ? "/regeneration/plain-text-sse-v2/eligibility?base_revision=" + encodeURIComponent(baseRevision) : "");
+      ? "/regeneration/" + version + "/eligibility?base_revision=" + encodeURIComponent(baseRevision) : "");
     const res = await fetch(path, {method:"GET", signal, credentials:"same-origin", redirect:"error",
       cache:"no-store", headers:{"X-Fenver-Expected-Owner":expectedOwner, Accept:"application/json"}});
     if (!current() || res.status !== 200) throw invalid();
@@ -877,7 +886,7 @@ const API = (() => {
       const keys = ["version","eligible","base_revision"];
       if (data.eligible === true) keys.push("user_message_ref","assistant_message_ref");
       if (Object.keys(data).sort().join(",") !== keys.sort().join(",") ||
-          data.version !== "plain-text-sse-v2" || typeof data.eligible !== "boolean" ||
+          data.version !== version || typeof data.eligible !== "boolean" ||
           data.base_revision !== baseRevision || (data.eligible &&
           (!uuid4(data.user_message_ref) || !uuid4(data.assistant_message_ref) ||
            data.user_message_ref === data.assistant_message_ref))) throw invalid();
@@ -888,7 +897,8 @@ const API = (() => {
       throw invalid();
     return {...data, historyRevision:revision,
       regenerationStream:res.headers.get("X-Fenver-Regeneration-Stream")==="plain-text-v1",
-      answerReplacementStream:res.headers.get("X-Fenver-Answer-Replacement-Stream")==="plain-text-sse-v2"};
+      answerReplacementStream:res.headers.get("X-Fenver-Answer-Replacement-Stream")==="plain-text-sse-v2",
+      userEditStream:res.headers.get("X-Fenver-User-Edit-Stream")==="plain-text-edit-sse-v1"};
   }
 
   /* 图片预览：改用 Cookie 会话后 <img> 那条老问题换了答案——fetch 带
@@ -1042,6 +1052,9 @@ const API = (() => {
     getAnswerReplacementHistory: opts => answerReplacementRead(opts, false),
     streamAnswerReplacement: (opts,onChunk,onEvent) => streamRegeneration(opts,onChunk,onEvent,true),
     cancelAnswerReplacement: opts => cancelRegeneration(opts,true),
+    userEditEligibility: opts => answerReplacementRead(opts,true,true),
+    streamUserEdit: (opts,onChunk,onEvent) => streamRegeneration(opts,onChunk,onEvent,"edit"),
+    cancelUserEdit: opts => cancelRegeneration(opts,"edit"),
     /* "停止"是一个显式动作，不再只是关页面的副作用：带 run_id 打服务端取消，翻标志、
      * 尽力当场关上游、下一个付费轮不发生（见 core/stream_runs.py + main.py 的 cancel 端点）。
      * 归属判定在服务端：不是你的/不存在的 run_id 都是同一句 404，cancel 不是探测信道。 */

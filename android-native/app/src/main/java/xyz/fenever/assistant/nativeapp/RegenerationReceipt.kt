@@ -6,7 +6,7 @@ import kotlinx.serialization.json.JsonPrimitive
 /** Kept outside JSON. A cache hit, redirect, repeated header or non-session GET
  * cannot advertise a paid operation. */
 internal class HistoryHeaders(val revision: String?, val retrySession: String?,
-                              val replacementSession: String? = null)
+                              val replacementSession: String? = null, val editSession: String? = null)
 
 internal fun Response.historyHeaders(): HistoryHeaders {
     val revision = historyRevision()
@@ -17,7 +17,8 @@ internal fun Response.historyHeaders(): HistoryHeaders {
         request.headers("Authorization").singleOrNull()?.let { it.startsWith("Bearer ") && it.drop(7).isNotBlank() } == true
     val retry = authorizedSession && headers("X-Fenver-Regeneration-Stream").singleOrNull() == "plain-text-v1"
     val replace = authorizedSession && headers("X-Fenver-Answer-Replacement-Stream").singleOrNull() == ANSWER_REPLACEMENT_VERSION
-    return HistoryHeaders(revision, sid.takeIf { retry }, sid.takeIf { replace })
+    val edit = authorizedSession && headers("X-Fenver-User-Edit-Stream").singleOrNull() == USER_EDIT_VERSION
+    return HistoryHeaders(revision, sid.takeIf { retry }, sid.takeIf { replace }, sid.takeIf { edit })
 }
 
 /** Only use with a successfully projected canonical history. Projection checks

@@ -135,13 +135,13 @@ def assert_generation_scope(chat):
     assert read.index("val fixed = Api.messageScope(identityId, navigationServer)") < read.index("Api.getMessageMetadata(route.sessionId, fixed)")
     assert "identity != catalogIdentity" in read
     assert "replacementRead === lease" in read and "drawerCurrent() && fixed.current() && turnScope() == route" in read
-    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected)" in read
+    assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)" in read
     replace = chat.split("fun replaceAnswered(", 1)[1].split("suspend fun applyHistoryMutation(", 1)[0]
     assert replace.index("val fixed = Api.messageScope(identityId, navigationServer)") < replace.index("outgoingPreflight.reserve(route")
     assert "identity != catalogIdentity" in replace
     assert "job.isActive && drawerCurrent() && fixed.current() && turnScope() == route" in replace
     assert "fun selected() = routeCurrent() && outgoingPreflight.activeTicket == ticket && stillHere()" in replace
-    assert replace.index("Api.answerReplacement.prepare(sid, grant, fixed, ::selected)") < replace.index("call.readTerminal") < replace.index("Api.getMessageMetadata(sid, fixed)")
+    assert replace.index("Api.answerReplacement.prepare(sid, grant, fixed, ::selected, editedContent)") < replace.index("call.readTerminal") < replace.index("Api.getMessageMetadata(sid, fixed)")
     assert "if (!selected() || historyRows() != offer.snapshot)" in replace
     assert "if (released && routeCurrent()" in replace
     assert "persist(" not in replace and "streamInto(" not in replace
@@ -163,7 +163,7 @@ def test_same_owner_server_reentry_generation_is_not_rebound_after_await():
         ("persist(messages, settledScope) && mine()", "persist(messages)"),
         ("refreshMessageMetadata(scopedRead = settledScope)", "refreshMessageMetadata()"),
         ("job.isActive && drawerCurrent() && fixed.current() && turnScope() == route", "job.isActive && drawerCurrent()"),
-        ("Api.answerReplacement.readEligibility(detail, fixed, ::selected)", "Api.answerReplacement.readEligibility(detail, fixed) { true }"),
+        ("Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)", "Api.answerReplacement.readEligibility(detail, fixed) { true }"),
         ("if (!selected() || historyRows() != offer.snapshot)", "if (false)"),
         ("if (released && routeCurrent()", "if (released"),
     ):

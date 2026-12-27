@@ -27,7 +27,7 @@ def test_only_fresh_text_sends_opt_in_to_ordinary_server_append():
     assert 'persist(next, runScope)' in edit
     assert 'streamInto(' not in edit and 'canonicalTextAppend' not in edit
     replace = CHAT.split('fun replaceAnswered(', 1)[1].split('suspend fun applyHistoryMutation(', 1)[0]
-    assert 'Api.answerReplacement.prepare(sid, grant, fixed, ::selected)' in replace
+    assert 'Api.answerReplacement.prepare(sid, grant, fixed, ::selected, editedContent)' in replace
     assert 'canonicalTextAppend' not in replace and 'streamInto(' not in replace
     assert 'confirmedAnswerReplacementRows(' in replace and 'persist(' not in replace
 

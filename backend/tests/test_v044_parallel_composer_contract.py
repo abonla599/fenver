@@ -57,7 +57,15 @@ def test_stop_control_rechecks_exact_render_owner_and_scope_before_action():
     assert "it.sessionId == sessionId && it.epoch == sessionEpoch" in render
     assert "composerStopTicket == outgoingPreflight.activeTicket" in render
     assert "actions.current(composerStopOwner)" in render
-    assert "showStop = composerStopOwner != null" in render
+    assert "showStop = stopRetry != null || stopReplacement != null || composerStopOwner != null" in render
+    for action, cap in (("retry", "Retry"), ("replacement", "Replacement")):
+        assert f"{action}Active?.second === it" in render
+        assert f"{action}Active?.first == composerStopTicket && composerStopTicket?.scope == turnScope()" in render
+        click = render.split(f"if (stop{cap} != null", 1)[1].split("scope.launch", 1)[0]
+        assert f"{action}Stop === stop{cap}" in click
+        assert f"{action}Active?.second === stop{cap} && {action}Active?.first == composerStopTicket" in click
+        assert "composerStopTicket == outgoingPreflight.activeTicket" in click
+        assert "composerStopTicket?.scope == turnScope() && drawerCurrent()" in click
 
 
 def test_cross_session_pending_retry_requires_current_idle_head():

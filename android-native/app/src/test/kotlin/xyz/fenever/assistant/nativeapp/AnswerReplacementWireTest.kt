@@ -125,4 +125,28 @@ data: {"type":"done","run_id":"$run","seq":3,"message_id":"$mid","full_text":"ne
             }
         }
     }
+    @Test fun editEligibilityAndStreamAreIndependentAndNoFallback() {
+        val editRoute = "/v1/sessions/$sid/regeneration/$USER_EDIT_VERSION"
+        val seen = CopyOnWriteArrayList<LoopbackHttp.Request>()
+        LoopbackHttp { request ->
+            seen += request
+            when {
+                request.method == "GET" -> LoopbackHttp.Reply(200, trueBody.replace(version, USER_EDIT_VERSION), eligibilityHeaders)
+                request.path.endsWith("/cancel") -> LoopbackHttp.Reply(200, """{"status":"warning","run_id":"$run"}""", eligibilityHeaders)
+                else -> LoopbackHttp.Reply(200, start + content + done, sse)
+            }
+        }.use { server ->
+            val proof = AnswerReplacementEligibilityTransport(client).read(sid, rev, server.origin,
+                "owner", "fixture", edit = true) { true }
+            assertEquals(USER_EDIT_VERSION, proof?.version)
+            val edit = AnswerReplacementIntent(sid, user, assistant, rev, op, editedContent = "new question")
+            val call = AnswerReplacementCall(RegenerationTransport(client), edit, server.origin, "owner", "fixture") { true }
+            assertTrue(runBlocking { call.readTerminal { call.cancel() } } is AnswerReplacementIntent.Terminal.Completed)
+            assertEquals(listOf("$editRoute/eligibility?base_revision=$rev", "$editRoute/stream",
+                "$editRoute/stream/cancel"), seen.map { it.path })
+            assertTrue(seen.drop(1).all { it.method == "POST" && it.body == edit.body &&
+                it.headers["X-Fenver-Expected-Owner"] == "owner" })
+            assertTrue(runCatching { call.open() }.isFailure)
+        }
+    }
 }
