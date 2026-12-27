@@ -947,9 +947,6 @@ function renderPendingChatRows(inner) {
   inner.appendChild(group);
 }
 function renderQueueStrip() {
-  // The old separate controls are intentionally unreachable. Keep the old
-  // template IDs until a coordinated HTML update removes the inert markup.
-  $("queueStrip")?.classList.add("hidden");
   const host=$("messages");
   const inner=host?.querySelector(".messages-inner");
   const stick=host && host.scrollHeight-host.scrollTop-host.clientHeight<120;
@@ -5919,7 +5916,6 @@ function bind() {
     void send(text);
   };
   $("stopBtn").onclick = stop;
-  $("queueStrip")?.classList.add("hidden");
 
   const input = $("input");
   input.addEventListener("keydown", (e) => {

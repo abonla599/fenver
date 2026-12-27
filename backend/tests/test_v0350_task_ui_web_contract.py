@@ -78,7 +78,8 @@ TASK_FACE_FUNCS = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "tas
 IDENTITY_SLICE_FUNCS = ("initialTaskState", "resetTasks", "taskBelongsToMe", "paintTaskInfo", "watchTasks", "renderTaskList",
                         "setTaskError", "resetViewForIdentity", "resetMessageScope",
                         "closeMessageMenu", "clearReplyDraft",
-                        "resetQueuesForIdentity", "renderQueueStrip", "queueFor", "queueKey")
+                        "resetQueuesForIdentity", "renderQueueStrip", "queueFor", "queueKey",
+                        "invalidateComposerAuth", "retireComposerRoute")
 
 
 def _text(path: Path) -> str:
@@ -904,6 +905,13 @@ def _identity_source() -> str:
                               for name in ("openMessageMenu", "replyDraft", "messageViewEpoch"))
     # 单函数测试沿用可观察的假状态，实际工厂、绑定与私有状态另有整模块测试。
     adapters = """
+    // Run the actual auth invalidation and retirement; only UI / attachment module
+    // leaves are adapted in this task-only slice (covered by full-page tests).
+    const composerTextDrafts = new Map();
+    function clearAttachmentDrafts() { state.pending = []; }
+    function autosize() {}
+    function updateSendEnabled() {}
+    function renderPendingChatRows() {}
     const taskCenter = { reset: resetTasks };
     const feedbackPage = { reset() {} };
     const schedulePage = { reset() {} }; // schedule state is tested through the real page module
@@ -986,12 +994,21 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
       anchor.classList.add("menu-open");
       openMessageMenu = {node: anchor, tools};
       messageViewEpoch = 14;
+      composerTextDrafts.set("old", SC.secret);
+      state.composerReady = {owner:"u-1"};
+      state.pending = [{name:SC.secret}];
+      state.streaming = true;
+      let aborted = false;
+      state.controller = {abort(){aborted = true;}};
       resetViewForIdentity();
       const card = pane.querySelector(".msg-task");
       const seen = [];
       __created.forEach((n) => { seen.push(String(n.textContent || ""), String(n.value || "")); });
       return {
         before,
+        composer_cleared: aborted && state.composerAuthBlocked && !state.composerReady &&
+                          !state.streaming && !state.controller && !state.pending.length &&
+                          !composerTextDrafts.size,
         reply_cleared: replyDraft === null && __el("replyDraftText").textContent === ""
                       && __el("replyDraft").classList.contains("hidden"),
         menu_closed: openMessageMenu === null && !anchor.classList.contains("menu-open")
@@ -1011,6 +1028,7 @@ def test_switching_identity_leaves_none_of_the_previous_answer_in_the_dom():
     """
     out = _run_node(_identity_source(), driver, {"secret": "554433", "err": "慢一点再说"})
     assert out["before"] is True, "现场没铺成 busy 卡，这条锁等于没跑"
+    assert out["composer_cleared"], out
     assert out["reply_cleared"] and out["menu_closed"] and out["message_epoch"] == 15, out
     assert out["input"] == "" and out["input_disabled"] is False, out
     assert out["err"] == "" and out["err_hidden"] is True, out

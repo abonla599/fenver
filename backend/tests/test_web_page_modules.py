@@ -226,6 +226,11 @@ def test_schedule_keeps_same_owner_draft_and_rejects_old_owner_reads_and_writes(
       API.getSchedule=()=>new Promise((resolve,reject)=>{releaseRead=resolve;rejectRead=reject;});
       const oldRead=schedulePage.load("2026-12-24");
       activate("B"); resetViewForIdentity();
+      let unconfirmedReads = 0;
+      API.getSchedule=async()=>{unconfirmedReads++; return data("B-private");};
+      await schedulePage.load();
+      if (unconfirmedReads !== 0) throw Error("unconfirmed identity read schedule");
+      state.me={user_id:"B"};
       API.getSchedule=async()=>data("B-private");
       await schedulePage.load();
       releaseRead(data("old A response"));
@@ -237,6 +242,7 @@ def test_schedule_keeps_same_owner_draft_and_rejects_old_owner_reads_and_writes(
       API.putSchedule=(day,items)=>new Promise(resolve=>{writes.push(items.map(i=>i.text));releaseWrite=resolve;});
       const oldWrite=$("schedSaveBtn").onclick();
       activate("A"); resetViewForIdentity();
+      state.me={user_id:"A"}; // confirmed by /v1/auth/me in the real login path
       API.getSchedule=async()=>data("A-new");
       await schedulePage.load();
       releaseWrite(data("obsolete B receipt"));
@@ -248,6 +254,7 @@ def test_schedule_keeps_same_owner_draft_and_rejects_old_owner_reads_and_writes(
       API.getSchedule=()=>new Promise((resolve,reject)=>{oldFailure=reject;});
       const pendingFailure=schedulePage.load("2026-12-24");
       activate("B"); resetViewForIdentity();
+      state.me={user_id:"B"};
       API.getSchedule=async()=>data("B-new");
       await schedulePage.load();
       oldFailure(Object.assign(Error("A expired"),{status:401}));
