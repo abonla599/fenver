@@ -1390,3 +1390,207 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                     context.close()
         finally:
             browser.close()
+
+
+def test_protected_history_warning_and_ack_real_browser(tmp_path):
+    """Actual DOM: reopen the protected history, verify an edit before committing it.
+
+    Synthetic route responses intentionally model an invalid reply. No request
+    can leave the fixture origin, and the only admitted writes are explicit
+    edits of the synthetic session.
+    """
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Chromium history policy verification requires Playwright")
+        pytest.skip("Playwright not installed")
+
+    origin = "https://fenver-history-policy-fixture.invalid"
+    owner = "fixture-history-owner"
+    sid = "11111111-1111-4111-8111-111111111111"
+    title = "历史保护验收"
+    summary = {"session_id": sid, "title": title, "model": "synthetic-model",
+               "created_at": "2026-12-27T00:00:00Z"}
+    row = {"role": "user", "content": "synthetic original",
+           "message_ref": "22222222-2222-4222-8222-222222222222"}
+    current = {"rows": [row], "revision": None, "good_ack": False}
+    writes, reads, denied, errors = [], [], [], []
+    history_path = f"/v1/sessions/{sid}"
+    replacement_path = history_path + "/messages"
+    valid = "a" * 64
+    draft = "保留未发送的合成草稿"
+    warning = re.compile("暂时无法编辑或删除消息.*重新打开会话")
+
+    with playwright.sync_playwright() as pw:
+        executable = Path(os.environ.get("FENVER_QA_CHROMIUM_EXECUTABLE") or
+                          pw.chromium.executable_path)
+        if not executable.is_file():
+            if required:
+                pytest.fail("Required Chromium executable unavailable")
+            pytest.skip("Chromium executable unavailable")
+        browser = pw.chromium.launch(executable_path=str(executable), headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900},
+                                      service_workers="block", reduced_motion="reduce")
+        try:
+            context.add_init_script("""
+localStorage.setItem('currentId', 'fixture-history-owner');
+localStorage.setItem('identities', JSON.stringify([{userId:'fixture-history-owner',
+ username:'合成验收',role:'user',lastSessionId:'11111111-1111-4111-8111-111111111111',
+ providerId:'synthetic-model'}]));
+""")
+
+            def route(rr):
+                request = rr.request
+                target = urlparse(request.url)
+                path = unquote(target.path)
+                if f"{target.scheme}://{target.netloc}" != origin:
+                    denied.append(request.url)
+                    rr.abort()
+                    return
+                if path.startswith("/app/"):
+                    name = path[len("/app/"):] or "index.html"
+                    asset = (STATIC / name).resolve()
+                    if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                        rr.fulfill(status=404, body="")
+                    else:
+                        typ = ("text/html; charset=utf-8" if name == "index.html" else
+                               mimetypes.guess_type(name)[0] or "application/octet-stream")
+                        rr.fulfill(content_type=typ, body=_recovery_fixture_asset_bytes(asset))
+                    return
+                if request.method not in ("GET", "HEAD"):
+                    writes.append((request.method, path, request.post_data_json
+                                   if path == replacement_path else None))
+                if request.method == "GET" and path == "/v1/auth/me":
+                    rr.fulfill(json={"username": "合成验收", "user_id": owner, "role": "user"})
+                elif request.method == "GET" and path == "/v1/models":
+                    rr.fulfill(json={"models": [{"id": "synthetic-model", "name": "fixture model",
+                                                "usable": True, "supports_vision": False}],
+                                     "default": "synthetic-model", "presets": {}})
+                elif request.method == "GET" and path == "/v1/sessions":
+                    rr.fulfill(json={"sessions": [summary]})
+                elif request.method == "GET" and path == history_path:
+                    reads.append(request.headers.get("x-fenver-expected-owner"))
+                    headers = {"X-Fenver-History-Write-Policy": "revision-required"}
+                    if current["revision"] is not None:
+                        headers["X-Fenver-History-Revision"] = current["revision"]
+                    # Neither a JSON revision nor a contradictory JSON policy is
+                    # authoritative: the real API must use the response headers.
+                    rr.fulfill(headers=headers, json={**summary, "messages": current["rows"],
+                                                       "historyRevision": valid,
+                                                       "historyRevisionRequired": False})
+                elif request.method == "PUT" and path == replacement_path:
+                    if current["good_ack"]:
+                        current.update(rows=[{**row, "content": "synthetic saved",
+                                              "message_ref": "33333333-3333-4333-8333-333333333333"}],
+                                       revision="c" * 64)
+                    rr.fulfill(status=200, json={"status": "updated",
+                                                 "count": 1 if current["good_ack"] else 0})
+                else:
+                    rr.fulfill(status=404, json={"detail": "fixture only"})
+
+            context.route("**/*", route)
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            expect = playwright.expect
+            with page.expect_response(lambda r: urlparse(r.url).path == "/app/sw.js"
+                                      and "build-check=" in urlparse(r.url).query) as build:
+                page.goto(origin + "/app/", wait_until="domcontentloaded")
+            assert build.value.status == 200
+            assert 'const V = "fixture"' in build.value.text()
+            page.wait_for_function("""() => document.readyState === "complete" && idleEventStarted &&
+                sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())""")
+            assert page.url == origin + "/app/"
+            expect(page.locator("#authModal")).to_be_hidden()
+            expect(page.locator(".msg-body")).to_have_text(row["content"])
+            status, composer = page.locator("#statusHint"), page.locator("#input")
+            expect(status).to_be_visible()
+            expect(status).to_have_text(warning)
+            assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
+
+            composer.fill(draft)
+            composer.blur()
+
+            def reopen(revision):
+                """Click the real session row, wait for the new scoped read to settle."""
+                current["revision"] = revision
+                before = page.evaluate("messageScope().epoch")
+                with page.expect_response(lambda r: urlparse(r.url).path == history_path
+                                          and r.request.method == "GET"):
+                    page.locator("#sessionGroups .sb-item.active .title").click()
+                page.wait_for_function("""epoch => messageScope().epoch > epoch &&
+                    sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())""",
+                                       arg=before)
+                expect(composer).to_have_value(draft)
+                expect(page.locator(".msg-body")).to_have_text(row["content"])
+
+            reopen("malformed")
+            expect(status).to_have_text(warning)
+            assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
+            reopen(valid)
+            expect(status).to_have_text("")
+            assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") == valid
+            assert writes == [], writes
+
+            def open_edit(text):
+                # Actual keyboard message menu and visible edit button.
+                page.locator(".msg").press("Shift+F10")
+                edit = page.locator('.msg [data-act="edit"]')
+                expect(edit).to_be_visible()
+                edit.click()
+                box = page.locator(".msg .edit-box")
+                expect(box).to_have_value(row["content"])
+                box.fill(text)
+                return box
+
+            edit_text = "synthetic unsaved"
+            box = open_edit(edit_text)
+            with page.expect_response(lambda r: urlparse(r.url).path == replacement_path
+                                      and r.request.method == "PUT"):
+                box.press("Enter")
+            expect(status).to_have_text(re.compile("修改结果未确认.*重新打开会话"))
+            expect(box).to_have_value(edit_text)
+            expect(composer).to_have_value(draft)
+            # Read-only inspection confirms the authoritative local transcript is
+            # not replaced by the draft just because an HTTP 200 arrived.
+            assert page.evaluate("state.messages[0].content") == row["content"]
+            assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
+            assert writes == [("PUT", replacement_path, {
+                "base_revision": valid, "messages": [{"role": "user", "content": edit_text}]})]
+            box.press("Enter")
+            expect(status).to_have_text(re.compile("历史版本尚未确认.*重新打开会话"))
+            expect(box).to_have_value(edit_text)
+            assert len(writes) == 1, writes
+
+            # The user deliberately reopens and edits again. Only the fresh
+            # read's revision can be used for a genuinely acknowledged save.
+            reopen("b" * 64)
+            current["good_ack"] = True
+            box = open_edit("synthetic saved")
+            with page.expect_response(lambda r: urlparse(r.url).path == replacement_path
+                                      and r.request.method == "PUT"):
+                box.press("Enter")
+            expect(status).to_have_text("已保存修改，未发送")
+            expect(page.locator(".msg-body")).to_have_text("synthetic saved")
+            expect(page.locator(".edit-box")).to_have_count(0)
+            expect(composer).to_have_value(draft)
+            assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") == "c" * 64
+            assert writes[1:] == [("PUT", replacement_path, {
+                "base_revision": "b" * 64, "messages": [{"role": "user", "content": "synthetic saved"}]})]
+            assert len(reads) >= 5 and all(value == owner for value in reads), reads
+            assert not denied and not errors, (denied, errors)
+            page.screenshot(path=str(tmp_path / "fenver-history-policy-ack.png"))
+        except Exception:
+            if "page" in locals():
+                try:
+                    page.screenshot(path=str(tmp_path / "fenver-history-policy-ack-failure.png"))
+                except Exception:
+                    pass
+            print("History policy fixture diagnostic:", json.dumps(
+                {"writes": writes, "reads": reads, "denied": denied, "errors": errors},
+                ensure_ascii=False))
+            raise
+        finally:
+            context.close()
+            browser.close()

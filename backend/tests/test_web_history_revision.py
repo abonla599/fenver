@@ -124,3 +124,109 @@ const API={replaceMessages:async()=>{calls++;throw Object.assign(Error('stale'),
  assert.equal(calls,1);assert.equal(box.value,'edited but not saved');
 })().catch(e=>{console.error(e);process.exit(1)});
 """)
+
+
+def test_web_put_requires_exact_server_ack_before_publishing_edit(tmp_path):
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    request = api[api.index("  async function request("):api.index("  /* 断线不重跑整轮")]
+    replace = api[api.index("    replaceMessages:"):api.index("    chat: (payload)")]
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    helpers = app[app.index("let messageViewEpoch ="):app.index("function messageMeta(")]
+    tools = app[app.index("async function onTool("):app.index("async function streamInto(")]
+    put = app[app.index("async function replaceMessages("):app.index("/* ---------------- 发送与流式")]
+    run(tmp_path, """
+const assert=require('node:assert/strict');
+const NetMinder={ok(){}}, authHeaders=()=>({}), csrfHeaders=()=>({});
+const noteSessionExpiry=()=>{},sessionTick=()=>{};
+const parseError=async r=>Object.assign(Error('failed'),{status:r.status});
+const pref={sessionId:'s',userId:'a'}, row={role:'user',content:'original',message_ref:'ref'};
+const state={messages:[row],pending:[{name:'draft.png'}],streaming:false};
+let box, calls=0, renders=0, statuses=[];
+const body={appendChild(el){box=el}}, node={querySelector(){return body}};
+const $=()=>({querySelector(){return node},classList:{add(){}}});
+const document={createElement(){return {focus(){}}}};
+const setStatus=(msg)=>statuses.push(msg),needsAuth=()=>false;
+const renderMessages=()=>renders++,refreshMessageMeta=async()=>{};
+""" + request + "const API={" + replace + "};" + helpers + tools + put + """
+(async()=>{
+ const ok={status:'updated',count:1}, revision='a'.repeat(64);
+ for(const [status,ack] of [[204,null],[202,ok],[200,{}],[200,{...ok,count:0}],
+     [200,{...ok,count:'1'}],[200,{...ok,status:'pending'}],[409,ok],[200,ok]]) {
+  const before=calls, btn={isConnected:true};
+  global.fetch=async(path,opts)=>{
+   calls++;
+   assert.equal(path,'/v1/sessions/s/messages');
+   assert.equal(opts.method,'PUT');
+   assert.equal(JSON.parse(opts.body).base_revision,revision);
+   return {ok:status<300,status,json:async()=>ack};
+  };
+  rememberHistoryRevision(messageScope(),state.messages,{messages:[row],historyRevision:revision});
+  await editMessage(0,btn);
+  box.value='draft';
+  await btn.onclick();
+  assert.equal(calls,before+1);
+  if(status===200 && ack===ok) {
+   assert.equal(state.messages[0].content,'draft');
+   assert.equal(renders,1);
+   assert.match(statuses.at(-1),/已保存修改/);
+   continue;
+  }
+  assert.equal(state.messages[0],row,'unconfirmed edit must not replace original');
+  assert.equal(renders,0);
+  assert.match(statuses.at(-1),status===409?/修改未保存/:/修改结果未确认/);
+  assert.match(statuses.at(-1),/重新打开会话/);
+  await btn.onclick();
+  assert.equal(calls,before+1);
+  assert.equal(box.value,'draft');
+  assert.equal(state.pending[0].name,'draft.png');
+ }
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
+
+
+def test_web_protected_history_missing_revision_warns_on_open(tmp_path):
+    api = (STATIC / "api.js").read_text(encoding="utf-8")
+    request = api[api.index("  async function request("):api.index("  /* 断线不重跑整轮")]
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    warning = app[app.index("let historyWriteReceipt = null;"):app.index("const answeredEditDrafts")]
+    reset = app[app.index("function resetMessageScope("):app.index("function messageScope(")]
+    boot = app[app.index("async function restore()"):app.index("/* HTML 允许缓存")]
+    switch = app[app.index("async function switchSession("):app.index("async function newChat(")]
+    run(tmp_path, """
+const assert=require('node:assert/strict');
+const noop=()=>{}, NetMinder={ok:noop}, authHeaders=()=>({}), csrfHeaders=()=>({});
+const noteSessionExpiry=noop,sessionTick=noop;
+const pref={userId:'a'},state={me:{user_id:'a'}}, hint={}, $=()=>hint;
+let messageViewEpoch=0;
+const closeMessageMenu=noop,clearReplyDraft=noop,location={origin:'test'};
+const loadModels=noop,loadSessions=noop,needsAuth=()=>false;
+const stashComposerDraft=noop,retireComposerRoute=noop,
+ restoreComposerText=noop,renderMessages=noop,renderSessions=noop,renderQueueStrip=noop,
+ updateSendEnabled=noop,hydrateImageUrls=noop,markComposerReady=noop,syncPersonaChip=noop;
+const composerScope=()=>({owner:'a',sid:'s',epoch:messageViewEpoch,origin:'test',authGen:0}),sameComposerRoute=()=>true;
+let statuses=[],revision;
+const setStatus=msg=>{hint.textContent=msg;statuses.push(msg)},rememberHistoryRevision=(_,rows,full)=>revision=full.historyRevision;
+const API={getSession:(sid,expectedOwner)=>request('/v1/sessions/'+sid,{expectedOwner})};
+""" + request + warning + reset + boot + switch + """
+(async()=>{
+ const valid='a'.repeat(64);
+ for(const [policy,token,warn] of [[true,null,true],[true,'invalid',true],[true,valid,false],[false,null,false]]) {
+  statuses=[];
+  const headers=new Headers();
+  if(policy) headers.set('X-Fenver-History-Write-Policy','revision-required');
+  if(token) headers.set('X-Fenver-History-Revision',token);
+  global.fetch=async()=>({ok:true,status:200,headers,json:async()=>({
+   session_id:'s',messages:[],historyRevision:valid,historyRevisionRequired:!policy})});
+  await switchSession('s');
+  assert.equal(revision,token===valid?valid:null);
+  assert.equal(statuses.filter(Boolean).length,warn?1:0);
+  if(warn) assert.match(hint.textContent,/编辑.*删除.*重新打开会话/);
+  else assert.ok(!hint.textContent);
+  hint.textContent='';
+  await loadServerData();
+  if(warn) assert.match(hint.textContent,/编辑.*删除.*重新打开会话/);
+  else assert.ok(!hint.textContent);
+ }
+ hint.textContent='other error';resetMessageScope();assert.equal(hint.textContent,'other error');
+})().catch(e=>{console.error(e);process.exit(1)});
+""")
