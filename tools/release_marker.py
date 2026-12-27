@@ -155,6 +155,27 @@ SCOPE_ANDROID_ONLY = "android-only"
 VALID_SCOPES = (SCOPE_SERVER_ONLY, SCOPE_INSTALLABLE, SCOPE_ANDROID_ONLY)
 SCOPE_SERVER_ONLY_LINE = "<!-- scope: server-only -->"
 NOTE_MISSING = "missing"
+# Publication is independent of delivery scope. An installer draft is not a
+# server-only release and never authorizes shipping. Old notes (no marker)
+# retain their historical meaning.
+PUBLICATION_DRAFT_LINE = "<!-- publication: draft -->"
+_PUBLICATION_HINT_RE = re.compile(r"<!--\s*publication\b", re.I)
+_PUBLICATION_DRAFT_RE = re.compile(r"^\s*<!--\s*publication:\s*draft\s*-->\s*$", re.I)
+
+
+def note_is_draft(text):
+    """Return explicit draft state; malformed, duplicated or misplaced markers fail closed."""
+    seen = False
+    in_intro = True
+    for raw in text.splitlines():
+        if SECTION_RE.match(raw):
+            in_intro = False
+        if not _PUBLICATION_HINT_RE.search(raw):
+            continue
+        if seen or not in_intro or not _PUBLICATION_DRAFT_RE.fullmatch(raw):
+            raise ValueError("invalid release-note publication marker")
+        seen = True
+    return seen
 
 
 class MarkerSourceError(Exception):
@@ -287,7 +308,7 @@ def scope_from_text(text):
     return False, None
 
 
-def note_scope_value(repo_root, version):
+def note_scope_value(repo_root, version, require_publishable=False):
     """这一版声明的 scope **原始值**：`(value_or_None, reason)`。
 
     与 `note_scope` 同一份扫描、同一套 fail-closed（#68 的单源纪律）：缺说明回
@@ -304,7 +325,18 @@ def note_scope_value(repo_root, version):
         text = _read_text(path)
     except MarkerSourceError as exc:
         return None, "release-note-unreadable:%s" % exc
+    # Marker derivation may examine an in-flight installer while development
+    # is underway, but release authorization must explicitly require a
+    # publishable note. Neither mode accepts a malformed publication marker.
+    try:
+        draft = note_is_draft(text)
+    except ValueError:
+        return None, "release-note-publication-invalid:%s" % path
+    if draft and require_publishable:
+        return None, "release-note-draft:%s" % path
     found, value = scope_from_text(text)
+    if draft and value != SCOPE_INSTALLABLE:
+        return None, "release-note-publication-invalid:%s (draft requires installer scope)" % path
     if not found:
         return None, None
     if value not in VALID_SCOPES:

@@ -107,8 +107,13 @@ def test_the_artifact_is_in_sync_with_the_release_notes():
 def test_the_artifact_carries_every_release_newest_first():
     data = json.loads(ARTIFACT.read_text(encoding="utf-8"))
     releases = data["releases"]
-    notes = sorted(p.name for p in (REPO_ROOT / "docs" / "releases").glob("*.md"))
-    assert len(releases) == len(notes), f"产物里有 {len(releases)} 版，说明文件有 {len(notes)} 份"
+    gen = _load_generator()
+    notes = (REPO_ROOT / "docs" / "releases").glob("*.md")
+    # Public release coverage remains exact; only explicit drafts are absent.
+    expected = {p.stem[1:] for p in notes
+                if not gen.note_is_draft(p.read_text(encoding="utf-8"))}
+    assert {r["version"] for r in releases} == expected
+    assert len(releases) == len(expected), "公开日志不可遗漏正式说明或重复版本"
     keys = [[int(x) for x in r["version"].split(".")] for r in releases]
     assert keys == sorted(keys, reverse=True), "更新日志没有按版本从新到旧排"
     for rel in releases:
@@ -130,6 +135,19 @@ def _changelog_is_not_behind(newest_entry: str, version_name: str) -> bool:
     return _version_order(newest_entry, version_name) >= 0
 
 
+def _draft_development_consistent(public, drafts, declared, manifest, ref, base_ref=""):
+    return (
+        ref != "refs/heads/main" and base_ref != "main"
+        and not ref.startswith(("refs/tags/", "refs/heads/release-prep/"))
+        and len(drafts) == 1 and drafts[0]["version"] == declared
+        and not drafts[0]["server_only"]
+        and _version_order(declared, manifest) > 0
+        and _installable_head(public) == manifest
+        and all(row["version"] != declared for row in public)
+        and len(drafts[0]["sections"]) > 0
+    )
+
+
 def test_the_current_version_is_the_newest_entry():
     """Regression contract: the current version is the newest entry."""
 
@@ -140,10 +158,26 @@ def test_the_current_version_is_the_newest_entry():
     assert m, "读不到 versionName"
     head = _installable_head(_artifact_releases())
     assert head, "更新日志里一条可安装的条目都没有：安卓线无从比起（头条锁也会红）"
-    assert _android_line_is_not_behind(_artifact_releases(), m.group(1)), (
-        f"更新日志落后于代码：安卓线最新是 v{head}，而 versionName 已经是 "
-        f"v{m.group(1)}——本版说明没写（补 docs/releases/v{m.group(1)}.md），"
-        "或写了没重新生成产物（跑一次 python tools/gen_changelog.py）")
+    gen = _load_generator()
+    public = _artifact_releases()
+    all_notes = gen.load_releases(str(REPO_ROOT / "docs" / "releases"), include_drafts=True)
+    drafts = [row for row in all_notes if row["version"] not in {r["version"] for r in public}]
+    # A development draft must document exactly the declared newer installer.
+    # Public history still matches the signed actual download. This is NOT a
+    # publishing exception: main and tag builds cannot use the draft state.
+    if drafts:
+        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        from verify_release_apk import verify_signature
+        verify_signature(manifest)
+        assert _draft_development_consistent(public, drafts, m.group(1),
+                                             manifest["version"], os.environ.get("GITHUB_REF", ""),
+                                             os.environ.get("GITHUB_BASE_REF", ""))
+        assert _android_line_is_not_behind(all_notes, m.group(1))
+    else:
+        assert _android_line_is_not_behind(public, m.group(1)), (
+            f"更新日志落后于代码：安卓线最新是 v{head}，而 versionName 已经是 "
+            f"v{m.group(1)}——本版说明没写（补 docs/releases/v{m.group(1)}.md），"
+            "或写了没重新生成产物（跑一次 python tools/gen_changelog.py）")
 
 
 def test_the_lock_still_bites_when_the_changelog_falls_behind():
@@ -1136,3 +1170,73 @@ def test_candidate_log_is_not_a_claim_about_current_download():
     historical = next(row for row in output["listKids"] if row.startswith("article|v0.9.0|"))
     assert "候选说明 · 尚未发布" in candidate
     assert "候选说明 · 尚未发布" not in historical
+
+
+def test_development_draft_cannot_relax_formal_version_gate(tmp_path):
+    """An explicit draft preserves development coverage but never publicizes it."""
+    gen = _load_generator()
+    root = _fake_release_root(tmp_path, {
+        "v0.9.8.md": _FAKE_FULL.format(ver="0.9.8", scope="<!-- scope: installer -->\n"),
+        "v0.9.9.md": _FAKE_FULL.format(
+            ver="0.9.9", scope="<!-- scope: installer -->\n<!-- publication: draft -->\n"),
+    })
+    public = gen.build(str(root))["releases"]
+    all_notes = gen.load_releases(str(root / "docs/releases"), include_drafts=True)
+    drafts = [row for row in all_notes if row["version"] == "0.9.9"]
+    assert [row["version"] for row in public] == ["0.9.8"]
+    assert _android_line_is_not_behind(all_notes, "0.9.9")
+    assert _installable_head(public) == "0.9.8"
+    assert _draft_development_consistent(public, drafts, "0.9.9", "0.9.8", "refs/heads/dev/example")
+    for ref in ("refs/tags/v0.9.9", "refs/heads/main", "refs/heads/release-prep/v0.9.9"):
+        assert not _draft_development_consistent(public, drafts, "0.9.9", "0.9.8", ref)
+    assert not _draft_development_consistent(public, drafts, "0.9.9", "0.9.8",
+                                             "refs/pull/1/merge", "main")
+    assert not _draft_development_consistent(public, [], "0.9.9", "0.9.8", "")
+    assert not _draft_development_consistent(public, drafts, "0.9.8", "0.9.8", "")
+    assert not _draft_development_consistent(public, drafts, "0.9.9", "0.9.9", "")
+    assert not _draft_development_consistent([], drafts, "0.9.9", "0.9.8", "")
+    assert not _draft_development_consistent(all_notes, drafts, "0.9.9", "0.9.8", "")
+    assert not _draft_development_consistent(public, drafts + drafts, "0.9.9", "0.9.8", "")
+    artifact = Path(gen.output_path(str(root)))
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(gen.render(gen.build(str(root))), encoding="utf-8")
+    assert gen.require_public_installable(root, "0.9.8") == "0.9.8"
+    with pytest.raises(ValueError, match="public installable changelog does not match"):
+        gen.require_public_installable(root, "0.9.9")
+    from release_marker import note_scope_value
+    assert note_scope_value(str(root), "0.9.9") == ("installer", None)
+    assert note_scope_value(str(root), "0.9.9", True)[1].startswith("release-note-draft:")
+    # Actual promotion must update the note and generated JSON before signing.
+    note = root / "docs/releases/v0.9.9.md"
+    note.write_text(note.read_text(encoding="utf-8").replace("<!-- publication: draft -->\n", ""),
+                    encoding="utf-8")
+    assert note_scope_value(str(root), "0.9.9", True) == ("installer", None)
+    with pytest.raises(ValueError, match="stale public changelog"):
+        gen.require_public_installable(root, "0.9.9")
+    artifact.write_text(gen.render(gen.build(str(root))), encoding="utf-8")
+    assert gen.require_public_installable(root, "0.9.9") == "0.9.9"
+    # The unchanged installed-head check must still disagree with old manifest after promotion.
+    assert _installable_head(gen.build(str(root))["releases"]) != "0.9.8"
+
+
+@pytest.mark.parametrize("scope", [
+    "<!-- scope: server-only -->\n<!-- publication: draft -->\n",
+    "<!-- publication: draft -->\n",
+    "<!-- scope: installer -->\n<!-- publication: draft -->\n<!-- publication: draft -->\n",
+    "<!-- scope: installer -->\n<!-- publication: published -->\n",
+    "<!-- scope: installer -->\n<!-- publication: drfat -->\n",
+    "<!-- scope: installer -->\n## Wrong placement\n<!-- publication: draft -->\n",
+])
+def test_bad_draft_markers_cannot_hide_a_release(tmp_path, scope):
+    gen = _load_generator()
+    root = _fake_release_root(tmp_path, {"v0.9.9.md": _FAKE_FULL.format(ver="0.9.9", scope=scope)})
+    with pytest.raises(ValueError):
+        gen.build(str(root))
+
+
+def test_removing_only_the_marker_cannot_publish_draft_prose(tmp_path):
+    gen = _load_generator()
+    note = "# v0.9.9\n<!-- scope: installer -->\n候选草稿（未发布、不可安装）：fixture\n## 修复了什么\n- fixture\n"
+    root = _fake_release_root(tmp_path, {"v0.9.9.md": note})
+    with pytest.raises(ValueError, match="remove draft disclaimer"):
+        gen.build(str(root))

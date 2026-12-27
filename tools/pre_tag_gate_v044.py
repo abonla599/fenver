@@ -46,7 +46,7 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print("V044-PRETAG=REFUSED: invalid installer identity: " + str(exc), file=sys.stderr)
         return 1
-    if base.note_scope_value(root, candidate.TAG) != ("installer", None):
+    if base.note_scope_value(root, candidate.TAG, True) != ("installer", None):
         print("V044-PRETAG=REFUSED: paired installer release required", file=sys.stderr)
         return 1
 

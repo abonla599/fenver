@@ -8,6 +8,8 @@
 `docs/releases/*.md`，官网「更新日志」这一页必须在打包时就把内容烙进一个随包走的产物里。
 
 发版说明的唯一真相仍然是 `docs/releases/*.md`；`changelog.json` 只是它的**投影**。
+明确带 `<!-- publication: draft -->` 的在途 installer 说明只参加开发侧说明覆盖检查，
+不进入公开投影；正式候选签名前必须先正式晋级说明并重生成投影。
 两者漂移由 `backend/tests/test_changelog_page.py` 那一把锁当场抓住：改了 md 忘了重新
 生成，测试就红——而不是页面上悄悄少一段。
 
@@ -55,6 +57,7 @@ from release_marker import (  # noqa: E402
     SECTION_RE,
     VALID_SCOPES,
     scope_from_text,
+    note_is_draft,
 )
 
 # 每版发版说明的标题形状：`# v0.33.1 更新说明` / `# v0.14（2026-09-20）`。
@@ -129,6 +132,7 @@ def parse_release(text: str, version: str) -> dict:
     官网把 JSON 里的正文当纯文字渲染，把 `<!-- scope: ... -->` 原样搬进 intro 就等于
     在页面上印一行机器用的黑话（它也不会让页面变聪明，页面读的是那个布尔值）。
     """
+    note_is_draft(text)  # reject invalid or misplaced markers even in direct parsing
     title = ""
     intro_blocks, blocks, headings = [], [], []
     current = None            # None = 还没进任何 `##` 小节（正文的引言区）
@@ -137,7 +141,7 @@ def parse_release(text: str, version: str) -> dict:
         if m_title and not title:
             title = m_title.group(1).strip()
             continue
-        if _SCOPE_RE.match(raw):
+        if _SCOPE_RE.match(raw) or note_is_draft(raw):
             continue                                # 声明行只喂给 _parse_scope，不进正文
         m_sec = _SECTION_RE.match(raw)
         if m_sec:
@@ -190,7 +194,7 @@ def parse_release(text: str, version: str) -> dict:
             "title": title or ("v" + version), "intro": intro, "sections": sections}
 
 
-def load_releases(docs_dir: str) -> list:
+def load_releases(docs_dir: str, *, include_drafts=False) -> list:
     """读 docs/releases 下每一份 v<版本>.md，按版本从新到旧排好。"""
     releases = []
     for name in sorted(os.listdir(docs_dir)):
@@ -198,7 +202,21 @@ def load_releases(docs_dir: str) -> list:
         if not m or not name.endswith(".md"):
             continue
         with open(os.path.join(docs_dir, name), encoding="utf-8") as fh:
-            releases.append(parse_release(fh.read(), m.group(1)))
+            text = fh.read()
+        draft = note_is_draft(text)
+        if draft:
+            # Validate even hidden notes: invalid scope must not go unnoticed.
+            # A draft is never a server-only release, and a missing scope
+            # cannot silently authorize installer promotion.
+            found, value = scope_from_text(text)
+            if not found or value != SCOPE_INSTALLABLE:
+                raise ValueError("draft release note requires explicit installer scope: " + name)
+            if not include_drafts:
+                continue
+        parsed = parse_release(text, m.group(1))
+        if not draft and parsed["intro"].startswith("候选草稿（未发布、不可安装）："):
+            raise ValueError("remove draft disclaimer only when explicitly promoting the note: " + name)
+        releases.append(parsed)
     releases.sort(key=lambda r: _version_key(r["version"]), reverse=True)
     return releases
 
@@ -212,6 +230,24 @@ def build(repo_root: str) -> dict:
 
 def render(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+
+
+def require_public_installable(repo_root, version):
+    """Require exact generated public material for the version being shipped.
+
+    This does NOT verify the signed manifest/APK; publication callers must
+    additionally verify their existing signed seed and exact artifact bytes.
+    """
+    data = build(str(repo_root))
+    with open(output_path(str(repo_root)), encoding="utf-8") as fh:
+        if fh.read() != render(data):
+            raise ValueError("stale public changelog; regenerate before promotion")
+    head = next((row["version"] for row in data["releases"]
+                 if not row["server_only"]), None)
+    if head != version:
+        raise ValueError("public installable changelog does not match target: %r != %r"
+                         % (head, version))
+    return head
 
 
 def output_path(repo_root: str) -> str:

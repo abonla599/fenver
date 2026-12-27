@@ -87,7 +87,15 @@ def main():
     args = parser.parse_args()
     try:
         manifest = json.loads(SEED.read_text(encoding="utf-8"))
+        # Verify real signed bytes, then the actual public generated material.
+        # A draft/omitted or stale note cannot authorize public publication.
         size, sha = verify_release_apk(args.tag, args.apk, manifest)
+        from release_marker import note_scope_value
+        from gen_changelog import require_public_installable
+        _, reason = note_scope_value(str(REPO), args.tag, True)
+        if reason is not None:
+            raise ValueError(reason)
+        require_public_installable(REPO, manifest["version"])
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print(f"RELEASE-APK-PROVENANCE=fail: {exc}", file=sys.stderr)
         return 1

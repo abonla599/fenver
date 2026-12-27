@@ -70,8 +70,10 @@ def pre_tag():
     text = (ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
     validate_installer_tag(text, os.environ.get("GITHUB_REF"))
     from release_marker import note_scope_value
-    require(note_scope_value(str(ROOT), TAG) == ("installer", None),
-            "0.44 requires paired installer release notes")
+    require(note_scope_value(str(ROOT), TAG, True) == ("installer", None),
+            "0.44 requires publishable paired installer release notes")
+    from gen_changelog import require_public_installable
+    require_public_installable(ROOT, TAG[1:])
     pin, _ = load_candidate_materials()
     verify_candidate_source(pin)
 
@@ -93,8 +95,10 @@ def pre_sign():
     text = (ROOT / "android-native/app/build.gradle").read_text(encoding="utf-8")
     validate_dispatch_declarations(text, os.environ.get("GITHUB_REF"))
     from release_marker import note_scope_value
-    require(note_scope_value(str(ROOT), TAG) == ("installer", None),
-            "0.44 requires paired installer release notes")
+    require(note_scope_value(str(ROOT), TAG, True) == ("installer", None),
+            "0.44 requires publishable paired installer release notes")
+    from gen_changelog import require_public_installable
+    require_public_installable(ROOT, TAG[1:])
     require(not (ROOT / PIN_PATH).exists(), "already pinned; do not rebuild candidate")
 
 

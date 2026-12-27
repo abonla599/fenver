@@ -928,6 +928,16 @@ def main(argv=None) -> int:
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+    # Publication state is independent of installer/server scope. Never build
+    # or deploy a draft, even when a caller supplies an old waiver.
+    try:
+        _, publication_reason = note_scope_value(root, tag, True)
+    except MarkerSourceError as exc:
+        return _fail("release-note-publication-invalid: %s" % exc)
+    if publication_reason and publication_reason.startswith((
+            "release-note-draft:", "release-note-publication-invalid:")):
+        return _fail(publication_reason)
+
     if tag == "v0.43.0":
         if note_scope_value(root, tag) != ("installer", None):
             return _fail("v043-requires-paired-installer-scope")

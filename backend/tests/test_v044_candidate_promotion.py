@@ -284,3 +284,47 @@ def test_archive_rejects_extra_members_and_verifies_exact_byte_binding(tmp_path,
     write(True)
     with pytest.raises(ValueError, match="unexpected archive entries"):
         p.verify_archive(archive, tmp_path / "unexpected.apk", pin, manifest)
+
+
+def test_draft_note_cannot_be_signed_or_tagged_even_with_correct_version_and_ref(tmp_path, monkeypatch):
+    import gen_changelog
+    root = tmp_path
+    gradle = root / "android-native/app/build.gradle"
+    gradle.parent.mkdir(parents=True)
+    gradle.write_text('versionName "0.44.0"\nversionCode 84\n', encoding="utf-8")
+    note = root / "docs/releases/v0.44.0.md"
+    note.parent.mkdir(parents=True)
+    note.write_text("# v0.44.0\n<!-- scope: installer -->\n<!-- publication: draft -->\n"
+                    "## 修复了什么\n- fixture\n", encoding="utf-8")
+    artifact = Path(gen_changelog.output_path(str(root)))
+    artifact.parent.mkdir(parents=True)
+    artifact.write_text(gen_changelog.render(gen_changelog.build(str(root))), encoding="utf-8")
+    monkeypatch.setattr(p, "ROOT", root)
+    monkeypatch.setenv("GITHUB_REPOSITORY", p.REPO)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/" + p.BRANCH)
+    with pytest.raises(ValueError, match="publishable paired installer release notes"):
+        p.pre_sign()
+
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/" + p.TAG)
+    monkeypatch.setattr(p, "load_candidate_materials", lambda: pytest.fail("read pin before note guard"))
+    with pytest.raises(ValueError, match="publishable paired installer release notes"):
+        p.pre_tag()
+
+    # Promotion is a source state change before candidate signing, not an
+    # exception for a branch. A stale public artifact prevents signing.
+    note.write_text(note.read_text(encoding="utf-8").replace("<!-- publication: draft -->\n", ""),
+                    encoding="utf-8")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/" + p.BRANCH)
+    with pytest.raises(ValueError, match="stale public changelog"):
+        p.pre_sign()
+    artifact.write_text(gen_changelog.render(gen_changelog.build(str(root))), encoding="utf-8")
+    p.pre_sign()
+    # Draft promotion alone cannot authorize a tag. Existing pin and signed
+    # material checks are still required and occur after publication guard.
+    monkeypatch.setenv("GITHUB_REF", "refs/tags/" + p.TAG)
+    def missing_pin():
+        raise FileNotFoundError("missing real candidate pin")
+    monkeypatch.setattr(p, "load_candidate_materials", missing_pin)
+    with pytest.raises(FileNotFoundError, match="missing real candidate pin"):
+        p.pre_tag()
