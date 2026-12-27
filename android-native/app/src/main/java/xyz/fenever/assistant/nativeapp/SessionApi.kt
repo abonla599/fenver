@@ -59,6 +59,8 @@ internal class SessionApi(
         messageRequest("/v1/sessions/" + enc(id), null, "DELETE", scope)
     }
     suspend fun replaceMessages(id: String, messages: List<StoredMessage>, scope: MessageScope) {
+        val revision = scope.consumeHistoryRevision(id)
+        require(revision.matches(Regex("[0-9a-f]{64}")))
         val arr = JsonArray(messages.map { m ->
             buildJsonObject {
                 put("role", JsonPrimitive(m.role))
@@ -73,8 +75,13 @@ internal class SessionApi(
             }
         })
         val path = "/v1/sessions/" + enc(id) + "/messages"
-        val body = buildJsonObject { put("messages", arr) }.toString()
-        messageRequest(path, body, "PUT", scope)
+        val body = buildJsonObject {
+            put("messages", arr)
+            put("base_revision", JsonPrimitive(revision))
+        }.toString()
+        val ack = json.parseToJsonElement(messageRequest(path, body, "PUT", scope)) as? kotlinx.serialization.json.JsonObject
+        check(ack != null && ack["status"] == JsonPrimitive("updated") &&
+            ack["count"] == JsonPrimitive(messages.size)) { "历史写入未确认" }
     }
     /* 导出：换一张一次性下载票据。T2.4 起原生不再把票据交给外部浏览器——
        签回的 path 过 ExportName.isTicketPath 门后直接进 DownloadManager 兑换

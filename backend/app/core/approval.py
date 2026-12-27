@@ -610,9 +610,9 @@ def restore(path: str = None) -> int:
             backup = target + ".corrupt"
             try:
                 os.replace(target, backup)
-                print(f"⚠️ 审批票据读不了（{e}），已备份为 {backup}，按没有票据跑")
+                print("⚠️ 审批票据读不了，已保留损坏备份，按没有票据跑")
             except OSError:
-                print(f"⚠️ 审批票据读不了且无法备份（{e}），按没有票据跑")
+                print("⚠️ 审批票据读不了且无法备份，按没有票据跑")
             return 0
         items = (data or {}).get("tickets") or {}
         now = time.time()
@@ -622,7 +622,7 @@ def restore(path: str = None) -> int:
             ticket = _from_record(record)
             if ticket is None:
                 dropped += 1
-                print(f"⚠️ 跳过一张读不懂的审批票据（{str(digest)[:16]}…）")
+                print("⚠️ 跳过一张读不懂的审批票据")
                 continue
             if now > ticket.expires_at + grace:
                 dropped += 1            # 到期太久：不复活（见上面第一条纪律）

@@ -143,8 +143,12 @@ def _note_search_usage(attempts, ok: bool) -> None:
     """
     try:
         search_usage.record_search(attempts, ok=ok)
-    except Exception as e:
-        print(f"⚠️ 搜索用量这本账在漏（这次记不上）：{e}")
+    except Exception:
+        # The failing ledger may include a query or private path in its error.
+        try:
+            print("⚠️ 搜索用量这本账在漏（这次记不上）")
+        except Exception:
+            pass
 
 
 # 结果行里给模型看的字段上限。来源层（web_search.py / search_api_sources.py）不截

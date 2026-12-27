@@ -295,8 +295,12 @@ def audit_fetch(action: str, user_id: str, host: str, path: str, status: str,
             # 不进给模型看的错误文案。
             target["detail"] = _scrub_audit_detail(detail)
         audit.log({"user_id": user_id or "anon"}, action, target=target)
-    except Exception as e:                       # noqa: BLE001 - 审计不许带崩抓取
-        print(f"⚠️ {action} 的审计这本账在漏（这次记不上）：{e}")
+    except Exception:                            # noqa: BLE001 - 审计不许带崩抓取
+        # Audit content remains scoped to the audit record, not server logs.
+        try:
+            print("⚠️ fetch 审计这本账在漏（这次记不上）")
+        except Exception:
+            pass
 
 
 def _public_block_reason(host: str, why: str) -> str:

@@ -1053,9 +1053,41 @@ def _parse_last_event_id(raw: str):
     return head or None, seq
 
 
+def launch_reserved_regeneration(run, principal, prepared, pipe, used_memory_ids, *,
+                                 user_message_ref, claim, settle):
+    """Internal only. Caller owns throttle, ownership, shadow gate and preparation.
+
+    prepared comes from server-selected _prepare_chat inputs plus trusted context.
+    claim must atomically consume the reservation after checking the exact row,
+    provider, options and permissions. Only a fresh claim returns True.
+    settle commits receipt and optional reply together. Only durable success
+    returns True. Reconcile uncertain claims externally, never launch again.
+    """
+    provider, messages, user_text, thinking_index = prepared
+    # A rejected fresh run must expire like any other terminal run. Never
+    # finish an already launched run on a duplicate invocation.
+    with run.cond:
+        if run.finished or run.last_seq or getattr(run, "_regeneration_started", False):
+            raise ValueError("Run already used")
+        run._regeneration_started = True
+    try:
+        if (not run.session_id or run.user_id != principal.user_id or
+                not isinstance(user_message_ref, str) or not user_message_ref.strip()
+                or not callable(settle)):
+            raise ValueError("Invalid regeneration binding")
+        if claim(run, principal, user_message_ref, prepared) is not True:
+            raise ValueError("Regeneration unavailable")
+        return launch_stream_run(run, provider, messages, user_text, principal, pipe,
+                                 used_memory_ids, thinking_index,
+                                 regeneration=(user_message_ref, settle))
+    except Exception:
+        run.finish("failed")
+        raise
+
+
 def launch_stream_run(run: "stream_runs.StreamRun", provider, messages, user_text,
                       principal: Principal, pipe, used_memory_ids,
-                      thinking_index: int = None) -> threading.Thread:
+                      thinking_index: int = None, *, regeneration=None) -> threading.Thread:
     """启动生产线程。与端点分开写，是为了契约测试能在不开 HTTP 流的处境下
     装配一轮（test_v025_stream_cancel_contract 需要中途取消的确定性时机）。
 
@@ -1066,13 +1098,14 @@ def launch_stream_run(run: "stream_runs.StreamRun", provider, messages, user_tex
     t = threading.Thread(target=_produce_stream,
                          args=(run, provider, messages, user_text, principal,
                                pipe, used_memory_ids, thinking_index),
+                         kwargs={"regeneration": regeneration} if regeneration else {},
                          daemon=True, name=f"stream-run-{run.run_id[:8]}")
     t.start()
     return t
 
 
 def _produce_stream(run, provider, messages, user_text, principal, pipe, used_memory_ids,
-                    thinking_index=None):
+                    thinking_index=None, *, regeneration=None):
     """把一轮流式对话的每一步都变成带序号的缓冲帧：生产者只此一个线程。
 
     与改造前的 generate() 的三点不同，每一点都是 R3 判据的正面：
@@ -1137,10 +1170,27 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     user_message_ref = None
     reply_to = getattr(run, "reply_to", None) if run.session_id else None
 
+    def confirm_terminal(outcome):
+        # One attempt even if storage committed but acknowledgement was lost.
+        try:
+            confirmed = run.claim_message_save() and regeneration[1](
+                run=run, user_message_ref=user_message_ref, status=outcome,
+                full_text=full_text, trace=trace, memory_ids=used_memory_ids,
+                reply_to=reply_to, usage=dict(usage_out))
+        except Exception:
+            confirmed = False
+        if confirmed is True:
+            return True
+        run.append({**se.error_frame("保存结果未确认，请勿重发"),
+                    "status": "unknown", "retryable": False, "resumable": False})
+        return False
+
     begin_trace()
     try:
         # 用户消息先落盘：模型调用失败时也不该让用户刚发的话凭空消失
-        if run.session_id:
+        if regeneration is not None:
+            user_message_ref = regeneration[0]
+        elif run.session_id:
             kwargs = {"reply_to": reply_to} if reply_to is not None else {}
             user_message_ref = sessions_store.add_chat_user_message(
                 run.session_id, principal.user_id, user_text,
@@ -1177,14 +1227,17 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         trace = se.compact_trace(collect_steps())
 
         # 保存助手回复到会话（如果提供了 session_id）——闩内只有一次
-        if run.session_id and run.claim_message_save():
+        if regeneration is not None:
+            if not confirm_terminal("completed"):
+                return
+        elif run.session_id and run.claim_message_save():
             sessions_store.add_chat_assistant_message(
                 run.session_id, principal.user_id, full_text,
                 run.message_id, used_memory_ids, trace=trace,
                 user_message_ref=user_message_ref, reply_to=reply_to)
 
         # 按信号写长期记忆，判据与非流式路径同一处（pipeline.save_interaction）
-        if pipe is not None:
+        if pipe is not None and regeneration is None:
             try:
                 pipe.save_interaction(user_text)
             except Exception as e:
@@ -1202,7 +1255,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 消费的部分，此后这里不再叫上游（轮首检查与读者闸门两处都拦着）。
         # 取消点之前已经产出的过程帧与留痕照发照存：屏幕上看到过的不该在历史里消失。
         trace = se.compact_trace(collect_steps())
-        if run.session_id and full_text and run.claim_message_save():
+        if regeneration is not None:
+            if not confirm_terminal("cancelled"):
+                return
+        elif run.session_id and full_text and run.claim_message_save():
             sessions_store.add_chat_assistant_message(
                 run.session_id, principal.user_id, full_text,
                 run.message_id, used_memory_ids, trace=trace,
@@ -1224,6 +1280,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                     "resumable": False})
         status = "cancelled"
     except Exception as e:
+        if regeneration is not None:
+            if confirm_terminal("failed"):
+                run.append({**se.error_frame("重生成失败"), "retryable": False})
+            return
         reason = _fail_reason(e)
         print(f"流式模型调用失败: {reason}", file=sys.stderr, flush=True)
         run.append(se.error_frame(f"模型调用失败：{reason}"))
@@ -1261,8 +1321,8 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     if raw:
         run_id, cursor = _parse_last_event_id(raw)
         run = stream_runs.get_run(run_id) if run_id else None
-        mine = run is not None and (principal.role == "admin"
-                                    or run.user_id == principal.user_id)
+        mine = (run is not None and not getattr(run, "regeneration_http_operation", None)
+                and (principal.role == "admin" or run.user_id == principal.user_id))
         # 三类"续播不了"合成一句话（CANNOT_RESUME 常量）：拿 410 探 run_id
         # 存在与否，得到的信息量为零。admin 可跨属主续播，与任务面同权同形。
         if not mine or not stream_runs.resumable(run, cursor):
@@ -1331,7 +1391,8 @@ def cancel_stream_run(run_id: str, principal: Principal = CurrentPrincipal):
     120s）生效；被保证的是取消之后不会再有新的 create()。
     """
     run = stream_runs.get_run(run_id)
-    if run is None or (principal.role != "admin" and run.user_id != principal.user_id):
+    if (run is None or getattr(run, "regeneration_http_operation", None)
+            or (principal.role != "admin" and run.user_id != principal.user_id)):
         raise HTTPException(status_code=404, detail="运行不存在")
     outcome = run.cancel()
     if outcome == "warning":
@@ -1340,6 +1401,23 @@ def cancel_stream_run(run_id: str, principal: Principal = CurrentPrincipal):
     return {"status": "cancelled", "run_id": run_id,
             "message": "已请求取消：停在下一个块边界，不再发起新的付费调用；"
                        "流以 done 终帧收尾（status=cancelled，cancelled 事件在其之前）"}
+
+# Default-off until modern clients, compatibility and full release gates pass.
+# Test deployments can opt in explicitly; no production migration on import.
+def regeneration_stream_router():
+    from app.session.regeneration_http import build_regeneration_stream_router
+    return build_regeneration_stream_router(
+        get_store=lambda: sessions_store, providers=provider_store,
+        prepare_chat=lambda *a, **kw: _prepare_chat(*a, **kw), chat_request=ChatRequest,
+        throttle=lambda *a: _throttle_chat(*a), shadow_gate=lambda *a: _shadow_gate(*a),
+        require_owner=lambda *a: _require_session_owner(*a),
+        launch=lambda *a, **kw: launch_reserved_regeneration(*a, **kw),
+        parse_cursor=_parse_last_event_id)
+
+
+if os.environ.get("FENVER_EXPERIMENTAL_REGENERATION_STREAM") == "1":
+    app.include_router(regeneration_stream_router())
+
 
 # ---------- 审批层 ----------
 # 确认请求/票据字段/双端文案的契约定稿（安卓与网页端等这份）：

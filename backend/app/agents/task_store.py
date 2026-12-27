@@ -412,8 +412,7 @@ class Task:
                 task.result_publication = "conflict"
         cursor = data.get("resume_cursor", None)
         if cursor is not None and not isinstance(cursor, dict):
-            print(f"⚠️ 任务 {task.task_id} 的 resume_cursor 不是一张 dict"
-                  f"（收到 {type(cursor).__name__}），按没有游标跑")
+            print("⚠️ 任务记录的 resume_cursor 不是一张 dict，按没有游标跑")
             cursor = None
         task.resume_cursor = cursor
         task.waiting_since = data.get("waiting_since", None)
@@ -425,8 +424,7 @@ class Task:
             # `isinstance` 那一格不是摆设：盘上被人写成一张 dict 时，`dict in frozenset`
             # 会抛 TypeError，而 `from_dict` 抛出去 = `restore()` 那一句"跳过一条读不懂的
             # 任务记录"= **整条记录**被丢掉。一格的坏值只许带走它自己（上面三件的同一口径）。
-            print(f"⚠️ 任务 {task.task_id} 的 end_reason 认不出（{end_reason!r}），"
-                  f"按没有原因跑（合法值：{sorted(END_REASONS)}）")
+            print("⚠️ 任务记录的 end_reason 认不出，按没有原因跑")
             end_reason = None
         task.end_reason = end_reason
         # 不变式在恢复这一侧同样成立：waiting_user 就可续（哪怕盘上那一格被手改成
@@ -629,18 +627,18 @@ def _window_seconds(timeout_seconds=None) -> float:
             # 读数口径自己抛（异常数据形状：超大整数，`float()` 抛
             # OverflowError）：折回 0（关）并说出来，绝不带着半截值往下走。覆盖的就是
             # 数值转换这三类；别的异常照旧往上抛，那是真 bug，不该被这里伪装成"没配窗口"。
-            print(f"⚠️ 停点作废窗口读数失败（{type(exc).__name__}: {exc}），按不作废跑")
+            print("⚠️ 停点作废窗口读数失败，按不作废跑")
             return 0.0
     try:
         value = float(timeout_seconds)
     except (TypeError, ValueError, OverflowError):
-        print(f"⚠️ 停点作废窗口不是数（{timeout_seconds!r}），按不作废跑")
+        print("⚠️ 停点作废窗口不是数，按不作废跑")
         return 0.0
     if not math.isfinite(value):        # inf / nan：比较起来恒 False，不能让它穿过判据
         return 0.0
     limit = _max_window_seconds()
     if value > limit:
-        print(f"⚠️ 停点作废窗口 {value!r} 超出 datetime 可用上限（{limit} 秒），按不作废跑")
+        print("⚠️ 停点作废窗口超出 datetime 可用上限，按不作废跑")
         return 0.0
     return max(0.0, value)
 
@@ -794,11 +792,9 @@ def expire_parked_task(task: "Task", now: datetime = None, timeout_seconds=None,
         except Exception as e:
             (task.status, task.resume_cursor, task.cancelled, task.error,
              task.waiting_since, task.can_resume, task.end_reason) = snapshot
-            print(f"⚠️ 任务 {task.task_id} 的停点作废那一跳落不了盘"
-                  f"（{type(e).__name__}: {e}）：内存一格未还，它照旧挂在断点上等人")
+            print("⚠️ 任务停点作废那一跳落不了盘：内存已恢复，它照旧挂在断点上等人")
             return False
-        print(f"⏳ 任务 {task.task_id} 的停点超时作废（挂了 {elapsed:.0f}s > 上限 "
-              f"{window:.0f}s）：翻 cancelled、游标清空；没重跑子任务、没叫模型")
+        print("⏳ 任务停点超时作废：翻 cancelled、游标清空；没重跑子任务、没叫模型")
         return True
 
 
@@ -839,8 +835,7 @@ def sweep_timed_out_parks(now: datetime = None, timeout_seconds=None,
                 voided.append(task.task_id)
         except Exception as e:
             # 一条作废不动不许带走其余的，也不许把调用它的那一次请求带崩（那的症状是 500）。
-            print(f"⚠️ 任务 {getattr(task, 'task_id', '?')} 的停点作废扫不动"
-                  f"（{type(e).__name__}: {e}）：跳过这一条，其余照扫")
+            print("⚠️ 任务停点作废扫不动：跳过这一条，其余照扫")
     return voided
 
 
@@ -903,9 +898,9 @@ def restore(path: str = None) -> int:
             backup = target + ".corrupt"
             try:
                 os.replace(target, backup)
-                print(f"⚠️ 任务存储读不了（{e}），已备份为 {backup}")
+                print("⚠️ 任务存储读不了，已保留损坏备份")
             except OSError:
-                print(f"⚠️ 任务存储读不了且无法备份（{e}）")
+                print("⚠️ 任务存储读不了且无法备份")
             return 0
         items = (data or {}).get("tasks") or {}
         #  归属维度之前写下的条目没有 user_id。判据是"缺或不等于有"
@@ -931,7 +926,7 @@ def restore(path: str = None) -> int:
                 # 直接塞进父类：这里逐条写盘毫无意义，恢复完再统一一次
                 dict.__setitem__(task_store, tid, task)
             except Exception as e:                       # 一条坏记录不许带走其余的
-                print(f"⚠️ 跳过一条读不懂的任务记录（{tid}）：{e}")
+                print("⚠️ 跳过一条读不懂的任务记录")
         #  ：重启前还 PENDING/RUNNING 的任务，恢复即标注"被重启打断"，
         # 并把标注写回一次盘——不然内存里标了、盘上还是 RUNNING，下次重启
         # 又冒出一批"进行中"的僵尸。列表可查、不自动续跑。
@@ -956,8 +951,7 @@ def restore(path: str = None) -> int:
         if interrupted or backfilled:
             _write_unlocked()
         if backfilled:
-            print(f"🧭 已为 {backfilled} 条无主历史任务认给 {LEGACY_OWNER}"
-                  f"（legacy 标注），数据文件 {target}")
+            print(f"🧭 已为 {backfilled} 条无主历史任务完成 legacy 标注")
         return len(task_store)
 
 

@@ -127,14 +127,14 @@ def test_a_source_that_raises_degrades_like_an_empty_one(monkeypatch):
 
 
 def test_a_raising_source_still_ages_nothing_and_the_tool_survives(monkeypatch, capsys):
-    monkeypatch.setattr(search_chain, "SOURCES", [_FakeSource("only", raises=True)])
+    monkeypatch.setattr(search_chain, "SOURCES", [_FakeSource("bocha", raises=True)])
     monkeypatch.setattr(availability, "note_search_ok", lambda: pytest.fail("空结果不许刷新可用性"))
     # v0.37.4 T2：web_search 声明 needs_user 后，执行器要求注入身份；这条用例测的是
     # 降级链与日志，补一个服务端身份即可（不改变它断言的东西）。
     out = execute_tool("web_search", {"query": "x"}, user_id="u")
     assert "没有返回结果" in out, out
     logged = capsys.readouterr().out
-    assert "only" in logged and "抛异常" in logged, f"降级没留一行可查的日志：{logged!r}"
+    assert "bocha" in logged and "抛异常" in logged, f"降级没留一行可查的日志：{logged!r}"
 
 
 # ---------- AC-4 全链皆空 ----------
@@ -158,22 +158,22 @@ def test_the_empty_chain_keeps_the_existing_empty_answer_wording(monkeypatch):
 def test_the_probe_is_green_when_any_source_in_the_chain_answers(monkeypatch, capsys,
                                                                  _clean_probe_state):
     """第一源坏、第二源好 → web_search 仍可用，且翻转日志指名给出结果的源。"""
-    good = _good("替补")
-    monkeypatch.setattr(search_chain, "SOURCES", [_FakeSource("主力", []), good])
+    good = _good("bing")
+    monkeypatch.setattr(search_chain, "SOURCES", [_FakeSource("bocha", []), good])
     availability._refresh()
     assert availability._state["value"] is True, "链上任一源给得出结果就该判可用"
     logged = capsys.readouterr().out
-    assert "替补" in logged, f"翻转日志没指明是哪个源：{logged!r}"
+    assert "bing" in logged, f"翻转日志没指明是哪个源：{logged!r}"
 
 
 def test_the_probe_goes_red_only_when_every_source_is_empty(monkeypatch, capsys,
                                                             _clean_probe_state):
-    bad_a, bad_b = _FakeSource("甲", []), _FakeSource("乙", [])
+    bad_a, bad_b = _FakeSource("bocha", []), _FakeSource("tavily", [])
     monkeypatch.setattr(search_chain, "SOURCES", [bad_a, bad_b])
     availability._refresh()
     assert availability._state["value"] is False
     logged = capsys.readouterr().out
-    assert "甲" in logged and "乙" in logged, f"全灭日志该点名整条链：{logged!r}"
+    assert "bocha" in logged and "tavily" in logged, f"全灭日志该点名整条链：{logged!r}"
 
 
 # ---------- AC-6 帧与步的既有字节形状不变 ----------
@@ -217,7 +217,8 @@ def test_default_chain_order_is_bocha_then_tavily_then_bing(monkeypatch):
 def test_unknown_or_empty_order_never_empties_the_chain(monkeypatch, capsys):
     monkeypatch.setenv("SEARCH_SOURCE_ORDER", "google, bocha ,bogus")
     assert [s.name for s in search_chain._build_sources()] == ["bocha"]
-    assert "google" in capsys.readouterr().out, "未知源名要留下可查的一行"
+    logged = capsys.readouterr().out
+    assert "未知源名" in logged and "google" not in logged and "bogus" not in logged
 
     monkeypatch.setenv("SEARCH_SOURCE_ORDER", ",,")
     assert [s.name for s in search_chain._build_sources()] == ["bing"], \
@@ -267,3 +268,55 @@ def test_all_three_mock_sources_dead_ages_availability_to_unavailable(monkeypatc
     logged = capsys.readouterr().out
     assert all(n in logged for n in ("bocha", "tavily", "bing")), \
         f"全灭日志该把整条链点名：{logged!r}"
+
+
+def test_private_source_exception_does_not_log_query_or_dynamic_name(capsys):
+    marker = "synthetic_private_search_query_marker"
+    private_name = "synthetic_private_source_marker"
+
+    class PrivateErrorSource(_FakeSource):
+        def search(self, query, max_results=None):
+            raise RuntimeError(query)
+
+    keeper = _good("bing")
+    attempts = []
+    rows, used = search_chain.search(marker, sources=[PrivateErrorSource(private_name), keeper],
+                                     attempts=attempts)
+    assert rows and used == "bing"
+    assert attempts == [{"source": private_name, "reason": "source_raised"},
+                        {"source": "bing", "reason": "ok"}]
+    logged = capsys.readouterr().out
+    assert marker not in logged and private_name not in logged
+    assert "抛异常" in logged
+
+
+def test_private_unknown_configuration_is_not_echoed(monkeypatch, capsys):
+    marker = "synthetic_private_search_config_marker"
+    monkeypatch.setenv("SEARCH_SOURCE_ORDER", marker)
+    assert [s.name for s in search_chain._build_sources()] == ["bing"]
+    logged = capsys.readouterr().out
+    assert marker not in logged and "未知源名" in logged
+
+
+def test_private_probe_exception_is_not_echoed(monkeypatch, capsys, _clean_probe_state):
+    marker = "synthetic_private_probe_exception_marker"
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(marker)
+
+    monkeypatch.setattr(search_chain, "search", fail)
+    availability._refresh()
+    assert availability._state["value"] is True
+    logged = capsys.readouterr().out
+    assert marker not in logged and "探测异常" in logged
+
+
+
+@pytest.mark.parametrize("rows", [[], [_row("safe")]])
+def test_probe_transition_logs_only_public_source_labels(monkeypatch, capsys, _clean_probe_state, rows):
+    marker = "synthetic_private_probe_source_marker"
+    monkeypatch.setattr(search_chain, "SOURCES", [_FakeSource(marker, rows)])
+    availability._refresh()
+    assert availability._state["value"] == bool(rows)
+    logged = capsys.readouterr().out
+    assert "other" in logged and marker not in logged

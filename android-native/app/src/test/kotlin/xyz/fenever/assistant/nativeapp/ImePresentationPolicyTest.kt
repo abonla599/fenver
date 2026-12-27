@@ -44,6 +44,24 @@ class ImePresentationPolicyTest {
         assertEquals(480, cache.resolve(760, 340, true))
     }
 
+    @Test fun viewportGrowthWhileTypingIsRetainedAcrossAReversal() {
+        val cache = HomeImeViewportHeight()
+        // If the deck is created with IME already visible (e.g. rotation),
+        // its first measurement is a compact viewport, not the idle height.
+        assertEquals(360, cache.resolve(760, 360, true))
+        assertEquals(400, cache.resolve(760, 400, true))
+        // A closing animation interrupted by reopening must not force the
+        // costly deck back to its first compact measurement.
+        assertEquals(400, cache.resolve(760, 340, true))
+        assertEquals(400, cache.resolve(760, 380, true))
+        assertEquals(440, cache.resolve(760, 440, true))
+        assertEquals(440, cache.resolve(760, 400, true))
+        // Width changes and truly idle geometry still reset the cache.
+        assertEquals(320, cache.resolve(420, 320, true))
+        assertEquals(300, cache.resolve(420, 300, false))
+        assertEquals(300, cache.resolve(420, 200, true))
+    }
+
     @Test fun oneProgressDrivesBothDirectionsAndIgnoresStaleFrameVisibility() {
         val progress = ImeVisualProgress()
         val insets = listOf(0, 40, 80, 160, 260, 320)

@@ -3818,8 +3818,9 @@ def _run_boot_js(scenario: dict) -> dict:
         pytest.skip("这台机器上没有 node，跑不了这段 JS")
     js = _js()
     emoji_decl = re.search(r"^const MESSAGE_REACTIONS = [^;]+;", js, re.M).group(0)
-    snippet = emoji_decl + "\n" + "\n".join(_fn_text(js, n) for n in
-                        ("hydrateImageUrls", "messageScope", "sameMessageScope", "messageMeta", "isServerEvent",
+    snippet = emoji_decl + "\nlet historyWriteReceipt = null;\n" + "\n".join(_fn_text(js, n) for n in
+                        ("hydrateImageUrls", "messageScope", "sameMessageScope", "historyWriteSignature",
+                         "rememberHistoryRevision", "messageMeta", "isServerEvent",
                          "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")

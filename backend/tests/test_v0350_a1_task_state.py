@@ -363,7 +363,7 @@ def test_unknown_status_fails_loudly_instead_of_becoming_pending(isolated_tasks,
     assert "t_bad" not in ts.task_store, "认不出的状态被兜成了某个已知值"
     assert ts.get_task("t_bad") is None
     assert "跳过一条读不懂的任务记录" in out, f"坏记录不许静悄悄：实际输出 {out!r}"
-    assert "t_bad" in out, "那句人话要点名是哪一条，否则运维无法定位"
+    assert "t_bad" not in out and "teleporting" not in out, "运维提示不应回显任意任务标识或损坏值"
     # 一条坏记录不许带走同库的好记录（既有约定，新状态同样受它保护）
     assert ts.get_task("t_good").status is ts.TaskStatus.WAITING_USER
 
@@ -454,3 +454,28 @@ def test_the_table_is_reachable_from_the_module_for_other_consumers():
     assert ts.can_transition("pending", "waiting_user") is False
     assert set(ts.ALLOWED_TRANSITIONS) == set(ts.TaskStatus), "每个状态都得有一行"
     assert ts.save is not None and callable(ts.save)
+
+
+def test_task_restore_diagnostics_do_not_echo_private_disk_values(isolated_tasks, capsys):
+    marker = "synthetic_private_task_marker"
+    task = {"task_id": marker, "user_id": "synthetic_owner", "goal": "synthetic goal",
+            "subtasks": [], "status": "waiting_user", "resume_cursor": marker,
+            "end_reason": marker, "created_at": "2026-12-01T09:00:00"}
+    corrupt_id = marker + "_corrupt"
+    corrupt = {**task, "task_id": corrupt_id, "status": marker}
+    isolated_tasks.write_text(json.dumps({"tasks": {marker: task, corrupt_id: corrupt}}), encoding="utf-8")
+    ts.restore(path=str(isolated_tasks))
+    back = ts.get_task(marker)
+    assert back and back.resume_cursor is None and back.end_reason is None
+    assert back.status is ts.TaskStatus.WAITING_USER and back.can_resume
+    assert ts.get_task(corrupt_id) is None
+    logged = capsys.readouterr().out
+    assert "resume_cursor" in logged and "end_reason" in logged and "跳过一条读不懂" in logged
+    assert marker not in logged
+
+
+def test_bad_timeout_diagnostic_does_not_echo_config_value(capsys):
+    marker = "synthetic_private_invalid_waiting_timeout"
+    assert ts._window_seconds(marker) == 0.0
+    logged = capsys.readouterr().out
+    assert "停点作废窗口不是数" in logged and marker not in logged

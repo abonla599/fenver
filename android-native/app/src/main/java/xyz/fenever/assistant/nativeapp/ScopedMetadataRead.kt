@@ -13,7 +13,7 @@ import javax.net.ssl.SSLException
  * A stale intermediary may fail an idle pooled connection. One explicitly fresh
  * GET is safe; never retry a write, status response, trust error or changed scope. */
 internal class ScopedMetadataRead(baseClient: OkHttpClient) {
-    data class Result(val code: Int, val text: String) {
+    data class Result(val code: Int, val text: String, val revision: String?) {
         override fun toString() = "ScopedMetadataRead.Result(code=$code)"
     }
     private val first = baseClient.newBuilder().followRedirects(false).followSslRedirects(false)
@@ -31,7 +31,7 @@ internal class ScopedMetadataRead(baseClient: OkHttpClient) {
             return client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 ensureCurrent()
-                Result(response.code, body)
+                Result(response.code, body, response.historyRevision())
             }
         }
         return try { once(first) } catch (e: IOException) {

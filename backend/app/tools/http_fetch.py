@@ -179,8 +179,12 @@ def fetch_available() -> bool:
     try:
         if not config_store.fetch_allowed_hosts():
             return False
-    except Exception as e:                       # noqa: BLE001 - 宁可藏起来
-        print(f"⚠️ http_fetch 读取白名单失败，按不可用处理：{e}")
+    except Exception:                            # noqa: BLE001 - 宁可藏起来
+        # A broken diagnostic sink must never change fail-closed to fail-open.
+        try:
+            print("⚠️ http_fetch 读取白名单失败，按不可用处理")
+        except Exception:
+            pass
         return False
     with _lock:
         return time.monotonic() >= _cooldown_until

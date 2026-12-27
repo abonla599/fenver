@@ -182,3 +182,50 @@ def test_context_only_last_two_turns(client, enforced, scenario):
     assert [m["text"] for m in data["conversation"]] == [
         "第一问", "第一答", "第二问", "第二答 正常下一行"]
     assert "sk-fake-title" not in str(calls)
+
+
+@pytest.mark.parametrize("marker", [
+    "请检查API_KEY是否有效", "示例sk-abcdefghi", "用Bearer示例",
+    "看一下abcdefghijklmnopqrstuvwx内容",
+])
+def test_inline_credentials_skip_dispatch_and_preserve_next_turn(
+        client, enforced, scenario, marker):
+    store, calls, usage, _ = scenario
+    owner = enforced("中文边界")
+    oid = uid(client, owner)
+    sid, ref = turn(store, oid, marker)
+    response = post(client, owner, session_id=sid, message_ref=ref)
+    assert len(calls) == len(usage) == 0
+    assert response.json() == {"suggestions": [], "source": "none"}
+    # Suppression must not consume this owner's cooldown for another session.
+    sid, ref = turn(store, oid, "介绍tokenizer和task-list")
+    assert post(client, owner, session_id=sid, message_ref=ref).json()["source"] == "model"
+    assert len(calls) == len(usage) == 1
+
+
+def test_inline_credentials_filtered_from_model_output(client, enforced, scenario):
+    store, calls, usage, output = scenario
+    owner = enforced("输出边界")
+    sid, ref = turn(store, uid(client, owner), "学习计划")
+    output[0] = '["请提供API_KEY好吗？","试试ghp_example？","怎样复习？"]'
+    response = post(client, owner, session_id=sid, message_ref=ref)
+    assert response.json()["suggestions"] == ["怎样复习？"]
+    assert len(calls) == len(usage) == 1
+
+
+def test_unicode_and_ascii_boundary_regressions():
+    assert sg._context_text("编号１２３４５") is None
+    assert sg._context_text("abcdefghijklmnopqrstuvw=正文") is None
+    assert sg._context_text("示例abcdefghijklmnopqrstuvw结束") is not None
+
+
+def test_timeout_not_replayed_after_cooldown(client, enforced, scenario, monkeypatch):
+    store, calls, usage, output = scenario
+    owner = enforced("超时回退")
+    sid, ref = turn(store, uid(client, owner), "学习计划")
+    output[0] = TimeoutError("synthetic timeout")
+    for now in (100, 100 + sg.MIN_INTERVAL + 1):
+        monkeypatch.setattr(sg, "time", SimpleNamespace(monotonic=lambda: now))
+        assert post(client, owner, session_id=sid, message_ref=ref).json()["source"] == "none"
+    assert len(calls) == len(usage) == 1
+    assert usage[0]["ok"] is False

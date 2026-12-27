@@ -2697,6 +2697,7 @@ async function switchSession(id) {
     // {role,content}，而 replaceMessages 回写整份历史时必须带上它（v0.29.0 落盘回放）
     trace: m.trace,
   }));
+  rememberHistoryRevision(scope, state.messages, full);
   await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
   renderMessages();
   renderSessions();
@@ -2871,6 +2872,22 @@ let replyDraft = null;
 const pendingReactions = new Set();
 const pendingModelFeedback = new Set();
 let messageViewEpoch = 0;
+let historyWriteReceipt = null;
+// The token belongs to this exact owner/session/view and visible history, never just the session id.
+function historyWriteSignature(list) {
+  return JSON.stringify(list.map(m => [m.role,m.content,m.message_id,m.message_ref,m.memory_ids,m.model,m.trace,m.transient]));
+}
+function rememberHistoryRevision(scope, snapshot, full) {
+  if (!sameMessageScope(scope) || snapshot !== state.messages) return;
+  historyWriteReceipt = /^[0-9a-f]{64}$/.test(full?.historyRevision || "") && Array.isArray(full?.messages)
+    ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision } : null;
+}
+function confirmedHistoryRevision(scope, snapshot) {
+  const receipt = historyWriteReceipt;
+  return receipt && sameMessageScope(receipt.scope) && sameMessageScope(scope) &&
+    receipt.snapshot === snapshot && receipt.signature === historyWriteSignature(snapshot)
+    ? receipt.revision : null;
+}
 function clearReplyDraft() {
   replyDraft = null;
   $("replyDraft").classList.add("hidden");
@@ -2878,6 +2895,7 @@ function clearReplyDraft() {
 }
 function resetMessageScope() {
   messageViewEpoch += 1;
+  historyWriteReceipt = null;
   closeMessageMenu();
   clearReplyDraft();
 }
@@ -2958,9 +2976,11 @@ async function reactToMessage(m, index, node, emoji, renderedScope) {
 }
 async function refreshMessageMeta(scope, snapshot) {
   if (!sameMessageScope(scope) || !scope.sid || snapshot !== state.messages) return;
+  const snapshotSignature = historyWriteSignature(snapshot);
   try {
     const full = await API.getSession(scope.sid);
-    if (!sameMessageScope(scope) || snapshot !== state.messages) return;
+    if (!sameMessageScope(scope) || snapshot !== state.messages || snapshotSignature !== historyWriteSignature(snapshot)) return;
+    historyWriteReceipt = null;
     const local = snapshot.filter(m => !m.transient), remote = full.messages || [];
     // 只认权威 GET；长度、角色、正文、已有稳定 ID 必须完全一致，绝不拿错位下标猜引用。
     if (local.length !== remote.length || local.some((m,i) => m.role !== remote[i].role || m.content !== remote[i].content
@@ -2990,6 +3010,8 @@ async function refreshMessageMeta(scope, snapshot) {
       }
       Object.assign(m,canonical);
     });
+    if (!hasUnsafeHistory() && local.length === snapshot.length && local.every(m => m.message_ref || m.message_id))
+      rememberHistoryRevision(scope, snapshot, full);
   } catch (_) { /* 老服务/断网：不新造引用。 */ }
 }
 function closeMessageMenu(restoreFocus = false) {
@@ -3157,6 +3179,8 @@ async function onTool(act, index, btn, expected, scope) {
     if (!await replaceMessages(state.messages.filter((_, i) => i !== index))) return;
     if (!sameMessageScope(scope) || state.messages[index] !== m) return;
     state.messages.splice(index, 1);
+    await refreshMessageMeta(scope,state.messages);
+    if (!sameMessageScope(scope)) return;
     if (replyDraft && replyDraft.ref === m.message_ref) clearReplyDraft();
     renderMessages();
   } else if (act === "regen") {
@@ -3271,6 +3295,10 @@ async function streamInto() {
 
 async function replaceMessages(list) {
   if (!pref.sessionId || !requireConfirmedHistory()) return false;
+  const scope = messageScope(), snapshot = state.messages;
+  const snapshotSignature = historyWriteSignature(snapshot);
+  const baseRevision = confirmedHistoryRevision(scope,snapshot);
+  if (!baseRevision) { setStatus("历史版本尚未确认，无法安全修改；请保留编辑内容并重新打开会话",true); return false; }
   if (hasUnsafeHistory(list)) { setStatus("消息历史尚未核对，请重新打开会话",true); return false; }
   const payload = list
     .filter((m) => !m.transient)
@@ -3287,11 +3315,15 @@ async function replaceMessages(list) {
       if (Array.isArray(trace) && trace.length) out.trace = trace;
       return out;
     });
+  // Consume before sending: duplicate clicks, lost ACKs and stale writes cannot reuse the token.
+  historyWriteReceipt = null;
   try {
-    await API.replaceMessages(pref.sessionId, payload);
-    return true;
+    await API.replaceMessages(scope.sid, payload, baseRevision);
+    return sameMessageScope(scope) && snapshot === state.messages && snapshotSignature === historyWriteSignature(snapshot);
   } catch (e) {
-    if (!needsAuth(e)) setStatus("同步到服务端失败：" + e.message, true);
+    if (!sameMessageScope(scope) || snapshot !== state.messages) return false;
+    if (e.status === 409) setStatus("会话已在其他位置更新，修改未保存；请保留编辑内容并重新打开会话", true);
+    else if (!needsAuth(e)) setStatus("修改结果未确认，请保留编辑内容并重新打开会话", true);
     return false;
   }
 }
@@ -3653,6 +3685,7 @@ async function persistCurrent(scope, snapshot, holder, lastUser, receipt, termin
       await hydrateImageUrls(projected.flatMap(m=>m.attachments || []));
       if (!current()) return false;
       state.messages = projected;
+      rememberHistoryRevision(scope, projected, full);
       return true;
     }
     // 旧服务：不新造用户回执；只有明确完成、整份可见历史逐行吻合时才解除保护。
@@ -3676,6 +3709,8 @@ async function persistCurrent(scope, snapshot, holder, lastUser, receipt, termin
       }
       Object.assign(m,metadata);
     });
+    if (!hasUnsafeHistory() && local.length === snapshot.length && local.every(m => m.message_ref || m.message_id))
+      rememberHistoryRevision(scope, snapshot, full);
     return !hasUnsafeHistory();
   } catch (_) { return unresolved(); }
 }
@@ -5178,6 +5213,7 @@ async function restore() {
       ...projectCanonicalWebRow(m),
       trace: m.trace,   // 重开网页版也看得见上一轮的过程（见 openSession 同一处注释）
     }));
+    rememberHistoryRevision(scope, state.messages, full);
     await hydrateImageUrls(state.messages.flatMap((m) => m.attachments || []));
   } catch (e) {
     if (!sameMessageScope(scope)) return null;

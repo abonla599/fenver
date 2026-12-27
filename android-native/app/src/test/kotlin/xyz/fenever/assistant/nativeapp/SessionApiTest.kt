@@ -93,6 +93,7 @@ class SessionApiTest {
     }
 
     @Test fun historyCarriesOnlyTheExistingAllowedFieldsAndNonEmptyTrace() = runBlocking {
+        val scope = MessageScope(identity.owner, identity.server, this@SessionApiTest.scope.renewal, HistoryPermit(identity, "a/b", "f".repeat(64)))
         var payload: JsonObject? = null
         val api = SessionApi(json, call = { _, _, _ -> error("history used renewable transport") },
             messageRequest = { path, body, method, captured ->
@@ -100,7 +101,7 @@ class SessionApiTest {
                 assertEquals("PUT", method)
                 assertSame(scope, captured)
                 payload = json.parseToJsonElement(body!!).jsonObject
-                ""
+                """{"status":"updated","count":3}"""
             })
         val trace = buildJsonObject { put("kind", JsonPrimitive("thinking")) }
         api.replaceMessages("a/b", listOf(
@@ -111,6 +112,7 @@ class SessionApiTest {
             StoredMessage("assistant", "second", trace = emptyList()),
             StoredMessage("user", "third"),
         ), scope)
+        assertEquals(JsonPrimitive("f".repeat(64)), payload!!["base_revision"])
         val entries = payload!!["messages"]!!.jsonArray.map { it.jsonObject }
         assertEquals(setOf("role", "content", "message_id", "model", "trace", "message_ref"),
             entries[0].keys)

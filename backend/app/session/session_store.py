@@ -6,6 +6,7 @@ os.replace 原子替换，避免进程中途退出留下半截 JSON。
 每条会话都带 owner：同一份文件里住着多个人的聊天记录，任何一次读写都必须先
 证明"这条会话属于你"，否则别人的会话就跟公开目录没区别。
 """
+import hashlib
 import json
 import os
 import threading
@@ -45,7 +46,7 @@ def _default_path() -> str:
 
 
 class SessionMessageConflict(ValueError):
-    """The requested history edit would overwrite a server-authored result."""
+    """The requested history edit cannot be safely applied."""
 
 
 class AutomationMessageConflict(SessionMessageConflict):
@@ -561,8 +562,57 @@ class SessionStore:
             point = next((i for i, m in enumerate(new) if m.get("message_ref") in later), len(new))
             new.insert(point, deepcopy(prior))
 
-    def replace(self, session_id: str, owner: str, messages: list) -> bool:
+    @staticmethod
+    def history_revision(session_id: str, record: dict) -> str:
+        """Opaque, owner-scoped revision of one exact durable history snapshot.
+
+        Deterministic across a restart, no persisted schema migration. A new
+        revision depends on message identities and server-authored metadata,
+        not on a device clock. The digest is returned only after owner
+        authorization and never exposes the stored fields themselves.
+        """
+        # The dictionary key from the owner-scoped lookup is authoritative,
+        # including migrated records that have no session_id field.
+        snapshot = [session_id, record.get("owner", ""), record.get("messages", [])]
+        payload = json.dumps(snapshot, sort_keys=True, ensure_ascii=True,
+                             separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+    def confirm_legacy_snapshot(self, session_id: str, owner: str, messages: list) -> bool:
+        """A legacy PUT without a revision may only acknowledge an exact GET.
+
+        No mutation, merge, or disk flush is allowed. A reduced projection or
+        a legitimate old-client edit is indistinguishable from a stale write.
+        Compare the full ordered public snapshot under the owner/store lock.
+        """
+        if len(messages) > MAX_SESSION_MESSAGES:
+            raise SessionLimitError(f"messages 最多 {MAX_SESSION_MESSAGES} 条")
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.get("owner") != owner:
+                return False
+            current = self.public(session)["messages"]
+            try:
+                # Sorting object keys is safe; array order, duplicate rows,
+                # value types, omitted/null fields and metadata remain exact.
+                # Never normalize away a difference or echo incoming content.
+                encode = lambda rows: json.dumps(rows, ensure_ascii=True,
+                                                 sort_keys=True, allow_nan=False,
+                                                 separators=(",", ":"))
+                equal = isinstance(messages, list) and encode(messages) == encode(current)
+            except (TypeError, ValueError):
+                equal = False
+            if not equal:
+                raise SessionMessageConflict("历史未修改，请升级客户端并重新打开会话，勿重复发送。")
+            return True
+
+    def replace(self, session_id: str, owner: str, messages: list, *, base_revision=None) -> bool:
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与存储一致。
+
+        New clients can opt into compare-and-swap with the exact revision from
+        their last GET. Legacy callers omitting it keep the original contract.
+        Compare inside the same lock as the mutation, before any merge/write.
+
 
         条数在清洗**之前**判：清洗会丢掉形状不对的条目，先清洗再判等于让一份
         501 条的请求因为其中几条不合法而"恰好"过关，而解析与内存已经吃下了它。
@@ -588,6 +638,8 @@ class SessionStore:
             session = self._sessions.get(session_id)
             if session is None or session.get("owner") != owner:
                 return False
+            if base_revision is not None and base_revision != self.history_revision(session_id, session):
+                raise SessionMessageConflict("会话历史已更新，请刷新后重试。")
             previous = session["messages"]
             had_title = "title" in session
             previous_title = session.get("title")

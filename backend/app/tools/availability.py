@@ -38,8 +38,8 @@ def _refresh() -> None:
     try:
         rows, used = search_chain.search(PROBE_QUERY, 1)
         value, source = bool(rows), used
-    except Exception as e:  # 探测代码自己出问题（依赖没装、解析器抛错…）
-        print(f"⚠️ 搜索源探测异常，按可用处理：{e}")
+    except Exception:  # 探测代码自己出问题（依赖没装、解析器抛错…）
+        search_chain.print_diagnostic("⚠️ 搜索源探测异常，按可用处理")
         value, source = True, None
     with _lock:
         changed = _state["value"] != value
@@ -50,12 +50,14 @@ def _refresh() -> None:
         # 而清单是动态裁的，不看这行日志就只能靠猜。多源之后还要能说清
         # "现在给结果的是谁"——降级链上单源翻转不是功能生死，指到源才查得动。
         if value:
-            who = f"当前由源 {source} 给结果" if source else "探测异常按可用处理"
-            print(f"🔎 搜索链路可用（{who}），web_search 给得出")
+            label = search_chain.diagnostic_source_name(source)
+            who = f"当前由源 {label} 给结果" if source else "探测异常按可用处理"
+            search_chain.print_diagnostic(f"🔎 搜索链路可用（{who}），web_search 给得出")
         else:
-            names = "、".join(getattr(s, "name", "?") for s in search_chain.SOURCES)
-            print(f"🔎 搜索链路全部源无结果（{names}），"
-                  f"web_search 不再递给模型")
+            names = "、".join(search_chain.diagnostic_source_name(getattr(s, "name", None))
+                             for s in search_chain.SOURCES)
+            search_chain.print_diagnostic(f"🔎 搜索链路全部源无结果（{names}），"
+                                          "web_search 不再递给模型")
 
 
 def _loop() -> None:

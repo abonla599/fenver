@@ -6,9 +6,10 @@ time: no second store is constructed on import, and existing isolated-store
 fixtures can replace the composition-root store without changing route wiring.
 Export issuance/redemption and its separate capability policy remain in main.
 """
+import os
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field
 
 from app.core.authz import CurrentPrincipal, Principal
@@ -23,15 +24,38 @@ class SessionMessagesRequest(BaseModel):
     # "会话还能正常存回去"的上限，不是"一次对话能带多少轮"。
     messages: List[Dict[str, Any]] = Field(default_factory=list,
                                            max_length=MAX_SESSION_MESSAGES)
+    # Opt-in guard for a client snapshot. Omitted by older clients; new clients
+    # read the response header on GET, send it on PUT, and refresh after 409
+    # or before their next mutation. No change to the legacy JSON shape.
+    base_revision: Optional[str] = Field(default=None, min_length=64, max_length=64,
+                                         pattern=r"^[0-9a-f]{64}$")
 
 
 class MessageReactionRequest(BaseModel):
     emoji: Optional[str] = Field(..., max_length=8)
 
 
+HISTORY_POLICY_ENV = "FENVER_HISTORY_REVISION_REQUIRED"
+
+
+def _revision_required() -> bool:
+    """Opt-in startup gate, not a client-controlled flag.
+
+    Enable only after all deployed clients refresh revisions before edits,
+    stop legacy post-stream PUTs, and handle conflicts without resend.
+    Default/0 preserves the legacy contract; invalid configuration is an
+    explicit startup error, not a silent downgrade.
+    """
+    value = os.getenv(HISTORY_POLICY_ENV, "0")
+    if value not in ("", "0", "1"):
+        raise ValueError(f"{HISTORY_POLICY_ENV} 必须为 0 或 1")
+    return value == "1"
+
+
 class SessionRoutes:
     def __init__(self, get_store: Callable[[], SessionStore]):
         self._get_store = get_store
+        self._revision_required = _revision_required()
         self.router = APIRouter()
         self.router.add_api_route("/v1/sessions", self.create_session, methods=["POST"])
         self.router.add_api_route("/v1/sessions", self.list_sessions, methods=["GET"])
@@ -57,7 +81,8 @@ class SessionRoutes:
     def list_sessions(self, principal: Principal = CurrentPrincipal):
         return {"sessions": self._get_store().list_summaries(principal.user_id)}
 
-    def get_session(self, session_id: str, principal: Principal = CurrentPrincipal):
+    def get_session(self, session_id: str, response: Response,
+                    principal: Principal = CurrentPrincipal):
         store = self._get_store()
         session = store.get(session_id, owner=principal.user_id)
         if session is None:
@@ -65,6 +90,11 @@ class SessionRoutes:
             raise HTTPException(status_code=404, detail="会话不存在")
         # 投影而不是裸记录：owner 是存储内部字段，列表侧早有白名单，详情没有就等于
         # 三条读路径各说各话，下一个加字段的人只能猜该抄哪一条。
+        # The header and JSON both refer to this exact authorized copy,
+        # not a separate read which could race another client's write.
+        response.headers["X-Fenver-History-Revision"] = store.history_revision(session_id, session)
+        if self._revision_required:
+            response.headers["X-Fenver-History-Write-Policy"] = "revision-required"
         return store.public(session)
 
     def delete_session(self, session_id: str, principal: Principal = CurrentPrincipal):
@@ -76,7 +106,15 @@ class SessionRoutes:
                                  principal: Principal = CurrentPrincipal):
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与后端一致。"""
         try:
-            replaced = self._get_store().replace(session_id, principal.user_id, req.messages)
+            store = self._get_store()
+            if req.base_revision is None:
+                if self._revision_required:
+                    replaced = store.confirm_legacy_snapshot(session_id, principal.user_id, req.messages)
+                else:
+                    replaced = store.replace(session_id, principal.user_id, req.messages)
+            else:
+                replaced = store.replace(session_id, principal.user_id, req.messages,
+                                         base_revision=req.base_revision)
         except SessionMessageConflict as e:
             raise HTTPException(status_code=409, detail=hide_paths(str(e))) from e
         except SessionLimitError as e:

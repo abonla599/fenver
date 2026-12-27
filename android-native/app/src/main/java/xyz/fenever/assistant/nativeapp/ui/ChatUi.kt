@@ -192,6 +192,7 @@ import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.SessionSummary
 import xyz.fenever.assistant.nativeapp.StoredMessage
+import xyz.fenever.assistant.nativeapp.HistoryRevision
 import xyz.fenever.assistant.nativeapp.ReplyTarget
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
@@ -802,6 +803,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     // switchSession：getSession 拉全量消息（含服务端留存的附件条目）
+    val history = remember(navigationStore) { HistoryRevision<UiMsg>() }
+    fun historyRows() = messages.filterNot { it.transient }.map {
+        it.copy(feedback = null, traceExpanded = false)
+    }
+
     fun openSession(id: String) {
         if (!drawerCurrent()) return
         val mayResolveMutationLock = !busy && !preparingSend
@@ -814,8 +820,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         Prefs.lastSessionId = id
         editingLocalId = null; editingDraft = null
         // Correct original generation and preserve confirmed-401 recovery.
+        val read = history.beginRead()
+        var revision: String? = null
         val repository = SessionReadRepository<UiMsg> { request ->
             val d = Api.getSession(request.sessionId, catalogIdentity)
+            revision = d.historyRevision
             SessionReadResult(d.session_id, projectCanonicalHistory(d.messages,
                 TaskResultScope(catalogIdentity.owner, request.sessionId)))
         }
@@ -825,6 +834,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // A read begun while a PUT is pending cannot settle that operation.
                     if (mayResolveMutationLock && drawerCurrent() &&
                         navigation.current(ticket, ::identityCurrent)) {
+                        history.reconcile(read, catalogIdentity, id, ticket.epoch, historyRows(), revision)
                         val current = turnScope()
                         outgoingPreflight.resolveHistory(current, current, id, verifiedSettled = true)
                     }
@@ -1069,16 +1079,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
 
     // ---------- 持久化与出站（app.js replaceMessages / outbound 的原生对位） ----------
-    /** 返回是否落到了服务端。true 也涵盖"本地草稿会话根本没 id"——那没什么可落。 */
+    /** 手动修改须收到确认。流结束时只进入后续 GET 对账。 */
     suspend fun persist(list: List<UiMsg>, messageScope: MessageScope): Boolean {
         if (!messageScope.current() || !allowHistoryWrite()) return false
-        if (sessionId.isEmpty()) return true
+        if (sessionId.isEmpty()) return false
+        // Stream settlement passes the displayed rows themselves. No replacement
+        // is pending there: proceed directly to the caller's canonical GET.
+        if (list === messages) return true
         val ticket = navigation.capture()
+        val identity = messageScope.renewal?.identity ?: return false
+        val permit = history.consume(identity, ticket.sessionId, ticket.epoch, historyRows()) ?: return false
+        val writeScope = MessageScope(messageScope.owner, messageScope.server, messageScope.renewal, permit)
         return try {
             // 历史全量替换必须保留每条消息的 trace，避免抹掉服务端已落地过程。
             Api.replaceMessages(ticket.sessionId, list.filter { !it.transient }
                 .map { StoredMessage(it.role, it.content, it.messageId, it.model,
-                    trace = traceToJson(it.trace), message_ref = it.messageRef) }, messageScope)
+                    trace = traceToJson(it.trace), message_ref = it.messageRef) }, writeScope)
             if (!messageScope.current() || !navigation.current(ticket, ::identityCurrent)) return false
             NetMinder.noteSuccess()
             true
@@ -1129,6 +1145,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val requestScope = canonicalReplyScope ?: scopedRead ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
+        val read = history.beginRead()
         val detail = try {
             Api.getMessageMetadata(sid, requestScope)
         } catch (e: CancellationException) {
@@ -1139,13 +1156,28 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
             detail.session_id != sid) return false
         if (!publishCurrent()) return false
+        val readIdentity = requestScope.renewal?.identity ?: return false
         val taskResultScope = TaskResultScope(requestScope.owner, sid)
+        fun bindHistory() {
+            // Matching refs alone is insufficient for replacement. Also compare
+            // model, attachments, trace and all other persisted row fields.
+            val rows = historyRows()
+            val revision = detail.historyRevision?.takeIf {
+                val canonical = try { projectCanonicalHistory(detail.messages, taskResultScope) }
+                    catch (_: CanonicalHistoryIntegrityException) { return@takeIf false }
+                rows.size == canonical.size && rows.indices.all { i ->
+                    rows[i].copy(localId = canonical[i].localId, localSend = null) == canonical[i]
+                }
+            }
+            history.reconcile(read, readIdentity, sid, epoch, rows, revision)
+        }
         // A quoted turn is already persisted by the server, including attachment text.
         // Take canonical history directly rather than replacing it with the local approximation.
         if (canonicalReplyScope != null) {
             val rows = reconcileCanonicalReplyHistory(snapshot, messages, detail.messages, taskResultScope,
                 expectedReplyRef, expectedReplyUserRef) ?: return false
             messages = rows
+            bindHistory()
             awaitingReplySync = false
             metadataRefreshBlocked = false
             currentReply()?.let { selected ->
@@ -1169,6 +1201,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return false
             }
             messages = rows
+            bindHistory()
             metadataRefreshBlocked = false
             currentReply()?.let { selected ->
                 if (rows.count { !it.transient && it.messageRef == selected.target.message_ref } != 1)
@@ -1189,6 +1222,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             is MetadataReconciliation.Matched -> {
                 if (messages != projection.rows) messages = projection.rows
+                bindHistory()
             }
         }
         currentReply()?.let { selected ->
@@ -1819,6 +1853,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!stillHere() || !drawerCurrent() || requestIdentity != catalogIdentity ||
             runScope.renewal?.identity != requestIdentity || !runScope.current() ||
             !allowHistoryWrite() || sessionId.isBlank() || reactionsPending.isNotEmpty()) return false
+        if (next === messages || !history.ready(requestIdentity, sessionId, sessionEpoch, historyRows())) {
+            setStatus("当前历史缺少匹配的版本。请重新打开会话；旧版服务不支持安全修改。", true)
+            return false
+        }
         val operation = outgoingPreflight.reserve(turnScope(), historyReady = true, foreground = true)
             ?: return false
         var attempted = false
@@ -3080,8 +3118,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                             val next = messages.take(index).toMutableList()
                                             next.add(editedUserMessage(messages[index], text))
                                             //  AC-3：先落服务端，失败就退回编辑态且草稿原样保留
-                                            // （网页同判据：commit 里 await 抛错就不 renderMessages，
-                                            // 编辑框和字都还在，按下一次「保存」即重试）。
+                                            // 写入结果不明时保留编辑内容，禁止自动重放。
                                             if (!applyHistoryMutation(next, requestIdentity, runScope, ::stillHere,
                                                     regenerate = true, publish = {
                                                         editingLocalId = null; editingDraft = null

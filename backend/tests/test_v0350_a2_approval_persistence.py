@@ -589,3 +589,11 @@ def test_the_sweep_costs_no_background_thread_and_no_timer():
     assert re.search(r"^restore\(\)$", source, re.M), (
         "导入期那次装载没了（或被注释掉了）：票据表从此活不过重启")
 
+
+
+def test_bad_approval_record_diagnostics_do_not_echo_untrusted_digest(isolated_approvals, capsys):
+    marker = "synthetic_private_approval_digest_marker"
+    isolated_approvals.write_text(json.dumps({"tickets": {marker: {"user_id": ""}}}), encoding="utf-8")
+    assert _restart(isolated_approvals) == 0
+    logged = capsys.readouterr().out
+    assert "跳过一张读不懂的审批票据" in logged and marker[:16] not in logged

@@ -25,6 +25,22 @@ from app.tools import web_search
 from app.tools.search_api_sources import BochaSource, TavilySource
 
 DEFAULT_ORDER = "bocha,tavily,bing"
+# Only reviewed public built-in source names may enter operator diagnostics.
+# A source object or host configuration may instead contain private text.
+_PUBLIC_SOURCE_NAMES = frozenset({"bocha", "tavily", "bing"})
+
+
+def diagnostic_source_name(name: object) -> str:
+    return name if type(name) is str and name in _PUBLIC_SOURCE_NAMES else "other"
+
+
+def print_diagnostic(message: str) -> None:
+    # Called only with fixed messages / labels from the allowlist above.
+    # A broken stdout pipe must not break fallback or availability checks.
+    try:
+        print(message)
+    except Exception:
+        pass
 
 
 class BingHtmlSource:
@@ -65,7 +81,7 @@ def _build_sources():
             continue
         source = _REG.get(name)
         if source is None:
-            print(f"⚠️ 搜索链配置里有未知源名 {name!r}，已忽略")
+            print_diagnostic("⚠️ 搜索链配置里有未知源名，已忽略")
             continue
         if name not in seen:
             ordered.append(source)
@@ -107,8 +123,9 @@ def search(query, max_results=None, sources=None, attempts=None):
     for source in SOURCES if sources is None else sources:
         try:
             rows, reason = _ask_source(source, query, max_results)
-        except Exception as e:
-            print(f"⚠️ 搜索源 {getattr(source, 'name', '?')} 抛异常，按空处理并换下一源：{e}")
+        except Exception:
+            label = diagnostic_source_name(getattr(source, "name", None))
+            print_diagnostic(f"⚠️ 搜索源 {label} 抛异常，按空处理并换下一源")
             rows, reason = [], "source_raised"
         if attempts is not None:
             attempts.append({"source": getattr(source, "name", "?"), "reason": reason})

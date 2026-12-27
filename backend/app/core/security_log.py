@@ -235,8 +235,8 @@ def _flush_loop() -> None:
         try:
             if _AUTOFLUSH:
                 flush()
-        except Exception as e:               # noqa: BLE001 - 线程不许因一次失败死掉
-            _warn(f"后台 flush 异常：{e}")
+        except Exception:                    # noqa: BLE001 - 线程不许因一次失败死掉
+            _warn("后台 flush 异常")
 
 
 def _coerce_loaded(raw) -> dict:
@@ -289,8 +289,8 @@ def _ensure_loaded_locked() -> None:
             return
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()
-    except Exception as e:                   # noqa: BLE001 - 读不出就当下没有
-        _warn(f"读取 {path} 失败，从空状态开始：{e}")
+    except Exception:                        # noqa: BLE001 - 读不出就当下没有
+        _warn("读取失败，从空状态开始")
         return
     _FILE_LINES = len(lines)
     cutoff = time.time() - MAX_AGE_SECONDS
@@ -420,8 +420,8 @@ def record(event_type, *, request=None, ip=None, account="", route=None, status=
                 _MERGE.popitem(last=False)
             _ensure_thread_locked()
             return event
-    except Exception as e:                   # noqa: BLE001 - 安全日志绝不连累请求
-        _warn(f"record 异常：{e}")
+    except Exception:                        # noqa: BLE001 - 安全日志绝不连累请求
+        _warn("record 异常")
         return None
 
 
@@ -444,11 +444,11 @@ def flush() -> int:
             ensure_parent(path)
             with open(path, "a", encoding="utf-8") as f:
                 f.write(payload)
-        except Exception as e:               # noqa: BLE001 - 留在内存下次再试
+        except Exception:                    # noqa: BLE001 - 留在内存下次再试
             while len(_PENDING) > MAX_PENDING:
                 dropped = _PENDING.pop(0)
                 _PENDING_IDS.discard(dropped["id"])
-            _warn(f"落盘失败（{len(_PENDING)} 条留在内存，稍后重试）：{e}")
+            _warn(f"落盘失败（{len(_PENDING)} 条留在内存，稍后重试）")
             return 0
         written = len(_PENDING)
         for event in _PENDING:
@@ -482,12 +482,12 @@ def _maybe_compress_locked(path: str) -> None:
                                    separators=(",", ":")) + "\n")
         os.replace(tmp, path)
         _FILE_LINES = len(kept)
-    except Exception as e:                   # noqa: BLE001 - 保留旧文件，下次再试
+    except Exception:                        # noqa: BLE001 - 保留旧文件，下次再试
         try:
             os.remove(tmp)
         except OSError:
             pass
-        _warn(f"压缩失败，保留旧文件：{e}")
+        _warn("压缩失败，保留旧文件")
 
 
 def snapshot(window_seconds) -> list:

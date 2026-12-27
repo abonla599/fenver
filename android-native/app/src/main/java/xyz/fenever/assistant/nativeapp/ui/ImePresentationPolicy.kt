@@ -21,8 +21,13 @@ internal class HomeImeViewportHeight {
         if (width != currentWidth || !typing || idleHeight == 0) {
             width = currentWidth
             idleHeight = safeHeight
+        } else {
+            // The first measurement may already include an open IME (e.g.
+            // rotation). Remember later growth too, so reversing a closing
+            // animation cannot shrink the stable deck back to that first frame.
+            idleHeight = maxOf(idleHeight, safeHeight)
         }
-        return if (typing) maxOf(idleHeight, safeHeight) else safeHeight
+        return idleHeight
     }
 }
 

@@ -342,7 +342,9 @@ const API = (() => {
     // mutation under a newly adopted Cookie, or forward its answer/approval across redirects.
     const taskWrite = method === "POST" && (path === "/v1/tasks"
       || path === "/v1/agent/orchestrate" || /^\/v1\/tasks\/[^/]+\/(resume|cancel)$/.test(path));
-    const scopedWrite = taskWrite || (method === "PUT" && path === "/v1/schedule")
+    const historyWrite = method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages$/.test(path);
+    const historyRead = method === "GET" && /^\/v1\/sessions\/[^/]+$/.test(path);
+    const scopedWrite = taskWrite || historyWrite || (method === "PUT" && path === "/v1/schedule")
       || (method === "POST" && (path === "/v1/me/providers/default" || path === "/v1/feedback/scoped"))
       || (method === "PUT" && /^\/v1\/sessions\/[^/]+\/messages\/[^/]+\/reaction$/.test(path));
     // A device status read and revoke must never be retried under a newly adopted Cookie.
@@ -359,7 +361,7 @@ const API = (() => {
         method,
         signal,
         ...(scopedWrite || deviceContext ? { redirect: "error" } : {}),
-        ...(deviceContext ? { cache: "no-store" } : {}),
+        ...(deviceContext || historyRead ? { cache: "no-store" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
@@ -411,6 +413,12 @@ const API = (() => {
     NetMinder.ok();
     noteSessionExpiry(res);
     sessionTick();                       // 续期在后台发生，不占这一请求的时间
+    if (historyRead) {
+      const data = await res.json();
+      const revision = res.headers?.get("X-Fenver-History-Revision");
+      // Never trust a revision embedded in the JSON or synthesize a token for older servers.
+      return { ...data, historyRevision: /^[0-9a-f]{64}$/.test(revision || "") ? revision : null };
+    }
     return res.status === 204 ? null : res.json();
   }
 
@@ -456,12 +464,20 @@ const API = (() => {
 
     const decoder = new TextDecoder("utf-8");
     const unknown = [];
-    let runId = "";
-    let lastEventId = "";       // "<run_id>:<seq>"，续播时放进 Last-Event-ID
+    const regeneration = deps.regeneration; // Only the versioned regeneration API opts in.
+    const strictCursor = (id) => {
+      const m = typeof id === "string" && /^([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}):([1-9][0-9]*)$/.exec(id);
+      return m && m[0] === id && Number.isSafeInteger(Number(m[2])) ? { run: m[1], seq: Number(m[2]) } : null;
+    };
+    const initialCursor = regeneration && strictCursor(regeneration.lastEventId);
+    let runId = initialCursor ? initialCursor.run : "";
+    let lastEventId = initialCursor ? regeneration.lastEventId : "";       // "<run_id>:<seq>"，续播时放进 Last-Event-ID
+    let strictSeq = initialCursor ? initialCursor.seq : 0;
+    let strictMessageId = null;
     let resumable = true;       // 收到 cannot_resume 置 false：这一轮续不上了
     let attempt = 0;            // 已经续播过几次
     const scopedQuote = deps.scopedQuote === true;
-    const scopedSession = scopedQuote || deps.scopedSession === true;
+    const scopedSession = !!regeneration || scopedQuote || deps.scopedSession === true;
     const scopeCurrent = () => !scopedSession || (typeof deps.scopeCurrent === "function" && deps.scopeCurrent());
     const quoteCursor = () => !!runId && lastEventId.startsWith(runId + ":")
       && /^\d+$/.test(lastEventId.slice(runId.length + 1));
@@ -469,6 +485,10 @@ const API = (() => {
       kind: "need-history", needHistory: true, retryable: false,
     });
 
+    const protocolError = () => Object.assign(new Error("无法确认重生成结果，请刷新会话；不要重发。"), {
+      kind: "need-history", needHistory: true, retryable: false,
+    });
+    if (regeneration && regeneration.lastEventId != null && regeneration.lastEventId !== "" && !initialCursor) throw protocolError();
     for (;;) {
       if (!scopeCurrent()) throw scopeError();
       let buf = "";
@@ -498,7 +518,7 @@ const API = (() => {
         // 410 是明确的"续不上，别重发，去会话里取"；其它非 2xx 是这一轮请求本身的问题。
         // 两种都不回头重发生成；有 run_id 且没到上限的意外状态，当作断线退避后重试。
         const status = res.status;
-        if (status !== 410 && runId && resumable && attempt < maxAttempts && (!scopedSession || quoteCursor())) {
+        if (!regeneration && status !== 410 && runId && resumable && attempt < maxAttempts && (!scopedSession || quoteCursor())) {
           attempt += 1;
           if (onStatus) onStatus(resumeStatus);
           await sleep(BACKOFF_BASE_MS * Math.pow(2, attempt - 1));
@@ -514,14 +534,25 @@ const API = (() => {
         throw err;
       }
 
+      if (regeneration && !/^text\/event-stream(?:\s*;|\s*$)/i.test(res.headers?.get("Content-Type") || ""))
+        throw protocolError();
       const reader = res.body.getReader();
+      const streamDecoder = regeneration ? new TextDecoder("utf-8") : decoder;
       let terminal = null;
+      try {
       readLoop:
       for (;;) {
-        const { value, done } = await reader.read();
+        let read;
+        try { read = await reader.read(); }
+        catch (e) {
+          if (!regeneration) throw e;
+          if (!scopeCurrent()) throw scopeError();
+          break; // Only a validated cursor can reopen the same operation.
+        }
+        const { value, done } = read;
         if (!scopeCurrent()) { await reader.cancel().catch(() => {}); throw scopeError(); }
         if (done) break;
-        buf += decoder.decode(value, { stream: true });
+        buf += streamDecoder.decode(value, { stream: true });
         let idx;
         while ((idx = buf.indexOf("\n\n")) >= 0) {
           const frame = buf.slice(0, idx);
@@ -529,16 +560,39 @@ const API = (() => {
           const lines = frame.split("\n");
           const idLine = lines.find((l) => l.startsWith("id:"));
           const dataLine = lines.find((l) => l.startsWith("data:"));
-          if (idLine) lastEventId = idLine.slice(3).trim();
+          if (!regeneration && idLine) lastEventId = idLine.slice(3).trim();
           if (!dataLine) continue;
           let evt;
-          try { evt = JSON.parse(dataLine.slice(5).trim()); } catch (_) { continue; }
+          try { evt = JSON.parse(dataLine.slice(5).trim()); }
+          catch (_) { if (regeneration) throw protocolError(); continue; }
+          if (regeneration) {
+            if (!scopeCurrent()) throw scopeError();
+            if (!evt || evt.type === "cannot_resume" || (evt.type === "done" && evt.status === "cannot_resume"))
+              throw protocolError();
+            const frameId = idLine && idLine.slice(3).trim();
+            const cursor = strictCursor(frameId);
+            if (!cursor || cursor.run !== evt.run_id || cursor.seq !== evt.seq ||
+                (runId && cursor.run !== runId) || cursor.seq <= strictSeq) throw protocolError();
+            if (!runId && (evt.type !== "start" || cursor.seq !== 1)) throw protocolError();
+            if (evt.type === "start") {
+              if (runId || evt.user_message_ref !== regeneration.userMessageRef ||
+                  !strictCursor(evt.message_id + ":1")) throw protocolError();
+              strictMessageId = evt.message_id;
+            }
+            if (evt.type === "done" &&
+                (!["completed", "cancelled"].includes(evt.status) || !strictCursor(evt.message_id + ":1") ||
+                 (strictMessageId && strictMessageId !== evt.message_id) || typeof evt.full_text !== "string"))
+              throw protocolError();
+            strictSeq = cursor.seq;
+            lastEventId = frameId;
+          }
           // run_id 从 id 行或帧里的 run_id 字段拿，拿到一次就交给上层做"停止"的目标。
           if (evt && evt.run_id && !runId) { runId = evt.run_id; if (onRun) onRun(runId); }
           else if (!runId && idLine) {
             runId = idLine.slice(3).trim().split(":")[0];
             if (onRun) onRun(runId);
           }
+          if (regeneration && !scopeCurrent()) throw scopeError();
           const type = evt && evt.type;
           // 非内容帧一律先交 onEvent 这一条缝（v0.29.0 的过程帧：thinking/tool_call/
           // tool_result/search，以及 start/done）。两种情况都不能把流弄断：没传回调等于
@@ -547,10 +601,13 @@ const API = (() => {
           if (type !== "content" && onEvent) {
             try { onEvent(evt); } catch (_) { /* 渲染失败不杀流 */ }
           }
+          if (regeneration && !scopeCurrent()) throw scopeError();
           if (type === "content") {
+            if (regeneration && typeof evt.text !== "string") throw protocolError();
             if (onChunk) onChunk(evt.text || "");
           } else if (type === "done") {
             terminal = evt;              // completed / cancelled / cannot_resume 都以 done 收尾
+            if (regeneration && regeneration.onCursor) regeneration.onCursor(lastEventId);
             break readLoop;
           } else if (type === "cancelled") {
             // 停止或宽限到点：半句已产出，后面紧跟一条 done 收尾，这里不单独终结。
@@ -558,7 +615,8 @@ const API = (() => {
             resumable = false;
           } else if (type === "error") {
             const err = new Error(evt.message || "模型返回错误");
-            err.kind = "error";
+            err.kind = regeneration ? "need-history" : "error";
+            if (regeneration) err.needHistory = true;
             err.retryable = false;       // 原因已给出：不该再重发整轮去二次付费
             throw err;
           } else if (type === "start") {
@@ -574,10 +632,20 @@ const API = (() => {
             unknown.push(evt);
             if (onUnknown) onUnknown(evt);
           }
+          if (regeneration) {
+            if (!scopeCurrent()) throw scopeError();
+            if (regeneration.onCursor) regeneration.onCursor(lastEventId);
+          }
         }
       }
+      } finally {
+        if (regeneration) await reader.cancel().catch(() => {});
+      }
 
-      if (terminal) return { done: terminal, unknown };
+      if (terminal) {
+        if (regeneration && !scopeCurrent()) throw scopeError();
+        return { done: terminal, unknown };
+      }
 
       // 连接关闭却没有终帧 = 断线。拿不到 run_id、或服务端已说续不上，就没有可续播的东西：
       // 转取历史，绝不重发生成。否则带游标退避重开续播，试到上限同样转取历史。
@@ -666,6 +734,89 @@ const API = (() => {
       sessionTick();                     // 流尾补做被推迟的那一次续期
     }
     return out.done;   // 兼容旧调用点：done 里有 message_id/model/full_text/status
+  }
+
+  /* Versioned, opt-in regeneration transport. Do not call ordinary streamChat,
+     whose payload includes a user turn. The caller supplies the retained
+     operation ID and authoritative history revision; no automatic new ID. */
+  function regenerationRequest(opts) {
+    const uuid4 = v => typeof v === "string" && v.length === 36 &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+    const scopeError = () => Object.assign(new Error("无法确认重生成的会话，请刷新；不要重发。"), {
+      status: 409, kind: "need-history", needHistory: true, retryable: false,
+    });
+    if (!opts) throw scopeError();
+    const { sessionId, expectedOwner, operationId, userMessageRef, baseRevision, scopeCurrent, signal } = opts;
+    if (!uuid4(sessionId) || !uuid4(operationId) || !uuid4(userMessageRef) ||
+        typeof expectedOwner !== "string" || expectedOwner.trim() !== expectedOwner || !/^[!-~]{1,256}$/.test(expectedOwner) ||
+        typeof baseRevision !== "string" || baseRevision.length !== 64 || !/^[0-9a-f]{64}$/.test(baseRevision) ||
+        typeof scopeCurrent !== "function") throw scopeError();
+    const current = () => {
+      try { return !signal?.aborted && scopeCurrent(expectedOwner, sessionId) === true; }
+      catch (_) { return false; }
+    };
+    if (!current()) throw scopeError();
+    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + "/regeneration/plain-text-v1/stream";
+    const body = JSON.stringify({ operation_id: operationId, user_message_ref: userMessageRef, base_revision: baseRevision });
+    return { current, scopeError, userMessageRef, async open(lastEventId, cancel = false) {
+      if (!current()) throw scopeError();
+      const headers = { "Content-Type": "application/json", ...csrfHeaders("POST"),
+        "X-Fenver-Expected-Owner": expectedOwner, Accept: cancel ? "application/json" : "text/event-stream" };
+      if (lastEventId) headers["Last-Event-ID"] = lastEventId;
+      const res = await fetch(path + (cancel ? "/cancel" : ""), {
+        method: "POST", signal, credentials: "same-origin", redirect: "error", cache: "no-store", headers, body,
+      });
+      if (!current()) {
+        if (res.body) await res.body.cancel().catch(() => {});
+        throw scopeError();
+      }
+      return res;
+    } };
+  }
+
+  async function streamRegeneration(opts, onChunk, onEvent) {
+    const binding = regenerationRequest(opts);
+    const { lastEventId, onCursor, onRun, onStatus, onUnknown } = opts;
+    SESSION.streams += 1;
+    try {
+      const out = await runResilientStream({
+        open: cursor => binding.open(cursor), onChunk, onEvent: onEvent || opts.onEvent,
+        onRun, onStatus, onUnknown, scopeCurrent: binding.current,
+        sleep: defaultSleep, maxAttempts: STREAM_RESUME_MAX_ATTEMPTS,
+        resumeStatus: STREAM_RESUME_STATUS,
+        regeneration: { userMessageRef: binding.userMessageRef, lastEventId, onCursor },
+      });
+      return out.done;
+    } catch (e) {
+      throw Object.assign(e instanceof Error ? e : Error("重生成结果未知，请刷新；不要重发。"),
+        { kind: "need-history", needHistory: true, retryable: false });
+    } finally {
+      SESSION.streams -= 1;
+      // Do not start a fresh auth request on this isolated mutation's behalf.
+      // Other explicit application requests retain their existing renewal policy.
+    }
+  }
+
+  async function cancelRegeneration(opts) {
+    const binding = regenerationRequest(opts);
+    const lastEventId = opts.lastEventId; // immutable while the cancellation is in flight
+    if (lastEventId != null && lastEventId !== "" && (typeof lastEventId !== "string" ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[1-9][0-9]*$/.test(lastEventId) ||
+        lastEventId.trim() !== lastEventId)) throw binding.scopeError();
+    try {
+      const res = await binding.open(null, true);
+      if (!res.ok) throw await parseError(res);
+      const out = await res.json();
+      if (!binding.current()) throw binding.scopeError();
+      if (!out || typeof out.status !== "string" || !out.status || typeof out.run_id !== "string" ||
+          out.run_id.length !== 36 || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(out.run_id) ||
+          (lastEventId && !lastEventId.startsWith(out.run_id + ":")))
+        throw Error("无法确认取消结果，请刷新会话");
+      return out;
+    } catch (e) {
+      throw Object.assign(e instanceof Error ? e : Error("取消结果未知，请刷新会话"),
+        { kind: "need-history", needHistory: true, retryable: false });
+    }
   }
 
   /* 图片预览：改用 Cookie 会话后 <img> 那条老问题换了答案——fetch 带
@@ -801,14 +952,20 @@ const API = (() => {
     /* 导出：换一张一次性下载票据。壳里的 WebView 收不到 blob 下载、也不会给下载
        请求带 Authorization，所以文件必须由服务端给一个真实的 https 链接。 */
     exportTicket: (id) => request(`/v1/sessions/${encodeURIComponent(id)}/export-ticket`, { method: "POST" }),
-    replaceMessages: (id, messages) =>
-      request("/v1/sessions/" + encodeURIComponent(id) + "/messages", { method: "PUT", body: { messages } }),
+    replaceMessages: (id, messages, baseRevision) => {
+      if (!/^[0-9a-f]{64}$/.test(baseRevision || ""))
+        return Promise.reject(Object.assign(Error("历史版本未确认"), { status: 409 }));
+      return request("/v1/sessions/" + encodeURIComponent(id) + "/messages",
+        { method: "PUT", body: { messages, base_revision: baseRevision } });
+    },
     chat: (payload) => request("/v1/chat", { method: "POST", body: payload }),
     // v0.40 自动压缩：把一段对话压成前情摘要。**不是** chat 的别名——
     // /v1/chat 有 session_id 就往会话历史里落两条消息，而这个动作必须无副作用：
     // 摘要请求本身不该变成用户"说过的话"。判据见 main.py 的 chat_summarize。
     summarize: (payload) => request("/v1/chat/summarize", { method: "POST", body: payload }),
     streamChat,
+    streamRegeneration,
+    cancelRegeneration,
     /* "停止"是一个显式动作，不再只是关页面的副作用：带 run_id 打服务端取消，翻标志、
      * 尽力当场关上游、下一个付费轮不发生（见 core/stream_runs.py + main.py 的 cancel 端点）。
      * 归属判定在服务端：不是你的/不存在的 run_id 都是同一句 404，cancel 不是探测信道。 */

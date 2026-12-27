@@ -110,27 +110,6 @@ def register_tool(name: str, description: str, parameters: dict, available=None,
         return func
     return decorator
 
-def _safe_log_text(value, limit: int = 200) -> str:
-    """把任意值变成 strict UTF-8 输出通道也吞得下的单行文本，自身绝不抛。
-
-    外部来源的名字与异常文本都可能含孤立代理（JSON `"\\ud800"` 能被合法解析成
-    Python 字符串），直接 print 会在 `errors="strict"` 的 stdout 上抛
-    UnicodeEncodeError，把整批注册/整份工具清单构建打断。用 backslashreplace
-    编码再解码，孤立代理变成 `\\ud800` 这样的字面转义，可读且可打印。
-    """
-    try:
-        text = str(value)
-    except Exception:
-        return "<不可显示>"
-    try:
-        text = text.encode("utf-8", "backslashreplace").decode("utf-8")
-    except Exception:
-        return "<不可显示>"
-    if len(text) > limit:
-        text = text[:limit] + "…"
-    return text
-
-
 def _safe_print(message: str) -> None:
     """日志失败只吞掉：输出通道炸了（编码、管道关闭）也不许影响业务结果。"""
     try:
@@ -145,15 +124,15 @@ def is_available(info: dict) -> bool:
     方向要选对：误开只是多一次失败调用，误关是把一个能用的功能悄悄藏起来——
     前者用户会抱怨，后者没人会去查，所以宁可误开。
 
-    异常文本来自外部可调用对象，可能不可编码：日志走 _safe_log_text / _safe_print。
+    异常文本来自外部可调用对象，不具备写入运维日志的授权；仅输出固定诊断。
     """
     check = info.get("available")
     if check is None:
         return True
     try:
         return bool(check())
-    except Exception as e:
-        _safe_print(f"⚠️ 工具可用性检查失败，按可用处理：{_safe_log_text(e)}")
+    except Exception:
+        _safe_print("⚠️ 工具可用性检查失败，按可用处理")
         return True
 
 def _schema_of(name: str, info: dict) -> dict:
@@ -454,8 +433,8 @@ def register_external_tools(source: str, entries) -> dict:
     语义（v0.37.1 拍板，v0.37.1 审查后补 N1）：
     - 锁外逐条清洗校验：坏条目**整条**拒，不拖垮整批，也不让坏 schema 进模型视野；
       条目级异常（含 RecursionError）一律折成 rejected，绝不抛出整批；
-      日志只记 source/name/reason，不回显 schema 或函数内容；名字先经
-      `_safe_log_text` 转义（孤立代理变 `\\ud800` 字面量），日志本身绝不抛；
+      日志只记固定拒绝类别；外部 source/name/reason 仅留在已授权注册结果，
+      不回显任意正文、schema、异常文本或可关联标识。日志本身绝不抛；
     - 锁内先做撞名终判（校验与插队之间可能有人刚注册进来），再处理 stale：
       **stale 删除集合 = 该 source 旧名字 − 本批 accepted − 本批 rejected 且当前
       仍归该 source 的名字**。也就是说，本批**提到名字**的坏条目保留旧版本（不会
@@ -485,21 +464,18 @@ def register_external_tools(source: str, entries) -> dict:
                 name = ""
             reason = f"条目校验异常: {type(e).__name__}"
             rejected.append({"name": name, "reason": reason})
-            # 名字是外部输入：可能含孤立代理 → 必须走 _safe_log_text，否则 strict
-            # stdout 下这条日志自己抛 UnicodeEncodeError，整批注册就此中断。
-            _safe_print(f"⚠️ 外部工具已拒绝：source={source} "
-                        f"name={_safe_log_text(name or '<缺失>')} reason={reason}")
+            # The detailed rejection remains in the caller-scoped return.
+            # Never stringify arbitrary external inputs in operator logs.
+            _safe_print("⚠️ 外部工具已拒绝：validation_exception")
             continue
         if reason:
             rejected.append({"name": name, "reason": reason})
-            _safe_print(f"⚠️ 外部工具已拒绝：source={source} "
-                        f"name={_safe_log_text(name or '<缺失>')} reason={reason}")
+            _safe_print("⚠️ 外部工具已拒绝：invalid_entry")
             continue
         if name in seen:
             reason = "批内重名"
             rejected.append({"name": name, "reason": reason})
-            _safe_print(f"⚠️ 外部工具已拒绝：source={source} "
-                        f"name={_safe_log_text(name)} reason={reason}")
+            _safe_print("⚠️ 外部工具已拒绝：duplicate")
             continue
         seen.add(name)
         accepted.append((name, cleaned))
@@ -512,8 +488,7 @@ def register_external_tools(source: str, entries) -> dict:
             if owner is not None:
                 reason = f"名字已被来源 {owner} 占用（内置/其他来源永不被覆盖）"
                 rejected.append({"name": name, "reason": reason})
-                _safe_print(f"⚠️ 外部工具已拒绝：source={source} "
-                            f"name={_safe_log_text(name)} reason={reason}")
+                _safe_print("⚠️ 外部工具已拒绝：source_conflict")
                 continue
             final.append((name, cleaned))
         accepted_names = {name for name, _ in final}

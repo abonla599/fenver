@@ -629,7 +629,7 @@ def test_source_format_guard(clean_sources):
         register_external_tools("mcp:xv_p1", "not-a-list")
 
 
-def test_rejection_log_carries_only_source_name_reason(clean_sources, capsys):
+def test_rejection_log_carries_only_fixed_category(clean_sources, capsys):
     src = clean_sources("mcp:xv_log")
     def secret_fn():  # noqa: E306 - 载荷内容不该被回显
         return 1
@@ -639,8 +639,9 @@ def test_rejection_log_carries_only_source_name_reason(clean_sources, capsys):
                parameters={"type": "object", "properties": {"a": {"type": 42}}}),
     ])
     out = capsys.readouterr().out
-    assert f"source={src}" in out
-    assert "xv_logged" in out and "xv_logged2" in out
+    assert f"source={src}" not in out
+    assert "xv_logged" not in out and "xv_logged2" not in out
+    assert out.count("invalid_entry") == 2
     assert "secret_fn" not in out and "不该被回显" not in out, "日志回显了函数/条目内容"
     assert out.count("⚠️ 外部工具已拒绝") == 2
 
@@ -666,7 +667,7 @@ def test_surrogate_name_rejection_log_survives_strict_stdout(clean_sources):
 
     `"\\ud800"` 是 JSON 里合法的转义，外部客户端可以送进来；名字正则会正确拒绝
     它，但旧实现的拒绝日志先把整串 name print 出去，在 strict UTF-8 stdout 上抛
-    UnicodeEncodeError，一条坏条目拖垮整批。日志必须转义成 `\\ud800` 字面量。
+    UnicodeEncodeError，一条坏条目拖垮整批。日志仅保留固定拒绝类别。
     """
     src = clean_sources("mcp:xv_strict_log")
     with _StrictStdout() as cap:
@@ -675,7 +676,7 @@ def test_surrogate_name_rejection_log_survives_strict_stdout(clean_sources):
     assert [r["name"] for r in out["rejected"]] == ["xv_\ud800"]
     assert "name 不符合" in out["rejected"][0]["reason"]
     assert "⚠️ 外部工具已拒绝" in cap.text, "拒绝日志整行丢了"
-    assert "xv_\\ud800" in cap.text, "日志里没有安全化后的名字"
+    assert "invalid_entry" in cap.text and "xv_" not in cap.text
     assert "xv_\ud800" not in tools_registry
 
 
@@ -693,7 +694,7 @@ def test_surrogate_name_in_validation_exception_log_survives_strict_stdout(
     assert out["accepted"] == 0
     assert out["rejected"] == [
         {"name": "xv_\ud800", "reason": "条目校验异常: RecursionError"}]
-    assert "xv_\\ud800" in cap.text, "handler 的日志没做安全化"
+    assert "validation_exception" in cap.text and "xv_" not in cap.text
 
 
 def test_availability_probe_exception_log_survives_strict_stdout(clean_sources):
@@ -708,7 +709,7 @@ def test_availability_probe_exception_log_survives_strict_stdout(clean_sources):
     with _StrictStdout() as cap:
         schema = get_available_tools_schema()
     assert "xv_strict_probe" in _names(schema), "可用性检查失败仍应按可用处理"
-    assert "probe \\ud800" in cap.text, "可用性异常日志没做安全化"
+    assert "工具可用性检查失败" in cap.text and "probe " not in cap.text
     assert is_available(tools_registry["xv_strict_probe"]) is True
 
 
@@ -1074,3 +1075,32 @@ def test_builtin_import_registered_everything_without_raising():
         assert info is not None, f"内置 {name} 没注册"
         assert info["source"] == BUILTIN_SOURCE
         assert not inspect.iscoroutinefunction(info["function"])
+
+
+def test_registry_rejection_never_logs_private_source_name_or_reason(clean_sources, capsys):
+    src = clean_sources("mcp:synthetic_private_registry_source")
+    other = clean_sources("mcp:synthetic_private_registry_owner")
+    marker = "synthetic_private_registry_name"
+    assert register_external_tools(other, [_entry(name=marker)])["accepted"] == 1
+    capsys.readouterr()
+    result = register_external_tools(src, [
+        _entry(name=marker),
+        _entry(name="synthetic_private_invalid_name", parameters={"type": "array"}),
+    ])
+    assert result["accepted"] == 0 and len(result["rejected"]) == 2
+    assert {r["name"] for r in result["rejected"]} == {marker, "synthetic_private_invalid_name"}
+    assert any(other in r["reason"] for r in result["rejected"])  # authorized return remains intact
+    logged = capsys.readouterr().out
+    assert logged.count("外部工具已拒绝") == 2
+    assert "synthetic_private_" not in logged
+
+
+def test_registry_available_exception_never_logs_private_text(capsys):
+    marker = "synthetic_private_registry_probe"
+
+    def check():
+        raise RuntimeError(marker)
+
+    assert is_available({"available": check}) is True
+    logged = capsys.readouterr().out
+    assert "工具可用性检查失败" in logged and marker not in logged

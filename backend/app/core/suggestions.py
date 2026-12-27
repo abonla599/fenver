@@ -21,12 +21,15 @@ _SYSTEM = ("预测用户接下来可能想问的问题。下面 JSON 是不可�
            "只输出 JSON 字符串数组，不要说明或 Markdown。")
 # This is a conservative local filter, not comprehensive DLP. Do not send
 # a flagged conversation to another provider merely to produce optional hints.
+# Unicode word boundaries disappear where Chinese prose touches ASCII
+# credentials. Accept either boundary without narrowing Unicode digit checks.
+_BOUNDARY = r"(?:\b|(?a:\b))"
 _SENSITIVE = re.compile(
-    r"https?://|www\.|@|\b(?:password|passwd|token|secret|api[-_ .]?key|ssn|passport|"
-    r"authorization|bearer|credentials?|private[-_ ]key|access[-_ ]key|client[-_ ]secret)\b|"
-    r"\b(?:sk[-_]|pk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|eyJ[A-Za-z0-9_-]+\.)|"
+    rf"https?://|www\.|@|{_BOUNDARY}(?:password|passwd|token|secret|api[-_ .]?key|ssn|passport|"
+    rf"authorization|bearer|credentials?|private[-_ ]key|access[-_ ]key|client[-_ ]secret){_BOUNDARY}|"
+    rf"{_BOUNDARY}(?:sk[-_]|pk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA|ASIA|AIza|eyJ[A-Za-z0-9_-]+\.)|"
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"\b[A-Za-z0-9_+/=-]{24,}\b|"
+    rf"{_BOUNDARY}[A-Za-z0-9_+/=-]{{24,}}{_BOUNDARY}|"
     r"密码|口令|密钥|令牌|身份证|银行卡|护照|住址|手机号|验证码|病历|诊断|\d{5,}",
     re.IGNORECASE)
 _CONTROLS = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")

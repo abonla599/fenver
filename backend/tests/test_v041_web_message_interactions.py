@@ -200,7 +200,7 @@ const API={getSession:async()=>({messages:[remote]})};
 
 def test_full_history_put_preserves_distinct_refs_without_sending_metadata(tmp_path):
     app = (STATIC / "app.js").read_text(encoding="utf-8")
-    helpers = app[app.index("function hasUnconfirmedReply("):app.index("function messageMeta(")]
+    helpers = app[app.index("let messageViewEpoch ="):app.index("function messageMeta(")]
     put = app[app.index("async function replaceMessages("):app.index("/* ---------------- 发送与流式")]
     send = app[app.index("async function send(text)"):app.index("/* 触屏那一侧")]
     tools = app[app.index("async function onTool("):app.index("async function streamInto(")]
@@ -213,12 +213,11 @@ const old={role:'assistant',content:'legacy',message_id:'id'};
 const state={messages:[first,second,old],pending:[],streaming:false};
 const calls=[],statuses=[];
 const setStatus=(text,error)=>statuses.push([text,error]);
-const API={replaceMessages:async(sid,payload)=>calls.push({sid,payload})};
+const API={replaceMessages:async(sid,payload,baseRevision)=>calls.push({sid,payload,baseRevision})};
 const needsAuth=()=>false;
-const messageScope=()=>({sid:pref.sessionId});
-const sameMessageScope=()=>true;
 """ + helpers + put + send + tools + """
 (async()=>{
+ rememberHistoryRevision(messageScope(),state.messages,{messages:state.messages,historyRevision:"a".repeat(64)});
  assert.equal(await replaceMessages(state.messages),true);
  assert.deepEqual(calls[0].payload,[
    {role:'user',content:'same',message_ref:'a'},
@@ -231,6 +230,7 @@ const sameMessageScope=()=>true;
  assert.equal(edited.reply_to,null);
  assert.equal(edited.reply_pending,false);
  assert.equal(second.message_ref,'b');
+ rememberHistoryRevision(messageScope(),state.messages,{messages:state.messages,historyRevision:"b".repeat(64)});
  await replaceMessages([first,edited]);
  assert.deepEqual(calls[1].payload,[{role:'user',content:'same',message_ref:'a'},{role:'user',content:'new'}]);
  // Unconfirmed quote cannot be removed through a subset PUT, queued send or old action callback.
@@ -252,6 +252,7 @@ const sameMessageScope=()=>true;
  assert.ok(statuses.some(s=>s[0].includes('尚未确认')));
  // A canonical reload clears unresolved state; normal operations are again possible.
  state.messages=[first,old];
+ rememberHistoryRevision(messageScope(),state.messages,{messages:state.messages,historyRevision:"a".repeat(64)});
  assert.equal(await replaceMessages(state.messages),true);
 })().catch(e=>{console.error(e);process.exit(1)});
 """)

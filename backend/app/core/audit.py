@@ -159,9 +159,10 @@ def log(actor, action, target=None, before=None, after=None, detail=""):
             f.write(line + "\n")
             f.flush()
             os.fsync(f.fileno())
-    except Exception as e:                     # noqa: BLE001 - 审计不许把被审计的动作带崩
+    except Exception:                          # noqa: BLE001 - 审计不许把被审计的动作带崩
         try:
-            print(f"[audit] 一条审计没能落盘（{action}）：{e}", file=sys.stderr)
+            # The audit action and exception may include private content.
+            print("[audit] 一条审计没能落盘", file=sys.stderr)
         except Exception:                       # noqa: BLE001 - stderr 都没了就只能沉默
             pass
     return rec
