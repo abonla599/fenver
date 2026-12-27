@@ -74,6 +74,21 @@ def test_followups_only_for_canonical_completed_turn():
         assert predicate in gate
 
 
+def test_reopened_server_events_cannot_become_ordinary_followup_context():
+    # Reopen and conflict recovery pass the literal latest canonical row,
+    # including task results and automation notices. The coordinator must
+    # enforce ordinary-turn eligibility, not merely assistant role.
+    assert "followUps.recordReopened(id, ticket.epoch, messages.lastOrNull())" in UI
+    assert "followUps.recordReopened(sid, conflict.epoch, messages.lastOrNull())" in UI
+    final = COORDINATOR.split("fun finalAssistant(", 1)[1].split("fun finalUser(", 1)[0]
+    user = COORDINATOR.split("fun finalUser(", 1)[1].split("fun modelKey(", 1)[0]
+    model = COORDINATOR.split("fun modelKey(", 1)[1].split("/**", 1)[0]
+    assert "!it.isServerEvent" in final
+    assert "!finalAssistant.isServerEvent" in user
+    assert 'it.role == "user" && !it.transient && !it.isServerEvent' in user
+    assert "candidate.isServerEvent" in model
+
+
 def test_local_suggestions_are_contextual_and_compact_taps_only_fill():
     assert "localTurnFollowUps(finalUser.content, finalAssistant.content, finalAssistant.localId)" in UI
     starters = DECK.split("val quickPrompts = remember", 1)[1].split("fun publishBoundary()", 1)[0]
