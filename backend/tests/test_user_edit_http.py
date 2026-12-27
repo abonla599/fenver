@@ -55,7 +55,21 @@ def registered_edit(client, monkeypatch, tmp_path):
         ar._CHATS.clear()
 
 
-def test_edit_declares_proven_pair_and_replaces_both_atomically_no_rebill(client, registered_edit, sessions, upstream, clean_usage):
+@pytest.fixture
+def alternate_default(monkeypatch):
+    """Emulate other tests or a user selecting a different valid provider."""
+    store = main.provider_store
+    original = store.get("fake-model")
+    assert original is not None
+    other = {**original, "id": "synthetic-alt-edit-model", "model": "alt-edit-chat",
+             "is_default": False}
+    monkeypatch.setattr(store, "_items", [*store._items, other])
+    monkeypatch.setattr(store, "_prefs", {**store._prefs, OWNER: other["id"]})
+    assert store.default_for(OWNER)["id"] == other["id"]
+    return other["id"]
+
+
+def test_edit_declares_proven_pair_and_replaces_both_atomically_no_rebill(client, registered_edit, sessions, upstream, clean_usage, alternate_default):
     sid, calls, builds = seed(client, sessions, upstream, [_chunk("new answer"), stop(), _usage_chunk()])
     before = rows(sessions,sid)
     body = req(client,sid,sessions)
@@ -74,6 +88,7 @@ def test_edit_declares_proven_pair_and_replaces_both_atomically_no_rebill(client
     assert new[1]["message_id"]!=before[1]["message_id"] and ORDINARY_REPLAY_CONTEXT in new[1]
     assert len(calls.calls)==2 and calls.calls[-1]["messages"]==[{"role":"user","content":"edited question"}]
     assert builds==[{},{"max_retries":0}] and _usage_row(OWNER)["calls"]==2
+    assert _usage_row(OWNER, alternate_default) is None
     assert frames(client.post(path(sid)+"/stream",headers=HEADERS,json=body))[-1]["run_id"]==saved.run_id
     assert frames(client.post(path(sid)+"/stream",headers={**HEADERS,"Last-Event-ID":f"{saved.run_id}:1"},json=body))[-1]["status"]=="completed"
     assert client.post(path(sid)+"/stream",headers=HEADERS,json={**body,"content":"different"}).status_code==409
@@ -167,7 +182,7 @@ def test_two_row_failure_or_cancel_preserves_existing_history(client, registered
     assert len(calls.calls)==2
 
 
-def test_simultaneous_identical_edit_claim_dispatches_once(client, registered_edit,sessions,upstream,clean_usage,monkeypatch):
+def test_simultaneous_identical_edit_claim_dispatches_once(client, registered_edit,sessions,upstream,clean_usage,monkeypatch,alternate_default):
     sid,calls,_=seed(client,sessions,upstream,[_chunk("new"),stop(),_usage_chunk()])
     body=req(client,sid,sessions);gate=Barrier(2)
     original=main._prepare_chat
@@ -178,6 +193,7 @@ def test_simultaneous_identical_edit_claim_dispatches_once(client, registered_ed
         results=list(pool.map(lambda _:frames(client.post(path(sid)+"/stream",headers=HEADERS,json=body)),range(2)))
     assert {r[-1]["run_id"] for r in results}=={receipt(sessions,sid,body).run_id}
     assert len(calls.calls)==2 and _usage_row(OWNER)["calls"]==2
+    assert _usage_row(OWNER, alternate_default) is None
 
 
 @pytest.mark.parametrize("dependency",["task","plan","result"])

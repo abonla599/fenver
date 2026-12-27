@@ -93,9 +93,11 @@ def seed(client, store, upstream, *more, owner=OWNER, headers=HEADERS, messages=
     calls, builds = upstream([[_chunk("original"), stop(), _usage_chunk()], *more])
     sid = client.post("/v1/sessions", headers=headers).json()["session_id"]
     result = frames(client.post("/v1/chat/stream", headers=headers,
-        json={"session_id": sid, "messages": messages or [{"role": "user", "content": "question"}]}))
+        json={"session_id": sid, "provider": "fake-model",
+              "messages": messages or [{"role": "user", "content": "question"}]}))
     assert result[-1]["status"] == "completed"
     assert len(calls.calls) == 1
+    assert rows(store, sid, owner)[-2]["source_provider_id"] == "fake-model"
     return sid, calls, builds
 
 
