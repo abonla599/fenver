@@ -6063,6 +6063,10 @@ document.addEventListener("visibilitychange", () => {
 // A translated drawer can still receive Tab. Only isolate the chat while
 // the drawer overlays it, never beside the persistent desktop navigation.
 const sidebarQuery = window.matchMedia?.("(max-width: 860px)");
+// Programmatic focus inherits the last keyboard modality in Chromium/WebKit.
+// Only move/restore focus for keyboard or assistive-technology activation.
+let sidebarKeyboardNavigation = true;
+let sidebarPointerOpening = false;
 function syncSidebarFocus() {
   if (!sidebarQuery) return;
   const drawer = sidebarQuery.matches;
@@ -6073,22 +6077,30 @@ function syncSidebarFocus() {
   $("openSidebar").setAttribute("aria-expanded", String(open));
   if (!drawer && open) closeSidebar();
 }
-function openSidebar() {
+function openSidebar(event) {
+  sidebarKeyboardNavigation = !sidebarPointerOpening && !(event?.detail > 0);
+  sidebarPointerOpening = false;
   $("sidebar").classList.add("open"); $("backdrop").classList.add("show");
   Layers.open("sidebar", hideSidebar);
   syncSidebarFocus();
-  $("closeSidebar").focus({preventScroll: true});
+  if (sidebarKeyboardNavigation) $("closeSidebar").focus({preventScroll: true});
+  else if (document.activeElement === $("openSidebar")) $("openSidebar").blur();
   /* 他点名的补弹时机：首屏那一弹可能被登录层盖住（.auth 的 z 更高），也可能他正忙着
      打字直接划走了。拉开侧栏是一个"在看界面"的时刻，此时只要内存里已知有新版就再给一次
      机会——注意是 reoffer 而不是 maybeAsk：这里绝不发请求，☰ 一晚上按十次也不多出一次网络。 */
   reofferUpdate();
 }
 function hideSidebar() {
-  const restore = $("sidebar").contains(document.activeElement);
+  const active = document.activeElement;
+  const inSidebar = $("sidebar").contains(active);
+  const restore = inSidebar || active === document.body;
+  // Tapping the close button or backdrop must not recreate a keyboard ring.
+  if (!sidebarKeyboardNavigation && inSidebar) active.blur();
   $("sidebar").classList.remove("open");
   $("backdrop").classList.remove("show");
   syncSidebarFocus();
-  if (restore) $("openSidebar").focus({preventScroll: true});
+  if (sidebarKeyboardNavigation && restore && sidebarQuery?.matches)
+    $("openSidebar").focus({preventScroll: true});
 }
 function closeSidebar() { Layers.close("sidebar"); }
 
@@ -6297,6 +6309,17 @@ function bind() {
   initializePageModules();
   syncSidebarFocus();
   sidebarQuery?.addEventListener?.("change", syncSidebarFocus);
+  $("openSidebar").addEventListener("pointerdown", () => { sidebarPointerOpening = true; });
+  $("openSidebar").addEventListener("pointercancel", () => { sidebarPointerOpening = false; });
+  // The user may switch between touch and a hardware keyboard while the drawer
+  // is open. Observe the actual input without globally suppressing focus-visible.
+  document.addEventListener("pointerdown", () => {
+    if ($("sidebar").classList.contains("open")) sidebarKeyboardNavigation = false;
+  }, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.target === $("openSidebar")) sidebarPointerOpening = false;
+    if ($("sidebar").classList.contains("open")) sidebarKeyboardNavigation = true;
+  }, true);
   $("openSidebar").onclick = openSidebar;
   $("closeSidebar").onclick = closeSidebar;
   $("backdrop").onclick = closeSidebar;

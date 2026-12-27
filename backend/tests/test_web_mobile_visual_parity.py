@@ -731,6 +731,19 @@ def check_navigation(page, width, expect):
         page.locator("#backdrop").tap(position={"x": width - 8, "y": 80})
         expect(opener).to_have_attribute("aria-expanded", "false")
         expect(opener).to_have_css("outline-style", "none")
+        # Switching from a touch-open drawer to the hardware Escape key must
+        # still restore a visible keyboard target rather than lose focus.
+        opener.tap()
+        expect(opener).to_have_attribute("aria-expanded", "true")
+        page.keyboard.press("Escape")
+        expect(opener).to_be_focused()
+        expect(opener).to_have_attribute("aria-expanded", "false")
+        expect(opener).to_have_css("outline-style", "solid")
+        # Capture ordinary mobile interaction, not the keyboard test state.
+        opener.tap()
+        page.locator("#closeSidebar").tap()
+        expect(opener).to_have_attribute("aria-expanded", "false")
+        expect(opener).to_have_css("outline-style", "none")
     else:
         expect(opener).to_be_hidden()
         page.evaluate("""() => {
