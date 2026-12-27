@@ -34,14 +34,23 @@ def test_readme_matches_natural_conversation_and_paired_release():
     readme = (ROOT / 'README.md').read_text(encoding='utf-8')
     assert '**0.43.0**' in readme and '**0.44.0**' in readme
     assert '0.43.0（当前正式版）' not in readme
-    assert '0.44.0（候选，尚未发布）' not in readme
     assert '正式安装包及已发布功能以 [Releases]' in readme
     assert '取消独立排队面板' in readme and '普通对话气泡' in readme
     assert '用户可主动选择任务补充要求' in readme
     assert '待发送消息排序' not in readme and '接力与返回输入框编辑' not in readme
     assert '不等同于系统推送' in readme
     note = (ROOT / 'docs/releases/v0.44.0.md').read_text(encoding='utf-8')
-    assert '安装状态以正式发布清单为准' in note
+    # Candidate notes and the README must agree. Do not let an unpublished
+    # version present itself as installed, or retain a draft label at release.
+    if '<!-- publication: draft -->' in note:
+        assert '**0.44.0**（候选，尚未正式发布）拟优化' in readme
+        assert '[0.44 候选更新说明]' in readme
+        assert '候选草稿（未发布、不可安装）' in note
+        assert '安装状态以正式发布清单为准' in note
+    else:
+        assert '**0.44.0**（候选' not in readme
+        assert '[0.44 候选更新说明]' not in readme
+        assert '候选草稿（未发布、不可安装）' not in note
     assert '候选说明（尚未发布）' not in note
     assert '已准入或在途的请求不能保证撤回' in note
     assert '移除本机账号需确认具体账号' in note and '不删除服务器账号' in note

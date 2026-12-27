@@ -1,44 +1,31 @@
-# android-native — 混合 App 原生工程（主体原生 + 少量 WebView）
+# android-native — Fenver Android 原生客户端
 
-Kotlin + Jetpack Compose 编写的 Android 客户端，与既有资产的关系：
+本工程使用 Kotlin 和 Jetpack Compose。0.43.0 正式版安装包是原生客户端，不是旧 WebView 壳；浏览器网页版位于 `backend/app/web/static`，仍独立提供服务。普通用户安装与自部署连接步骤见[安装指南](../docs/INSTALL.md)。
 
-| 形态 | 位置 | 说明 |
-|------|------|------|
-| 浏览器网页版 | `backend/app/web/static` | 原样保留，不受本工程影响 |
-| WebView 壳 App | ~~`android/`~~ | 旧形态；2026-09-25 起不再发布，2026-10-08 源码从仓库删除 |
-| **混合 App（本工程）** | `android-native/` | 主体界面原生，仅"设置与管理"一页内嵌 WebView 复用 Web 前端 |
+## 界面与功能
 
-## 界面构成（主体原生）
+- 登录、注册、找回密码；会话列表、新建与删除会话。
+- 流式对话、主动停止、模型选择、答复反馈、过程面板、图片与文件附件、拍照和语音输入。
+- 原生设置、账户切换、模型服务、长期记忆、日程、本机提醒及会话导出。服务端能力和账号权限仍以所连接服务的配置为准。
+- 0.43.0 的「查找已选文件」：主动通过系统选择器选取并确认一个文件后，在本机按文件名片段或末尾字核对名称、声明类型和大小。不扫描其他文件、不读正文、不上传文件内容，也不保存授权。不同于普通附件上传。
+- 本地提醒需要通知权限；关闭通知或对应通知渠道时不能正常收到提醒。未授予精准闹钟权限则使用非精准排期，可能延迟。
 
-- 登录 / 注册 / 找回密码（三题与后端 `RECOVERY_QUESTIONS` 同源）
-- 会话列表：新建、删除（长按）
-- 聊天：`/v1/chat/stream` 流式渲染、停止、失败回退非流式、图片附件上传、
-  模型下拉（`/v1/models`，默认取服务端 `default`）、答复反馈（`/v1/feedback`）、
-  过程面板（v0.29：思考/工具调用/搜索命中实时可见，流式展开、落定折叠，
-  重开会话按服务端落盘的 `trace` 回放）
-- 我的记忆：列表 / 搜索 / 添加 / 删除
-- 网页版·设置与管理（唯一的 WebView 页）：加载 `/app/`，用原生持有的 Bearer
-  令牌调 `/v1/auth/adopt` 换取 httpOnly 会话 Cookie 后重载——模型服务配置、
-  管理面等复杂表单零重写复用 Web 实现
+本版不提供系统分享接收、桌面小组件、跨应用后台扫描或自动代办。开发中的功能不得作为正式版能力宣传。
 
 ## 凭据与网络
 
-- 只用 `Authorization: Bearer`（头凭据），不依赖 Cookie、无需 CSRF 头；
-  令牌存本机私有 SharedPreferences。
-- 服务地址默认 `BuildConfig.DEFAULT_BASE_URL`（与壳同源主机名），登录页可改。
-- 与后端契约逐字对齐：SSE 帧 `data: {json}\n\n`（唯一真源
-  `backend/app/core/stream_events.py`），v0.29 起共八类：
-  `start` / `thinking` / `tool_call` / `tool_result` / `search` / `content` /
-  `done`（含可选 `trace` 步序）/ `error`；认不出的帧静默兼容、不崩（老包保命条款）。
-  整份历史回写 `PUT /v1/sessions/{id}/messages` 必须带 `trace`，否则每次保存都抹平过程留痕。
+- Android 请求使用 `Authorization: Bearer`。会话令牌及设备续期凭据在 `SecretStore.kt` 的 Android 加密存储中保存，不回退到普通明文 SharedPreferences；加密存储不可用时，相关凭据不落盘，必要时重新登录。
+- 服务地址默认由 `BuildConfig.DEFAULT_BASE_URL` 指定；0.43 正式客户端的登录页仅在网络不可达时显示服务地址修正入口，测试包的服务地址固定。自部署请使用可信 HTTPS 地址或先通过浏览器访问自己的服务，勿关闭鉴权。
+- 聊天使用 `/v1/chat/stream`；实际 SSE 帧结构以 `backend/app/core/stream_events.py` 和服务端入口为准。模型选择、过程留痕、会话读取和历史更新需与对应版本的服务端契约一致。普通附件上传会将相应数据发送给连接的服务端；外部模型、嵌入及搜索服务的数据流见[隐私说明](https://ai.fenever.xyz/site/privacy.html)。
 
-## 构建
+## 开发与构建
 
-本机无 Android SDK（与壳同一策略）：推分支由 CI
-（`.github/workflows/build-native-apk.yml`，Gradle 8.7 + runner 自带 SDK）出
-debug APK；release 签名沿用壳的 `APK_KEYSTORE*` 环境变量约定，但
-applicationId 为 `xyz.fenever.assistant.native`，与壳可并存安装。
+- 正式 0.43.0：`versionName` 为 `0.43.0`、`versionCode` 为 83，`applicationId` 为 `xyz.fenever.assistant.native`。实际配置以 `app/build.gradle` 为准。
+- 开发环境需 JDK 17、Gradle 8.7 与 Android SDK（当前编译 SDK 34、最低 SDK 24）；现有 Android CI 工作流为 `.github/workflows/build-native-apk.yml`。本地构建示例：
 
-```
-gradle -p android-native assembleDebug   # CI 内执行
-```
+  ```bash
+  gradle -p android-native :app:assembleDebug
+  ```
+
+- 正式发布签名由既定发布流程管理；不得提交签名密钥、运行时密钥或真实用户数据。独立 debug/测试包不是正式升级包，不能混用正式数据源或签名。实际正式发布须通过构建、测试及发版验收。
+- 正式本机版本见应用内「设置 → 关于 → 版本」；应用静默检查更新，发现新版时才提供更新按钮。

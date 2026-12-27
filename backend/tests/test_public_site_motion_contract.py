@@ -32,12 +32,14 @@ def test_site_has_no_scroll_animation_work():
     assert "prefers-reduced-motion: reduce" in CSS
 
 
-def test_android_panel_ends_cleanly_and_privacy_is_only_linked_from_footer():
+def test_android_panel_ends_cleanly_and_privacy_is_linked_from_faq_and_footer():
     page = (SITE / "index.html").read_text(encoding="utf-8")
     assert ".landing .mobile-list li:last-child { border-bottom: 0; padding-bottom: 0; }" in CSS
     assert re.search(r"\.landing #not-now \{[^}]*margin-top:[^}]*border-top: 0;", CSS)
     assert 'id="different"' not in page
-    assert page.count('href="/site/privacy.html"') == 1
+    assert page.count('href="/site/privacy.html"') == 2
+    faq = page.split("谁能看到我的数据？", 1)[1].split("</details>", 1)[0]
+    assert 'href="/site/privacy.html"' in faq
     assert 'href="/site/privacy.html"' in page.split("<footer", 1)[1]
 
 
