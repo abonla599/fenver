@@ -349,7 +349,8 @@ const API = (() => {
     const deviceContext = path === "/v1/device/context" && (method === "GET" || method === "DELETE");
     // The Cookie may have changed in another tab. A new Web request must carry
     // the authenticated owner's captured scope; never omit it on a retry.
-    if (deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
+    const ownerBound = deviceContext || expectedOwner !== undefined;
+    if (ownerBound && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
@@ -358,19 +359,19 @@ const API = (() => {
       res = await fetch(path, {
         method,
         signal,
-        ...(scopedWrite || deviceContext ? { redirect: "error" } : {}),
-        ...(deviceContext ? { cache: "no-store" } : {}),
+        ...(scopedWrite || ownerBound ? { redirect: "error" } : {}),
+        ...(ownerBound ? { cache: "no-store" } : {}),
         credentials: "same-origin",
         headers: {
           ...(body ? { "Content-Type": "application/json" } : {}),
           ...authHeaders(),
           ...csrfHeaders(method),
-          ...(deviceContext ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
+          ...(ownerBound ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
       });
     } catch (e) { NetMinder.note(e); throw e; }
-    if (res.status === 428 && !scopedWrite && !deviceContext) {
+    if (res.status === 428 && !scopedWrite && !ownerBound) {
       if (reauthTried) throw await parseError(res);
       const pw = await askAdminReauth();
       if (!pw) throw new Error("已取消二次验证");
@@ -390,7 +391,7 @@ const API = (() => {
       }
       return request(path, { method, body, signal }, healed, true);
     }
-    if (res.status === 401 && !scopedWrite && !deviceContext && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
+    if (res.status === 401 && !scopedWrite && !ownerBound && !healed && !HEAL_EXEMPT_PATHS.has(path)) {
       /* 绝对上限到点的那一次 401：先试阶梯第三层，成了就把原来这一枪原样重打一次。
        * `healed` 是递归闸门——重打那一枪再 401 就照老路抛给 needsAuth 落登录页，
        * 一次失败最多两发请求，绝不在这条缝里循环。 */
@@ -611,9 +612,14 @@ const API = (() => {
    * 且 opts.onEvent 也算同一条缝（与 onStatus/onRun 那一组同风格），界面两种挂法都行。
    */
   async function streamChat(opts, onChunk, onEvent) {
-    const scopedQuote = typeof opts.replyTo === "string" && !!opts.replyTo;
+    const scopedQuote = opts.expectedOwner !== undefined || typeof opts.replyTo === "string" && !!opts.replyTo;
     const open = async (lastEventId) => {
       const headers = { "Content-Type": "application/json", ...authHeaders(), ...csrfHeaders("POST") };
+      if (opts.expectedOwner !== undefined) {
+        if (typeof opts.expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(opts.expectedOwner))
+          throw Object.assign(new Error("无法确认当前账号身份"),{status:409});
+        headers["X-Fenver-Expected-Owner"] = opts.expectedOwner;
+      }
       if (lastEventId) headers["Last-Event-ID"] = lastEventId;   // 续播凭据：<run_id>:<seq>
       const body = {
         model: opts.model, provider: opts.provider, messages: opts.messages,
@@ -677,12 +683,15 @@ const API = (() => {
     return URL.createObjectURL(await res.blob());
   }
 
-  async function upload(file) {
+  async function upload(file, { expectedOwner, signal } = {}) {
+    if (expectedOwner !== undefined && (typeof expectedOwner !== "string" ||
+        !expectedOwner.trim() || expectedOwner !== expectedOwner.trim())) throw new Error("附件所属账号未确认");
     const fd = new FormData();
     fd.append("file", file, file.name);
     const res = await fetch("/v1/uploads", {
-      method: "POST", body: fd, credentials: "same-origin",
-      headers: { ...authHeaders(), ...csrfHeaders("POST") },
+      method: "POST", body: fd, credentials: "same-origin", redirect: "error", signal,
+      headers: { ...authHeaders(), ...csrfHeaders("POST"),
+        ...(expectedOwner === undefined ? {} : { "X-Fenver-Expected-Owner": expectedOwner }) },
     });
     if (!res.ok) throw await parseError(res);   // 不设 Content-Type，交给浏览器带 boundary
     return res.json();
@@ -789,23 +798,23 @@ const API = (() => {
     deviceContextStatus: (expectedOwner) => request("/v1/device/context", { expectedOwner }),
     revokeDeviceContext: (expectedOwner) => request("/v1/device/context", { method: "DELETE", expectedOwner }),
 
-    createSession: (model) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST" }),
-    listSessions: () => request("/v1/sessions"),
-    getSession: (id) => request("/v1/sessions/" + encodeURIComponent(id)),
-    setMessageReaction: (sid, ref, emoji) => request(
+    createSession: (model, expectedOwner) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST", expectedOwner }),
+    listSessions: expectedOwner => request("/v1/sessions", { expectedOwner }),
+    getSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { expectedOwner }),
+    setMessageReaction: (sid, ref, emoji, expectedOwner) => request(
       `/v1/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(ref)}/reaction`,
-      { method: "PUT", body: { emoji } }),
-    deleteSession: (id) => request("/v1/sessions/" + encodeURIComponent(id), { method: "DELETE" }),
+      { method: "PUT", expectedOwner, body: { emoji } }),
+    deleteSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { method: "DELETE", expectedOwner }),
     /* 导出：换一张一次性下载票据。壳里的 WebView 收不到 blob 下载、也不会给下载
        请求带 Authorization，所以文件必须由服务端给一个真实的 https 链接。 */
     exportTicket: (id) => request(`/v1/sessions/${encodeURIComponent(id)}/export-ticket`, { method: "POST" }),
-    replaceMessages: (id, messages) =>
-      request("/v1/sessions/" + encodeURIComponent(id) + "/messages", { method: "PUT", body: { messages } }),
+    replaceMessages: (id, messages, expectedOwner) =>
+      request("/v1/sessions/" + encodeURIComponent(id) + "/messages", { method: "PUT", expectedOwner, body: { messages } }),
     chat: (payload) => request("/v1/chat", { method: "POST", body: payload }),
     // v0.40 自动压缩：把一段对话压成前情摘要。**不是** chat 的别名——
     // /v1/chat 有 session_id 就往会话历史里落两条消息，而这个动作必须无副作用：
     // 摘要请求本身不该变成用户"说过的话"。判据见 main.py 的 chat_summarize。
-    summarize: (payload) => request("/v1/chat/summarize", { method: "POST", body: payload }),
+    summarize: (payload, expectedOwner) => request("/v1/chat/summarize", { method: "POST", body: payload, expectedOwner }),
     streamChat,
     /* "停止"是一个显式动作，不再只是关页面的副作用：带 run_id 打服务端取消，翻标志、
      * 尽力当场关上游、下一个付费轮不发生（见 core/stream_runs.py + main.py 的 cancel 端点）。

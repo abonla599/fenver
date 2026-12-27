@@ -293,7 +293,8 @@ def test_relay_queue_ui_and_auto_send_guards():
     assert 'id="queuePauseBtn"' in html
     composer = html[html.index('class="composer"'):html.index('id="chatForm"')]
     assert 'id="queueStrip"' in composer, "排队条没放输入卡上方"
-    send = _function_body(js, "send")
+    assert "sendComposerIntent(text, null)" in _function_body(js, "send")
+    send = _function_body(js, "sendComposerIntent")
     assert "enqueueQueueItem(" in send and "已加入接力队列" in send, \
         "忙时发送没有入队"
     assert "return false" in send and "return true" in send, \
@@ -302,7 +303,8 @@ def test_relay_queue_ui_and_auto_send_guards():
     assert "canRelay(" in relay, "自动接力没有会话/前台/暂停闸"
     assert "setTimeout(" in relay, "自动接力没有给落定一拍留时间"
     assert "finishQueueItem(" in relay, "发送中条目没有释放"
-    assert "started === false" in relay, "自动接力发送失败没有把条目放回队列"
+    dispatch = _function_body(js, "dispatchQueued")
+    assert "dispatchQueued(" in relay and "if (!started) restoreQueuedIntent(" in dispatch, "自动接力发送失败没有把条目放回队列"
     assert "relayImageBlocked(" in relay, "自动接力缺视觉闸：带图条目会打到非视觉模型"
     assert "resetQueuesForIdentity()" in _function_body(js, "resetViewForIdentity"), \
         "换身份没清队列"
@@ -326,7 +328,7 @@ def test_relay_queue_ui_and_auto_send_guards():
     assert re.search(r"\bresumed\b", rs), "断线取回/cannot_resume 没算非正常结束"
     assert "function clearQueue(" in js, "接口要求的 clearQueue() 不存在"
     # 插话发送失败同样回队暂停（streamInto 的 forceNext 分支）。
-    assert "started === false" in into, "forceNext 发送失败没有回队"
+    assert "dispatchQueued(" in into and "restoreQueuedIntent(" in dispatch, "forceNext 发送失败没有回队"
 
 
 # ---------------- Task 5 Fix Round 1：插话视觉闸 + forceNext 悬空回队 ----------------
@@ -344,18 +346,20 @@ def test_shownow_vision_gate_and_force_next_requeue_guards():
     show = _function_body(js, "queueShowNow")
     assert "relayImageBlocked(" in show, \
         "queueShowNow 缺视觉闸：无在途流时带图条目会直发非视觉模型"
-    assert show.index("relayImageBlocked(") < show.index("send("), \
+    assert show.index("relayImageBlocked(") < show.index("dispatchQueued("), \
         "queueShowNow 的视觉闸判在 send 之后：拦不住直发"
     assert "putBackQueueItem(" in show, "插话被视觉闸拦下时条目没有放回队列并暂停"
-    assert ".catch(" in show, "queueShowNow 直发链没有 catch：异常会静默吞掉条目"
+    dispatch = _function_body(js, "dispatchQueued")
+    assert ".catch(" in dispatch and "restoreQueuedIntent(" in dispatch
+    assert "dispatchQueued(" in show, "queueShowNow 直发链没有 catch：异常会静默吞掉条目"
     # ②forceNext 失配回队：streamInto 里必须引用 forceNext.sid 作回队桶键、经 queueFor 落桶。
     into = _function_body(js, "streamInto")
     assert "requeueForceNext(" in into, "streamInto 没有过期 forceNext 的回队闸"
     assert "forceNext.sid" in into and "queueFor(" in into, \
         "forceNext 失配分支没有按 forceNext.sid 经 queueFor( 回队"
-    assert ".catch(" in into, "forceNext 发送链没有 catch：异常留下悬空条目"
+    assert "dispatchQueued(" in into, "forceNext 发送链没有 catch：异常留下悬空条目"
     relay = _function_body(js, "maybeRelay")
-    assert ".catch(" in relay, "maybeRelay 发送链没有 catch：异常悬挂 sendingId"
+    assert "dispatchQueued(" in relay and ".finally(" in relay, "maybeRelay 发送链没有 catch：异常悬挂 sendingId"
     # ③待发计数对读屏可播报。
     assert re.search(r'id="queueCount"[^>]*aria-live="polite"', html), \
         "#queueCount 没有 aria-live=\"polite\"：待发条数变化不会播报"

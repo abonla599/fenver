@@ -190,6 +190,7 @@ from app.web.web_router import mount_admin, mount_pwa
 # ---------- 创建 FastAPI 应用 ----------
 # 身份与文档开关的规则都在 app/core/authz.py，这里只负责装上。
 # 模式仍由 authz 现读 env：本模块不自带 AUTH_MODE 默认值，免得两处默认不一致。
+from app.session.session_router import check_expected_owner
 from app.core.authz import (_auth_mode, CurrentPrincipal, docs_kwargs_for_mode,
                             install_auth, Principal, RequireAdmin,
                             RequireAdminReauth)
@@ -857,6 +858,7 @@ def _private_screen_chat(request: ChatRequest, http: Request, principal: Princip
 
 @app.post("/v1/chat")
 def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrincipal):
+    check_expected_owner(http, principal)
     if request.device_context_ref is not None:
         return _private_screen_chat(request, http, principal)
     quote = _resolve_reply(request, principal)
@@ -925,6 +927,7 @@ def chat_summarize(request: ChatRequest, http: Request, principal: Principal = C
     它只回答一段文本。调用方（app.js 的 compactWithModel）对任何非 2xx 都退回
     本地抽取式摘要，所以这里的失败路径不需要对用户说人话——它永远不会被看见。
     """
+    check_expected_owner(http, principal)
     if request.device_context_ref is not None:
         raise HTTPException(400, private_screen_turn.SCREEN_UNSUPPORTED)
     if request.reply_to is not None:
@@ -964,6 +967,7 @@ class SuggestionsRequest(BaseModel):
 @app.post("/v1/chat/suggestions")
 def chat_suggestions(request: SuggestionsRequest, http: Request,
                      principal: Principal = CurrentPrincipal):
+    check_expected_owner(http, principal)
     empty = {"suggestions": [], "source": "none"}
     if request.session_id is None:
         return empty
@@ -1225,13 +1229,14 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     # Until the owner-only private stream lifecycle is implemented, refuse
     # screen references even on Last-Event-ID replay. Never silently ignore a
     # reference or start a model call that could expose screen-derived frames.
+    owner_bound = check_expected_owner(http, principal)
     if request.device_context_ref is not None:
         raise HTTPException(400, private_screen_turn.SCREEN_UNSUPPORTED)
     raw = http.headers.get("last-event-id")
     if raw:
         run_id, cursor = _parse_last_event_id(raw)
         run = stream_runs.get_run(run_id) if run_id else None
-        mine = run is not None and (principal.role == "admin"
+        mine = run is not None and ((not owner_bound and principal.role == "admin")
                                     or run.user_id == principal.user_id)
         # 三类"续播不了"合成一句话（CANNOT_RESUME 常量）：拿 410 探 run_id
         # 存在与否，得到的信息量为零。admin 可跨属主续播，与任务面同权同形。
@@ -1952,11 +1957,12 @@ def search_source_proxy(req: SearchProxyRequest, http: Request,
 
 # ---------- 附件上传 ----------
 @app.post("/v1/uploads")
-def upload_attachment(file: UploadFile = File(...),
+def upload_attachment(http: Request, file: UploadFile = File(...),
                             principal: Principal = CurrentPrincipal):
     # 先读满硬上限+1 字节再判，而不是裸 read() 全量进内存：save() 的分档体积校验
     # 在拿到完整 blob 之后才跑，挡不住"先把你内存打爆"。read(n) 对 SpooledTemporaryFile
     # 只多要一字节用于判超限，正常文件行为与原来逐字节一致。
+    check_expected_owner(http, principal)
     blob = file.file.read(MAX_UPLOAD_BYTES + 1)
     if len(blob) > MAX_UPLOAD_BYTES:
         raise HTTPException(

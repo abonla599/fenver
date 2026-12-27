@@ -668,7 +668,7 @@ def test_success_erases_the_stale_red_line():
     """
     js = _js()
     who = _function_body(js, "loadWho")
-    assert re.search(r'state\.me = await API\.me\(\);\s*setStatus\(""\);', who), \
+    assert re.search(r'const me = await API\.me\(\);\s*if \(generation !== state\.composerAuthGeneration\) return null;\s*state\.me = me;\s*setStatus\(""\);', who), \
         "认出人之后没人擦那句红的"
     models = _function_body(js, "loadModels")
     assert re.search(r'\}\s*else\s*\{\s*setStatus\(""\);', models), \
@@ -814,7 +814,9 @@ def test_switching_clears_the_view_before_it_refills_it():
     assert "loadWho()" not in sw, "switchTo 还想静默自取身份：它手里已经没有能换会话的东西"
     assert 'showAuth("login")' in sw, "切换没把人引到登录表单"
     assert '$("authUser").value' in sw, "切换没预填他的名字"
-    assert "controller.abort()" in sw, "切走时没掐断正在输出的回答"
+    assert "invalidateComposerAuth()" in _function_body(js, "showAuth")
+    assert "retireComposerRoute()" in _function_body(js, "invalidateComposerAuth")
+    assert "controller.abort()" in _function_body(js, "retireComposerRoute"), "切走时没掐断正在输出的回答"
     # 注册/登录成功才是真换人：从设置里添加第二个账户时，屏幕上正挂着第一个人的对话。
     # 只靠 restore() 那句"没有指针就清空"兜是运气，这里要它显式清。
     assert "resetViewForIdentity()" in _function_body(js, "afterAuth"), \
@@ -1890,8 +1892,10 @@ def test_a_brand_new_identity_is_not_blocked_on_choosing_a_model():
     assert "serverDefaultProvider" in cur, "currentProvider 还是「清单里没命中就返回 null」"
     assert "serverDefaultProvider" in _function_body(js, "loadModels"), \
         "loadModels 另写了一套挑选规则：两处口径迟早分家"
-    assert "await loadModels()" in _function_body(js, "send"), \
-        "清单还没回来时该先去拉一次，而不是直接拒发"
+    assert "sendComposerIntent(text, null)" in _function_body(js, "send")
+    send = _function_body(js, "sendComposerIntent")
+    assert "await loadModels()" in send, "清单还没回来时该先去拉一次，而不是直接拒发"
+    assert send.index("await loadModels()") < send.index("if (!current()) return false"), "模型清单回来后必须核对发送起点"
 
 
 def test_the_default_model_choice_comes_from_the_server_only():
@@ -3714,8 +3718,11 @@ const PREAMBLE = `
 const flow = [];
 const statuses = [];
 let inflight = 0, peak = 0;
-const state = { messages: [], sessions: [], providers: [], me: { role: "user" } };
-const pref = { sessionId: SC.sessionId || "", provider: "p1" };
+const state = { messages: [], sessions: [], providers: [], me: { role: "user",user_id:"fixture-owner" } };
+const pref = { sessionId: SC.sessionId || "", provider: "p1", userId: "fixture-owner" };
+const location = {origin:"https://fixture.invalid"};
+const updateSendEnabled = ()=>{};
+let messageViewEpoch = 0;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function beat(tag, ms, failStatus) {
   flow.push("start:" + tag);
@@ -3736,7 +3743,13 @@ async function ensureSession() { flow.push("call:ensureSession"); }
 const API = {
   async getSession(id) {
     await beat("getSession", SC.historyMs, SC.historyFail);
-    return { messages: SC.messages || [] };
+    if (SC.switchWhileHistoryWait) {
+      messageViewEpoch += 1;
+      pref.userId = "new-owner";
+      pref.sessionId = "new-session";
+      state.messages = [{role:"user",content:"new scope"}];
+    }
+    return { session_id: id, messages: SC.messages || [] };
   },
   async fileBlobUrl(id) {
     flow.push("start:file:" + id);
@@ -3812,7 +3825,9 @@ def _run_boot_js(scenario: dict) -> dict:
     js = _js()
     emoji_decl = re.search(r"^const MESSAGE_REACTIONS = [^;]+;", js, re.M).group(0)
     snippet = emoji_decl + "\n" + "\n".join(_fn_text(js, n) for n in
-                        ("hydrateImageUrls", "messageMeta", "restore", "loadServerData"))
+                        ("hydrateImageUrls", "messageScope", "sameMessageScope", "messageMeta",
+                         "composerScope", "sameComposerRoute", "sameComposerScope", "markComposerReady",
+                         "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")
     (d / "harness.cjs").write_text(_BOOT_JS_HARNESS, encoding="utf-8")
@@ -3861,6 +3876,15 @@ def test_the_three_boot_reads_go_out_at_the_same_time():
     for end in ("end:models", "end:sessions"):
         assert _at(fresh, "call:ensureSession") > _at(fresh, end), \
             f"建会话抢在 {end} 前面了：那一趟读的还是空清单"
+
+
+def test_late_boot_history_cannot_overwrite_a_new_identity_scope():
+    out = _run_boot_js({"sessionId": "s-1", "modelsMs": 30, "sessionsMs": 20,
+                        "historyMs": 10, "switchWhileHistoryWait": True,
+                        "messages": [{"role": "user", "content": "stale", "message_ref": "old-ref"}]})
+    assert out["threw"] is None
+    assert out["pointer"] == "new-session" and out["messages"] == 1
+    assert out["metadata"] == [{}], out
 
 
 def test_an_existing_pointer_skips_creating_a_session():
@@ -4101,6 +4125,10 @@ const localStorage = {
 };
 const window = { matchMedia: () => ({ matches: false }) };
 const state = { me: null, sessions: [], messages: [] };
+const location = {origin:"https://fixture.invalid"};
+const composerTextDrafts = new Map();
+const updateSendEnabled = ()=>{};
+let messageViewEpoch = 0;
 let created = 0;
 function setStatus(text, isErr) { flow.push("setStatus"); }
 function applyRole() { flow.push("applyRole"); }
@@ -4181,7 +4209,8 @@ def _run_identity_js(scenario: dict) -> dict:
     js = _js()
     names = ("readIdentities", "saveIdentities", "currentEntry", "patchCurrent",
              "setCurrent", "addIdentity", "ensureIdentityFromMe", "touchIdentity",
-             "loadWho", "ensureSession")
+             "loadWho", "ensureSession", "messageScope", "sameMessageScope",
+             "composerScope", "sameComposerRoute", "composerDraftKey")
     snippet = "\n".join(_decl_line(js, k) for k in ("IDENTITY_CAP", "ID_KEY"))
     snippet += "\n" + "\n".join(_fn_text(js, n) for n in names) + "\n" + _const_object(js, "pref")
     d = Path(tempfile.mkdtemp(prefix="identity-js-"))
@@ -4256,14 +4285,14 @@ def test_a_device_that_already_removes_someone_is_left_alone():
 def test_an_unrecognized_device_invents_no_identity():
     """认不出人（401）时不凭空造身份：那一屏该出现的还是登录/注册面。
 
-    顺带把这轮症状的形状钉住：没有身份条目时指针确实存不住（第二次 ensureSession
-    又建了一条）。这一格就是"把修复删掉之后第一格会退成什么样"的对照。
+    没有身份条目时指针无法可靠落位，新的账号范围闸必须阻止两次 ensureSession
+    都创建无法归属的会话；不能把原来两次创建的故障当成应保留能力。
     """
     out = _run_identity_js({"meFail": 401})
     assert out["entries"] == 0, f"服务端没认人，本机却记了一个：{out}"
     assert out["afterWho"] == "", out
     assert out["firstPointer"] == "" and out["secondPointer"] == "", out
-    assert out["created"] == 2, "这条对照认的是『没身份就存不住指针』，不是修复本身"
+    assert out["created"] == 0, "身份未确认前不许猜账号并新建无法归属的会话"
 
 
 def test_a_me_response_without_a_user_id_does_not_create_a_broken_entry():
@@ -4271,6 +4300,7 @@ def test_a_me_response_without_a_user_id_does_not_create_a_broken_entry():
     out = _run_identity_js({"me": {"username": "缺 id", "role": "admin"}})
     assert out["entries"] == 0 and out["afterWho"] == "", out
     assert out["threw"] is None, f"缺 user_id 直接把启动炸了：{out}"
+    assert out["created"] == 0, "缺 user_id 不得新建会话"
 
 
 # ---------- v0.25 网页泳道：断线不重发整轮（T2.4 / T2.5 / T2.8） ----------

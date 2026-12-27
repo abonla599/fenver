@@ -8,7 +8,7 @@ Export issuance/redemption and its separate capability policy remain in main.
 """
 from typing import Any, Callable, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.core.authz import CurrentPrincipal, Principal
@@ -26,6 +26,14 @@ class SessionMessagesRequest(BaseModel):
 
 class MessageReactionRequest(BaseModel):
     emoji: Optional[str] = Field(..., max_length=8)
+
+
+def check_expected_owner(http: Request, principal: Principal) -> bool:
+    """Only the principal grants access. Legacy callers may omit the precondition."""
+    values = http.headers.getlist("x-fenver-expected-owner")
+    if values and values != [principal.user_id]:
+        raise HTTPException(status_code=409, detail="登录身份已变更，请刷新后重试。")
+    return bool(values)
 
 
 class SessionRoutes:
@@ -46,17 +54,20 @@ class SessionRoutes:
     # owner，否则"我是谁"就成了客户端说了算。
     # 非本人一律 404 而不是 403：403 等于承认这个 id 存在，session_id 是 uuid4，
     # 但只要有一次 403 漏出来，这个接口就成了"哪些会话真实存在"的探测器。
-    def create_session(self, model: Optional[str] = None,
+    def create_session(self, http: Request, model: Optional[str] = None,
                        principal: Principal = CurrentPrincipal):
         # 默认不再刻服务商名（F-1f）。会话上的 model 只是展示元数据——真正用哪个
         # provider 是每次聊天时 resolve 决定的，这里传空串而不是 None：老记录与
         # 白名单投影里该字段一直是字符串，别让"没指定"把形状改成 null。
+        check_expected_owner(http, principal)
         return self._get_store().create(model or "", owner=principal.user_id)
 
-    def list_sessions(self, principal: Principal = CurrentPrincipal):
+    def list_sessions(self, http: Request, principal: Principal = CurrentPrincipal):
+        check_expected_owner(http, principal)
         return {"sessions": self._get_store().list_summaries(principal.user_id)}
 
-    def get_session(self, session_id: str, principal: Principal = CurrentPrincipal):
+    def get_session(self, http: Request, session_id: str, principal: Principal = CurrentPrincipal):
+        check_expected_owner(http, principal)
         store = self._get_store()
         session = store.get(session_id, owner=principal.user_id)
         if session is None:
@@ -66,14 +77,16 @@ class SessionRoutes:
         # 三条读路径各说各话，下一个加字段的人只能猜该抄哪一条。
         return store.public(session)
 
-    def delete_session(self, session_id: str, principal: Principal = CurrentPrincipal):
+    def delete_session(self, http: Request, session_id: str, principal: Principal = CurrentPrincipal):
+        check_expected_owner(http, principal)
         if self._get_store().delete(session_id, owner=principal.user_id):
             return {"status": "deleted", "session_id": session_id}
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    def replace_session_messages(self, session_id: str, req: SessionMessagesRequest,
+    def replace_session_messages(self, http: Request, session_id: str, req: SessionMessagesRequest,
                                  principal: Principal = CurrentPrincipal):
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与后端一致。"""
+        check_expected_owner(http, principal)
         try:
             replaced = self._get_store().replace(session_id, principal.user_id, req.messages)
         except SessionLimitError as e:
@@ -85,8 +98,9 @@ class SessionRoutes:
             raise HTTPException(status_code=404, detail="会话不存在")
         return {"status": "updated", "count": len(req.messages)}
 
-    def set_message_reaction(self, session_id: str, message_ref: str, request: MessageReactionRequest,
+    def set_message_reaction(self, http: Request, session_id: str, message_ref: str, request: MessageReactionRequest,
                              principal: Principal = CurrentPrincipal):
+        check_expected_owner(http, principal)
         if request.emoji is not None and request.emoji not in REACTION_EMOJI:
             raise HTTPException(400, detail="不支持的表情")
         try:
