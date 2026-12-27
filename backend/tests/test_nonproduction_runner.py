@@ -175,6 +175,26 @@ def test_parser_explicit_workspace_without_home(monkeypatch, tmp_path):
     assert runner.parser().parse_args(["dev", "--prepare"]).workspace is None
 
 
+def test_current_chat_preview_only_explicit_nonproduction_flag(tmp_path):
+    root = runner.prepare_root(tmp_path / "isolated", "staging")
+    flag = "FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM"
+    inherited = {flag: "1", "FENVER_EXPERIMENTAL_USER_EDIT_STREAM": "1",
+                 "FENVER_EXPERIMENTAL_ANSWER_REPLACEMENT_STREAM": "1",
+                 "FENVER_EXPERIMENTAL_REGENERATION_STREAM": "1",
+                 "FENVER_DEVICE_CONTEXT_ENABLED": "1", "ACCESS_TOKEN": PROD_TOKEN}
+    normal = runner.clean_environment(inherited, "staging", root, "127.0.0.1", TEST_TOKEN, {}, False)
+    preview = runner.clean_environment(inherited, "staging", root, "127.0.0.1", TEST_TOKEN, {}, False,
+                                       preview_current_chat=True)
+    assert flag not in normal and preview == {**normal, flag: "1"}
+    assert preview["AUTH_MODE"] == "enforced" and preview["ACCESS_TOKEN"] == TEST_TOKEN
+    assert preview["FENVER_DEVICE_CONTEXT_ENABLED"] == "0"
+    assert not runner.parser().parse_args(["staging"]).preview_current_chat
+    assert runner.parser().parse_args(["staging", "--preview-current-chat"]).preview_current_chat
+    with pytest.raises(SystemExit):
+        runner.parser().parse_args(["production", "--preview-current-chat"])
+
+
+
 def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     isolated = tmp_path / "new"
     env = {k: v for k, v in os.environ.items() if k.upper() in runner.OS_ENV}
@@ -189,8 +209,8 @@ def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
     assert not (isolated / "staging/data/users.json").exists()
 
 
-@pytest.mark.parametrize("tls_enabled", [False, True])
-def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabled):
+@pytest.mark.parametrize("tls_enabled,preview", [(False, False), (True, True)])
+def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabled, preview):
     import httpx
     probe = socket.socket()
     try:
@@ -225,8 +245,12 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
         verify = ssl.create_default_context(cafile=str(cert))
     env = {**os.environ, "DATA_ROOT": str(prod), "USERS_DB_PATH": str(canary),
            "ACCESS_TOKEN": PROD_TOKEN, "FENVER_STAGING_ACCESS_TOKEN": TEST_TOKEN,
-           "DEEPSEEK_API_KEY": "synthetic-do-not-use", "AUTH_MODE": "disabled"}
+           "DEEPSEEK_API_KEY": "synthetic-do-not-use", "AUTH_MODE": "disabled",
+           "FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM": "1",
+           "FENVER_EXPERIMENTAL_USER_EDIT_STREAM": "1"}
     command = [sys.executable, "-I", str(SCRIPT), "staging", "--workspace", str(workspace), *tls_args]
+    if preview:
+        command.append("--preview-current-chat")
     log = tmp_path / "launcher.log"
     with log.open("wb") as output:
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -253,6 +277,25 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
                 assert me.status_code == 200
                 assert me.headers["X-Fenver-Environment"] == "staging"
                 assert me.json()["user_id"] == "default_user"
+                headers = {"Authorization": "Bearer " + TEST_TOKEN,
+                           "X-Fenver-Expected-Owner": me.json()["user_id"]}
+                created = client.post(origin + "/v1/sessions", headers=headers)
+                assert created.status_code == 200
+                path = origin + "/v1/sessions/" + created.json()["session_id"]
+                snapshot = client.get(path, headers=headers)
+                assert snapshot.status_code == 200
+                capability = "X-Fenver-Current-Chat-Text-Stream"
+                assert snapshot.headers.get(capability) == ("current-chat-text-sse-v1" if preview else None)
+                assert "X-Fenver-User-Edit-Stream" not in snapshot.headers  # inherited flag never escapes
+                assert capability not in client.get(path).headers
+                for version in ("current-chat-text-sse-v1", "current-chat-edit-text-sse-v1"):
+                    eligibility = client.get(path + "/regeneration/" + version + "/eligibility",
+                                             headers=headers, params={"base_revision": snapshot.headers["X-Fenver-History-Revision"]})
+                    assert eligibility.status_code == (200 if preview else 404)
+                    if preview:
+                        assert eligibility.json() == {"version": version, "eligible": False,
+                            "base_revision": snapshot.headers["X-Fenver-History-Revision"],
+                            "context_policy": "current-transcript-no-tools-no-memory"}
                 # Runtime sentinel prevents repository production manifest fallback.
                 assert client.get(origin + "/v1/update/info").status_code != 200
         finally:

@@ -228,7 +228,7 @@ def _record_test_digest(stage, root, digest, acquire, release):
         release(held)
 
 
-def clean_environment(inherited, stage, root, host, token, tls, real_memory):
+def clean_environment(inherited, stage, root, host, token, tls, real_memory, preview_current_chat=False):
     # Allowlist OS essentials only: no inherited app paths, proxy, provider,
     # embedding, redis, Cloudflare, Docker, model cache or credential variables.
     result = {k: v for k, v in inherited.items() if k.upper() in OS_ENV}
@@ -250,6 +250,10 @@ def clean_environment(inherited, stage, root, host, token, tls, real_memory):
         # existing sandbox constructor treats unsupported Docker endpoint as unavailable.
         "DOCKER_HOST": "disabled://fenver-nonproduction",
     })
+    # Release candidate acceptance is explicitly opt-in and isolated. Never
+    # carry any experiment flag from the launching machine's environment.
+    if preview_current_chat:
+        result["FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM"] = "1"
     return result
 
 
@@ -315,7 +319,8 @@ def run(args):
         return 0
     token, digest = stage_token(args.stage, root, inherited)
     host, port, tls = endpoints(root, args.stage, args.lan_host, args.tls_cert, args.tls_key)
-    env = clean_environment(inherited, args.stage, root, host, token, tls, args.real_memory)
+    env = clean_environment(inherited, args.stage, root, host, token, tls, args.real_memory,
+                            preview_current_chat=args.preview_current_chat)
     os.environ.clear()
     os.environ.update(env)
     del inherited, env, token
@@ -364,6 +369,8 @@ def parser():
     result.add_argument("--tls-cert", help="Test certificate relative to stage/certs/")
     result.add_argument("--tls-key", help="Test private key relative to stage/certs/")
     result.add_argument("--real-memory", action="store_true", help="Use isolated persistent memory and offline local model cache.")
+    result.add_argument("--preview-current-chat", action="store_true",
+                        help="Opt in to current-transcript text-only editing/regeneration in this isolated test process.")
     return result
 
 
