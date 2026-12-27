@@ -45,11 +45,11 @@ def test_editorial_layout_has_accessible_first_party_navigation():
 
 
 def test_product_copy_is_concise_and_future_features_stay_explicit():
-    assert "0.42 · 界面交互示意（非实机画面）" in PAGE
+    assert "界面交互示意（非实机画面）" in PAGE
     limits = PAGE.split('<section id="not-now">', 1)[1].split("</section>", 1)[0]
     assert "后台任务接续与跨端恢复" in limits
-    assert "正在开发和验收" in limits
-    assert "实际可用能力以在线版本与更新日志为准" in limits
+    assert "当前正式版不提供完整的后台任务接续与跨端恢复" in limits
+    assert "未提供服务端自主定时唤醒和推送提醒" in limits
     assert "默认关闭自助注册" in PAGE
     assert "管理员" not in PAGE and "/admin" not in PAGE
     assert 'href="/site/privacy.html"' in PAGE
@@ -106,7 +106,7 @@ def test_landing_sage_surfaces_are_subtle_but_text_remains_accessible():
 def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
     assert '<h1 class="hero-title"><span>个人 AI</span><span class="hero-emphasis">智能助手</span>' in PAGE
     assert '<div class="demo-phone" aria-describedby="previewCaption demoNotice">' in PAGE
-    assert "0.42 · 界面交互示意（非实机画面）" in PAGE
+    assert "界面交互示意（非实机画面）" in PAGE
     assert "今天，想推进哪件事？" in PAGE and "问问 Fenver" in PAGE
     assert PAGE.index('id="shots"') < PAGE.index('id="can-do"')
     assert 'id="demoAvatar"' in PAGE and 'id="demoDeckToggle"' in PAGE
@@ -135,9 +135,38 @@ def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
 def test_current_preview_is_interactive_local_and_old_images_absent():
     demo = PAGE.split('<section id="shots"', 1)[1].split("</section>", 1)[0]
     assert "非实机画面" in demo and "交互示意" in demo and "不会发送消息" in demo
+    caption = re.search(r'id="previewCaption">(.*?)</p>', demo)
+    assert caption and caption.group(1) == "界面交互示意（非实机画面）"
     assert "<img" not in demo and "<form" not in demo
     assert 'id="demoInput"' in demo and 'id="demoProfileClose"' in demo
     assert "data-demo-topic" in demo and "data-demo-prompt" in demo
     for name in ("chat", "memory", "register", "settings"):
         assert f"/site/img/{name}.jpg" not in PAGE
         assert (SITE / "img" / f"{name}.jpg").is_file()
+
+
+def test_public_android_claims_are_bounded_by_current_manifest_and_file_flow():
+    mobile = PAGE.split('<section id="shell-only"', 1)[1].split("</section>", 1)[0]
+    manifest = (ROOT / "android-native/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+    if "android.intent.action.SEND" not in manifest:
+        assert "系统分享" not in mobile
+    if "android.appwidget.action.APPWIDGET_UPDATE" not in manifest:
+        assert "桌面小组件" not in mobile
+    assert all(term in mobile for term in ("查找已选文件", "主动选择", "确认", "文件名片段",
+                                           "末尾字", "声明类型", "大小", "不扫描其他文件",
+                                           "不读取正文", "不上传文件内容"))
+    assert "未授予精准闹钟权限" in mobile and "提醒可能延迟" in mobile
+    assert "通知权限" in mobile and "通知渠道" in mobile and "无法正常收到提醒" in mobile
+    assert "附件上传" in mobile and "会话导出" in mobile
+
+
+def test_public_document_formats_and_privacy_explain_distinct_data_flows():
+    assert "有文本层的 PDF" in PAGE and "Word（.docx）" in PAGE and "部分代码文件" in PAGE
+    assert "暂未接入 OCR" in PAGE
+    faq = PAGE.split("谁能看到我的数据？", 1)[1].split("</details>", 1)[0]
+    assert 'href="/site/privacy.html"' in faq and "服务提供者" in faq and "外部服务商" in faq
+    privacy = (SITE / "privacy.html").read_text(encoding="utf-8")
+    assert "普通对话附件" in privacy and "上传至 Fenver 服务端" in privacy
+    assert "查找已选文件" in privacy and "不读取正文" in privacy and "不上传文件内容" in privacy
+    assert "运行日志" in privacy and "可能包含记忆内容片段" in privacy
+    assert "自部署不意味着所有数据都不出网" in privacy

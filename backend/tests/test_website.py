@@ -268,6 +268,7 @@ def _privacy_faq_answer() -> str:
     assert at != -1
     faq = page[at:page.find("</details>", at)]
     assert "只有你" not in faq and "按账号隔离" in faq
+    assert 'href="/site/privacy.html"' in faq, "FAQ 须直接链接数据处理范围说明"
     assert 'href="/site/privacy.html"' in page.split("<footer", 1)[1], "页脚须链接完整的数据与隐私说明"
     res = client.get("/site/privacy.html")
     assert res.status_code == 200
@@ -487,7 +488,7 @@ def test_public_landing_is_static_for_mobile_scroll_performance():
 def test_public_demo_does_not_request_screenshot_images():
     page = _page()
     assert not re.findall(r"<img\b[^>]*>", page)
-    assert "0.42 · 界面交互示意（非实机画面）" in page
+    assert "界面交互示意（非实机画面）" in page
     assert "不会发送消息" in page
 
 
@@ -563,7 +564,7 @@ def test_public_interface_demo_is_not_a_carousel_or_live_service():
     block = page[cut:page.find("</section>", cut)]
     assert "demo-phone" in block and "demoProfile" in block and "demoDeckList" in block
     assert "data-demo-prompt" in block and "data-demo-topic" in block
-    assert "0.42 · 界面交互示意（非实机画面）" in block and "不会发送消息" in block
+    assert "界面交互示意（非实机画面）" in block and "不会发送消息" in block
     assert "data-carousel" not in block and 'aria-label="暂停轮播"' not in block
     assert "setInterval" not in _js()
     assert "<form" not in block and "<img" not in block

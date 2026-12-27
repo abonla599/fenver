@@ -86,7 +86,8 @@ def inspect_home(page, out, name, demo=True, reduced=False):
             return !css.backgroundImage.includes('gradient') && css.backdropFilter === 'none';
         })""")
         expect(page.locator('footer a[href="/site/privacy.html"]')).to_have_count(1)
-        expect(page.locator('main a[href="/site/privacy.html"]')).to_have_count(0)
+        expect(page.locator('main a[href="/site/privacy.html"]')).to_have_count(1)
+        expect(page.locator('#faq a[href="/site/privacy.html"]')).to_have_count(1)
     page.screenshot(path=str(out/f'{name}-home.png'))
     if name.startswith(('390-', '1440-')):
         page.screenshot(path=str(out/f'{name}-full.png'), full_page=True)
