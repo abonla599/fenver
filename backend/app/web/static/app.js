@@ -300,7 +300,7 @@ const state = {
 
 // 实例只在三个工厂齐备后建立。旧缓存 HTML 可能仍只有 app.js。
 let accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop;
-let feedbackPage, taskCenter, schedulePage, deviceContextPage;
+let feedbackPage, taskCenter, schedulePage, deviceContextPage, scheduledChatCards;
 
 function initializePageModules() {
   if (taskCenter) return;
@@ -323,10 +323,29 @@ function initializePageModules() {
     const confirmed = state.me && state.me.user_id;
     return confirmed && confirmed === pref.userId ? confirmed : "";
   } });
+  if (typeof createScheduledChatCards === "function" &&
+      typeof API.automationChatProposals === "function" &&
+      typeof API.automationChatList === "function" &&
+      typeof API.automationChatDetail === "function" &&
+      typeof API.automationChatConfirm === "function") {
+    scheduledChatCards = createScheduledChatCards({
+      API, scopeCurrent: (scope,rows) => sameComposerScope(scope) && rows === state.messages &&
+        !state.streaming && !state.composerPreparing && !state.regeneration &&
+        !hasUnsafeHistory() && document.visibilityState === "visible"
+    });
+  }
   taskCenter = createTaskCenter({
     $, API, NetMinder, needsAuth,
-    ownerId: () => (state.me && state.me.user_id) || pref.userId,
+    ownerId: () => {
+      const confirmed = state.me && state.me.user_id;
+      return !state.composerAuthBlocked && confirmed === pref.userId ? confirmed || "" : "";
+    },
     providerId: () => pref.provider,
+    sessionScope: () => {
+      const scope = composerScope();
+      return scope.sid && sameComposerScope(scope) ? scope : null;
+    },
+    sessionCurrent: scope => sameComposerScope(scope),
   });
 }
 
@@ -3030,6 +3049,8 @@ function renderMessages() {
   }
   renderSuggestions(false);
   state.messages.forEach((m, i) => inner.appendChild(messageNode(m, i)));
+  if (typeof scheduledChatCards !== "undefined" && scheduledChatCards)
+    void scheduledChatCards.refresh(inner,composerScope(),state.messages);
   mountOrphanedAnsweredEditDrafts(inner);
   renderPendingChatRows(inner);
   host.scrollTop = host.scrollHeight;
@@ -3066,38 +3087,185 @@ function emptyState() {
   return el;
 }
 
-const SUGGESTIONS = [
-  "今天晚饭吃什么？帮我想个菜单",
-  "帮我写条请假消息，自然一点",
-  "这段话帮我改得更客气一点",
-  "周末在家无聊，推荐点事做",
+// Local curated prompts: no history, account traits, model or network reads.
+const HOME_PROMPT_GROUPS = [
+  ["帮我想一个有趣的周末小项目", "设计一道简单但有创意的晚餐", "帮我把一段文字改得更自然", "给我一个值得思考的问题"],
+  ["一起策划一次城市散步", "帮我想几个短篇故事开头", "怎样把一个旧物件改造成礼物？", "推荐一个今天可以练习的技能"],
+  ["帮我制定一个轻松的学习计划", "设计一场不花钱的周末活动", "帮我想一个有趣的视频主题", "有什么好玩的探索性小实验？"],
+  ["帮我整理一个实用的旅行清单", "给我一些布置房间的灵感", "怎样写一条简洁有礼貌的消息？", "一起制定一个读书计划"],
 ];
-
-function renderSuggestions(show) {
-  const box = $("suggestions");
-  box.innerHTML = "";
-  if (!show) return;
+const TURN_PROMPT_GROUPS = [
+  [["代码","编程","函数","报错","接口","python","kotlin","debug","code"],
+    ["有哪些边界情况？","怎么验证这个方案？","解释一下关键逻辑","能补个测试示例吗？","还有更简洁的写法吗？"]],
+  [["区别","比较","对比","怎么选","优缺点","comparison","versus"],
+    ["关键差异是什么？","结合我的情况怎么选？","列一下优缺点","还有哪些因素要考虑？","给个具体建议"]],
+  [["文案","措辞","邮件","请假","消息","润色","写作","draft","email"],
+    ["再给一个版本","换个更自然的表达","再简洁一些","更正式一点怎么写？","有哪些措辞需要注意？"]],
+  [["计划","阶段","项目","任务","进度","步骤","时间表","plan","project"],
+    ["先做哪一步？","按优先级排一下","有哪些可能的阻塞？","每一步需要多久？","给一个检查清单"]],
+  [["学习","复习","考试","知识点","公式","练习","study","lesson"],
+    ["举个例子","出一道练习题","怎么记住这个知识点？","总结三个重点","哪里最容易出错？"]],
+  [["晚饭","晚餐","吃什么","早餐","午饭","菜谱","菜单","食材","做饭","烹饪","meal","dinner","recipe"],
+    ["列一份食材购物清单","哪些菜可以提前准备？","换成省时的快手做法","怎么安排烹饪顺序？","换个更省预算的搭配"]],
+  [["为什么","什么意思","原理","解释","如何","是什么","explain","why"],
+    ["用简单的话解释一下","举个具体例子","总结一下重点","还有什么例外？","能画个思路框架吗？"]],
+];
+const GENERAL_TURN_PROMPTS = ["继续展开说说","举个具体例子","给一个下一步建议","总结一下重点","还有什么要注意的？"];
+let homeSuggestionLease = null, lastHomeGroup = -1, completedSuggestionTurn = null;
+let suggestionRenderKey = "", lastTurnPromptSet = "", lastTurnOwner = "", suggestionPreferenceScope = null;
+const suggestionModelDisabledInTab = new Set();
+function suggestionRouteKey(scope) {
+  return JSON.stringify([scope.origin,scope.owner,scope.sid,scope.epoch,scope.authGen]);
+}
+function suggestionPreferenceKey(scope) {
+  return "fenver-follow-up-model:" + JSON.stringify([scope.origin,scope.owner]);
+}
+function suggestionModelEnabled(scope) {
+  if (!scope?.owner || !sameComposerRoute(scope)) return false;
+  const key = suggestionPreferenceKey(scope);
+  if (suggestionModelDisabledInTab.has(key)) return false;
+  try { return localStorage.getItem(key) === "1"; }
+  catch (_) { return false; }
+}
+function syncSuggestionPreference() {
+  const input = $("followUpModelEnabled");
+  if (!input) return;
   const scope = composerScope();
-  SUGGESTIONS.forEach((text) => {
-    const b = document.createElement("button");
-    b.type = "button";
-    b.textContent = text;
-    // 赋完 value 光标默认在句首，点标语想接着打字的人每次都得先跳回末尾——
-    // focus 之后把光标钉到句尾（v0.21 原生端修过同一条，双端同契约）
-    b.onclick = () => {
-      const el = $("input");
-      if (!sameComposerScope(scope) || !b.isConnected || el.value.length || state.pending.length ||
-          replyDraft || state.composerPreparing || attachmentOperationsBusy() || !attachmentDraftReady(scope) ||
-          state.streaming || state.messages.length || pendingChatRows(scope).length) return;
-      // Assigning textarea.value does not emit input. Use the same event as
-      // typing so send availability (and the draft owner, when present) updates.
-      el.value = text;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.focus();
-      el.setSelectionRange(text.length, text.length);
-    };
-    box.appendChild(b);
-  });
+  input.disabled = !sameComposerScope(scope);
+  suggestionPreferenceScope = input.disabled ? null : scope;
+  input.checked = suggestionModelEnabled(scope);
+}
+function changeSuggestionPreference(input) {
+  const scope = suggestionPreferenceScope;
+  if (!scope || !sameComposerScope(scope)) { syncSuggestionPreference(); return; }
+  const key = suggestionPreferenceKey(scope);
+  if (!input.checked) suggestionModelDisabledInTab.add(key);
+  try {
+    localStorage.setItem(key, input.checked ? "1" : "0");
+    if (input.checked) suggestionModelDisabledInTab.delete(key);
+  } catch (_) { input.checked = false; suggestionModelDisabledInTab.add(key); }
+  if (!input.checked && completedSuggestionTurn?.scope &&
+      suggestionRouteKey(completedSuggestionTurn.scope) === suggestionRouteKey(scope)) {
+    completedSuggestionTurn.controller?.abort();
+    completedSuggestionTurn.model = [];
+  }
+  refreshSuggestions();
+}
+function suggestionsAllowed(scope) {
+  return sameComposerScope(scope) && document.visibilityState === "visible" &&
+    !state.streaming && !state.composerPreparing && !state.regeneration && !state.pendingDispatch &&
+    !hasUnsafeHistory() && !$("input").value && !state.pending.length && !replyDraft &&
+    !attachmentOperationsBusy() && !pendingChatRows(scope).length &&
+    $("settings").classList.contains("hidden");
+}
+function localHomePrompts(scope) {
+  const key = suggestionRouteKey(scope);
+  if (homeSuggestionLease?.key !== key) {
+    let group = Math.floor(Math.random()*HOME_PROMPT_GROUPS.length);
+    if (group === lastHomeGroup) group = (group+1)%HOME_PROMPT_GROUPS.length;
+    homeSuggestionLease = {key,prompts:HOME_PROMPT_GROUPS[group]};
+    lastHomeGroup = group;
+  }
+  return homeSuggestionLease.prompts;
+}
+function localTurnPrompts(user, answer, ref) {
+  const u = user.slice(0,800).toLowerCase(), a = answer.slice(0,800).toLowerCase();
+  let best = 0, choices = GENERAL_TURN_PROMPTS;
+  for (const [terms, prompts] of TURN_PROMPT_GROUPS) {
+    const score = terms.reduce((n,t) => n+(u.includes(t)?3:0)+(a.includes(t)?1:0),0);
+    if (score > best) {best=score;choices=prompts;}
+  }
+  let seed = Array.from(ref).reduce((n,c)=>(n+c.charCodeAt(0))%choices.length,0);
+  const choose = () => [0,1,2].map(i=>choices[(seed+i)%choices.length]);
+  let prompts = choose();
+  if (JSON.stringify(prompts) === lastTurnPromptSet) { seed=(seed+1)%choices.length; prompts=choose(); }
+  lastTurnPromptSet=JSON.stringify(prompts);
+  return prompts;
+}
+function safeModelSuggestions(reply) {
+  if (reply?.source !== "model" || !Array.isArray(reply.suggestions) || reply.suggestions.length > 3) return [];
+  return [...new Set(reply.suggestions.filter(v=>typeof v==="string")
+    .map(v=>v.trim()).filter(v=>v.length>=2 && v.length<=60 && /[?？]$/.test(v) &&
+      !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069<>\\\x60]|https?:\/\/|www\.|@|密码|口令|密钥|验证码|\d{5,}|\b(?:api[_ -]?key|password|bearer|token|secret|curl|wget|sudo|rm|cmd|powershell|bash)\b/i.test(v)))];
+}
+function currentSuggestionTurn(scope) {
+  const turn = completedSuggestionTurn, rows = state.messages;
+  if (!turn || suggestionRouteKey(turn.scope) !== suggestionRouteKey(scope) ||
+      !sameComposerScope(turn.scope) || rows.length<2 ||
+      confirmedHistoryRevision(scope,rows)!==turn.revision) return null;
+  const answer=rows[rows.length-1], user=rows[rows.length-2];
+  return answer.message_ref===turn.ref && answer.message_id===turn.id &&
+    user.message_ref===turn.userRef && answer.role==="assistant" && user.role==="user" &&
+    !isServerEvent(answer) && !isServerEvent(user) ? turn : null;
+}
+function requestModelSuggestionOnce(turn) {
+  if (turn.attempted || !suggestionsAllowed(turn.scope) || !suggestionModelEnabled(turn.scope)) return;
+  turn.attempted = true;
+  const controller = new AbortController(); turn.controller=controller;
+  const request={session_id:turn.scope.sid,message_ref:turn.ref,base_revision:turn.revision,
+    local_hour:new Date().getHours()};
+  // No auth healing, fallback or second paid attempt. Drop a late result.
+  API.followUpSuggestions(request,turn.scope.owner,controller.signal).then(reply=>{
+    if (controller.signal.aborted || currentSuggestionTurn(turn.scope)!==turn ||
+        !suggestionsAllowed(turn.scope) || !suggestionModelEnabled(turn.scope)) return;
+    turn.model=safeModelSuggestions(reply); refreshSuggestions();
+  }).catch(()=>{}).finally(()=>{ if(turn.controller===controller) turn.controller=null; });
+}
+function recordCompletedSuggestionTurn(scope,messageId,userRef) {
+  if (completedSuggestionTurn?.id===messageId && completedSuggestionTurn.userRef===userRef &&
+      currentSuggestionTurn(scope)===completedSuggestionTurn) { refreshSuggestions(); return; }
+  if (completedSuggestionTurn) completedSuggestionTurn.controller?.abort();
+  completedSuggestionTurn = null;
+  if (!sameComposerScope(scope) || document.visibilityState!=="visible" || !scope.sid ||
+      typeof messageId!=="string" || !messageId || hasUnsafeHistory()) return;
+  const rows=state.messages, revision=confirmedHistoryRevision(scope,rows);
+  if (!revision || rows.length<2) return;
+  const answer=rows[rows.length-1], user=rows[rows.length-2];
+  if (answer.role!=="assistant" || user.role!=="user" || answer.message_id!==messageId ||
+      !answer.message_ref || !userRef || user.message_ref!==userRef || !answer.content?.trim() || !user.content?.trim() ||
+      rows.slice(-4).some(m=>isServerEvent(m) || m.transient || m.reply_to || m.attachments?.length || m.memory_ids?.length ||
+        typeof m.content!=="string" || m.content.includes("[附件]"))) return;
+  const ownerKey = JSON.stringify([scope.origin,scope.owner,scope.authGen]);
+  if (lastTurnOwner!==ownerKey) { lastTurnPromptSet=""; lastTurnOwner=ownerKey; }
+  completedSuggestionTurn={scope,revision,ref:answer.message_ref,id:messageId,userRef:user.message_ref,
+    local:localTurnPrompts(user.content,answer.content,answer.message_ref),model:[],attempted:false,controller:null};
+  refreshSuggestions();
+}
+function refreshSuggestions() {
+  renderSuggestions(state.messages.length===0 && !pendingChatRows(composerScope()).length);
+}
+function renderSuggestions(show) {
+  const box = $("suggestions"), scope=composerScope();
+  if (completedSuggestionTurn && suggestionRouteKey(completedSuggestionTurn.scope)!==suggestionRouteKey(scope)) {
+    completedSuggestionTurn.controller?.abort(); completedSuggestionTurn=null;
+  }
+  let turn=null, prompts=[];
+  if (suggestionsAllowed(scope)) {
+    if (show && !state.messages.length) prompts=localHomePrompts(scope).slice(0,3);
+    else {
+      turn=currentSuggestionTurn(scope);
+      if (turn) prompts=(suggestionModelEnabled(scope) && turn.model.length ? turn.model : turn.local);
+    }
+  }
+  const key=JSON.stringify([suggestionRouteKey(scope),show,turn?.ref, prompts]);
+  if (key !== suggestionRenderKey) {
+    suggestionRenderKey=key; box.innerHTML="";
+    prompts.forEach(text=>{
+      const b=document.createElement("button");
+      b.type="button"; b.textContent=text;
+      b.onclick=()=>{
+        if (b.isConnected === false || !suggestionsAllowed(scope) || (show ? state.messages.length!==0 :
+            currentSuggestionTurn(scope)!==turn)) return;
+        const el=$("input");
+        el.value = text;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.focus();
+        el.setSelectionRange(text.length, text.length);
+      };
+      box.appendChild(b);
+    });
+  }
+  if (turn) requestModelSuggestionOnce(turn);
 }
 
 /* ---------- v0.31 审批确认卡片 ----------
@@ -3237,6 +3405,7 @@ function markComposerReady(scope) {
   return true;
 }
 function retireComposerRoute() {
+  if (typeof cancelIdleEventPoll === "function") cancelIdleEventPoll();
   if (typeof retireAttachmentOperations === "function") retireAttachmentOperations();
   if (typeof retireVoiceOperations === "function") retireVoiceOperations();
   state.pendingDispatch = null;
@@ -3279,6 +3448,7 @@ function rememberHistoryRevision(scope, snapshot, full) {
     ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision,
         retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
           ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
+  if (historyWriteReceipt && typeof bindIdleEventBaseline === "function") bindIdleEventBaseline(historyWriteReceipt,full);
   if (historyWriteReceipt && (full.answerReplacementStream === true || full.userEditStream === true ||
       full.currentChatStream === true) &&
       full.session_id === scope.sid && scope.owner && canonicalPairRows(full.messages, snapshot)) {
@@ -3319,6 +3489,188 @@ function canonicalPairRows(rows, snapshot) {
   }
   return true;
 }
+// A background GET may append server-owned results, never replace the transcript.
+// The raw canonical prefix is ephemeral, bound to the last proven history receipt.
+const IDLE_EVENT_POLL_MS = 12000, IDLE_EVENT_TIMEOUT_MS = 6000, IDLE_EVENT_MAX_ROWS = 500;
+let idleEventFlight = null, idleEventTimer = null, idleEventStarted = false, idleEventPageActive = true;
+function idleEventFingerprint(rows, inFlight = false) {
+  return historyWriteSignature(rows) + canonicalRowString(rows.map(m =>
+    [m.reaction,m.created_at,m.reply_pending,m.ref_unverified,
+      m.attachments?.map(a=>[a.id,a.name,a.kind,a.size,...(inFlight?[a.url]:[])]),
+      ...(inFlight?[m.feedback]:[])]));
+}
+function bindIdleEventBaseline(receipt, full) {
+  if (full.session_id !== receipt.scope.sid || !receipt.scope.owner ||
+      full.messages.length > IDLE_EVENT_MAX_ROWS || !canonicalPairRows(full.messages,receipt.snapshot)) return;
+  receipt.idleCanonicalRows = full.messages.map(canonicalRowString);
+  receipt.idleFingerprint = idleEventFingerprint(receipt.snapshot);
+}
+function idleEventAllowed(scope) {
+  const input = $("input"), focus = document.activeElement, vv = window.visualViewport;
+  const keyboard = vv && (vv.scale > 1.02 || window.innerHeight - vv.height > 100);
+  const touchInput = focus === input && window.matchMedia?.("(pointer: coarse)").matches;
+  if (!scope.sid || !idleEventPageActive || document.visibilityState !== "visible" || !sameComposerScope(scope) ||
+      !$("authModal").classList.contains("hidden") || Layers.depth() || keyboard || touchInput ||
+      (focus !== input && (focus?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(focus?.tagName || ""))) ||
+      window.getSelection?.()?.toString() || state.streaming || state.regeneration || state.controller ||
+      state.currentRunId || state.composerPreparing || state.pendingDispatch || pendingChatRows(scope).length ||
+      state.compactingBySession?.[scope.sid] || attachmentOperationsBusy() || !attachmentDraftReady(scope) ||
+      voice.armed || voice.active || cam.scope || cam.stream || pendingReactions.size || pendingModelFeedback.size ||
+      openMessageMenu || replyDraft || Array.from(answeredEditDrafts.values()).some(d=>d.owner===scope.owner && d.sid===scope.sid) ||
+      $("messages").querySelector(".edit-box") || hasUnsafeHistory() ||
+      state.messages.some(m=>m.transient || (m._approval && !m._approval.resolved))) return false;
+  return !!globalThis.crypto?.subtle;
+}
+function idleEventDraftSnapshot() {
+  const input = $("input");
+  return {input, text:input.value, start:input.selectionStart, end:input.selectionEnd,
+    focus:document.activeElement, pending:state.pending.slice(), pendingSignature:canonicalRowString(state.pending)};
+}
+function idleEventDraftCurrent(draft) {
+  const input = $("input");
+  return input === draft.input && input.value === draft.text && input.selectionStart === draft.start &&
+    input.selectionEnd === draft.end && document.activeElement === draft.focus &&
+    state.pending.length === draft.pending.length && state.pending.every((a,i)=>a===draft.pending[i]) &&
+    canonicalRowString(state.pending) === draft.pendingSignature;
+}
+async function idleEventRef(parts) {
+  // Python's json.dumps(...,ensure_ascii=False) uses a comma-space separator.
+  const ns = Uint8Array.from("6ba7b8119dad11d180b400c04fd430c8".match(/../g),x=>parseInt(x,16));
+  const payload = new TextEncoder().encode("[" + parts.map(v=>JSON.stringify(v)).join(", ") + "]");
+  const bytes = new Uint8Array(ns.length + payload.length);
+  bytes.set(ns); bytes.set(payload,ns.length);
+  const hash = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-1",bytes)).slice(0,16);
+  hash[6] = (hash[6]&15) | 80; hash[8] = (hash[8]&63) | 128;
+  const hex = Array.from(hash,x=>x.toString(16).padStart(2,"0")).join("");
+  return [hex.slice(0,8),hex.slice(8,12),hex.slice(12,16),hex.slice(16,20),hex.slice(20)].join("-");
+}
+async function idleEventSuffix(rows, scope, prefixLength, current) {
+  const uuid = (v,version)=>typeof v==="string" && new RegExp("^[0-9a-f]{8}-[0-9a-f]{4}-"+version+
+    "[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$").test(v);
+  const ids = new Set(), receipts = new Set(), suffix = [];
+  for (const [i,row] of rows.entries()) {
+    if (!row || typeof row !== "object" || !["user","assistant"].includes(row.role) ||
+        typeof row.content !== "string" || typeof row.message_ref !== "string" || !row.message_ref) return null;
+    for (const id of new Set([row.message_ref,row.message_id].filter(Boolean))) {
+      if (typeof id !== "string" || ids.has(id)) return null;
+      ids.add(id);
+    }
+    const marked = ["task_result_id","automation_id","automation_event_id"].some(k=>k in row);
+    if (!marked) { if(i>=prefixLength) return null; continue; }
+    const task = uuid(row.task_result_id,"4") && !("automation_id" in row || "automation_event_id" in row);
+    const automation = uuid(row.automation_id,"5") && uuid(row.automation_event_id,"5") &&
+      row.automation_id !== row.automation_event_id && !("task_result_id" in row);
+    const allowed = new Set(["role","content","message_id","message_ref","created_at","reaction",
+      ...(task ? ["task_result_id"] : ["automation_id","automation_event_id"])]);
+    if (!(task || automation) || row.role !== "assistant" || !row.content.trim() ||
+        row.message_ref !== row.message_id || Object.keys(row).some(k=>!allowed.has(k)) ||
+        ("created_at" in row && (typeof row.created_at !== "string" ||
+          !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/.test(row.created_at) ||
+          !Number.isFinite(Date.parse(row.created_at.replace(/(\.\d{3})\d+(?=\+00:00$)/,"$1"))))) ||
+        ("reaction" in row && row.reaction !== null && !MESSAGE_REACTIONS.includes(row.reaction))) return null;
+    const kind = task ? "fenver-task-result" : "fenver-automation";
+    const event = task ? row.task_result_id : row.automation_event_id;
+    if (receipts.has(kind+event)) return null;
+    receipts.add(kind+event);
+    if (await idleEventRef([kind,scope.owner,scope.sid,event]) !== row.message_ref || !current()) return null;
+    if (i>=prefixLength) suffix.push(projectCanonicalWebRow(row));
+  }
+  return suffix;
+}
+function appendIdleEventSuffix(scope, snapshot, suffix, full, current) {
+  const host = $("messages"), inner = host.querySelector(".messages-inner");
+  if (!inner) return false;
+  const oldNodes = Array.from(inner.querySelectorAll(".msg[data-index]"));
+  if (oldNodes.length !== snapshot.length || oldNodes.some((n,i)=>n.dataset.index!==String(i))) return false;
+  const fragment = document.createDocumentFragment();
+  for (const [i,m] of suffix.entries()) fragment.appendChild(messageNode(m,snapshot.length+i));
+  if (!current()) return false;
+  // Existing nodes, local feedback, composer input and selected attachments stay intact.
+  const atBottom = host.scrollHeight - host.clientHeight - host.scrollTop <= 32;
+  const scrollTop = host.scrollTop;
+  const next = snapshot.concat(suffix);
+  if (!snapshot.length) {
+    inner.querySelector(".empty-state")?.remove();
+    host.parentElement?.classList?.remove("native-home-active", "native-home-expanded");
+    globalThis.FenverHomeDeck?.reset();
+    $("suggestions").replaceChildren();
+  }
+  state.messages = next;
+  inner.appendChild(fragment);
+  rememberHistoryRevision(scope,next,full);
+  if (typeof scheduledChatCards !== "undefined" && scheduledChatCards)
+    void scheduledChatCards.refresh(inner,scope,next);
+  // Disable stale write offers immediately; fresh eligibility reads may re-enable them.
+  oldNodes.forEach((node,i)=>{
+    node.querySelector('[data-act="edit"]')?.classList.toggle("hidden",!(canEditLastUser(i)||canEditAnsweredUser(i)));
+    node.querySelector('[data-act="regen"]')?.classList.toggle("hidden",!(canRetryAnswer(i)||canReplaceAnswer(i)));
+  });
+  host.scrollTop = atBottom ? host.scrollHeight : scrollTop;
+  return true;
+}
+async function pollIdleEvents() {
+  if (idleEventFlight) return;
+  const scope = composerScope(), snapshot = state.messages, receipt = historyWriteReceipt;
+  if (!idleEventAllowed(scope) || snapshot.length > IDLE_EVENT_MAX_ROWS) return;
+  if (receipt ? (receipt.idleConflict || !receipt.idleCanonicalRows ||
+      confirmedHistoryRevision(scope,snapshot)!==receipt.revision ||
+      receipt.idleFingerprint!==idleEventFingerprint(snapshot)) : snapshot.length) return;
+  const draft = idleEventDraftSnapshot(), original = snapshot.slice(), fingerprint = idleEventFingerprint(snapshot,true);
+  const controller = new AbortController(), flight = {controller};
+  idleEventFlight = flight;
+  const current = ()=> idleEventFlight===flight && !controller.signal.aborted && idleEventAllowed(scope) &&
+    historyWriteReceipt===receipt && state.messages===snapshot && snapshot.length===original.length &&
+    snapshot.every((m,i)=>m===original[i]) && idleEventFingerprint(snapshot,true)===fingerprint && idleEventDraftCurrent(draft);
+  const timeout = setTimeout(()=>controller.abort(),IDLE_EVENT_TIMEOUT_MS);
+  try {
+    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,
+      signal:controller.signal,scopeCurrent:()=>current()});
+    if (!current() || full?.session_id!==scope.sid || !Array.isArray(full.messages) ||
+        !/^[0-9a-f]{64}$/.test(full.historyRevision || "")) return;
+    const rows = full.messages;
+    if (rows.length < snapshot.length || rows.length > IDLE_EVENT_MAX_ROWS ||
+        snapshot.length && !receipt.idleCanonicalRows.every((r,i)=>r===canonicalRowString(rows[i]))) {
+      if(receipt) receipt.idleConflict = true;
+      return;
+    }
+    if (rows.length === snapshot.length) {
+      if (!receipt) rememberHistoryRevision(scope,snapshot,full);
+      return;
+    }
+    const suffix = await idleEventSuffix(rows,scope,snapshot.length,
+      ()=>!controller.signal.aborted && sameComposerScope(scope));
+    if (!current()) return;
+    if (!suffix) { if(receipt) receipt.idleConflict=true; return; }
+    appendIdleEventSuffix(scope,snapshot,suffix,full,current);
+  } catch (_) { /* silent bounded read, no auth recovery or paid call */ }
+  finally {
+    clearTimeout(timeout);
+    if (idleEventFlight===flight) idleEventFlight=null;
+  }
+}
+function cancelIdleEventPoll() { idleEventFlight?.controller.abort(); }
+function scheduleIdleEventPoll() {
+  if (idleEventTimer !== null || !idleEventPageActive || document.visibilityState !== "visible") return;
+  idleEventTimer = setTimeout(()=>{
+    idleEventTimer=null;
+    void pollIdleEvents().finally(scheduleIdleEventPoll);
+  },IDLE_EVENT_POLL_MS);
+}
+function suspendIdleEventPolling() {
+  clearTimeout(idleEventTimer); idleEventTimer=null; cancelIdleEventPoll();
+}
+function startIdleEventPolling() {
+  if (idleEventStarted) return;
+  idleEventStarted=true;
+  document.addEventListener("visibilitychange",()=>{
+    if(document.visibilityState==="visible") scheduleIdleEventPoll();
+    else suspendIdleEventPolling();
+  });
+  window.addEventListener("pagehide",()=>{idleEventPageActive=false;suspendIdleEventPolling();});
+  window.addEventListener("pageshow",()=>{idleEventPageActive=true;scheduleIdleEventPoll();});
+  scheduleIdleEventPoll();
+}
+
 function currentReplacementReceipt(receipt) {
   return historyWriteReceipt === receipt && sameMessageScope(receipt.scope) &&
     receipt.snapshot === state.messages && receipt.replacementSignature === answerReplacementSignature(state.messages) &&
@@ -4466,6 +4818,9 @@ async function runStream(holder) {
   if (!isTouchPrimary()) $("input").focus();
   // 接力闸读的结局（Task 5）：只有"这一轮从流里正常答完"才算 normal——
   // 停止、模型/请求报错、cannot_resume 与断线取回都不放行自动发送。
+  if (typeof recordCompletedSuggestionTurn === "function" && confirmed && !failed && !aborted &&
+      !resumed && receipt?.userRef && terminal?.status === "completed" && !hasUnsafeHistory())
+    recordCompletedSuggestionTurn(composerScope(), receipt.messageId, receipt.userRef);
   return { normal: confirmed && !failed && !aborted && !resumed && !hasUnsafeHistory() };
 }
 
@@ -4823,12 +5178,14 @@ function openSettings(page, profileOnly = false) {
   $("settings").classList.remove("hidden");
   Layers.open("settings", hideSettings);
   showSetList();
+  syncSuggestionPreference();
   if (page) openSetPage(page);
 }
 function hideSettings() {
   globalThis.profileAvatar?.close();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   $("settings").classList.add("hidden");
+  refreshSuggestions();
 }
 function closeSettings() { Layers.close("settings"); }
 
@@ -5974,6 +6331,8 @@ function bind() {
     }
   });
   input.addEventListener("input", () => { autosize(input); updateSendEnabled(); });
+  input.addEventListener("input", refreshSuggestions);
+  $("followUpModelEnabled")?.addEventListener("change", e=>changeSuggestionPreference(e.target));
   // 手机宽度上根本没有 Shift+Enter（上面那颗回车键用的就是同一条 860 分界），
   // 提示不该留着（v0.21 双端同契约）。v0.22 起窄屏真的能按住说话——但只有
   // 浏览器带识别引擎才写这句兑现得了的话；桌面端保留 Shift+Enter 提示。
@@ -6375,6 +6734,7 @@ async function boot() {
      fetch 都不会发出去。 */
   maybeAskUpdate();
   checkBuild(window.__ASSETS__);
+  if (typeof startIdleEventPolling === "function") startIdleEventPolling();
 }
 
 document.addEventListener("DOMContentLoaded", boot);

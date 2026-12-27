@@ -2,7 +2,7 @@
  * 已发出的请求仍由出发时的身份代号和请求编号约束。 */
 "use strict";
 
-function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId }) {
+function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, sessionScope, sessionCurrent }) {
 
   function initialTaskState(epoch = 0) {
     return {
@@ -19,6 +19,10 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
       taskListRead: null,
       taskDetailRead: null,
       taskEpoch: epoch,
+      taskFollowupSelection: Symbol("task choice"),
+      taskFollowupDraft: null,
+      taskFollowupBusy: null,
+      taskFollowupIntents: new Map(),
     };
   }
 
@@ -283,6 +287,256 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
     paintTaskCard($("paneTasks"), view);
     $("taskAnswerBtn").disabled = !view.canAnswer;
     $("taskAnswerInput").disabled = !view.canAnswer;
+    if (typeof paintTaskFollowup === "function") paintTaskFollowup();
+  }
+
+  /* The server accepts only a persisted, exact user message reference. This
+   * preview does not start an ordinary paid chat or invent a new message. */
+  function followupUuid(value) {
+    return typeof value === "string" && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
+  }
+
+  function followupTarget(detail, accepting = true) {
+    const owner = ownerId();
+    const s = detail?.steering;
+    if (!owner || detail?.user_id !== owner || detail.background !== true ||
+        !followupUuid(detail.task_id) || !followupUuid(s?.session_id) ||
+        !followupUuid(s?.attempt_id) || typeof s?.provider_id !== "string" ||
+        !s.provider_id.trim() || s.provider_id.length > 128 ||
+        (accepting && (detail.status !== "running" || detail.stop_requested !== false ||
+          detail.interrupted_by_restart || s.accepts_input !== true))) return null;
+    return { owner, origin: location.origin, id: detail.task_id, session: s.session_id,
+      provider: s.provider_id, attempt: s.attempt_id };
+  }
+
+  function sameFollowupTarget(a, b) {
+    return !!a && !!b && ["owner","origin","id","session","provider","attempt"].every(k => a[k] === b[k]);
+  }
+
+  function followupLease(target) {
+    return { target, epoch: state.taskEpoch, selection: state.taskFollowupSelection };
+  }
+
+  function followupOwnerCurrent(lease) {
+    return lease.epoch === state.taskEpoch && lease.target.owner === ownerId() &&
+      lease.target.origin === location.origin;
+  }
+
+  function followupCurrent(lease) {
+    return followupOwnerCurrent(lease) && tasksPageOpen() &&
+      lease.selection === state.taskFollowupSelection && lease.target.id === state.taskOpenId &&
+      sameFollowupTarget(lease.target, followupTarget(state.taskDetail, false));
+  }
+
+  function followupReceipt(receipt, intent) {
+    return receipt && receipt.request_id === intent.request_id &&
+      receipt.message_ref === intent.message_ref &&
+      (receipt.status === "recorded" || receipt.status === "included") &&
+      typeof receipt.replayed === "boolean" ? receipt.status : null;
+  }
+
+  function followupReadback(detail, target, intent) {
+    if (!sameFollowupTarget(target, followupTarget(detail, false))) return null;
+    const rows = detail.steering.followups;
+    if (!Array.isArray(rows)) return null;
+    const exact = rows.filter(row => row && row.message_ref === intent.message_ref);
+    return exact.length === 1 ? followupReceipt(exact[0], intent) : null;
+  }
+
+  function followupCandidates(session, target, detail) {
+    if (session?.session_id !== target.session || !Array.isArray(session.messages) ||
+        !sameFollowupTarget(target, followupTarget(detail, false)) ||
+        !Array.isArray(detail.steering.followups)) return [];
+    const refs = new Map();
+    for (const row of session.messages) {
+      if (row && typeof row.message_ref === "string") refs.set(row.message_ref, (refs.get(row.message_ref) || 0) + 1);
+    }
+    const used = new Set(detail.steering.followups.map(row => row?.message_ref));
+    // Exclude old rows without server provenance, assistants, attachment-only
+    // content and duplicates. The exact scoped server checks still decide.
+    return session.messages.filter(row => row && row.role === "user" &&
+      followupUuid(row.message_ref) && refs.get(row.message_ref) === 1 && !used.has(row.message_ref) &&
+      row.source_provider_id === target.provider && !row.attachments?.length && typeof row.content === "string" &&
+      !!row.content.trim() && [...row.content].length <= 4000)
+      .map(row => ({ ref: row.message_ref, text: row.content }));
+  }
+
+  function followupKey(target, ref) {
+    return JSON.stringify([target.origin,target.owner,target.id,target.session,target.provider,target.attempt,ref]);
+  }
+
+  function followupNotice(text) {
+    $("taskFollowupNotice").textContent = text || "";
+  }
+
+  function resetFollowupSelection() {
+    state.taskFollowupSelection = Symbol("task choice");
+    state.taskFollowupDraft = null;
+    $("taskFollowupSelect").innerHTML = ""; // remove old message text on identity/task transition
+    $("taskFollowupSelect").value = "";
+    $("taskFollowupPreview").textContent = "";
+    followupNotice("");
+  }
+
+  function paintTaskFollowup() {
+    const card = $("taskFollowup");
+    if (!card) return; // Old cached markup never enables a new write path.
+    const target = followupTarget(state.taskDetail, false);
+    const accepting = followupTarget(state.taskDetail);
+    if (target) {
+      for (const entry of state.taskFollowupIntents.values()) {
+        if (!sameFollowupTarget(entry.target, target)) continue;
+        const confirmed = followupReadback(state.taskDetail, target, entry.body);
+        if (confirmed) entry.state = confirmed;
+      }
+    }
+    const draft = state.taskFollowupDraft;
+    const same = !!draft && sameFollowupTarget(draft.lease.target, target) && followupCurrent(draft.lease);
+    const attempt = same && draft.selected && state.taskFollowupIntents.get(followupKey(target, draft.selected.ref));
+    const uncertain = attempt?.state === "unknown";
+    const prior = target && [...state.taskFollowupIntents.values()].find(row => sameFollowupTarget(row.target,target));
+    card.classList.toggle("hidden", !target || (!accepting && !uncertain && !attempt && !prior));
+    $("taskFollowupLoad").disabled = !accepting || !!state.taskFollowupBusy;
+    $("taskFollowupChoice").classList.toggle("hidden", !same || !draft.rows.length);
+    $("taskFollowupSelect").disabled = !!state.taskFollowupBusy;
+    $("taskFollowupSend").classList.toggle("hidden", !same || !draft.rows.length || !accepting || uncertain || !!attempt);
+    $("taskFollowupSend").disabled = !draft?.selected || !!state.taskFollowupBusy || !!attempt || !accepting;
+    $("taskFollowupCheck").classList.toggle("hidden", !uncertain);
+    $("taskFollowupCheck").disabled = !!state.taskFollowupBusy;
+    if (same && draft.selected) {
+      $("taskFollowupPreview").textContent = draft.selected.text;
+      if (attempt?.state === "recorded" || attempt?.state === "included") {
+        followupNotice(attempt.state === "recorded" ? "已记录补充；尚未确认任务读取。"
+          : "已纳入一次模型输入；不代表已执行或批准操作。");
+      } else if (uncertain) followupNotice("提交结果尚未确认。只核对，不重复发送。");
+    } else if (!same) {
+      $("taskFollowupPreview").textContent = "";
+      if (!state.taskFollowupBusy && prior) followupNotice(prior.state === "unknown"
+        ? "有一次补充结果未确认；请刷新任务状态核对。不要重复发送。"
+        : prior.state === "included" ? "已纳入一次模型输入；不代表已执行或批准操作。"
+          : "已记录补充；尚未确认任务读取。");
+    }
+  }
+
+  async function loadTaskFollowupChoices() {
+    const target = followupTarget(state.taskDetail);
+    if (!target || target.id !== state.taskOpenId || state.taskFollowupBusy || !tasksPageOpen()) return;
+    resetFollowupSelection();
+    const lease = followupLease(target);
+    const gate = state.taskFollowupBusy = Symbol();
+    followupNotice("正在读取关联对话…");
+    paintTaskFollowup();
+    try {
+      const detail = await API.getFollowupTask(target.id, target.owner);
+      if (!followupCurrent(lease)) return;
+      if (!sameFollowupTarget(target, followupTarget(detail))) {
+        followupNotice("任务已变更或不再接受补充。"); return;
+      }
+      const session = await API.getSession(target.session, target.owner);
+      if (!followupCurrent(lease)) return;
+      const rows = followupCandidates(session, target, detail);
+      const chooser = $("taskFollowupSelect");
+      chooser.innerHTML = "";
+      const hint = document.createElement("option");
+      hint.value = ""; hint.textContent = "请选择消息"; chooser.appendChild(hint);
+      rows.forEach((row, index) => {
+        const option = document.createElement("option");
+        option.value = row.ref;
+        option.textContent = (index + 1) + ". " + [...row.text].slice(0, 100).join("") +
+          ([...row.text].length > 100 ? "…" : "");
+        chooser.appendChild(option);
+      });
+      chooser.value = "";
+      state.taskFollowupDraft = { lease, rows, selected: null };
+      followupNotice(rows.length ? "只补充所选消息，不会重发对话或停止任务。" : "没有可补充的已发送消息。");
+    } catch (_) {
+      if (followupCurrent(lease)) followupNotice("未能核对关联对话；没有发送补充。");
+    } finally {
+      if (followupOwnerCurrent(lease) && state.taskFollowupBusy === gate) {
+        state.taskFollowupBusy = null;
+        paintTaskFollowup();
+      }
+    }
+  }
+
+  function chooseTaskFollowup() {
+    const draft = state.taskFollowupDraft;
+    if (!draft || !followupCurrent(draft.lease) || state.taskFollowupBusy) return;
+    draft.selected = draft.rows.find(row => row.ref === $("taskFollowupSelect").value) || null;
+    followupNotice(draft.selected ? "确认补充此消息；任务仍继续执行。" : "");
+    $("taskFollowupPreview").textContent = draft.selected?.text || "";
+    paintTaskFollowup();
+  }
+
+  async function submitTaskFollowup(checkOnly = false) {
+    const draft = state.taskFollowupDraft;
+    if (!draft?.selected || !followupCurrent(draft.lease) || state.taskFollowupBusy) return;
+    const { lease, selected } = draft;
+    const target = lease.target, key = followupKey(target, selected.ref);
+    const previous = state.taskFollowupIntents.get(key);
+    if (checkOnly ? previous?.state !== "unknown" : !!previous) return;
+    const gate = state.taskFollowupBusy = Symbol();
+    const body = checkOnly ? previous.body : {
+      request_id: taskRequestId(), session_id: target.session, expected_user_id: target.owner,
+      expected_provider_id: target.provider, expected_attempt_id: target.attempt,
+      message_ref: selected.ref, association: "explicit",
+    };
+    let attempted = checkOnly;
+    followupNotice(checkOnly ? "正在核对…" : "正在核对任务和消息…");
+    paintTaskFollowup();
+    try {
+      const detail = await API.getFollowupTask(target.id, target.owner);
+      if (!followupCurrent(lease)) return;
+      if (checkOnly) {
+        const status = followupReadback(detail, target, body);
+        if (status) state.taskFollowupIntents.set(key,{ body,target,state:status });
+        return;
+      }
+      if (!sameFollowupTarget(target, followupTarget(detail))) {
+        followupNotice("任务已变更或不再接受补充；没有发送。"); return;
+      }
+      const session = await API.getSession(target.session,target.owner);
+      if (!followupCurrent(lease)) return;
+      const exact = followupCandidates(session,target,detail)
+        .find(row => row.ref === selected.ref && row.text === selected.text);
+      if (!exact || !sameFollowupTarget(target,followupTarget(state.taskDetail))) {
+        followupNotice("所选消息或任务已变更；没有发送。"); return;
+      }
+      attempted = true;
+      // Reserve before awaiting transport. No automatic POST retry even if
+      // an error occurs or the account changes while the server is writing.
+      state.taskFollowupIntents.set(key,{body,target,state:"unknown"});
+      let result = null;
+      try { result = await API.addTaskFollowup(target.id,target.owner,body); }
+      catch (_) { /* uncertain until one read-only canonical readback */ }
+      if (!followupOwnerCurrent(lease)) return;
+      const confirmed = followupReceipt(result,body);
+      if (confirmed) { state.taskFollowupIntents.set(key,{body,target,state:confirmed}); return; }
+      if (!followupCurrent(lease)) return;
+      const canonical = await API.getFollowupTask(target.id,target.owner);
+      if (!followupCurrent(lease)) return;
+      const recovered = followupReadback(canonical,target,body);
+      if (recovered) state.taskFollowupIntents.set(key,{body,target,state:recovered});
+    } catch (_) {
+      if (followupCurrent(lease) && !attempted) followupNotice("核对失败；没有发送补充。");
+    } finally {
+      if (followupOwnerCurrent(lease) && state.taskFollowupBusy === gate) {
+        state.taskFollowupBusy = null;
+        paintTaskFollowup();
+      }
+    }
+  }
+
+  function captureTaskLinkage() {
+    const check = $("taskLinkSession");
+    if (!check?.checked) return { ok: true, scope: null };
+    const scope = typeof sessionScope === "function" ? sessionScope() : null;
+    if (!scope || scope.owner !== ownerId() || !followupUuid(scope.sid) ||
+        typeof sessionCurrent !== "function" || !sessionCurrent(scope)) {
+      setTaskError("当前对话未确认。请返回对话确认，或取消关联后再执行。");
+      return { ok: false, scope: null };
+    }
+    return { ok: true, scope };
   }
 
   async function openTaskDetail(taskId, quiet = false) {
@@ -294,7 +548,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
     const read = state.taskDetailRead = Symbol();
     const previous = state.taskDetail;
     const input = $("taskAnswerInput");
-    if (state.taskOpenId !== id) input.value = "";
+    if (state.taskOpenId !== id) {
+      input.value = "";
+    }
+    if ((state.taskOpenId !== id || !quiet) && typeof resetFollowupSelection === "function" && $("taskFollowup"))
+      resetFollowupSelection();
     state.taskOpenId = id;
     if (!quiet || !id || !previous || previous.task_id !== id) {
       state.taskDetail = null;
@@ -355,6 +613,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
   }
 
   async function loadTasks(listOnly = false, quiet = false) {
+    if (!listOnly && !quiet && typeof resetFollowupSelection === "function" && $("taskFollowup"))
+      resetFollowupSelection();
     clearTimeout(state.taskRefreshTimer);
     const epoch = state.taskEpoch;
     const read = state.taskListRead = Symbol();
@@ -459,6 +719,12 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
     const goal = input.value.trim();
     const owner = ownerId();
     if (!goal || !owner || state.taskCreating) return;
+    const link = typeof captureTaskLinkage === "function" ? captureTaskLinkage() : { ok: true, scope: null };
+    if (!link.ok) return;
+    const sessionId = link.scope?.sid;
+    if (state.taskDraft?.goal === goal && state.taskDraft.sessionId !== sessionId) {
+      setTaskError("上次提交尚未确认；请先核对原任务，不要重复创建。"); return;
+    }
     const epoch = state.taskEpoch;
     const selection = state.taskDetailRead;
     state.taskCreating = true;
@@ -466,9 +732,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
     setTaskError("");
     try {
       if (!state.taskDraft || state.taskDraft.goal !== goal) {
-        state.taskDraft = { goal, id: taskRequestId(), provider: providerId() };
+        state.taskDraft = { goal, id: taskRequestId(), provider: providerId(),
+          ...(sessionId ? { sessionId } : {}) };
       }
-      const result = await API.startTask(goal, state.taskDraft.id, state.taskDraft.provider, owner);
+      const result = await API.startTask(goal, state.taskDraft.id, state.taskDraft.provider, owner,
+        ...(sessionId ? [sessionId] : []));
       if (epoch !== state.taskEpoch) return;
       // A successful HTTP status without a task id is not a receipt. Keep the same
       // request id and goal so a manual retry cannot accidentally create a second job.
@@ -476,6 +744,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
         throw new Error(TASK_WRITE_UNKNOWN_TEXT);
       }
       input.value = "";
+      if (typeof captureTaskLinkage === "function" && $("taskLinkSession")) $("taskLinkSession").checked = false;
       state.taskDraft = null;
       if (selection === state.taskDetailRead) {
         $("taskFilter").value = "";
@@ -552,6 +821,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
     $("taskAnswerInput").value = "";
     $("taskAnswerInput").disabled = false;
     $("taskAnswerBtn").disabled = false;
+    if (typeof resetFollowupSelection === "function" && $("taskFollowup")) {
+      resetFollowupSelection();
+      paintTaskFollowup();
+      $("taskLinkSession").checked = false;
+    }
     setTaskError("");
     renderTaskList();
     paintTaskCard($("paneTasks"), taskCardView(null));
@@ -575,6 +849,12 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId })
       if (document.visibilityState === "visible" && tasksPageOpen()) loadTasks(false, true);
     });
     $("taskAnswerForm").onsubmit = (e) => { e.preventDefault(); submitTaskAnswer(); };
+    if ($("taskFollowup")) {
+      $("taskFollowupLoad").onclick = () => loadTaskFollowupChoices();
+      $("taskFollowupSelect").onchange = chooseTaskFollowup;
+      $("taskFollowupSend").onclick = () => submitTaskFollowup();
+      $("taskFollowupCheck").onclick = () => submitTaskFollowup(true);
+    }
   }
 
   return Object.freeze({

@@ -46,7 +46,7 @@ _COMMAND = re.compile(r"[`<>\\]|(?:^|\s)(?:curl|wget|sudo|rm|cmd|powershell|bash
                       re.IGNORECASE)
 
 
-def context(store, owner, sid, ref):
+def context(store, owner, sid, ref, *, base_revision=None):
     # New chats have no conversation to predict. Never consult prior sessions.
     if sid is None:
         return {}
@@ -59,6 +59,22 @@ def context(store, owner, sid, ref):
     last = rows[-1]
     if last.get("role") != "assistant" or last.get("message_ref") != ref or not isinstance(last.get("content"), str) or not last["content"].strip():
         return {}
+    if base_revision is not None:
+        # New Web preview requires canonical proof of a completed ordinary turn.
+        # Do not reinterpret legacy rows, partials, or automation/task results.
+        if store.history_revision(sid, session) != base_revision:
+            return {}
+        proof = store.get_ordinary_answer_provenance(sid, owner, ref, base_revision=base_revision)
+        if (not proof or proof["status"] != "completed" or len(rows) < 2
+                or not isinstance(rows[-2], dict) or rows[-2].get("role") != "user"
+                or rows[-2].get("message_ref") != proof["user_message_ref"]):
+            return {}
+        for m in rows[-MAX_CONTEXT_MESSAGES:]:
+            if (not isinstance(m, dict) or m.get("role") not in ("user", "assistant")
+                    or any(m.get(k) for k in ("task_result_id", "automation_id", "automation_event_id",
+                                             "attachments", "upload_ids", "reply_to", "memory_ids"))
+                    or not isinstance(m.get("content"), str) or "[附件]" in m["content"]):
+                return {}
     recent = []
     for m in rows[-MAX_CONTEXT_MESSAGES:]:
         if (not isinstance(m, dict) or m.get("role") not in ("user", "assistant")

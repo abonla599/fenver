@@ -102,7 +102,7 @@ const date=new Date(2026,11,27,8);
 
 def test_actual_app_home_selection_is_scoped_and_never_replaces_draft_or_attachment():
     # Execute actual emptyState callback from app.js, not a duplicate test mock.
-    fn = APP[APP.index("function emptyState() {"):APP.index("const SUGGESTIONS", APP.index("function emptyState() {"))]
+    fn = APP[APP.index("function emptyState() {"):APP.index("// Local curated prompts:", APP.index("function emptyState() {"))]
     run_node(HARNESS + fn + r"""
 const root=emptyState();
 const compact=find(root,"home-deck-compact"), collapse=find(root,"home-deck-collapse"),

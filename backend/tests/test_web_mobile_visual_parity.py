@@ -169,6 +169,10 @@ let pop,opens=0,shows=0;
 const Layers={open(name,fn){assert.equal(name,"settings");pop=fn;opens++}};
 const showSetList=()=>{shows++};
 const deviceContextPage=undefined;
+let suggestionSyncs=0, suggestionRefreshes=0;
+// Suggestion policy itself runs through its separate actual-source tests.
+const syncSuggestionPreference=()=>{suggestionSyncs++};
+const refreshSuggestions=()=>{suggestionRefreshes++};
 """
     driver = r"""
 openSettings(undefined,true);
@@ -181,6 +185,7 @@ assert(!classes.has("profile-only")&&!classes.has("hidden"));
 assert.equal(title.textContent,"设置");
 assert.equal(settings["aria-label"],"设置");
 assert.equal(opens,2);assert.equal(shows,2);
+assert.equal(suggestionSyncs,2);assert.equal(suggestionRefreshes,1);
 """
     result = subprocess.run([node, "-e", fixture + implementation + driver],
                             capture_output=True, text=True, timeout=10)
@@ -331,7 +336,7 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     else:
                         send = fits(page, "#sendBtn", width, height)
                         assert min(send["width"], send["height"]) >= 44
-                    assert page.locator("#suggestions button").count() > 0
+                    assert page.locator("#suggestions button").count() == 3
                     fits(page, "#modelChip", width, height)
                     if width <= 860:
                         menu = fits(page, "#openSidebar", width, height)

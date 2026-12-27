@@ -1002,17 +1002,25 @@ class SuggestionsRequest(BaseModel):
     session_id: Optional[str] = Field(None, min_length=1, max_length=128)
     message_ref: Optional[str] = Field(None, min_length=1, max_length=128)
     local_hour: Optional[int] = Field(None, ge=0, le=23, strict=True)
+    base_revision: Optional[str] = Field(None, pattern=r"^[0-9a-f]{64}$")
 
 
 @app.post("/v1/chat/suggestions")
 def chat_suggestions(request: SuggestionsRequest, http: Request,
                      principal: Principal = CurrentPrincipal):
     empty = {"suggestions": [], "source": "none"}
+    owner = principal.user_id
+    expected = http.headers.getlist("x-fenver-expected-owner")
+    if (expected and expected != [owner]) or (request.base_revision is not None and expected != [owner]):
+        raise HTTPException(409, "登录身份已变更，请刷新后重试。")
     if request.session_id is None:
         return empty
-    owner = principal.user_id
-    data = contextual_suggestions.context(sessions_store, owner, request.session_id,
-                                          request.message_ref)
+
+    def current_context():
+        return contextual_suggestions.context(sessions_store, owner, request.session_id,
+                                               request.message_ref, base_revision=request.base_revision)
+
+    data = current_context()
     if data is None:
         raise HTTPException(404, detail="会话不存在")
     if not data:
@@ -1023,14 +1031,15 @@ def chat_suggestions(request: SuggestionsRequest, http: Request,
         return empty
 
     def gate():
+        if request.base_revision is not None and current_context() != data:
+            raise HTTPException(409, "对话已变化")
         _shadow_gate(principal)
         _throttle_chat(http, principal)
 
     result = contextual_suggestions.predictor.predict(
         owner, request.session_id, request.message_ref, data, provider, gate)
     # A slow result must not reappear after deletion or a later committed turn.
-    if result and contextual_suggestions.context(sessions_store, owner, request.session_id,
-              request.message_ref) == data:
+    if result and current_context() == data:
         return {"suggestions": result, "source": "model"}
     return empty
 

@@ -393,6 +393,10 @@
               <span class="set-lbl">角色设定</span><span class="set-val" id="personaVal"></span><span class="set-go">›</span></button>
             <!-- 上下文预算滑杆（原 id="ctxRange" 这一行）到 Task 9 迁进上下文账本与
                  模型卡：两处读同一份按模型存的预算 map，设置页不再留第三份真相。 -->
+            <label class="set-row">
+              <span class="set-lbl">智能追问建议 <small>（开启后消耗模型额度）</small></span>
+              <input type="checkbox" id="followUpModelEnabled" aria-label="智能追问建议">
+            </label>
             <button class="set-row" id="exportBtn">
               <span class="set-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#fv-export"/></svg></span>
               <span class="set-lbl">导出本次对话</span><span class="set-go">›</span></button>
@@ -662,6 +666,7 @@
             <form id="taskCreate" class="task-compose">
               <textarea id="taskGoal" rows="2" maxlength="32000" required aria-label="新任务目标"
                         placeholder="想让助手分几步做什么？" autocomplete="off"></textarea>
+              <label class="task-link-choice"><input id="taskLinkSession" type="checkbox">关联当前对话（可选）</label>
               <div class="task-tools">
                 <span class="task-meta-line">离开后仍会执行，消耗模型额度</span>
                 <button class="btn btn-primary" id="taskStart" type="submit">后台执行</button>
@@ -701,6 +706,17 @@
                   <button type="button" class="btn btn-secondary" id="taskReject">拒绝</button>
                   <button type="button" class="btn btn-primary" id="taskAllow">允许</button>
                 </div>
+              </section>
+              <section class="task-followup hidden" id="taskFollowup" aria-label="补充任务要求">
+                <strong>补充任务要求</strong>
+                <button type="button" class="btn btn-secondary" id="taskFollowupLoad">选择关联对话消息</button>
+                <label class="hidden" id="taskFollowupChoice">选择一条已发送的用户消息
+                  <select id="taskFollowupSelect" aria-label="已发送的用户消息"></select>
+                </label>
+                <p class="task-followup-preview" id="taskFollowupPreview"></p>
+                <button type="button" class="btn btn-primary hidden" id="taskFollowupSend">补充到此任务</button>
+                <button type="button" class="btn btn-secondary hidden" id="taskFollowupCheck">核对提交结果</button>
+                <p class="task-meta-line" id="taskFollowupNotice" role="status"></p>
               </section>
               <div class="task-controls">
                 <button type="button" class="btn btn-primary hidden" id="taskResume">从断点继续</button>

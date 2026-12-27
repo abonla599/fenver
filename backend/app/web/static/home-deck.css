@@ -259,6 +259,7 @@
   display: inline-flex;
   align-items: center;
   flex: 0 0 auto;
+  width: max-content;
   max-width: 100%;
   min-height: 48px;
   text-align: left;

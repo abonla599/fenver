@@ -1832,3 +1832,19 @@ a.set-mini { text-decoration: none; }
 #settings.profile-only #setAvatar { width: 76px; height: 76px; }
 #settings.profile-only #setMe { font-size: 22px; font-weight: 700; line-height: 30px; }
 #settings.profile-only #setRole { font-size: 13px; line-height: 18px; }
+
+/* Selected-task supplement preview; normal task/approval layout unchanged. */
+#paneTasks .task-link-choice { display:flex; align-items:center; gap:8px; min-height:44px; color:var(--fv-text-2,var(--text)); }
+#paneTasks .task-followup { display:flex; flex-direction:column; gap:8px; min-width:0; margin-top:12px;
+  padding:10px; border-radius:var(--radius); border:1px solid var(--line); }
+#paneTasks .task-followup.hidden, #paneTasks .task-followup .hidden { display:none; }
+#paneTasks .task-followup button, #paneTasks .task-followup select { min-height:44px; max-width:100%; }
+#paneTasks .task-followup label { display:flex; flex-direction:column; gap:6px; min-width:0; }
+#paneTasks .task-followup-preview { white-space:pre-wrap; overflow-wrap:anywhere; max-height:10rem; overflow:auto; }
+
+/* Chat plan confirmation needs the entire configuration, never a clipped
+   generic tool summary. Isolated from ordinary approval and queue bubbles. */
+.scheduled-chat-card { max-width: 100%; min-width: 0; }
+.scheduled-chat-card .approval-summary { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
+.scheduled-chat-card .approval-actions { flex-wrap: wrap; }
+.scheduled-chat-card .approval-actions button { min-height: 44px; min-width: 44px; }
