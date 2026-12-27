@@ -45,7 +45,10 @@ def test_preference_read_optimizations_keep_current_values_authoritative():
     assert "if (listed != null && listed.usable) listed else serverDefaultProvider()" in current_provider
     followup_coordinator = (UI / "TurnFollowUpCoordinator.kt").read_text()
     final_user = followup_coordinator.split("fun finalUser", 1)[1].split("fun modelKey", 1)[0]
-    assert 'lastMatchingBeforeTail(messages) { it.role == "user" }' in final_user
+    # Keep the single reverse traversal while excluding non-canonical rows.
+    assert final_user.count("lastMatchingBeforeTail(messages)") == 1
+    assert 'lastMatchingBeforeTail(messages) { it.role == "user" && !it.transient && !it.isServerEvent }' in final_user
+    assert not any(token in final_user for token in ("dropLast(", "toList(", "filter("))
     # Privacy and freshness guards still use actual mounted identity.
     assert "fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId" in host
     assert "Prefs.requestIdentity() != identity" in (UI / "ConversationPresentation.kt").read_text()

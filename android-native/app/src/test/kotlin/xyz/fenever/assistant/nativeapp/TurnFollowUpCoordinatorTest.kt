@@ -35,6 +35,40 @@ class TurnFollowUpCoordinatorTest {
         assertNull(state.modelKey("sid", 2, assistant))
     }
 
+    @Test fun reopenedServerEventsAreNotOrdinaryCompletedTurns() {
+        val events = listOf(
+            assistant.copy(localId = 3, messageRef = "task-ref", taskResultId = "task"),
+            assistant.copy(localId = 4, messageRef = "automation-ref", automationId = "automation"),
+            assistant.copy(localId = 5, messageRef = "event-ref", automationEventId = "event"),
+        )
+        for (event in events) {
+            val state = TurnFollowUpCoordinator()
+            val rows = listOf(user, assistant, event)
+            state.recordReopened("sid", 1, event)
+            assertNull(state.finalAssistant("sid", 1, rows))
+            assertNull(state.finalUser(rows, event))
+            assertNull(state.modelKey("sid", 1, event))
+            // Even a mistaken settlement call must not grant a paid event key.
+            state.recordSettled("sid", 1, event)
+            assertNull(state.finalAssistant("sid", 1, rows))
+            assertNull(state.modelKey("sid", 1, event))
+        }
+    }
+
+    @Test fun ordinaryTurnAfterEventUsesOnlyPersistedUserContext() {
+        val state = TurnFollowUpCoordinator()
+        val event = assistant.copy(localId = 3, taskResultId = "task")
+        val draft = user.copy(localId = 4, content = "display-only row", transient = true)
+        val rows = listOf(user, event, draft, assistant)
+        state.recordReopened("sid", 1, assistant)
+        assertSame(assistant, state.finalAssistant("sid", 1, rows))
+        assertSame(user, state.finalUser(rows, assistant))
+        assertNull(state.modelKey("sid", 1, assistant))
+        state.recordSettled("sid", 1, assistant)
+        assertEquals("turn:sid:ref", state.modelKey("sid", 1, assistant))
+        assertNull(state.finalUser(listOf(draft, assistant), assistant))
+    }
+
     @Test fun optInOnlyAndSingleScopedAttemptWithSanitizedCache() = runBlocking {
         val state = TurnFollowUpCoordinator()
         val scope = Any()

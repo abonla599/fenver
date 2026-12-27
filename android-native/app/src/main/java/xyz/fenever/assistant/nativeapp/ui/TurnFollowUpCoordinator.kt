@@ -42,16 +42,18 @@ internal class TurnFollowUpCoordinator {
     fun finalAssistant(sessionId: String, sessionEpoch: Int, messages: List<UiMsg>): UiMsg? =
         messages.lastOrNull()?.takeIf {
             ready.local == Triple(sessionId, sessionEpoch, it.localId) &&
-                completedAssistantForFollowUp(it.role, it.content, it.transient)
+                !it.isServerEvent && completedAssistantForFollowUp(it.role, it.content, it.transient)
         }
 
     fun finalUser(messages: List<UiMsg>, finalAssistant: UiMsg?): UiMsg? =
-        if (finalAssistant != null) lastMatchingBeforeTail(messages) { it.role == "user" } else null
+        if (finalAssistant != null && !finalAssistant.isServerEvent)
+            lastMatchingBeforeTail(messages) { it.role == "user" && !it.transient && !it.isServerEvent }
+        else null
 
     fun modelKey(sessionId: String, sessionEpoch: Int, finalAssistant: UiMsg?): String? {
         val candidate = finalAssistant ?: return null
         val proof = Triple(sessionId, sessionEpoch, candidate.localId)
-        if (ready.model != proof || ready.local != proof ||
+        if (ready.model != proof || ready.local != proof || candidate.isServerEvent ||
             !completedAssistantForFollowUp(candidate.role, candidate.content, candidate.transient)) return null
         return candidate.messageRef?.takeIf { it.isNotBlank() }
             ?.let { ref -> "turn:$sessionId:$ref" }
