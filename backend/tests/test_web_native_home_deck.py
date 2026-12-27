@@ -104,6 +104,11 @@ def test_actual_app_home_selection_is_scoped_and_never_replaces_draft_or_attachm
     # Execute actual emptyState callback from app.js, not a duplicate test mock.
     fn = APP[APP.index("function emptyState() {"):APP.index("// Local curated prompts:", APP.index("function emptyState() {"))]
     run_node(HARNESS + fn + r"""
+// A cached shell without the deck module still renders the original empty state.
+const moduleRef=globalThis.FenverHomeDeck;
+delete globalThis.FenverHomeDeck;
+assert.equal(emptyState().children.length,3);
+globalThis.FenverHomeDeck=moduleRef;
 const root=emptyState();
 const compact=find(root,"home-deck-compact"), collapse=find(root,"home-deck-collapse"),
  action=find(root,"home-deck-action"), notice=find(root,"home-deck-notice");
@@ -172,3 +177,37 @@ def test_native_home_assets_layout_and_offline_cache_are_real():
     assert "native-home-expanded #suggestions" in CSS
     assert "globalThis.FenverHomeDeck?.mount" in APP
     assert not re.search(r"\b(?:fetch|localStorage|sessionStorage|XMLHttpRequest|requestSubmit)\s*[.(]", SOURCE)
+
+
+def test_touch_threshold_withdrawal_cancel_scroll_and_stale_scope():
+    run_node(HARNESS + r"""
+const root=el("div"), scope=composerScope();
+let choices=0;
+FenverHomeDeck.mount(root,el("h2"),el("p"),host,scope,()=>sameComposerScope(scope),()=>++choices,date);
+const ev=root.events;
+const point=(dy,x=0)=>({identifier:3,clientX:x,clientY:200+dy});
+const begin=()=>ev.touchstart({touches:[point(0)]});
+function move(dy,x=0){
+ let claimed=false;
+ ev.touchmove({touches:[point(dy,x)],cancelable:true,preventDefault(){claimed=true;}});
+ return claimed;
+}
+const end=dy=>ev.touchend({touches:[],changedTouches:[point(dy)]});
+const check=v=>assert.equal(root.dataset.expanded,String(v));
+begin();assert(!move(-12,20));end(-90);check(false);
+begin();assert(move(-41));end(-41);check(false);
+begin();move(-100);move(-45);end(-45);check(false);
+begin();move(-70);ev.touchcancel();end(-70);check(false);
+begin();move(-70);ev.touchstart({touches:[point(0),point(10)]});end(-70);check(false);
+begin();move(-70);sid="two";end(-70);check(false);sid="one";
+begin();move(-70);owner="B";end(-70);check(false);owner="A";
+host.scrollHeight=500;host.clientHeight=300;
+begin();assert(!move(-100));end(-100);check(false);
+host.clientHeight=500;
+begin();move(-42);end(-42);check(true);
+begin();assert(!move(-60));end(60);check(true);
+host.scrollTop=50;begin();host.scrollTop=0;assert(!move(60));end(60);check(true);
+begin();move(42);end(42);check(false);
+assert.equal(choices,0);
+console.log("null");
+""")

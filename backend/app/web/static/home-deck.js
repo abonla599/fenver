@@ -153,12 +153,12 @@
       detail.append(line, node(doc, "p", "home-deck-description", row[2]), action);
       card.append(detail);
       action.onclick = () => {
-        if (!current() || !lease.expanded) return;
+        if (motion || !current() || !lease.expanded) return;
         if (onChoose(row[4])) {
           if (root.isConnected && last === lease) change(false, false);
         } else notice.textContent = "请先处理当前输入或附件，再选择推荐";
       };
-      cards.push({card, detail});
+      cards.push({card, detail, action});
       deck.append(card);
     });
     const compact = node(doc, "button", "home-deck-compact");
@@ -173,8 +173,7 @@
     notice.setAttribute("role","status");
     root.append(lead, deck, notice);
 
-    function paint() {
-      const expanded = lease.expanded;
+    function paint(expanded = lease.expanded) {
       root.dataset.expanded = String(expanded);
       main.classList.toggle("native-home-expanded", expanded);
       compact.hidden = expanded;
@@ -186,35 +185,199 @@
         card.setAttribute("aria-hidden", String(!expanded));
       });
     }
-    function change(expanded, focus) {
-      lease.expanded = expanded;
-      notice.textContent = "";
-      paint();
-      if (!expanded) host.scrollTop = 0;
-      if (focus) (expanded ? toggle : compact).focus({ preventScroll: true });
+    // Keep the committed target separate from the visible position so a second
+    // drag can interrupt a settle without restarting at either endpoint.
+    const win = doc.defaultView;
+    const prompts = main.querySelector?.("#suggestions");
+    const reduced = win?.matchMedia?.("(prefers-reduced-motion: reduce)");
+    const editing = () => main.querySelector?.(".composer :focus");
+    const clamp = n => Math.max(0, Math.min(1, n));
+    let motion = null, start = null, frame = 0, suppressClick = false;
+
+    function prepare() {
+      if (motion || !win?.requestAnimationFrame || reduced?.matches || editing() ||
+          host.scrollTop > 2 || !win.getComputedStyle(root).getPropertyValue("--home-motion")) return;
+      // Measure both endpoints once. The expanded grid stays laid out throughout
+      // the gesture. Clip the opaque surfaces instead of scaling their text.
+      paint(false);
+      const top = lead.getBoundingClientRect().top;
+      const stack = cards.map(({card}) => card.getBoundingClientRect());
+      const promptWidth = prompts?.getBoundingClientRect().width;
+      paint(true);
+      if (promptWidth) prompts.style.setProperty("--home-prompts-width", promptWidth + "px");
+      root.dataset.moving = "";
+      compact.hidden = false;
+      compact.inert = toggle.inert = true;
+      cards.forEach(({detail}) => { detail.inert = true; });
+      motion = {
+        p: Number(lease.expanded),
+        lift: top - lead.getBoundingClientRect().top,
+        layers: cards.map(({card}, i) => {
+          const box = card.getBoundingClientRect();
+          return { y: stack[i].top - box.top, crop: box.height - stack[i].height,
+                   width: stack[i].width / box.width, height: stack[i].height / box.height };
+        })
+      };
+      draw();
     }
-    compact.onclick = () => { if (current()) change(true, true); };
-    toggle.onclick = () => { if (current()) change(false, true); };
-    // A vertical swipe can begin on blank space or the compact summary.
-    // Expanded card scrolling remains native; collapse only when at its top.
-    // No pointer/touch listener is installed on the composer or other views.
-    let start = null;
+
+    function draw() {
+      const {p, lift, layers} = motion;
+      const rest = 1 - p;
+      lead.style.transform = `translateY(${lift * rest}px)`;
+      prompts?.style.setProperty("--home-prompts-alpha", clamp(1 - p * 2));
+      toggle.style.opacity = clamp((p - .6) / .4);
+      compact.style.transform = `translateY(${layers[0].y * rest}px)`;
+      compact.style.opacity = clamp(1 - p / .4);
+      cards.forEach(({card, detail, action}, i) => {
+        const {y, crop, width, height} = layers[i];
+        // Only the rounded background scales. Text stays at its natural size.
+        const sx = 1 - (1 - width) * rest, sy = 1 - (1 - height) * rest;
+        card.style.transform = `translateY(${y * rest}px)`;
+        card.style.setProperty("--surface-scale", `scale(${sx}, ${sy})`);
+        card.style.setProperty("--surface-radius", `${20 / sx}px / ${20 / sy}px`);
+        detail.style.clipPath = `inset(0 0 ${crop * rest}px round 20px)`;
+        const reveal = i === 0 ? .16 : .7 + .04 * i;
+        detail.style.opacity = clamp((p - reveal) / (.94 - reveal));
+        action.style.opacity = clamp((p - .82) / .18);
+      });
+    }
+
+    function finish(focus) {
+      if (frame) win.cancelAnimationFrame(frame);
+      frame = 0;
+      start = null;
+      if (motion) {
+        motion = null;
+        delete root.dataset.moving;
+        compact.inert = toggle.inert = false;
+        if (root.isConnected) {
+          prompts?.style.removeProperty("--home-prompts-alpha");
+          prompts?.style.removeProperty("--home-prompts-width");
+        }
+        lead.style.transform = toggle.style.opacity = compact.style.transform = compact.style.opacity = "";
+        cards.forEach(({card, detail, action}) => {
+          card.style.removeProperty("--surface-scale");
+          card.style.removeProperty("--surface-radius");
+          card.style.transform = detail.style.clipPath = detail.style.opacity = action.style.opacity = "";
+          detail.inert = false;
+        });
+      }
+      if (!root.isConnected || last !== lease) return;
+      paint();
+      if (!current()) return;
+      if (!lease.expanded) host.scrollTop = 0;
+      if (focus) (lease.expanded ? toggle : compact).focus({preventScroll:true});
+    }
+
+    function tick(now) {
+      frame = 0;
+      if (!current() || editing() || reduced?.matches) return finish(false);
+      if (motion.settle) {
+        const {from, time, duration, focus} = motion.settle;
+        const t = clamp((now - time) / duration);
+        if (t === 1) return finish(focus);
+        motion.p = from + (Number(lease.expanded) - from) * (1 - (1 - t) ** 3);
+        frame = win.requestAnimationFrame(tick);
+      }
+      draw();
+    }
+
+    function change(expanded, focus) {
+      if (expanded !== lease.expanded) {
+        notice.textContent = "";
+        prepare();
+        lease.expanded = expanded;
+      }
+      start = null;
+      if (!motion || motion.p === Number(expanded)) return finish(focus);
+      const from = motion.p;
+      motion.settle = {from, focus, time:win.performance.now(), duration:150 + 240 * Math.abs(Number(expanded) - from)};
+      if (!frame) frame = win.requestAnimationFrame(tick);
+    }
+    compact.onclick = () => { if (!motion && current()) change(true, true); };
+    toggle.onclick = () => { if (!motion && current()) change(false, true); };
+
+    // Touch Events allow native vertical scrolling until a top-edge pull is
+    // claimed. Pointer capture is only needed for mouse/pen outside the deck.
+    function begin(event, point, id) {
+      suppressClick = false;
+      if (start || !current() || editing() || host.scrollTop > 2 ||
+          event.target?.closest?.(".home-deck-action, .home-deck-collapse") ||
+          (!lease.expanded && host.scrollHeight > host.clientHeight + 2)) return;
+      start = {id, x:point.clientX, y:point.clientY, expanded:lease.expanded, peak:0};
+    }
+    function cancel() {
+      if (start?.claimed) change(start.expanded, false);
+      start = null;
+    }
+    function track(event, point, end) {
+      if (!start) return;
+      if (!point || !current() || editing() || start.expanded !== lease.expanded ||
+          (!start.claimed && win?.getSelection()?.isCollapsed === false)) return cancel();
+      const dx = Math.abs(point.clientX - start.x);
+      const travel = (point.clientY - start.y) * (start.expanded ? 1 : -1);
+      if (!start.claimed) {
+        if (Math.max(dx, Math.abs(travel)) < 8) {
+          if (end) cancel();
+          return;
+        }
+        if (travel <= dx * 1.5 || host.scrollTop > 2 || (!end && !event.cancelable)) return cancel();
+        start.claimed = true;
+        suppressClick = true;
+        if (!end && event.pointerId != null && root.setPointerCapture) {
+          try { root.setPointerCapture(event.pointerId); }
+          catch { return cancel(); } // Pointer already left the document.
+        }
+        prepare();
+        if (motion) {
+          motion.settle = null;
+          start.from = motion.p;
+        }
+      }
+      if (event.cancelable) event.preventDefault();
+      start.peak = Math.max(start.peak, travel);
+      if (motion) {
+        motion.p = clamp(start.from + (start.y - point.clientY) / 220);
+        if (!frame) frame = win.requestAnimationFrame(tick);
+      }
+      if (end) {
+        const withdrew = start.peak - travel >= 20 && travel < 50;
+        const commit = travel >= 42 && travel > dx * 1.5 && !withdrew && host.scrollTop <= 2;
+        change(commit ? !start.expanded : start.expanded, false);
+      }
+    }
+    root.addEventListener("click", event => {
+      if (suppressClick && event.detail) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+      }
+    }, true);
     root.addEventListener("touchstart", event => {
-      if (event.touches.length !== 1 || !current()) { start = null; return; }
+      if (event.touches.length !== 1) return cancel();
       const t = event.touches[0];
-      start = {id:t.identifier,x:t.clientX,y:t.clientY,top:host.scrollTop<=2,expanded:lease.expanded};
+      begin(event, t, t.identifier);
     }, {passive:true});
-    root.addEventListener("touchcancel", () => { start = null; }, {passive:true});
+    root.addEventListener("touchmove", event => {
+      if (event.touches.length !== 1) return cancel();
+      if (event.touches[0].identifier === start?.id) track(event, event.touches[0], false);
+    }, {passive:false});
+    root.addEventListener("touchcancel", cancel, {passive:true});
     root.addEventListener("touchend", event => {
-      const begin = start; start = null;
-      if (!begin || !current() || lease.expanded !== begin.expanded || event.touches.length) return;
-      const t = Array.from(event.changedTouches).find(t => t.identifier === begin.id);
-      if (!t) return;
-      const dx = t.clientX - begin.x, dy = t.clientY - begin.y;
-      if (Math.abs(dy) < 42 || Math.abs(dy) <= Math.abs(dx) * 1.5) return;
-      if (!begin.expanded && dy < 0) change(true, false);
-      else if (begin.expanded && dy > 0 && begin.top && host.scrollTop <= 2) change(false, false);
-    }, {passive:true});
+      if (event.touches.length) return cancel();
+      track(event, Array.from(event.changedTouches).find(t => t.identifier === start?.id), true);
+    });
+    root.addEventListener("pointerdown", event => {
+      if (event.pointerType !== "touch" && event.isPrimary && event.button === 0)
+        begin(event, event, event.pointerId);
+    });
+    for (const type of ["pointermove", "pointerup", "pointercancel", "lostpointercapture", "pointerleave"]) {
+      root.addEventListener(type, event => {
+        if (event.pointerType === "touch" || event.pointerId !== start?.id) return;
+        if (type === "pointermove" || type === "pointerup") track(event, event, type === "pointerup");
+        else cancel();
+      });
+    }
     main.classList.add("native-home-active");
     paint();
     return true;

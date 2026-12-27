@@ -368,6 +368,8 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     assert page.locator(".home-deck-heading > p").inner_text().endswith("愉快")
                     assert compact.get_attribute("aria-expanded") == "false"
                     writes_before_deck = list(writes)
+                    if width == 390 and color == "dark":
+                        check_deck_motion(page)
                     compact.click()
                     playwright.expect(deck).to_have_attribute("data-expanded", "true")
                     assert compact.is_hidden() and page.locator("#suggestions").is_hidden()
@@ -503,11 +505,23 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                         }""")
                         user = fits(page, ".msg.user .msg-body", width, height)
                         assistant = fits(page, ".msg.assistant .msg-body", width, height)
-                        assert assistant["width"] > user["width"]
+                        # Native WorkspaceResponse wraps short replies while long
+                        # replies use available width; relative user/assistant
+                        # widths are determined by their content, not role.
+                        available = page.locator(".msg.assistant").evaluate("el => el.clientWidth")
+                        assert 110 <= assistant["width"] < available - 20
+                        assert 0 < user["width"] <= width
                         for selector in (".msg.user .msg-body", ".msg.assistant .msg-body"):
                             assert page.evaluate("sel=>getComputedStyle(document.querySelector(sel)).fontSize", selector) == "16px"
                             assert page.evaluate("sel=>getComputedStyle(document.querySelector(sel)).lineHeight", selector) == "24px"
                         page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-{color}-chat.png"))
+                        page.evaluate("""() => {
+                            state.messages[1].content = '很长的内容'.repeat(32);
+                            renderMessages();
+                        }""")
+                        long = rect(page, ".msg.assistant .msg-body")
+                        assert assistant["width"] < long["width"] <= min(available, 560) + 1
+                        assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
                     assert not unexpected, unexpected
                     context.close()
 
@@ -618,3 +632,111 @@ def check_avatar_transitions(page, expect):
     assert not page.locator("#setAvatar svg, #userAvatar svg, #topAvatar svg, #setAvatar img, #userAvatar img, #topAvatar img").count()
     page.evaluate("changeOwner('B', 'mountain')")
     page.locator('#setAvatar [data-preset="mountain"]').wait_for()
+
+def check_deck_motion(page):
+    page.emulate_media(reduced_motion="no-preference")
+    deck = page.locator(".native-home-deck")
+    compact = page.locator(".home-deck-compact")
+    editor = page.locator("#input")
+    box = compact.bounding_box()
+    x, y = box["x"] + 28, box["y"] + 35
+    measure = """() => {
+        const cards = [...document.querySelectorAll('.home-deck-card')];
+        const boxes = cards.map(c => c.getBoundingClientRect());
+        return [boxes[2].top - boxes[0].top, ...cards.map(c => c.offsetHeight),
+                document.querySelector('#input').getBoundingClientRect().top];
+    }"""
+    initial = page.evaluate(measure)
+    prompts = page.locator("#suggestions")
+    prompt_width = prompts.bounding_box()["width"]
+    page.mouse.click(box["x"] + 4, box["y"] - 6)
+    assert deck.get_attribute("data-expanded") == "false"
+    page.mouse.move(x, y)
+    page.mouse.down()
+    page.mouse.move(x, y - 90, steps=5)
+    page.evaluate("() => new Promise(requestAnimationFrame)")
+    partial = page.evaluate(measure)
+    assert abs(prompts.bounding_box()["width"] - prompt_width) < 1
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert initial[0] < partial[0] and abs(initial[-1] - partial[-1]) < 1, (initial, partial)
+    page.mouse.move(x, y - 45)
+    page.evaluate("() => new Promise(requestAnimationFrame)")
+    assert initial[0] < page.evaluate(measure)[0] < partial[0]
+    page.mouse.up()
+    page.wait_for_selector(".native-home-deck:not([data-moving])")
+    assert deck.get_attribute("data-expanded") == "false"
+    assert page.evaluate(measure) == initial
+
+    # Sample through the final layout swap in each direction.
+    for direction in (1, -1):
+        if direction == 1:
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(x, y - 65, steps=4)
+            page.mouse.up()
+        else:
+            page.locator(".home-deck-collapse").click()
+        frames = page.evaluate("""async () => {
+            const read = """ + measure + """;
+            const samples = [];
+            do {
+                await new Promise(requestAnimationFrame);
+                samples.push(read());
+            } while (document.querySelector('.native-home-deck[data-moving]') && samples.length < 90);
+            return samples;
+        }""")
+        assert 2 < len(frames) < 90
+        assert all(direction * (b[0] - a[0]) >= -0.5 for a, b in zip(frames, frames[1:])), frames
+        assert all(f[1:4] == partial[1:4] for f in frames[:-1])
+        assert all(abs(f[-1] - initial[-1]) < 1 for f in frames)
+        if direction == 1:
+            assert frames[-1][0] > partial[0]
+            assert len(set(frames[-1][1:4])) == 1
+            assert page.locator(".home-deck-action").last.is_visible()
+        else:
+            assert frames[-1] == initial
+    # Interrupt an opening settle with a downward touch. Cancelling that
+    # gesture must resume opening from the visible position, without a jump.
+    positions = page.evaluate("""async () => {
+        const root = document.querySelector('.native-home-deck');
+        const frame = () => new Promise(requestAnimationFrame);
+        const separation = () => {
+            const boxes = [...root.querySelectorAll('.home-deck-card')].map(c => c.getBoundingClientRect());
+            return boxes[2].top - boxes[0].top;
+        };
+        function touch(type, y) {
+            const t = {identifier:17, clientX:30, clientY:y};
+            const e = new Event('touch' + type, {bubbles:true, cancelable:true});
+            Object.assign(e, {touches:type === 'end' ? [] : [t], changedTouches:[t]});
+            root.dispatchEvent(e);
+            return e.defaultPrevented;
+        }
+        touch('start', 200);
+        touch('move', 120);
+        await frame();
+        touch('end', 120);
+        await frame();
+        const before = separation();
+        touch('start', 120);
+        const claimed = touch('move', 145);
+        await frame();
+        const after = separation();
+        touch('cancel', 145);
+        return [before, after, claimed];
+    }""")
+    assert positions[2] and initial[0] < positions[1] < positions[0], positions
+    page.wait_for_selector(".native-home-deck:not([data-moving])")
+    assert deck.get_attribute("data-expanded") == "true"
+    page.locator(".home-deck-collapse").click()
+    page.wait_for_selector(".native-home-deck:not([data-moving])")
+    # A settle must never steal focus after rapid editing.
+    compact.click()
+    editor.fill("draft")
+    page.wait_for_selector(".native-home-deck:not([data-moving])")
+    assert editor.evaluate("e => document.activeElement === e && e.value === 'draft'")
+    page.emulate_media(reduced_motion="reduce")
+    editor.fill("")
+    editor.blur()
+    page.locator(".home-deck-collapse").click()
+    assert deck.get_attribute("data-moving") is None
+    assert page.evaluate(measure) == initial

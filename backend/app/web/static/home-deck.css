@@ -8,6 +8,7 @@
   min-height: 100%;
 }
 .app .native-home-deck {
+  --home-motion: 1;
   width: 100%;
   max-width: 440px;
   flex: 1 0 auto;
@@ -161,12 +162,30 @@
 }
 .native-home-deck[data-expanded="true"] .home-deck-card {
   display: flex;
-  animation: fenver-home-reveal 180ms ease-out both;
 }
-@keyframes fenver-home-reveal {
-  from { opacity: .65; transform: translateY(8px); }
-  to { opacity: 1; transform: translateY(0); }
+.native-home-deck[data-moving] .home-deck-compact {
+  position: absolute;
+  inset: 0 0 auto;
 }
+.native-home-deck[data-moving] .home-deck-card {
+  position: relative;
+  background: transparent;
+  border-color: transparent;
+}
+.native-home-deck[data-moving] .home-deck-card::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  z-index: -1;
+  background: var(--fv-surface);
+  border: 1px solid var(--fv-line);
+  border-radius: var(--surface-radius);
+  transform-origin: top center;
+  transform: var(--surface-scale);
+}
+.native-home-deck[data-moving] .home-deck-card[data-depth="0"] { z-index: 3; }
+.native-home-deck[data-moving] .home-deck-card[data-depth="1"] { z-index: 2; }
+.native-home-deck[data-moving] .home-deck-card[data-depth="2"] { z-index: 1; }
 .home-deck-detail {
   box-sizing: border-box;
   width: 100%;
@@ -287,17 +306,26 @@
   .app .native-home-active:has(.composer:focus-within) .native-home-deck {
     justify-content: flex-start;
   }
-  @media (min-height: 650px) {
-    .app .native-home-active:not(:has(.composer:focus-within)) .native-home-deck[data-expanded="false"] {
-      touch-action: pan-x;
-    }
-  }
 }
 .app .native-home-active .composer:focus-within #suggestions {
   max-height: 50px;
 }
+/* The composer stays in place as its starter rows fade over the deck. */
+@media (prefers-reduced-motion: no-preference) {
+  .app .native-home-expanded:has(.native-home-deck[data-moving]) #suggestions:not(:empty) {
+    display: flex;
+    position: absolute;
+    width: var(--home-prompts-width, auto);
+    interactivity: inert;
+    transform: translateY(calc(-100% - 6px));
+    opacity: var(--home-prompts-alpha, 0);
+    pointer-events: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
-  .native-home-deck[data-expanded="true"] .home-deck-card {
+  .native-home-deck .home-deck-card,
+  .native-home-deck button {
     animation: none;
+    transition: none;
   }
 }
