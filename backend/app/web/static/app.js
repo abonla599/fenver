@@ -2885,6 +2885,73 @@ function rememberHistoryRevision(scope, snapshot, full) {
     ? { scope, snapshot, signature: historyWriteSignature(snapshot), revision: full.historyRevision,
         retryIndex: full.regenerationStream === true && full.session_id === scope.sid && scope.owner
           ? unansweredTextIndex(full.messages, snapshot) : -1 } : null;
+  if (historyWriteReceipt && full.answerReplacementStream === true && full.session_id === scope.sid &&
+      scope.owner && canonicalPairRows(full.messages, snapshot)) {
+    const receipt = historyWriteReceipt;
+    receipt.replacementRows = JSON.parse(JSON.stringify(full.messages));
+    receipt.replacementSignature = answerReplacementSignature(snapshot);
+    void rememberAnswerReplacementEligibility(receipt);
+  }
+}
+// Deterministic comparison of complete public server rows, not adjacency or
+// content matching. A concurrent change to a task, reaction or earlier row
+// invalidates readback rather than silently dropping it.
+function canonicalRowString(value) {
+  if (Array.isArray(value)) return "[" + value.map(canonicalRowString).join(",") + "]";
+  if (value && typeof value === "object") return "{" + Object.keys(value).sort()
+    .map(k=>JSON.stringify(k)+":"+canonicalRowString(value[k])).join(",") + "}";
+  return JSON.stringify(value);
+}
+function answerReplacementSignature(snapshot) {
+  return historyWriteSignature(snapshot) + canonicalRowString(snapshot.map(m=>
+    [m.reaction,m.created_at,m.reply_pending,m.ref_unverified,m.feedback]));
+}
+function canonicalPairRows(rows, snapshot) {
+  if (rows.length !== snapshot.length || hasUnsafeHistory(snapshot)) return false;
+  const refs = new Set();
+  for (const [i,row] of rows.entries()) {
+    const m = snapshot[i];
+    if (!row || !m || m.transient || typeof row.message_ref !== "string" || !row.message_ref ||
+        refs.has(row.message_ref) || row.message_ref !== m.message_ref ||
+        row.message_id !== m.message_id || row.role !== m.role || row.content !== m.content ||
+        typeof row.content !== "string") return false;
+    refs.add(row.message_ref);
+  }
+  return true;
+}
+function currentReplacementReceipt(receipt) {
+  return historyWriteReceipt === receipt && sameMessageScope(receipt.scope) &&
+    receipt.snapshot === state.messages && receipt.replacementSignature === answerReplacementSignature(state.messages) &&
+    !hasUnsafeHistory();
+}
+async function rememberAnswerReplacementEligibility(receipt) {
+  const scope = receipt.scope;
+  try {
+    const result = await API.answerReplacementEligibility({
+      sessionId:scope.sid, expectedOwner:scope.owner, baseRevision:receipt.revision,
+      scopeCurrent:()=>currentReplacementReceipt(receipt),
+    });
+    if (!currentReplacementReceipt(receipt) || result.eligible !== true) return;
+    const rows = receipt.replacementRows;
+    const userIndex = rows.findIndex(r=>r.message_ref===result.user_message_ref);
+    const answerIndex = rows.findIndex(r=>r.message_ref===result.assistant_message_ref);
+    if (userIndex < 0 || answerIndex <= userIndex || rows[userIndex].role !== "user" ||
+        rows[answerIndex].role !== "assistant" || isServerEvent(rows[userIndex]) ||
+        isServerEvent(rows[answerIndex])) return;
+    receipt.replacementOffer = Object.freeze({userIndex,answerIndex,
+      userRef:result.user_message_ref,answerRef:result.assistant_message_ref});
+    // No whole-history rerender here: it closes an open menu and scrolls to
+    // the bottom. Initial mounting also reads this offer from messageNode.
+    if (!state.streaming) {
+      const button=$("messages").querySelector(`.msg[data-index="${answerIndex}"] [data-act="regen"]`);
+      if(button){button.textContent="重新生成";button.classList.remove("hidden");}
+    }
+  } catch (_) { /* unavailable / stale / old server: do not show action */ }
+}
+function canReplaceAnswer(index) {
+  const receipt = historyWriteReceipt;
+  return !state.streaming && index >= 0 && receipt?.replacementOffer?.answerIndex===index &&
+    currentReplacementReceipt(receipt) && typeof globalThis.crypto?.randomUUID==="function";
 }
 // Mirror the visible plain-text-v1 limits. Only the server can verify private
 // task receipts and the original provider against the submitted revision.
@@ -3176,8 +3243,9 @@ function messageNode(m, index) {
     node.insertBefore(quote,body);
   }
   const retry = tools.querySelector('[data-act="regen"]');
-  retry.textContent = "重试回答";
-  retry.classList.toggle("hidden", !complete || !canRetryAnswer(index));
+  const replaceAnswer = canReplaceAnswer(index);
+  retry.textContent = replaceAnswer ? "重新生成" : "重试回答";
+  retry.classList.toggle("hidden", !complete || !(replaceAnswer || canRetryAnswer(index)));
   tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
   if (m.feedback === 1) tools.querySelector('[data-act="good"]').classList.add("on");
@@ -3200,7 +3268,7 @@ async function onTool(act, index, btn, expected, scope) {
   const m = state.messages[index];
   if (!m || (scope && !sameMessageScope(scope)) || (expected && expected !== m) || !btn.isConnected || state.streaming || m.transient) return;
   if ((act === "edit" || act === "del") && m.role !== "user") return;
-  if (act === "regen" && !canRetryAnswer(index)) return;
+  if (act === "regen" && !canRetryAnswer(index) && !canReplaceAnswer(index)) return;
   if ((m.task_result_id || m.automation_id || m.automation_event_id) && ["regen","good","bad"].includes(act)) return;
   if (["edit","del","regen","reply"].includes(act) && !requireConfirmedHistory()) return;
   if (act === "reply") { quoteMessage(m, btn.closest(".msg")); }
@@ -3226,7 +3294,8 @@ async function onTool(act, index, btn, expected, scope) {
     if (replyDraft && replyDraft.ref === m.message_ref) clearReplyDraft();
     renderMessages();
   } else if (act === "regen") {
-    await regenerate(index);
+    if (canReplaceAnswer(index)) await regenerateAnswered(index);
+    else await regenerate(index);
   } else if (act === "edit") {
     await editMessage(index, btn);
   } else if (act === "good" || act === "bad") {
@@ -3357,6 +3426,89 @@ async function regenerate(index) {
       if (!confirmed) target.ref_unverified = true;
       renderMessages();
       setStatus(confirmed ? (cancelled ? "已停止重试" : "") : "重试结果未确认，请刷新会话；不要重发", !confirmed);
+    }
+  }
+}
+
+// A V2 operation consumes one exact read-only eligibility offer. The old
+// answer remains in state and on screen until a fresh canonical GET proves
+// replacement of that same slot. Never PUT history or send a new user turn.
+async function regenerateAnswered(index) {
+  if (!requireConfirmedHistory() || !canReplaceAnswer(index)) return;
+  const receipt = historyWriteReceipt, offer = receipt.replacementOffer;
+  const scope = receipt.scope, snapshot = receipt.snapshot, target = snapshot[index];
+  const before = receipt.replacementRows;
+  const controller = new AbortController();
+  const holder = {role:"assistant",content:"",transient:true};
+  const node = messageNode(holder, snapshot.length);
+  const body = node.querySelector(".msg-body");
+  const job = {controller,node,lastEventId:"",stopping:false,finished:false,replacement:true};
+  const current = () => state.regeneration===job && state.controller===controller &&
+    sameMessageScope(scope) && !controller.signal.aborted && state.messages===snapshot &&
+    receipt.replacementSignature===answerReplacementSignature(snapshot);
+  const opts = {sessionId:scope.sid, expectedOwner:scope.owner, userMessageRef:offer.userRef,
+    assistantMessageRef:offer.answerRef, operationId:crypto.randomUUID(), baseRevision:receipt.revision,
+    signal:controller.signal,scopeCurrent:current,
+    onCursor:cursor=>{job.lastEventId=cursor; if(job.stopPending && current()){
+      job.stopPending=false; void stop();
+    }},
+    onStatus:text=>{if(current())setStatus(text);}};
+  job.opts=opts;
+  historyWriteReceipt=null;
+  state.regeneration=job;state.controller=controller;state.streaming=true;
+  closeMessageMenu();
+  $("sendBtn").classList.add("hidden");$("stopBtn").classList.remove("hidden");
+  setStatus("正在重新生成回答…");
+  body.classList.add("is-streaming");
+  $("messages").querySelector(".messages-inner").appendChild(node);
+  scrollBottom();
+  let confirmed=false,cancelled=false;
+  try {
+    const done=await API.streamAnswerReplacement(opts,text=>{
+      if(!current())return;
+      holder.content+=text;body.textContent=holder.content;scrollBottom();
+    });
+    if(!current())return;
+    job.finished=true;cancelled=done.status==="cancelled";
+    const full=await API.getAnswerReplacementHistory(opts);
+    if(!current())return;
+    const rows=full.messages;
+    if (rows.length!==before.length) throw Error("历史已变化");
+    if(cancelled) {
+      if(canonicalRowString(rows)!==canonicalRowString(before) ||
+          full.historyRevision!==receipt.revision) throw Error("取消未确认");
+      confirmed=true;
+      rememberHistoryRevision(scope,snapshot,full);
+    } else {
+      const newAnswer=rows[index];
+      const uuid4=v=>typeof v==="string" &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+      if(full.historyRevision===receipt.revision || !newAnswer || newAnswer.role!=="assistant" ||
+          isServerEvent(newAnswer) || newAnswer.message_id!==done.message_id ||
+          !uuid4(newAnswer.message_id) || !uuid4(newAnswer.message_ref) ||
+          before.some(r=>[r.message_ref,r.message_id].includes(newAnswer.message_ref) ||
+            [r.message_ref,r.message_id].includes(newAnswer.message_id)) ||
+          newAnswer.content!==done.full_text || !done.full_text.trim() ||
+          newAnswer.reply_to || newAnswer.reply_user_ref || newAnswer.attachments || newAnswer.reaction ||
+          rows.some((r,i)=>i!==index && canonicalRowString(r)!==canonicalRowString(before[i])))
+        throw Error("替换未确认");
+      const projected=snapshot.slice();
+      projected[index]=projectCanonicalWebRow(newAnswer);
+      if(!current())return;
+      state.messages=projected;
+      confirmed=true;
+      if(replyDraft?.ref===offer.answerRef)clearReplyDraft(); // old target no longer exists
+      rememberHistoryRevision(scope,projected,full);
+    }
+  } catch (_) { /* do not retry with a new operation or modify old history */ }
+  finally {
+    const visible=current() || (confirmed && state.regeneration===job && sameMessageScope(scope));
+    releaseRegeneration(job);
+    if(visible){
+      if(!confirmed)target.ref_unverified=true;
+      renderMessages();
+      setStatus(confirmed ? (cancelled?"已停止重新生成":"") :
+        "重新生成结果未确认，请刷新会话；不要重发",!confirmed);
     }
   }
 }
@@ -3854,7 +4006,8 @@ async function stop() {
     if (!job.lastEventId) { job.stopPending = true; return; }
     job.stopping = true;
     try {
-      const result = await API.cancelRegeneration({ ...job.opts, lastEventId: job.lastEventId });
+      const result = await (job.replacement ? API.cancelAnswerReplacement : API.cancelRegeneration)(
+        { ...job.opts, lastEventId: job.lastEventId });
       if (!["cancelled","warning"].includes(result.status)) throw Error();
     } catch (_) {
       if (job.opts.scopeCurrent() && !job.finished) {

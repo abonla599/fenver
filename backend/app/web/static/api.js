@@ -420,7 +420,10 @@ const API = (() => {
       const historyRevision = /^[0-9a-f]{64}$/.test(revision || "") ? revision : null;
       const regenerationStream = res.status === 200 && historyRevision &&
         res.headers?.get("X-Fenver-Regeneration-Stream") === "plain-text-v1";
-      return { ...data, historyRevision, regenerationStream: !!regenerationStream };
+      const answerReplacementStream = res.status === 200 && historyRevision &&
+        res.headers?.get("X-Fenver-Answer-Replacement-Stream") === "plain-text-sse-v2";
+      return { ...data, historyRevision, regenerationStream: !!regenerationStream,
+        answerReplacementStream: !!answerReplacementStream };
     }
     return res.status === 204 ? null : res.json();
   }
@@ -477,6 +480,8 @@ const API = (() => {
     let lastEventId = initialCursor ? regeneration.lastEventId : "";       // "<run_id>:<seq>"，续播时放进 Last-Event-ID
     let strictSeq = initialCursor ? initialCursor.seq : 0;
     let strictMessageId = null;
+    const answerReplacement = regeneration?.version === "plain-text-sse-v2";
+    let replacementText = "", replacementCancelled = false;
     let resumable = true;       // 收到 cannot_resume 置 false：这一轮续不上了
     let attempt = 0;            // 已经续播过几次
     const scopedQuote = deps.scopedQuote === true;
@@ -491,6 +496,7 @@ const API = (() => {
     const protocolError = () => Object.assign(new Error("无法确认重生成结果，请刷新会话；不要重发。"), {
       kind: "need-history", needHistory: true, retryable: false,
     });
+    if (answerReplacement && initialCursor) throw protocolError(); // only live in-call resume
     if (regeneration && regeneration.lastEventId != null && regeneration.lastEventId !== "" && !initialCursor) throw protocolError();
     for (;;) {
       if (!scopeCurrent()) throw scopeError();
@@ -605,6 +611,8 @@ const API = (() => {
           const dataLine = lines.find((l) => l.startsWith("data:"));
           if (!regeneration && idLine) lastEventId = idLine.slice(3).trim();
           if (!dataLine) continue;
+          if (answerReplacement && (lines.filter(l=>l.startsWith("id:")).length !== 1 ||
+                lines.filter(l=>l.startsWith("data:")).length !== 1)) throw protocolError();
           let evt;
           try { evt = JSON.parse(dataLine.slice(5).trim()); }
           catch (_) { if (regeneration) throw protocolError(); continue; }
@@ -627,6 +635,20 @@ const API = (() => {
                 (!["completed", "cancelled"].includes(evt.status) || !strictCursor(evt.message_id + ":1") ||
                  (strictMessageId && strictMessageId !== evt.message_id) || typeof evt.full_text !== "string"))
               throw protocolError();
+            if (answerReplacement) {
+              if (!["start", "content", "cancelled", "done"].includes(evt.type) ||
+                  cursor.seq !== strictSeq + 1 || (replacementCancelled && evt.type !== "done"))
+                throw protocolError();
+              if (evt.type === "content") replacementText += evt.text;
+              if (evt.type === "cancelled") {
+                if (evt.message_id !== strictMessageId || evt.full_text !== replacementText)
+                  throw protocolError();
+                replacementCancelled = true;
+              }
+              if (evt.type === "done" && (evt.full_text !== replacementText ||
+                  (evt.status === "completed" && (!replacementText.trim() || replacementCancelled))))
+                throw protocolError();
+            }
             strictSeq = cursor.seq;
             lastEventId = frameId;
           }
@@ -746,7 +768,7 @@ const API = (() => {
   /* Versioned, opt-in regeneration transport. Do not call ordinary streamChat,
      whose payload includes a user turn. The caller supplies the retained
      operation ID and authoritative history revision; no automatic new ID. */
-  function regenerationRequest(opts) {
+  function regenerationRequest(opts, replacement = false) {
     const uuid4 = v => typeof v === "string" && v.length === 36 &&
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
     const scopeError = () => Object.assign(new Error("无法确认重生成的会话，请刷新；不要重发。"), {
@@ -757,14 +779,17 @@ const API = (() => {
     if (!uuid4(sessionId) || !uuid4(operationId) || !uuid4(userMessageRef) ||
         typeof expectedOwner !== "string" || expectedOwner.trim() !== expectedOwner || !/^[!-~]{1,256}$/.test(expectedOwner) ||
         typeof baseRevision !== "string" || baseRevision.length !== 64 || !/^[0-9a-f]{64}$/.test(baseRevision) ||
-        typeof scopeCurrent !== "function") throw scopeError();
+        typeof scopeCurrent !== "function" ||
+        (replacement && (!uuid4(opts.assistantMessageRef) || opts.assistantMessageRef === userMessageRef))) throw scopeError();
     const current = () => {
       try { return !signal?.aborted && scopeCurrent(expectedOwner, sessionId) === true; }
       catch (_) { return false; }
     };
     if (!current()) throw scopeError();
-    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + "/regeneration/plain-text-v1/stream";
-    const body = JSON.stringify({ operation_id: operationId, user_message_ref: userMessageRef, base_revision: baseRevision });
+    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + "/regeneration/" +
+      (replacement ? "plain-text-sse-v2" : "plain-text-v1") + "/stream";
+    const body = JSON.stringify({ operation_id: operationId, user_message_ref: userMessageRef,
+      ...(replacement ? {assistant_message_ref: opts.assistantMessageRef} : {}), base_revision: baseRevision });
     return { current, scopeError, userMessageRef, async open(lastEventId, cancel = false) {
       if (!current()) throw scopeError();
       const headers = { "Content-Type": "application/json", ...csrfHeaders("POST"),
@@ -781,8 +806,8 @@ const API = (() => {
     } };
   }
 
-  async function streamRegeneration(opts, onChunk, onEvent) {
-    const binding = regenerationRequest(opts);
+  async function streamRegeneration(opts, onChunk, onEvent, replacement = false) {
+    const binding = regenerationRequest(opts, replacement);
     const { lastEventId, onCursor, onRun, onStatus, onUnknown } = opts;
     SESSION.streams += 1;
     try {
@@ -791,7 +816,8 @@ const API = (() => {
         onRun, onStatus, onUnknown, scopeCurrent: binding.current,
         sleep: defaultSleep, maxAttempts: STREAM_RESUME_MAX_ATTEMPTS,
         resumeStatus: STREAM_RESUME_STATUS,
-        regeneration: { userMessageRef: binding.userMessageRef, lastEventId, onCursor },
+        regeneration: { userMessageRef: binding.userMessageRef, lastEventId, onCursor,
+          ...(replacement ? {version: "plain-text-sse-v2"} : {}) },
       });
       return out.done;
     } catch (e) {
@@ -804,8 +830,8 @@ const API = (() => {
     }
   }
 
-  async function cancelRegeneration(opts) {
-    const binding = regenerationRequest(opts);
+  async function cancelRegeneration(opts, replacement = false) {
+    const binding = regenerationRequest(opts, replacement);
     const lastEventId = opts.lastEventId; // immutable while the cancellation is in flight
     if (lastEventId != null && lastEventId !== "" && (typeof lastEventId !== "string" ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}:[1-9][0-9]*$/.test(lastEventId) ||
@@ -815,7 +841,8 @@ const API = (() => {
       if (!res.ok) throw await parseError(res);
       const out = await res.json();
       if (!binding.current()) throw binding.scopeError();
-      if (!out || typeof out.status !== "string" || !out.status || typeof out.run_id !== "string" ||
+      if (!out || typeof out.status !== "string" || !out.status ||
+          (replacement && !["cancelled","warning"].includes(out.status)) || typeof out.run_id !== "string" ||
           out.run_id.length !== 36 || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(out.run_id) ||
           (lastEventId && !lastEventId.startsWith(out.run_id + ":")))
         throw Error("无法确认取消结果，请刷新会话");
@@ -824,6 +851,44 @@ const API = (() => {
       throw Object.assign(e instanceof Error ? e : Error("取消结果未知，请刷新会话"),
         { kind: "need-history", needHistory: true, retryable: false });
     }
+  }
+
+  // No auth healing/redirect or ordinary chat on these owner-bound reads.
+  async function answerReplacementRead(opts, eligibility) {
+    const uuid4 = v => typeof v === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+    const {sessionId, expectedOwner, baseRevision, signal, scopeCurrent} = opts || {};
+    const invalid = () => Object.assign(Error("回答重生成资格未确认，请刷新会话"), {
+      kind:"need-history", needHistory:true, retryable:false,
+    });
+    const current = () => !signal?.aborted && scopeCurrent?.(expectedOwner, sessionId) === true;
+    if (!uuid4(sessionId) || typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner) ||
+        (eligibility && !/^[0-9a-f]{64}$/.test(baseRevision || "")) || !current()) throw invalid();
+    const path = "/v1/sessions/" + encodeURIComponent(sessionId) + (eligibility
+      ? "/regeneration/plain-text-sse-v2/eligibility?base_revision=" + encodeURIComponent(baseRevision) : "");
+    const res = await fetch(path, {method:"GET", signal, credentials:"same-origin", redirect:"error",
+      cache:"no-store", headers:{"X-Fenver-Expected-Owner":expectedOwner, Accept:"application/json"}});
+    if (!current() || res.status !== 200) throw invalid();
+    if (eligibility && !(res.headers.get("Cache-Control") || "").split(",")
+          .some(v=>v.trim().toLowerCase()==="no-store")) throw invalid();
+    const data = await res.json();
+    if (!current() || !data || typeof data !== "object" || Array.isArray(data)) throw invalid();
+    if (eligibility) {
+      const keys = ["version","eligible","base_revision"];
+      if (data.eligible === true) keys.push("user_message_ref","assistant_message_ref");
+      if (Object.keys(data).sort().join(",") !== keys.sort().join(",") ||
+          data.version !== "plain-text-sse-v2" || typeof data.eligible !== "boolean" ||
+          data.base_revision !== baseRevision || (data.eligible &&
+          (!uuid4(data.user_message_ref) || !uuid4(data.assistant_message_ref) ||
+           data.user_message_ref === data.assistant_message_ref))) throw invalid();
+      return data;
+    }
+    const revision = res.headers.get("X-Fenver-History-Revision");
+    if (data.session_id !== sessionId || !Array.isArray(data.messages) || !/^[0-9a-f]{64}$/.test(revision || ""))
+      throw invalid();
+    return {...data, historyRevision:revision,
+      regenerationStream:res.headers.get("X-Fenver-Regeneration-Stream")==="plain-text-v1",
+      answerReplacementStream:res.headers.get("X-Fenver-Answer-Replacement-Stream")==="plain-text-sse-v2"};
   }
 
   /* 图片预览：改用 Cookie 会话后 <img> 那条老问题换了答案——fetch 带
@@ -973,6 +1038,10 @@ const API = (() => {
     streamChat,
     streamRegeneration,
     cancelRegeneration,
+    answerReplacementEligibility: opts => answerReplacementRead(opts, true),
+    getAnswerReplacementHistory: opts => answerReplacementRead(opts, false),
+    streamAnswerReplacement: (opts,onChunk,onEvent) => streamRegeneration(opts,onChunk,onEvent,true),
+    cancelAnswerReplacement: opts => cancelRegeneration(opts,true),
     /* "停止"是一个显式动作，不再只是关页面的副作用：带 run_id 打服务端取消，翻标志、
      * 尽力当场关上游、下一个付费轮不发生（见 core/stream_runs.py + main.py 的 cancel 端点）。
      * 归属判定在服务端：不是你的/不存在的 run_id 都是同一句 404，cancel 不是探测信道。 */
