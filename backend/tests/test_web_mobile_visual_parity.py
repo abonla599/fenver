@@ -1040,6 +1040,46 @@ def check_deck_motion(page):
     assert page.evaluate(measure) == initial
 
 
+def _recovery_fixture_asset_bytes(asset):
+    # The real Web router stamps both index.html and sw.js with the same
+    # build identity. Preserve that contract, including the real SW source.
+    if asset.name in ("index.html", "sw.js"):
+        return asset.read_text(encoding="utf-8").replace("__ASSET_TOKEN__", "fixture").encode("utf-8")
+    return asset.read_bytes()
+
+
+def test_recovery_fixture_build_stamp_uses_real_reload_policy(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node unavailable")
+    html = _recovery_fixture_asset_bytes(STATIC / "index.html").decode()
+    sw = _recovery_fixture_asset_bytes(STATIC / "sw.js").decode()
+    local = re.search(r'window\.__ASSETS__ = "([^"]+)"', html).group(1)
+    policy = JS[JS.index("function staleBuild("):JS.index("async function boot(")]
+    source = """
+const assert=require("node:assert/strict");
+const jumps=[],reads=[];
+const location={pathname:"/app/",search:"",replace:url=>jumps.push(url)};
+let liveText=""" + json.dumps(sw) + """;
+const fetch=async(url,opts)=>{reads.push({url,opts});return {text:async()=>liveText}};
+""" + policy + """
+(async()=>{
+ const local=""" + json.dumps(local) + """;
+ checkBuild(local); await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(reads.length,1);
+ assert.equal(reads[0].opts.cache,"no-store");
+ assert.deepEqual(jumps,[],"same-version synthetic shell must not trigger a boot navigation");
+ liveText='const V = "new-fixture";';
+ checkBuild(local); await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(jumps,["/app/?b=new-fixture"],"actual different builds must still trigger the reload policy");
+})().catch(error=>{console.error(error);process.exit(1)});
+"""
+    script = tmp_path / "recovery-build-fixture.cjs"
+    script.write_text(source, encoding="utf-8")
+    result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+
+
 def test_explicit_recovery_real_browser(tmp_path):
     """Actual page and native click/tap; interception keeps all data synthetic."""
     import mimetypes
@@ -1100,12 +1140,10 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                         asset = (STATIC / name).resolve()
                         if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
                             rr.fulfill(status=404, body="")
-                        elif name == "index.html":
-                            rr.fulfill(content_type="text/html; charset=utf-8",
-                                       body=asset.read_text().replace("__ASSET_TOKEN__", "fixture"))
                         else:
-                            rr.fulfill(content_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
-                                       body=asset.read_bytes())
+                            typ = ("text/html; charset=utf-8" if name == "index.html" else
+                                   mimetypes.guess_type(name)[0] or "application/octet-stream")
+                            rr.fulfill(content_type=typ, body=_recovery_fixture_asset_bytes(asset))
                         return
                     if request.method not in ("GET", "HEAD"):
                         writes.append((request.method, path))
@@ -1131,7 +1169,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 context.route("**/*", route)
                 page = context.new_page()
                 timeline = []
-                diagnostic_path = tmp_path / f"recovery-{width}-navigation.json"
+                diagnostic_path = tmp_path / f"fenver-recovery-{width}-navigation.json"
 
                 def record(event, value):
                     timeline.append({"event": event, "value": value})
@@ -1146,7 +1184,8 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                           const scope = typeof composerScope === "function" ? composerScope() : null;
                           return {url: location.href, length: history.length, state: history.state,
                             layerDepth: typeof Layers === "undefined" ? null : Layers.depth(),
-                            ready: scope && sameComposerScope(scope),
+                            ready: scope && sameComposerScope(scope), assets: window.__ASSETS__,
+                            bootReady: typeof idleEventStarted !== "undefined" && idleEventStarted,
                             pickerPresent: !!picker, pickerOwner: picker?.dataset.fixturePickerOwner || null,
                             pickerSession: picker?.dataset.fixturePickerSession || null,
                             menu: document.getElementById("attachMenu")?.className || null,
@@ -1154,6 +1193,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                         }""")
                     except Exception as error:
                         observed = {"url": page.url, "evaluationError": str(error)}
+                    observed["frames"] = [frame.url for frame in page.frames]
                     record(label, observed)
                     return observed
 
@@ -1165,150 +1205,188 @@ localStorage.setItem('identities', JSON.stringify([{userId:'account-a', username
                 page.on("framenavigated", lambda frame: record("navigation", frame.url) if frame == page.main_frame else None)
                 page.on("console", lambda message: record("event", message.text)
                         if message.text.startswith("fixture-history:") else None)
-                page.goto(origin + "/app/", wait_until="domcontentloaded")
-                playwright.expect(page.locator("#authModal")).to_be_hidden()
-                playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
-                # Ordinary settled rendering must still follow the measured bottom.
-                page.evaluate("""() => {
-                    document.getElementById("messages").scrollTop = 0;
-                    renderMessages();
-                }""")
-                page.wait_for_function("""() => {
-                    const host = document.getElementById("messages");
-                    return host.scrollHeight > host.clientHeight &&
-                        host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
-                }""")
-                capture("boot and ordinary settled render")
-                button = page.locator("#historyConflictRecovery")
-                playwright.expect(button).to_be_hidden()
-                # Exercise the actual attachment menu and picker admission. Some headless
-                # mobile Chromium configurations do not report the OS chooser event.
-                # Observe the real hidden input click and its captured scope, then
-                # supply a real File via Playwright (the normal browser change event).
-                # No direct draft mutation or replacement of the application's picker.
-                page.wait_for_function("sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())")
-                page.evaluate("""() => {
-                    const input = document.getElementById("fileInput");
-                    for (const name of ["popstate","pagehide"]) window.addEventListener(name, () =>
-                        console.log("fixture-history:" + JSON.stringify({name,url:location.href,
-                            length:history.length,state:history.state})));
-                    input.addEventListener("click", () => {
-                        console.log("fixture-history:" + JSON.stringify({name:"picker-click",
-                            url:location.href,length:history.length,state:history.state}));
-                        const scope = attachmentPickers.get(input);
-                        if (scope && attachmentScopeCurrent(scope)) {
-                            input.dataset.fixturePickerOwner = scope.owner;
-                            input.dataset.fixturePickerSession = scope.sid;
-                            input.dataset.fixturePickerEpoch = String(scope.attachmentEpoch);
-                        }
-                    }, {once:true});
-                    // Observe the actual File before the registered application handler
-                    // clears the input and hands it to uploadAttachmentBatch.
-                    input.addEventListener("change", () => {
-                        const file = input.files[0];
-                        if (file) {
-                            input.dataset.fixtureFileName = file.name;
-                            input.dataset.fixtureFileSize = String(file.size);
-                            file.text().then(text => input.dataset.fixtureFileText = text);
-                        }
-                    }, {capture:true,once:true});
-                }""")
-                choosers = []
-                page.on("filechooser", lambda chooser: choosers.append(chooser))
-                attach, pick = page.locator("#attachBtn"), page.locator("#pickFile")
-                initial_history = capture("before opening attachment menu")
-                assert initial_history["state"] == {"layers": []}, initial_history
+
+                def track_http(event, request, status=None):
+                    path = urlparse(request.url).path
+                    if path in ("/app/", "/app/index.html", "/app/sw.js") or path.startswith("/v1/"):
+                        record(event, {"method": request.method, "url": request.url, "status": status})
+
+                page.on("request", lambda request: track_http("request", request))
+                page.on("response", lambda response: track_http("response", response.request, response.status))
+                page.on("requestfailed", lambda request: track_http("requestfailed", request))
                 try:
-                    if width < 860:
-                        attach.tap()
-                    else:
-                        attach.click()
-                    playwright.expect(page.locator("#attachMenu")).to_be_visible()
-                    opened_history = capture("attachment menu open")
-                    assert opened_history["url"] == initial_history["url"], opened_history
-                    assert opened_history["state"] == {"layers": ["attachMenu"]}, opened_history
-                    assert opened_history["length"] == initial_history["length"] + 1, opened_history
-                    if width < 860:
-                        pick.tap()
-                    else:
-                        pick.click()
-                    capture("file action clicked")
-                    file_input = page.locator("#fileInput")
-                    playwright.expect(file_input).to_have_attribute("data-fixture-picker-owner", OWNER)
-                    playwright.expect(file_input).to_have_attribute("data-fixture-picker-session", sid)
-                    assert page.evaluate("""() => {
-                        const input = document.getElementById("fileInput");
-                        const scope = attachmentPickers.get(input);
-                        return !!scope && attachmentScopeCurrent(scope) &&
-                            String(scope.attachmentEpoch) === input.dataset.fixturePickerEpoch;
+                    # This wait observes the real end-of-boot version check. Do not
+                    # stub it out: a different watermark should still navigate.
+                    with page.expect_response(lambda response:
+                            urlparse(response.url).path == "/app/sw.js" and
+                            "build-check=" in urlparse(response.url).query and response.request.method == "GET") as build:
+                        page.goto(origin + "/app/", wait_until="domcontentloaded")
+                    build_response = build.value
+                    assert build_response.status == 200
+                    live = re.search(r'const V = "([^"]+)"', build_response.text()).group(1)
+                    assert live == "fixture", live
+                    page.wait_for_function("""() => {
+                        const scope = composerScope();
+                        return document.readyState === "complete" && idleEventStarted &&
+                            sameComposerScope(scope) && attachmentDraftReady(scope) &&
+                            confirmedHistoryRevision(messageScope(), state.messages) === "a".repeat(64);
                     }""")
-                    playwright.expect(page.locator("#attachMenu")).to_be_hidden()
-                    closed_history = capture("attachment menu closed")
-                    assert closed_history["url"] == initial_history["url"], closed_history
-                    assert closed_history["state"] == {"layers": []}, closed_history
-                    assert closed_history["layerDepth"] == 0 and closed_history["ready"], closed_history
-                    assert closed_history["length"] == opened_history["length"], closed_history
-                    assert closed_history["pickerOwner"] == OWNER and closed_history["pickerSession"] == sid, closed_history
-                    fixture_file = {"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"}
-                    if choosers:
-                        assert choosers[-1].element.get_attribute("id") == "fileInput"
-                        choosers[-1].set_files(fixture_file)
-                    else:
-                        file_input.set_input_files(fixture_file)
-                    playwright.expect(file_input).to_have_attribute("data-fixture-file-name", "draft.txt")
-                    playwright.expect(file_input).to_have_attribute("data-fixture-file-size", "5")
-                    playwright.expect(file_input).to_have_attribute("data-fixture-file-text", "draft")
-                    playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
-                    page.wait_for_function("state.pending.some(a=>a.id==='synthetic-file') && !attachmentOperationsBusy()")
-                    assert ("POST", "/v1/uploads") in writes
-                    capture("scoped file upload complete")
-                except Exception:
-                    observed = capture("attachment failure")
+                    assert page.evaluate("window.__ASSETS__") == live
+                    assert page.url == origin + "/app/"
+                    capture("version-checked stable boot")
+                    playwright.expect(page.locator("#authModal")).to_be_hidden()
+                    playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
+                    # Ordinary settled rendering must still follow the measured bottom.
+                    page.evaluate("""() => {
+                        document.getElementById("messages").scrollTop = 0;
+                        renderMessages();
+                    }""")
+                    page.wait_for_function("""() => {
+                        const host = document.getElementById("messages");
+                        return host.scrollHeight > host.clientHeight &&
+                            host.scrollHeight - host.clientHeight - host.scrollTop <= 1;
+                    }""")
+                    capture("boot and ordinary settled render")
+                    button = page.locator("#historyConflictRecovery")
+                    playwright.expect(button).to_be_hidden()
+                    # Exercise the actual attachment menu and picker admission. Some headless
+                    # mobile Chromium configurations do not report the OS chooser event.
+                    # Observe the real hidden input click and its captured scope, then
+                    # supply a real File via Playwright (the normal browser change event).
+                    # No direct draft mutation or replacement of the application's picker.
+                    page.wait_for_function("sameComposerScope(composerScope()) && attachmentDraftReady(composerScope())")
+                    page.evaluate("""() => {
+                        const input = document.getElementById("fileInput");
+                        for (const name of ["popstate","pagehide"]) window.addEventListener(name, () =>
+                            console.log("fixture-history:" + JSON.stringify({name,url:location.href,
+                                length:history.length,state:history.state})));
+                        input.addEventListener("click", () => {
+                            console.log("fixture-history:" + JSON.stringify({name:"picker-click",
+                                url:location.href,length:history.length,state:history.state}));
+                            const scope = attachmentPickers.get(input);
+                            if (scope && attachmentScopeCurrent(scope)) {
+                                input.dataset.fixturePickerOwner = scope.owner;
+                                input.dataset.fixturePickerSession = scope.sid;
+                                input.dataset.fixturePickerEpoch = String(scope.attachmentEpoch);
+                            }
+                        }, {once:true});
+                        // Observe the actual File before the registered application handler
+                        // clears the input and hands it to uploadAttachmentBatch.
+                        input.addEventListener("change", () => {
+                            const file = input.files[0];
+                            if (file) {
+                                input.dataset.fixtureFileName = file.name;
+                                input.dataset.fixtureFileSize = String(file.size);
+                                file.text().then(text => input.dataset.fixtureFileText = text);
+                            }
+                        }, {capture:true,once:true});
+                    }""")
+                    choosers = []
+                    page.on("filechooser", lambda chooser: choosers.append(chooser))
+                    attach, pick = page.locator("#attachBtn"), page.locator("#pickFile")
+                    initial_history = capture("before opening attachment menu")
+                    assert initial_history["state"] == {"layers": []}, initial_history
                     try:
-                        page.screenshot(path=str(tmp_path / f"recovery-{width}-attachment-failure.png"))
+                        if width < 860:
+                            attach.tap()
+                        else:
+                            attach.click()
+                        playwright.expect(page.locator("#attachMenu")).to_be_visible()
+                        opened_history = capture("attachment menu open")
+                        assert opened_history["url"] == initial_history["url"], opened_history
+                        assert opened_history["state"] == {"layers": ["attachMenu"]}, opened_history
+                        assert opened_history["length"] == initial_history["length"] + 1, opened_history
+                        if width < 860:
+                            pick.tap()
+                        else:
+                            pick.click()
+                        capture("file action clicked")
+                        file_input = page.locator("#fileInput")
+                        playwright.expect(file_input).to_have_attribute("data-fixture-picker-owner", OWNER)
+                        playwright.expect(file_input).to_have_attribute("data-fixture-picker-session", sid)
+                        assert page.evaluate("""() => {
+                            const input = document.getElementById("fileInput");
+                            const scope = attachmentPickers.get(input);
+                            return !!scope && attachmentScopeCurrent(scope) &&
+                                String(scope.attachmentEpoch) === input.dataset.fixturePickerEpoch;
+                        }""")
+                        playwright.expect(page.locator("#attachMenu")).to_be_hidden()
+                        closed_history = capture("attachment menu closed")
+                        assert closed_history["url"] == initial_history["url"], closed_history
+                        assert closed_history["state"] == {"layers": []}, closed_history
+                        assert closed_history["layerDepth"] == 0 and closed_history["ready"], closed_history
+                        assert closed_history["length"] == opened_history["length"], closed_history
+                        assert closed_history["pickerOwner"] == OWNER and closed_history["pickerSession"] == sid, closed_history
+                        fixture_file = {"name": "draft.txt", "mimeType": "text/plain", "buffer": b"draft"}
+                        if choosers:
+                            assert choosers[-1].element.get_attribute("id") == "fileInput"
+                            choosers[-1].set_files(fixture_file)
+                        else:
+                            file_input.set_input_files(fixture_file)
+                        playwright.expect(file_input).to_have_attribute("data-fixture-file-name", "draft.txt")
+                        playwright.expect(file_input).to_have_attribute("data-fixture-file-size", "5")
+                        playwright.expect(file_input).to_have_attribute("data-fixture-file-text", "draft")
+                        playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                        page.wait_for_function("state.pending.some(a=>a.id==='synthetic-file') && !attachmentOperationsBusy()")
+                        assert ("POST", "/v1/uploads") in writes
+                        capture("scoped file upload complete")
+                    except Exception:
+                        observed = capture("attachment failure")
+                        try:
+                            page.screenshot(path=str(tmp_path / f"fenver-recovery-{width}-attachment-failure.png"))
+                        except Exception as screenshot_error:
+                            record("screenshot error", str(screenshot_error))
+                        print("Attachment failure diagnostic:", json.dumps({"observed": observed, "timeline": timeline}, ensure_ascii=False))
+                        raise
+                    editor = page.locator("#input")
+                    editor.fill("保留草稿")
+                    editor.blur()
+                    page.evaluate("document.querySelector('#messages').scrollTop=150")
+                    current.update(rows=changed, rev="b" * 64)
+                    page.evaluate("pollIdleEvents()")
+                    playwright.expect(button).to_be_visible()
+                    capture("known history conflict")
+                    playwright.expect(page.locator("#sendBtn")).to_be_disabled()
+                    playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
+                    assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
+                    snapshot = list(writes)
+                    current["fail"] = True
+                    if width < 860:
+                        button.tap()
+                    else:
+                        button.focus()
+                        button.press("Enter")
+                    playwright.expect(page.locator("#statusHint")).to_contain_text("刷新未完成")
+                    playwright.expect(button).to_be_visible()
+                    playwright.expect(editor).to_have_value("保留草稿")
+                    playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                    current["fail"] = False
+                    if width < 860:
+                        button.tap()
+                    else:
+                        button.click()
+                    playwright.expect(button).to_be_hidden()
+                    playwright.expect(page.locator(".msg-body").first).to_contain_text("new question")
+                    playwright.expect(editor).to_have_value("保留草稿")
+                    playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
+                    playwright.expect(page.locator("#sendBtn")).to_be_enabled()
+                    assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") == "b" * 64
+                    assert page.evaluate("document.querySelector('#messages').scrollTop") == 150
+                    assert len(history_reads) >= 4 and all(m == "GET" and owner == OWNER for m, owner in history_reads)
+                    assert writes == snapshot, writes
+                    assert not errors, errors
+                    capture("history recovery complete")
+                    page.screenshot(path=str(tmp_path / f"fenver-recovery-{width}.png"))
+                except Exception:
+                    observed = capture("browser scenario failure")
+                    try:
+                        page.screenshot(path=str(tmp_path / f"fenver-recovery-{width}-failure.png"))
                     except Exception as screenshot_error:
                         record("screenshot error", str(screenshot_error))
-                    print("Attachment failure diagnostic:", json.dumps({"observed": observed, "timeline": timeline}, ensure_ascii=False))
+                    print("Browser scenario diagnostic:", json.dumps(
+                        {"observed": observed, "timeline": timeline}, ensure_ascii=False))
                     raise
-                editor = page.locator("#input")
-                editor.fill("保留草稿")
-                editor.blur()
-                page.evaluate("document.querySelector('#messages').scrollTop=150")
-                current.update(rows=changed, rev="b" * 64)
-                page.evaluate("pollIdleEvents()")
-                playwright.expect(button).to_be_visible()
-                capture("known history conflict")
-                playwright.expect(page.locator("#sendBtn")).to_be_disabled()
-                playwright.expect(page.locator(".msg-body").first).to_contain_text("old question")
-                assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") is None
-                snapshot = list(writes)
-                current["fail"] = True
-                if width < 860:
-                    button.tap()
-                else:
-                    button.focus()
-                    button.press("Enter")
-                playwright.expect(page.locator("#statusHint")).to_contain_text("刷新未完成")
-                playwright.expect(button).to_be_visible()
-                playwright.expect(editor).to_have_value("保留草稿")
-                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
-                current["fail"] = False
-                if width < 860:
-                    button.tap()
-                else:
-                    button.click()
-                playwright.expect(button).to_be_hidden()
-                playwright.expect(page.locator(".msg-body").first).to_contain_text("new question")
-                playwright.expect(editor).to_have_value("保留草稿")
-                playwright.expect(page.locator("#attRow")).to_contain_text("draft.txt")
-                playwright.expect(page.locator("#sendBtn")).to_be_enabled()
-                assert page.evaluate("confirmedHistoryRevision(messageScope(),state.messages)") == "b" * 64
-                assert page.evaluate("document.querySelector('#messages').scrollTop") == 150
-                assert len(history_reads) >= 4 and all(m == "GET" and owner == OWNER for m, owner in history_reads)
-                assert writes == snapshot, writes
-                assert not errors, errors
-                capture("history recovery complete")
-                page.screenshot(path=str(tmp_path / f"recovery-{width}.png"))
-                context.close()
+                finally:
+                    context.close()
         finally:
             browser.close()
