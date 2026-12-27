@@ -12,7 +12,7 @@ from uuid import uuid4
 from app.core import task_link_clock
 from .answer_replacement import TextRun, _target, _validate
 from .message_time import message_created_now
-from .ordinary_replay import ReplayAdmission, make_proof, plain
+from .ordinary_replay import VERSION, ReplayAdmission, make_proof, plain
 from .regeneration import RegenerationConflict
 from .regeneration_claim import MAX_CLAIMS, _BLOCKING, _digest, _record, _scope, _uuid4
 from .session_store import ORDINARY_ANSWER_BINDING, ORDINARY_REPLAY_CONTEXT
@@ -36,6 +36,7 @@ class EditDispatch:
     replay_policy: str
     row: dict
     run: TextRun
+    proof_version: str = VERSION
 
 
 def _receipt(operation_id, row):
@@ -55,10 +56,11 @@ def _identity(operation_id, base_revision, user_ref, assistant_ref, content):
                 base_revision=base_revision, edit_digest=_edit_digest(content))
 
 
-def _target_edit(store, sid, session, ledger, user_ref, assistant_ref, provider_id, policy):
+def _target_edit(store, sid, session, ledger, user_ref, assistant_ref, provider_id, policy,
+                 proof_version=VERSION):
     if not _digest(policy):
         raise RegenerationConflict
-    ai, revision, messages = _target(store, sid, session, ledger, user_ref, assistant_ref, provider_id, policy)
+    ai, revision, messages = _target(store, sid, session, ledger, user_ref, assistant_ref, provider_id, policy, proof_version)
     # Version 1 refuses all event/receipt-bearing history (and any changed
     # snapshot at settlement). A future version may establish precise link
     # preservation. External task/plan dependencies are checked separately.
@@ -85,7 +87,8 @@ def observe_user_edit(store, *, principal_id, session_id, operation_id,
 
 
 def preview_user_edit(store, *, principal_id, session_id, operation_id,
-                      base_revision, user_ref, assistant_ref, provider_id, replay_policy, content=None):
+                      base_revision, user_ref, assistant_ref, provider_id, replay_policy, content=None,
+                      proof_version=VERSION):
     """Read-only eligibility or validated edited model input, never a claim."""
     _validate(operation_id, base_revision, user_ref, assistant_ref)
     with store._lock:
@@ -95,7 +98,7 @@ def preview_user_edit(store, *, principal_id, session_id, operation_id,
                 or store.history_revision(session_id, session) != base_revision):
             raise RegenerationConflict
         _, _, _, messages = _target_edit(store, session_id, session, table, user_ref, assistant_ref,
-                                         provider_id, replay_policy)
+                                         provider_id, replay_policy, proof_version)
         if content is None:
             return messages
         _edit_digest(content)
@@ -106,7 +109,7 @@ def preview_user_edit(store, *, principal_id, session_id, operation_id,
 
 def begin_user_edit(store, *, principal_id, session_id, operation_id,
                     base_revision, user_ref, assistant_ref, provider_id,
-                    replay_policy, content, context_digest, run_id, message_id):
+                    replay_policy, content, context_digest, run_id, message_id, proof_version=VERSION):
     identity = _identity(operation_id, base_revision, user_ref, assistant_ref, content)
     if not all(_uuid4(x) for x in (run_id, message_id)) or not _digest(context_digest):
         raise RegenerationConflict
@@ -122,7 +125,7 @@ def begin_user_edit(store, *, principal_id, session_id, operation_id,
                 or store.history_revision(session_id, session) != base_revision):
             raise RegenerationConflict
         _, _, revision, messages = _target_edit(store, session_id, session, table,
-                                                user_ref, assistant_ref, provider_id, replay_policy)
+                                                user_ref, assistant_ref, provider_id, replay_policy, proof_version)
         if content == messages[-1][1]:
             raise RegenerationConflict
         if (any(v.get("run_id") == run_id or v.get("message_id") == message_id for v in table.values())
@@ -132,7 +135,7 @@ def begin_user_edit(store, *, principal_id, session_id, operation_id,
                    message_id=message_id, ordinary_revision=revision)
         _record(store, session, table, operation_id, row.copy())
         return EditDispatch(principal_id, session_id, operation_id, provider_id, replay_policy, row,
-                            TextRun(run_id, message_id, (*messages[:-1], ("user", content))))
+                            TextRun(run_id, message_id, (*messages[:-1], ("user", content))), proof_version)
 
 
 def _unchanged(store, session, table, dispatch):
@@ -141,7 +144,7 @@ def _unchanged(store, session, table, dispatch):
             or store.history_revision(dispatch.sid, session) != row["base_revision"]):
         raise RegenerationConflict
     ui, ai, revision, messages = _target_edit(store, dispatch.sid, session, table,
-        row["user_message_ref"], row["assistant_message_ref"], dispatch.provider_id, dispatch.replay_policy)
+        row["user_message_ref"], row["assistant_message_ref"], dispatch.provider_id, dispatch.replay_policy, dispatch.proof_version)
     if (revision != row["ordinary_revision"] or messages[:-1] != dispatch.run.messages[:-1]
             or _edit_digest(dispatch.run.messages[-1][1]) != row["edit_digest"]):
         raise RegenerationConflict
@@ -184,7 +187,7 @@ def settle_user_edit(store, dispatch, *, status, content=None):
                     raise RegenerationConflict
                 answer[ORDINARY_ANSWER_BINDING] = binding
                 proof = make_proof(store, dispatch.sid, {**session, "messages": proposed}, answer,
-                                  ReplayAdmission(dispatch.run.messages, dispatch.replay_policy))
+                                  ReplayAdmission(dispatch.run.messages, dispatch.replay_policy, dispatch.proof_version))
                 if proof is None:
                     raise RegenerationConflict
                 answer[ORDINARY_REPLAY_CONTEXT] = proof

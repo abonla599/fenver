@@ -17,6 +17,8 @@ from .regeneration import RegenerationConflict, _server_event
 from .session_store import ORDINARY_ANSWER_BINDING, ORDINARY_REPLAY_CONTEXT
 
 VERSION = "plain-text-sse-v2"
+CURRENT_CHAT_VERSION = "current-chat-text-sse-v1"
+_PROOF_VERSIONS = (VERSION, CURRENT_CHAT_VERSION)
 _SECRET = secrets.token_bytes(32)
 
 
@@ -24,11 +26,16 @@ _SECRET = secrets.token_bytes(32)
 class ReplayAdmission:
     messages: tuple[tuple[str, str], ...]
     policy_revision: str
+    version: str = VERSION
 
 
-def policy_revision(provider):
+def policy_revision(provider, version=VERSION):
     encoded = json.dumps(provider, sort_keys=True, ensure_ascii=True,
                          separators=(",", ":")).encode("utf-8")
+    if version == CURRENT_CHAT_VERSION:
+        encoded = b"current-chat-text-sse-v1:" + encoded
+    elif version != VERSION:
+        raise ValueError("unknown replay policy")
     return hmac.digest(_SECRET, encoded, "sha256").hex()
 
 
@@ -50,16 +57,30 @@ def project_model_input(messages):
     return tuple(result) if result[-1][0] == "user" else None
 
 
-def capture_stream_admission(provider, messages, *, pipe, used_memory_ids, thinking_index, quote):
-    # The pipeline injects dynamic system/memory/tools. Do not pretend those
-    # prompts are reconstructable from history or disable their existing send.
-    if pipe is not None or used_memory_ids or thinking_index is not None or quote is not None:
+def capture_stream_admission(provider, messages, *, pipe, used_memory_ids, thinking_index, quote, current_chat=False):
+    # Exact replay always excludes pipeline input. A separate opt-in mode
+    # captures only the actual text transcript from a pipeline-on turn,
+    # *not* the hidden system prefix. It is permission to request a fresh
+    # text-only answer with no tools/memory, never a claim of exact replay.
+    if used_memory_ids or thinking_index is not None or quote is not None:
         return None
+    version = VERSION
+    if pipe is not None:
+        if (not current_chat or not isinstance(messages, list) or len(messages) < 2
+                or not isinstance(messages[0], dict)
+                or set(messages[0]) != {"role", "content"}
+                or messages[0]["role"] != "system"
+                or not isinstance(messages[0]["content"], str)):
+            return None
+        # No raw system context is copied or hashed into persistent proof.
+        # The durable prefix must still equal the actual rest of SDK input.
+        messages = messages[1:]
+        version = CURRENT_CHAT_VERSION
     projection = project_model_input(messages)
     if projection is None:
         return None
     try:
-        return ReplayAdmission(projection, policy_revision(provider))
+        return ReplayAdmission(projection, policy_revision(provider, version), version)
     except (TypeError, ValueError):
         return None
 
@@ -70,7 +91,7 @@ def _hex(value):
 
 def _shape(value):
     return (isinstance(value, dict) and set(value) == {"version", "policy_revision", "ordinary_revision", "input_digest", "answer_binding_digest"}
-            and value.get("version") == VERSION
+            and value.get("version") in _PROOF_VERSIONS
             and all(_hex(value[k]) for k in ("policy_revision", "ordinary_revision", "input_digest", "answer_binding_digest")))
 
 
@@ -114,14 +135,15 @@ def _projection(rows):
     return tuple((row["role"], row["content"]) for row in rows)
 
 
-def _digest(messages):
-    encoded = json.dumps([VERSION, messages], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+def _digest(messages, version=VERSION):
+    encoded = json.dumps([version, messages], ensure_ascii=True, separators=(",", ":")).encode("utf-8")
     return sha256(encoded).hexdigest()
 
 
 def _proof_from_prefix(store, sid, session, answer, prefix, admission):
     """Caller has already validated all ordinary row identities and bindings."""
-    if (type(admission) is not ReplayAdmission or not _hex(admission.policy_revision)
+    if (type(admission) is not ReplayAdmission or admission.version not in _PROOF_VERSIONS
+            or not _hex(admission.policy_revision)
             or not prefix or prefix[-1]["role"] != "user" or len(prefix) > MAX_CHAT_MESSAGES):
         return None
     binding = answer.get(ORDINARY_ANSWER_BINDING)
@@ -129,9 +151,9 @@ def _proof_from_prefix(store, sid, session, answer, prefix, admission):
             or binding["user_message_ref"] != prefix[-1]["message_ref"]
             or admission.messages != _projection(prefix)):
         return None
-    return {"version": VERSION, "policy_revision": admission.policy_revision,
+    return {"version": admission.version, "policy_revision": admission.policy_revision,
             "ordinary_revision": store.history_revision(sid, {**session, "messages": prefix}),
-            "input_digest": _digest(admission.messages), "answer_binding_digest": binding["binding_digest"]}
+            "input_digest": _digest(admission.messages, admission.version), "answer_binding_digest": binding["binding_digest"]}
 
 
 def make_proof(store, sid, session, answer, admission):
@@ -144,19 +166,20 @@ def make_proof(store, sid, session, answer, admission):
         return None
 
 
-def _verify_from_prefix(store, sid, session, answer, prefix, expected_policy=None):
+def _verify_from_prefix(store, sid, session, answer, prefix, expected_policy=None, expected_version=None):
     saved = answer.get(ORDINARY_REPLAY_CONTEXT)
-    if not _shape(saved) or (expected_policy is not None and saved["policy_revision"] != expected_policy):
+    if (not _shape(saved) or (expected_policy is not None and saved["policy_revision"] != expected_policy)
+            or (expected_version is not None and saved["version"] != expected_version)):
         return None
-    admission = ReplayAdmission(_projection(prefix), saved["policy_revision"])
+    admission = ReplayAdmission(_projection(prefix), saved["policy_revision"], saved["version"])
     return admission if _proof_from_prefix(store, sid, session, answer, prefix, admission) == saved else None
 
 
-def verify_proof(store, sid, session, answer, *, expected_policy=None):
+def verify_proof(store, sid, session, answer, *, expected_policy=None, expected_version=VERSION):
     try:
         ordinary = ordinary_rows(store, sid, session)
         at = next(j for j, (_, row) in enumerate(ordinary) if row is answer)
-        return _verify_from_prefix(store, sid, session, answer, [row for _, row in ordinary[:at]], expected_policy)
+        return _verify_from_prefix(store, sid, session, answer, [row for _, row in ordinary[:at]], expected_policy, expected_version)
     except (RegenerationConflict, StopIteration):
         return None
 

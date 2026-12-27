@@ -1215,8 +1215,11 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         from app.session.ordinary_replay import capture_stream_admission
         ordinary_replay_admission = capture_stream_admission(
             provider, messages, pipe=pipe, used_memory_ids=used_memory_ids,
-            thinking_index=thinking_index, quote=reply_to)
+            thinking_index=thinking_index, quote=reply_to,
+            current_chat=_current_chat_stream_version is not None)
 
+    observation = ({} if ordinary_replay_admission is not None and
+                   ordinary_replay_admission.version == _current_chat_stream_version else None)
     begin_trace()
     try:
         # 用户消息先落盘：模型调用失败时也不该让用户刚发的话凭空消失
@@ -1251,12 +1254,24 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                                             before_round=before_round,       # R3b 轮次边界的钱闸
                                             usage_out=usage_out,             # done 帧回传 usage
                                             thinking_index=thinking_index,
+                                            **({"plain_turn_observation": observation} if observation is not None else {}),
                                             **({"plain_replay_guard": run._replacement_plain_guard}
                                                if getattr(run, "_replacement_plain_guard", None) is not None
                                                else {})):   # 档位序号（12B）
                 if frame.get("type") == se.FRAME_CONTENT:
                     full_text += frame.get("text") or ""
+                elif (ordinary_replay_admission is not None
+                      and ordinary_replay_admission.version == _current_chat_stream_version):
+                    # A process frame (tool, thinking, approval, etc.) is not
+                    # a plain turn. No fresh-text eligibility even if trace
+                    # compaction later omits that frame.
+                    ordinary_replay_admission = None
                 run.append(frame)
+
+        # Strictly observe an explicit plain upstream stop without changing
+        # ordinary pipeline behavior when an answer is truncated or unusual.
+        if observation is not None and not observation.get("confirmed"):
+            ordinary_replay_admission = None
 
         # 全程过程步收拢成可落盘的 trace（封顶步数/字数在 compact_trace 里）
         trace = se.compact_trace(collect_steps())
@@ -1509,6 +1524,29 @@ if os.environ.get("FENVER_EXPERIMENTAL_USER_EDIT_STREAM") == "1":
     _user_edit_stream_version = EDIT_VERSION
 
 
+# Fresh current-chat text-only operations are a distinct, explicit opt-in
+# from exact replay. Never disable the normal pipeline or re-run its tools.
+def current_chat_stream_router(*, edit=False):
+    from app.session.answer_replacement_http import build_answer_replacement_stream_router
+    from app.session.user_edit_links import user_edit_dependency_guard
+    return build_answer_replacement_stream_router(
+        get_store=lambda: sessions_store, providers=provider_store,
+        prepare_chat=lambda *a, **kw: _prepare_chat(*a, **kw), chat_request=ChatRequest,
+        throttle=lambda *a: _throttle_chat(*a), shadow_gate=lambda *a: _shadow_gate(*a),
+        require_owner=lambda *a: _require_session_owner(*a),
+        launch=lambda *a, **kw: launch_reserved_regeneration(*a, **kw),
+        parse_cursor=_parse_last_event_id, plain_enabled=lambda: USE_PIPELINE,
+        edit=edit, dependency_guard=user_edit_dependency_guard, current_chat=True)
+
+
+_current_chat_stream_version = None
+if os.environ.get("FENVER_EXPERIMENTAL_CURRENT_CHAT_TEXT_STREAM") == "1":
+    from app.session.ordinary_replay import CURRENT_CHAT_VERSION
+    app.include_router(current_chat_stream_router())
+    app.include_router(current_chat_stream_router(edit=True))
+    _current_chat_stream_version = CURRENT_CHAT_VERSION
+
+
 # ---------- 审批层 ----------
 # 确认请求/票据字段/双端文案的契约定稿（安卓与网页端等这份）：
 # - 确认请求：{ticket_id, tool_name, plan_summary, created_at, expires_at, user_id}
@@ -1633,7 +1671,8 @@ from app.session.session_router import (MessageReactionRequest, SessionMessagesR
 _session_routes = SessionRoutes(lambda: sessions_store,
                                 regeneration_stream_version=_regeneration_stream_version,
                                 answer_replacement_stream_version=_answer_replacement_stream_version,
-                                user_edit_stream_version=_user_edit_stream_version)
+                                user_edit_stream_version=_user_edit_stream_version,
+                                current_chat_stream_version=_current_chat_stream_version)
 app.include_router(_session_routes.router)
 # Prior Python imports keep pointing at the actual registered endpoints.
 create_session = _session_routes.create_session

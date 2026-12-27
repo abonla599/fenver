@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from app.core.limits import MAX_CHAT_MESSAGES
 from .message_time import message_created_now
-from .ordinary_replay import ReplayAdmission, make_proof, ordinary_rows, plain, verify_proof
+from .ordinary_replay import (VERSION, CURRENT_CHAT_VERSION, ReplayAdmission, make_proof,
+                              ordinary_rows, plain, verify_proof)
 from .regeneration import RegenerationConflict, _server_event
 from .regeneration_claim import MAX_CLAIMS, _BLOCKING, _digest, _record, _scope, _uuid4
 from .session_store import ORDINARY_ANSWER_BINDING, ORDINARY_REPLAY_CONTEXT, SessionStore
@@ -50,13 +51,15 @@ class ReplacementDispatch:
     row: dict
     size: int
     run: TextRun
+    proof_version: str = VERSION
 
 
 def _receipt(op, row):
     return ReplacementReceipt(op, row["status"], row["run_id"], row.get("answer_ref"))
 
 
-def _target(store, sid, session, table, user_ref, assistant_ref, provider, replay_policy=None):
+def _target(store, sid, session, table, user_ref, assistant_ref, provider, replay_policy=None,
+            proof_version=VERSION):
     indexed = ordinary_rows(store, sid, session)
     ordinary = [row for _, row in indexed]
     if not 2 <= len(ordinary) <= MAX_CHAT_MESSAGES + 1:
@@ -69,14 +72,23 @@ def _target(store, sid, session, table, user_ref, assistant_ref, provider, repla
             or not _uuid4(answer.get("message_id"))
             or sum(m.get("message_id") == answer["message_id"] for m in rows) != 1):
         raise RegenerationConflict
+    if proof_version == CURRENT_CHAT_VERSION and (
+            len(ordinary) != len(rows) or any(key in session and session[key] != {}
+                for key in ("task_result_receipts", "automation_receipts"))):
+        raise RegenerationConflict
+    if proof_version not in (VERSION, CURRENT_CHAT_VERSION):
+        raise RegenerationConflict
     prefix = ordinary[:-1]
     revision = store.history_revision(sid, {**session, "messages": prefix})
     messages = tuple((m["role"], m["content"]) for m in prefix)
     if replay_policy is not None:
-        proof = verify_proof(store, sid, session, answer, expected_policy=replay_policy)
+        proof = verify_proof(store, sid, session, answer, expected_policy=replay_policy,
+                             expected_version=proof_version)
         if proof is None or proof.messages != messages:
             raise RegenerationConflict
     else:
+        if proof_version != VERSION:
+            raise RegenerationConflict
         # Older internal experiment: only a completed receipt establishes
         # source identity and prefix, with the caller owning provider admission.
         # It is deliberately not callable from the ordinary replay HTTP route.
@@ -111,7 +123,8 @@ def observe_answer_replacement(store, *, principal_id, session_id, operation_id,
 
 
 def preview_answer_replacement(store, *, principal_id, session_id, operation_id,
-                               base_revision, user_ref, assistant_ref, provider_id, replay_policy):
+                               base_revision, user_ref, assistant_ref, provider_id, replay_policy,
+                               proof_version=VERSION):
     """Read-only before admission. The later claim repeats every predicate."""
     _validate(operation_id, base_revision, user_ref, assistant_ref)
     if not _digest(replay_policy):
@@ -121,12 +134,13 @@ def preview_answer_replacement(store, *, principal_id, session_id, operation_id,
         if (operation_id in table or any(v["status"] in _BLOCKING for v in table.values())
                 or store.history_revision(session_id, session) != base_revision):
             raise RegenerationConflict
-        return _target(store, session_id, session, table, user_ref, assistant_ref, provider_id, replay_policy)[2]
+        return _target(store, session_id, session, table, user_ref, assistant_ref, provider_id, replay_policy,
+                       proof_version)[2]
 
 
 def begin_answer_replacement(store, *, principal_id, session_id, operation_id,
                              base_revision, user_ref, assistant_ref, provider_id,
-                             context_digest, replay_policy=None, run_id=None, message_id=None):
+                             context_digest, replay_policy=None, run_id=None, message_id=None, proof_version=VERSION):
     _validate(operation_id, base_revision, user_ref, assistant_ref)
     if (not _digest(context_digest) or not isinstance(provider_id, str)
             or not provider_id.strip() or len(provider_id) > 256
@@ -150,7 +164,7 @@ def begin_answer_replacement(store, *, principal_id, session_id, operation_id,
                 or store.history_revision(session_id, session) != base_revision):
             raise RegenerationConflict
         _, revision, messages = _target(store, session_id, session, table,
-                                       user_ref, assistant_ref, provider_id, replay_policy)
+                                       user_ref, assistant_ref, provider_id, replay_policy, proof_version)
         size = len(session["messages"])
         run = TextRun(run_id or str(uuid4()), message_id or str(uuid4()), messages)
         if (any(v.get("run_id") == run.run_id or v.get("message_id") == run.message_id
@@ -161,7 +175,7 @@ def begin_answer_replacement(store, *, principal_id, session_id, operation_id,
                           message_id=run.message_id, ordinary_revision=revision)
         _record(store, session, table, operation_id, dispatched.copy())
         return ReplacementDispatch(principal_id, session_id, operation_id, provider_id,
-                                   replay_policy, dispatched, size, run)
+                                   replay_policy, dispatched, size, run, proof_version)
 
 
 def _unchanged(store, session, ledger, dispatch):
@@ -169,7 +183,8 @@ def _unchanged(store, session, ledger, dispatch):
     if ledger.get(dispatch.operation_id) != row:
         raise RegenerationConflict
     index, revision, messages = _target(store, dispatch.sid, session, ledger,
-      row["user_message_ref"], row["assistant_message_ref"], dispatch.provider_id, dispatch.replay_policy)
+      row["user_message_ref"], row["assistant_message_ref"], dispatch.provider_id, dispatch.replay_policy,
+      dispatch.proof_version)
     rows = session["messages"]
     before = {**session, "messages": rows[:dispatch.size]}
     if (store.history_revision(dispatch.sid, before) != row["base_revision"]
@@ -218,7 +233,7 @@ def settle_answer_replacement(store, dispatch, *, status, content=None):
                         raise RegenerationConflict
                     answer[ORDINARY_ANSWER_BINDING] = proof
                     replay = make_proof(store, dispatch.sid, {**current, "messages": candidate}, answer,
-                                       ReplayAdmission(dispatch.run.messages, dispatch.replay_policy))
+                                       ReplayAdmission(dispatch.run.messages, dispatch.replay_policy, dispatch.proof_version))
                     if replay is None:
                         raise RegenerationConflict
                     answer[ORDINARY_REPLAY_CONTEXT] = replay

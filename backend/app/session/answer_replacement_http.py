@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 import json
 import threading
+from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -21,12 +22,15 @@ from app.core.providers import ProviderError
 from .answer_replacement import (ReplacementDispatch, begin_answer_replacement,
     check_answer_dispatch, observe_answer_replacement, preview_answer_replacement,
     settle_answer_replacement)
-from .ordinary_replay import VERSION, ordinary_rows, policy_revision, project_model_input
+from .ordinary_replay import (VERSION, CURRENT_CHAT_VERSION, ordinary_rows,
+                              policy_revision, project_model_input)
 from .regeneration import RegenerationConflict
 from .user_edit import (EditDispatch, begin_user_edit, check_user_edit_dispatch,
                         observe_user_edit, preview_user_edit, settle_user_edit)
 
 EDIT_VERSION = "plain-text-edit-sse-v1"
+CURRENT_CHAT_EDIT_VERSION = "current-chat-edit-text-sse-v1"
+CURRENT_CHAT_POLICY = "current-transcript-no-tools-no-memory"
 
 _BASE_ROUTE = "/v1/sessions/{session_id}/regeneration/" + VERSION
 _ROUTE = _BASE_ROUTE + "/stream"
@@ -48,16 +52,28 @@ class EditAnswerRequest(ReplaceAnswerRequest):
     content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
 
 
+class CurrentChatReplaceRequest(ReplaceAnswerRequest):
+    context_policy: Literal["current-transcript-no-tools-no-memory"]
+
+
+class CurrentChatEditRequest(EditAnswerRequest):
+    context_policy: Literal["current-transcript-no-tools-no-memory"]
+
+
 def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat, chat_request,
                                             throttle, shadow_gate, require_owner, launch, parse_cursor,
-                                            plain_enabled, edit=False, dependency_guard=None):
+                                            plain_enabled, edit=False, dependency_guard=None, current_chat=False):
     router = APIRouter()
     # Keep the V2 route and request unchanged. The edit route is an independent
     # startup opt-in with its own exact version and stricter dependency gate.
-    version = EDIT_VERSION if edit else VERSION
+    version = ((CURRENT_CHAT_EDIT_VERSION if edit else CURRENT_CHAT_VERSION)
+               if current_chat else (EDIT_VERSION if edit else VERSION))
+    proof_version = CURRENT_CHAT_VERSION if current_chat else VERSION
+    proof_args = {"proof_version": proof_version} if current_chat else {}
     base_route = "/v1/sessions/{session_id}/regeneration/" + version
     route = base_route + "/stream"
-    Body = EditAnswerRequest if edit else ReplaceAnswerRequest
+    Body = ((CurrentChatEditRequest if edit else CurrentChatReplaceRequest)
+            if current_chat else (EditAnswerRequest if edit else ReplaceAnswerRequest))
     dispatch_type = EditDispatch if edit else ReplacementDispatch
 
     # Resolve the same module seams at operation time as the original V2
@@ -78,7 +94,7 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
         return (settle_user_edit if edit else settle_answer_replacement)(*args, **kwargs)
 
     def guard(owner, sid):
-        if edit:
+        if edit or current_chat:
             if dependency_guard is None:
                 raise RegenerationConflict
             return dependency_guard(owner, sid)
@@ -104,7 +120,8 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
         if (run is None or run.user_id != principal.user_id or run.session_id != sid
                 or getattr(run, "regeneration_http_operation", None) != receipt.operation_id
                 or not getattr(run, "_replacement_plain_guard", None)
-                or bool(getattr(run, "_replacement_edit_mode", False)) != edit):
+                or bool(getattr(run, "_replacement_edit_mode", False)) != edit
+                or getattr(run, "_replacement_wire_version", EDIT_VERSION if edit else VERSION) != version):
             return None
         return run
 
@@ -151,6 +168,8 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
 
         snapshot = exact_snapshot()
         result = {"version": version, "eligible": False, "base_revision": base_revision}
+        if current_chat:
+            result["context_policy"] = CURRENT_CHAT_POLICY
         if plain_enabled():
             try:
                 ordinary = ordinary_rows(store, session_id, snapshot)
@@ -167,13 +186,13 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
                 if (record is None or record.get("id") != provider_id
                         or (record.get("owner") or "") not in ("", owner)):
                     raise RegenerationConflict
-                policy = policy_revision(record)
+                policy = policy_revision(record, proof_version)
                 with guard(owner, session_id):
                     preview(store, principal_id=owner, session_id=session_id,
                         operation_id=str(uuid4()), base_revision=base_revision, user_ref=user["message_ref"],
-                        assistant_ref=answer["message_ref"], provider_id=provider_id, replay_policy=policy)
+                        assistant_ref=answer["message_ref"], provider_id=provider_id, replay_policy=policy, **proof_args)
                 latest = providers.get(provider_id)
-                if latest is None or policy_revision(latest) != policy or not plain_enabled():
+                if latest is None or policy_revision(latest, proof_version) != policy or not plain_enabled():
                     raise RegenerationConflict
             except (RegenerationConflict, ProviderError, ValueError, TypeError):
                 pass
@@ -207,9 +226,9 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
             if (exact is None or exact.get("id") != provider_id
                     or (exact.get("owner") or "") not in ("", principal.user_id)):
                 raise RegenerationConflict
-            policy = policy_revision(exact)
+            policy = policy_revision(exact, proof_version)
             with guard(principal.user_id, session_id):
-                messages = preview(store, **identity, provider_id=provider_id, replay_policy=policy)
+                messages = preview(store, **identity, provider_id=provider_id, replay_policy=policy, **proof_args)
             throttle(http, principal)
             shadow_gate(principal)
             prepared = prepare_chat(chat_request(provider=provider_id, session_id=session_id,
@@ -223,6 +242,7 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
             run = stream_runs.create_run(principal.user_id, session_id)
             run.regeneration_http_operation = body.operation_id
             run._replacement_edit_mode = edit
+            run._replacement_wire_version = version
             run._replacement_terminal_lock = threading.Lock()
 
             def current_policy(actor, *, after_dispatch=False):
@@ -231,7 +251,7 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
                     shadow_gate(actor)
                 latest = providers.get(provider_id)
                 return (plain_enabled() and latest is not None and (latest.get("owner") or "") in ("", actor.user_id)
-                        and policy_revision(latest) == policy)
+                        and policy_revision(latest, proof_version) == policy)
 
             def claim(actual_run, actor, user_ref, inputs):
                 nonlocal dispatch
@@ -241,7 +261,8 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
                     return False
                 with guard(actor.user_id, session_id):
                     acquired = begin(store, **identity, provider_id=provider_id,
-                        context_digest=digest, replay_policy=policy, run_id=run.run_id, message_id=run.message_id)
+                        context_digest=digest, replay_policy=policy, run_id=run.run_id, message_id=run.message_id,
+                        **proof_args)
                 if not isinstance(acquired, dispatch_type):
                     return False
                 dispatch = acquired
@@ -249,7 +270,7 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
 
             def plain_guard(actual_provider, actual_messages):
                 if (dispatch is None or run.cancel_event.is_set() or not current_policy(principal)
-                        or policy_revision(actual_provider) != policy
+                        or policy_revision(actual_provider, proof_version) != policy
                         or project_model_input(actual_messages) != messages):
                     raise RegenerationConflict
                 with guard(principal.user_id, session_id):
@@ -272,7 +293,7 @@ def build_answer_replacement_stream_router(*, get_store, providers, prepare_chat
                         requested = status
                         if status == "completed" and run.cancel_event.is_set():
                             status = "cancelled"
-                        if edit and status == "completed":
+                        if (edit or current_chat) and status == "completed":
                             try:
                                 with guard(principal.user_id, session_id):
                                     if not current_policy(principal, after_dispatch=True):

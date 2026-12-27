@@ -55,12 +55,14 @@ def _revision_required() -> bool:
 class SessionRoutes:
     def __init__(self, get_store: Callable[[], SessionStore], *, regeneration_stream_version: Optional[str] = None,
                  answer_replacement_stream_version: Optional[str] = None,
-                 user_edit_stream_version: Optional[str] = None):
+                 user_edit_stream_version: Optional[str] = None,
+                 current_chat_stream_version: Optional[str] = None):
         self._get_store = get_store
         self._revision_required = _revision_required()
         self._regeneration_stream_version = regeneration_stream_version
         self._answer_replacement_stream_version = answer_replacement_stream_version
         self._user_edit_stream_version = user_edit_stream_version
+        self._current_chat_stream_version = current_chat_stream_version
         self.router = APIRouter()
         self.router.add_api_route("/v1/sessions", self.create_session, methods=["POST"])
         self.router.add_api_route("/v1/sessions", self.list_sessions, methods=["GET"])
@@ -108,6 +110,8 @@ class SessionRoutes:
             response.headers["X-Fenver-Answer-Replacement-Stream"] = self._answer_replacement_stream_version
         if self._user_edit_stream_version is not None:
             response.headers["X-Fenver-User-Edit-Stream"] = self._user_edit_stream_version
+        if self._current_chat_stream_version is not None:
+            response.headers["X-Fenver-Current-Chat-Text-Stream"] = self._current_chat_stream_version
         return store.public(session)
 
     def delete_session(self, session_id: str, principal: Principal = CurrentPrincipal):

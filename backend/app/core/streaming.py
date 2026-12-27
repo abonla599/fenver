@@ -182,7 +182,7 @@ def stream_chat_events(
     trace_out: Optional[List[Dict[str, Any]]] = None,
     usage_out: Optional[Dict[str, int]] = None,
     thinking_index: int = None,
-    *, plain_replay_guard=None,
+    *, plain_replay_guard=None, plain_turn_observation=None,
 ) -> Generator[Dict[str, Any], None, None]:
     """唯一的流式引擎：产出**帧 dict**（类型一律来自 stream_events，绝不在这里手写字面量）。
 
@@ -293,6 +293,7 @@ def stream_chat_events(
 
             text = ""
             plain_finished = False
+            observed_plain = rounds == 0
             # 工具调用在流式里是按 index 分片回来的：id/name 通常只在第一片，
             # arguments 一串 JSON 被切成任意多片，所以必须按 index 累积再解析。
             calls: Dict[int, Dict[str, str]] = {}
@@ -340,7 +341,7 @@ def stream_chat_events(
                         continue
                     choice = chunk.choices[0]
                     delta = getattr(choice, "delta", None)
-                    if strict_plain_replay:
+                    if strict_plain_replay or plain_turn_observation is not None:
                         reason = getattr(choice, "finish_reason", None)
                         piece = getattr(delta, "content", None)
                         if (len(chunk.choices) != 1 or plain_finished
@@ -350,7 +351,9 @@ def stream_chat_events(
                                 or (piece is not None and not isinstance(piece, str))
                                 or any(getattr(delta, key, None) for key in
                                        ("tool_calls", "function_call", "reasoning_content", "refusal", "audio"))):
-                            raise ValueError("non-plain or incomplete replacement output")
+                            observed_plain = False
+                            if strict_plain_replay:
+                                raise ValueError("non-plain or incomplete replacement output")
                         if reason == "stop":
                             plain_finished = True
                     if delta is None:
@@ -420,6 +423,8 @@ def stream_chat_events(
                     raise ValueError("plain replacement completion unconfirmed")
                 return
             if not calls:
+                if plain_turn_observation is not None and observed_plain and plain_finished:
+                    plain_turn_observation["confirmed"] = True
                 return
 
             msgs.append({
