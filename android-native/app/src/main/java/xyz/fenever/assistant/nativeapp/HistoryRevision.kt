@@ -36,6 +36,8 @@ internal class HistoryRevision<Row> {
         return ++generation
     }
 
+    fun isCurrentRead(read: Long) = read == generation
+
     fun reconcile(read: Long, identity: RenewalIdentity, id: String, epoch: Int,
                   rows: List<Row>, revision: String?, retryRef: String? = null): Retry? {
         if (read != generation) return null

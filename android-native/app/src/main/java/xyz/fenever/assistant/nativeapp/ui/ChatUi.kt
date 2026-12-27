@@ -519,6 +519,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     var voiceCheckOpen by remember { mutableStateOf(false) }
     var voiceCheck by remember { mutableStateOf<VoiceCheckup?>(null) }
     val listState = rememberLazyListState()
+    var readingAboveIdleTail by remember(sessionId, sessionEpoch) { mutableStateOf<Long?>(null) }
     val inputFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
 
@@ -995,6 +996,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
 
     // 流式期间仅近底才跟随，阅读旧消息不被打断。目标为 LazyList 滚动边界而非旧高度，保证落定后延迟挂载的操作行也可见。落定效果的 key 仅使用流式活跃与过程变化摘要，不在组合期逐 token 读取正文；流式滚动由独立节流循环处理。
     LaunchedEffect(messages.size, streamActive, streamTraceStats.size, streamTraceStats.chars, busy) {
+        // Do not pull a reader away from older messages after an idle append.
+        val preservePosition = readingAboveIdleTail
+        readingAboveIdleTail = null
+        if (preservePosition != null && preservePosition == messages.lastOrNull()?.localId &&
+            !busy && !streamActive) return@LaunchedEffect
         // The canonical read can release busy after the terminal row and
         // streamActive have already changed. Wait for that release and the
         // next layout before resolving the actual tail; don't fight a drag.
@@ -1261,7 +1267,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         }
     }
 
-    // Only adopt server refs if the complete persisted history matches the local snapshot.
+    // Idle appends require an exact prefix. Settled turns retain their own proofs.
     // A concurrent edit/other device append must not attach a different message's ref.
     suspend fun refreshMessageMetadata(canonicalReplyScope: MessageScope? = null,
                                        scopedRead: MessageScope? = null,
@@ -1272,6 +1278,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!hostCurrent() || !publishCurrent()) return false
         val sid = sessionId
         val epoch = sessionEpoch
+        val idleRead = canonicalReplyScope == null && scopedRead == null && acceptedTurn == null
         val requestScope = canonicalReplyScope ?: scopedRead ?: Api.messageScope(identityId, Prefs.baseUrl)
         val snapshot = messages.filter { !it.transient }
         if (sid.isBlank() || (canonicalReplyScope == null && metadataRefreshBlocked)) return false
@@ -1290,6 +1297,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!hostCurrent() || !requestScope.current() || sid != sessionId || epoch != sessionEpoch ||
             detail.session_id != sid) return false
         if (!publishCurrent()) return false
+        if (idleRead && !history.isCurrentRead(read)) return false
         val readIdentity = requestScope.renewal?.identity ?: return false
         val taskResultScope = TaskResultScope(requestScope.owner, sid)
         fun bindHistory() {
@@ -1347,7 +1355,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             return true
         }
-        when (val projection = reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)) {
+        when (val projection = if (idleRead) reconcileIdleHistory(snapshot, messages, detail, taskResultScope)
+            else reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)) {
             MetadataReconciliation.Stale -> return false
             is MetadataReconciliation.Conflict -> {
                 // Proven disagreement: block both positional metadata and legacy
@@ -1359,6 +1368,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 return false
             }
             is MetadataReconciliation.Matched -> {
+                if (idleRead && projection.rows.size > messages.size && listState.canScrollForward)
+                    readingAboveIdleTail = projection.rows.last().localId
                 if (messages != projection.rows) messages = projection.rows
                 bindHistory()
             }

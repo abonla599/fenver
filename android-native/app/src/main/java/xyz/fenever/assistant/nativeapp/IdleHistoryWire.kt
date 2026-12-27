@@ -1,0 +1,33 @@
+package xyz.fenever.assistant.nativeapp
+
+import kotlinx.serialization.json.*
+
+private val commonFields = setOf("role", "content", "message_ref", "created_at", "reaction")
+private val userFields = commonFields + "source_provider_id"
+private val answerFields = commonFields + setOf("message_id", "trace", "memory_ids")
+private val taskFields = commonFields + setOf("message_id", "task_result_id")
+private val automationFields = commonFields + setOf("message_id", "automation_id", "automation_event_id")
+
+internal enum class IdleFields { UNVERIFIED, EVENTS_ONLY, PLAIN }
+
+/** Check keys before ignoreUnknownKeys loses evidence of unsupported row types.
+ * Keep ordinary decoding compatible for reopen and existing metadata overlays. */
+internal fun Json.decodeMessageMetadata(text: String): SessionDetail {
+    val document = parseToJsonElement(text)
+    val detail = decodeFromJsonElement<SessionDetail>(document)
+    val rows = document.jsonObject["messages"]?.jsonArray ?: return detail
+    var plain = true
+    for (index in rows.indices) {
+        val row = detail.messages[index]
+        val keys = rows[index].jsonObject.keys
+        when {
+            row.task_result_id != null -> if (!taskFields.containsAll(keys)) return detail
+            row.automation_event_id != null -> if (!automationFields.containsAll(keys)) return detail
+            row.role == "user" -> if (!userFields.containsAll(keys)) plain = false
+            row.role == "assistant" -> if (!answerFields.containsAll(keys)) plain = false
+            else -> plain = false
+        }
+    }
+    detail.idleFields = if (plain) IdleFields.PLAIN else IdleFields.EVENTS_ONLY
+    return detail
+}
