@@ -2,14 +2,18 @@ package xyz.fenever.assistant.nativeapp.ui
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import xyz.fenever.assistant.nativeapp.IdleFields
 import xyz.fenever.assistant.nativeapp.MESSAGE_REACTIONS
 import xyz.fenever.assistant.nativeapp.SessionDetail
 
+internal fun JsonArray.extendsPrefix(prefix: JsonArray?, size: Int): Boolean =
+    prefix != null && prefix.size == size && this.size >= size && prefix.indices.all { this[it] == prefix[it] }
+
 /** Only a scoped foreground GET can extend ordinary history. Never infer a
  * question/answer pair: they may arrive separately, with events in between. */
 internal fun reconcileIdleHistory(snapshot: List<UiMsg>, current: List<UiMsg>, detail: SessionDetail,
-                                  scope: TaskResultScope): MetadataReconciliation {
+                                  scope: TaskResultScope, prefix: JsonArray? = null): MetadataReconciliation {
     if (detail.session_id != scope.sessionId || current.filterNot { it.transient } != snapshot)
         return MetadataReconciliation.Stale
     fun conflict() = MetadataReconciliation.Conflict(invalidateCanonicalMessageMetadata(current))
@@ -24,10 +28,17 @@ internal fun reconcileIdleHistory(snapshot: List<UiMsg>, current: List<UiMsg>, d
         snapshot.map { it.localId }.toSet().size != snapshot.size) return conflict()
     val rows = try { projectCanonicalHistory(stored, scope) }
         catch (_: CanonicalHistoryIntegrityException) { return conflict() }
+    val wire = detail.legacyWire
+    val legacy = snapshot.any { !it.isServerEvent && it.createdAtMillis == null }
+    if (legacy && wire?.extendsPrefix(prefix, snapshot.size) != true) return conflict()
     val ids = HashSet<String>()
     for ((i, row) in rows.withIndex()) {
         val remote = stored[i]
-        if (row.content.isBlank() || row.createdAtMillis == null || remote.created_at?.endsWith("+00:00") != true ||
+        val undated = legacy && i < snapshot.size && !row.isServerEvent &&
+            remote.created_at == null && "created_at" !in checkNotNull(wire)[i].jsonObject
+        if (!undated && (row.createdAtMillis == null || remote.created_at?.endsWith("+00:00") != true))
+            return conflict()
+        if (row.content.isBlank() ||
             (row.reaction != null && row.reaction !in MESSAGE_REACTIONS) ||
             !ids.add(row.messageRef ?: return conflict())) return conflict()
         if (remote.trace != null && (row.trace.any { it.kind !in setOf("thinking", "tool", "search", "omitted") } ||

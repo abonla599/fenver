@@ -1,5 +1,6 @@
 package xyz.fenever.assistant.nativeapp
 
+import kotlinx.serialization.json.JsonArray
 import okhttp3.Response
 
 internal fun Response.historyRevision(): String? =
@@ -23,7 +24,7 @@ internal class HistoryRevision<Row> {
     private var generation = 0L
     private var base: Base<Row>? = null
     private class Base<Row>(val identity: RenewalIdentity, val id: String, val epoch: Int,
-                            val rows: List<Row>, val revision: String)
+                            val rows: List<Row>, val revision: String, val legacyWire: JsonArray?)
 
     private var retry: Retry? = null
     class Retry(val ref: String)
@@ -39,14 +40,20 @@ internal class HistoryRevision<Row> {
     fun isCurrentRead(read: Long) = read == generation
 
     fun reconcile(read: Long, identity: RenewalIdentity, id: String, epoch: Int,
-                  rows: List<Row>, revision: String?, retryRef: String? = null): Retry? {
+                  rows: List<Row>, revision: String?, retryRef: String? = null,
+                  legacyWire: JsonArray? = null): Retry? {
         if (read != generation) return null
         replacement = null
         base = revision?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }?.let {
-            Base(identity, id, epoch, rows.toList(), it)
+            Base(identity, id, epoch, rows.toList(), it, legacyWire)
         }
         retry = retryRef?.takeIf { base != null }?.let { Retry(it) }
         return retry
+    }
+
+    fun legacyPrefix(read: Long, identity: RenewalIdentity, id: String, epoch: Int, rows: List<Row>): JsonArray? {
+        if (!isCurrentRead(read) || identity.server.isBlank() || !ready(identity, id, epoch, rows)) return null
+        return base?.legacyWire
     }
 
     class RetryPermit(val ref: String, val permit: HistoryPermit)

@@ -940,11 +940,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         editCapability = null
         val read = history.beginRead()
         var revision: String? = null
+        var legacyWire: JsonArray? = null
         var retryRef: String? = null
         var replacementAdvertised = false
         var editAdvertised = false
         val repository = SessionReadRepository<UiMsg> { request ->
             val d = Api.getSession(request.sessionId, catalogIdentity)
+            legacyWire = d.legacyWire
             revision = d.historyRevision
             retryRef = d.retryRef()
             replacementAdvertised = (d.replacementSession == request.sessionId || d.currentChatSession == request.sessionId) && revision != null
@@ -958,7 +960,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     // A read begun while a PUT is pending cannot settle that operation.
                     if (mayResolveMutationLock && drawerCurrent() &&
                         navigation.current(ticket, ::identityCurrent)) {
-                        retryOffer = history.reconcile(read, catalogIdentity, id, ticket.epoch, historyRows(), revision, retryRef)
+                        retryOffer = history.reconcile(read, catalogIdentity, id, ticket.epoch, historyRows(), revision, retryRef, legacyWire)
                         val current = turnScope()
                         replacementCapability = current.takeIf { replacementAdvertised &&
                             history.ready(catalogIdentity, id, ticket.epoch, historyRows()) }
@@ -1300,6 +1302,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (idleRead && !history.isCurrentRead(read)) return false
         val readIdentity = requestScope.renewal?.identity ?: return false
         val taskResultScope = TaskResultScope(requestScope.owner, sid)
+        val prefix = history.legacyPrefix(read, readIdentity, sid, epoch, historyRows())
         fun bindHistory() {
             // Matching refs alone is insufficient for replacement. Also compare
             // model, attachments, trace and all other persisted row fields.
@@ -1311,7 +1314,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     rows[i].copy(localId = canonical[i].localId, localSend = null) == canonical[i]
                 }
             }
-            retryOffer = history.reconcile(read, readIdentity, sid, epoch, rows, revision, detail.retryRef())
+            retryOffer = history.reconcile(read, readIdentity, sid, epoch, rows, revision, detail.retryRef(),
+                detail.legacyWire?.takeIf { !idleRead || it.extendsPrefix(prefix, snapshot.size) })
             replacementCapability = turnScope().takeIf { (detail.replacementSession == sid || detail.currentChatSession == sid) &&
                 revision != null && history.ready(readIdentity, sid, epoch, rows) }
             editCapability = turnScope().takeIf { (detail.editSession == sid || detail.currentChatSession == sid) &&
@@ -1355,7 +1359,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             }
             return true
         }
-        when (val projection = if (idleRead) reconcileIdleHistory(snapshot, messages, detail, taskResultScope)
+        when (val projection = if (idleRead) reconcileIdleHistory(snapshot, messages, detail, taskResultScope, prefix)
             else reconcileMessageMetadata(snapshot, messages, detail.messages, taskResultScope)) {
             MetadataReconciliation.Stale -> return false
             is MetadataReconciliation.Conflict -> {

@@ -92,6 +92,7 @@ internal class MessageScope(val owner: String, val server: String,
 @Serializable data class SessionDetail(val session_id: String = "", val title: String = "新对话",
                                        val created_at: String = "", val model: String = "",
                                        val messages: List<StoredMessage> = emptyList()) {
+    @kotlinx.serialization.Transient internal var legacyWire: JsonArray? = null
     @kotlinx.serialization.Transient internal var idleFields = IdleFields.UNVERIFIED
     @kotlinx.serialization.Transient internal var historyRevision: String? = null
     @kotlinx.serialization.Transient internal var retrySession: String? = null
@@ -511,7 +512,7 @@ object Api {
     internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail {
         var revision: HistoryHeaders? = null
         val text = call("/v1/sessions/" + enc(id), expectedIdentity = identity, revision = { revision = it })
-        return json.decodeFromString<SessionDetail>(text).also {
+        return json.decodeMessageMetadata(text).also {
             it.historyRevision = revision?.revision
             it.retrySession = revision?.retrySession
             it.replacementSession = revision?.replacementSession

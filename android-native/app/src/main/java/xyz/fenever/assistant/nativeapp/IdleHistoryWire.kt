@@ -29,5 +29,8 @@ internal fun Json.decodeMessageMetadata(text: String): SessionDetail {
         }
     }
     detail.idleFields = if (plain) IdleFields.PLAIN else IdleFields.EVENTS_ONLY
+    // Only keep the original JSON for plain histories with undated rows.
+    // Projection loses field presence, provider IDs and memory IDs.
+    if (plain && rows.any { "created_at" !in it.jsonObject }) detail.legacyWire = rows
     return detail
 }
