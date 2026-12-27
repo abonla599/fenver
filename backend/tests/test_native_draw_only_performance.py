@@ -40,3 +40,16 @@ def test_ticker_retains_scope_and_release_guard_and_idle_skip():
     assert "val snapshot = snapshots.next(acc) ?: continue" in ticker
     assert "is ChatEvent.Content -> acc.append(ev.text)" in CHAT
     assert "publishJob?.cancel()" in CHAT
+
+
+def test_thinking_trace_tick_is_scoped_and_independent_of_body_text_changes():
+    ticker = CHAT.split("publishJob = launch {", 1)[1].split("Api.streamChat(", 1)[0]
+    trace_tick = "if (traceBuffer.hasUnpublishedChanges) streamUi.publishTrace(traceBuffer)"
+    assert ticker.index("if (!mine()) break") < ticker.index(trace_tick) < ticker.index("snapshots.next(acc) ?: continue")
+    # The first thinking fragment and structural tool/search frames can still
+    # render immediately; subsequent thinking fragments only mark the reducer.
+    collector = CHAT.split("is ChatEvent.Content -> acc.append(ev.text)", 1)[1].split("is ChatEvent.ApprovalRequest ->", 1)[0]
+    thinking = collector.split("is ChatEvent.Thinking ->", 1)[1].split("is ChatEvent.ToolCall,", 1)[0]
+    assert "if (traceBuffer.acceptThinkingForPublication(ev)) streamUi.publishTrace(traceBuffer)" in thinking
+    assert collector.count("streamUi.publishTrace(traceBuffer)") == 2
+    assert "if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)" in collector

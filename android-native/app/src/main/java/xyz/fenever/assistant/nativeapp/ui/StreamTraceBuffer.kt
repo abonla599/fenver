@@ -109,6 +109,28 @@ internal class StreamTraceBuffer {
     private val live = ArrayList<TraceItem>()
     private var authoritative = emptyList<JsonObject>()
 
+    // Thinking fragments can arrive in a burst (for example after reconnect).
+    // Append to a private buffer; only copy the visible accumulated text at a
+    // publication or a structural/terminal boundary, not for every fragment.
+    private val pendingThinking = StringBuilder()
+    var hasUnpublishedChanges: Boolean = false
+        private set
+
+    private fun materializeThinking() {
+        if (pendingThinking.isEmpty()) return
+        val last = live.lastIndex
+        live[last] = live[last].copy(text = live[last].text + pendingThinking.toString())
+        pendingThinking.setLength(0)
+    }
+
+    /** First fragment of a new thinking step is immediately visible. Further
+     * fragments wait for the existing guarded publication ticker. Structural
+     * frames still use accept() and publish immediately, including pending text. */
+    fun acceptThinkingForPublication(event: ChatEvent.Thinking): Boolean {
+        val newStep = live.lastOrNull()?.kind != "thinking"
+        return accept(event) && newStep
+    }
+
     // This prefix is a hint to read task state, never proof that a task is waiting.
     var sawSuspend: Boolean = false
         private set
@@ -118,19 +140,20 @@ internal class StreamTraceBuffer {
         is ChatEvent.Thinking -> {
             if (event.text.isEmpty()) false
             else {
-                val last = live.lastIndex
-                if (last >= 0 && live[last].kind == "thinking")
-                    live[last] = live[last].copy(text = live[last].text + event.text)
-                else live.add(TraceItem("thinking", text = event.text))
+                if (live.lastOrNull()?.kind != "thinking")
+                    live.add(TraceItem("thinking"))
+                pendingThinking.append(event.text)
                 true
             }
         }
         is ChatEvent.ToolCall -> {
+            materializeThinking()
             live.add(TraceItem("tool", id = event.id, name = event.name,
                 label = event.label.ifEmpty { event.name }, pending = true))
             true
         }
         is ChatEvent.ToolResult -> {
+            materializeThinking()
             if (event.summary.startsWith(TaskCard.SUSPEND_PREFIX)) sawSuspend = true
             // An explicit id cannot accidentally complete another outstanding call.
             // A legacy id-less event pairs with the most recent pending tool.
@@ -149,6 +172,7 @@ internal class StreamTraceBuffer {
             true
         }
         is ChatEvent.Search -> {
+            materializeThinking()
             live.add(TraceItem("search", id = event.id, query = event.query,
                 source = event.source, results = event.results.map {
                     TraceHit(it.title, it.url, it.snippet)
@@ -161,12 +185,20 @@ internal class StreamTraceBuffer {
             false
         }
         else -> false
-    }
+    }.also { if (it) hasUnpublishedChanges = true }
 
     /** Snapshot must not mutate when a following frame replaces a live item. */
-    fun liveSnapshot(): List<TraceItem> = live.toList()
+    fun liveSnapshot(): List<TraceItem> {
+        materializeThinking()
+        hasUnpublishedChanges = false
+        return live.toList()
+    }
 
-    /** On settlement, prefer authoritative server step order and close pending steps. */
-    fun settledTrace(): List<TraceItem> =
-        closePendingTrace(if (authoritative.isNotEmpty()) traceFromStored(authoritative) else live)
+    /** On settlement, prefer authoritative server step order and close pending steps.
+     * The legacy fallback includes every fragment, even if no tick rendered it. */
+    fun settledTrace(): List<TraceItem> {
+        if (authoritative.isNotEmpty()) return closePendingTrace(traceFromStored(authoritative))
+        materializeThinking()
+        return closePendingTrace(live)
+    }
 }

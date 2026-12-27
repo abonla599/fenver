@@ -29,6 +29,62 @@ class StreamTraceBufferTest {
         assertTrue(StreamTraceBuffer().liveSnapshot().isEmpty())
     }
 
+    @Test fun thinkingBurstPublishesFirstImmediatelyThenOnlyOnDirtyTicks() {
+        val buffer = StreamTraceBuffer()
+        assertFalse(buffer.acceptThinkingForPublication(ChatEvent.Thinking("")))
+        assertFalse(buffer.hasUnpublishedChanges)
+        val part = "甲乙".repeat(60)
+        var publications = 0
+        var rendered = buffer.liveSnapshot()
+        repeat(1000) { index ->
+            if (buffer.acceptThinkingForPublication(ChatEvent.Thinking(part))) {
+                rendered = buffer.liveSnapshot()
+                publications++
+                assertEquals(0, index)
+            }
+            // Model a 40 ms publication tick every 100 arrivals during a burst.
+            if ((index + 1) % 100 == 0 && buffer.hasUnpublishedChanges) {
+                rendered = buffer.liveSnapshot()
+                publications++
+            }
+        }
+        assertEquals(11, publications)
+        assertFalse(buffer.hasUnpublishedChanges)
+        assertEquals(part.repeat(1000), rendered.single().text)
+    }
+
+    @Test fun structuralTraceFramesAndTerminalFlushUnpublishedThinkingWithoutDroppingText() {
+        val buffer = StreamTraceBuffer()
+        buffer.accept(call("a"))
+        buffer.liveSnapshot()
+        assertTrue(buffer.acceptThinkingForPublication(ChatEvent.Thinking("first")))
+        val before = buffer.liveSnapshot()
+        assertFalse(buffer.acceptThinkingForPublication(ChatEvent.Thinking(" second")))
+        assertTrue(buffer.hasUnpublishedChanges)
+        // A result may complete an earlier tool while the latest step is thinking.
+        assertTrue(buffer.accept(result("a")))
+        val updated = buffer.liveSnapshot()
+        assertFalse(updated.first().pending)
+        assertEquals("first second", updated.last().text)
+        assertEquals("first", before.last().text)
+        assertFalse(buffer.acceptThinkingForPublication(ChatEvent.Thinking(" third")))
+        val search = ChatEvent.Search("s", "query", emptyList(), "fallback")
+        assertTrue(buffer.accept(search))
+        assertEquals(listOf("tool", "thinking", "search"), buffer.liveSnapshot().map { it.kind })
+        assertTrue(buffer.acceptThinkingForPublication(ChatEvent.Thinking("next")))
+        buffer.liveSnapshot()
+        assertFalse(buffer.acceptThinkingForPublication(ChatEvent.Thinking(" unfinished")))
+        // The terminal may arrive before the next publication tick.
+        assertEquals("next unfinished", buffer.settledTrace().last().text)
+        assertEquals("first second third", buffer.settledTrace()[1].text)
+        val canonical = listOf(buildJsonObject { put("kind", "thinking"); put("text", "server") })
+        buffer.accept(ChatEvent.Done("", "id", "model", "completed", "", false, canonical))
+        assertEquals("server", buffer.settledTrace().single().text)
+        assertEquals("next unfinished", buffer.liveSnapshot().last().text)
+        assertFalse(buffer.hasUnpublishedChanges)
+        assertFalse(StreamTraceBuffer().hasUnpublishedChanges)
+    }
+
     @Test fun explicitToolIdsNeverCompleteUnrelatedPendingCallsAndLegacyIdlessDoes() {
         val buffer = StreamTraceBuffer()
         buffer.accept(call("a"))

@@ -1672,6 +1672,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     while (isActive) {
                         delay(STREAM_PUBLISH_MS)
                         if (!mine()) break
+                        // Thinking-only streams must publish even when content has not changed.
+                        if (traceBuffer.hasUnpublishedChanges) streamUi.publishTrace(traceBuffer)
                         val snapshot = snapshots.next(acc) ?: continue
                         if (snapshot != streamText) streamUi.publishText(snapshot)
                     }
@@ -1761,8 +1763,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         }
                         is ChatEvent.Content -> acc.append(ev.text)
-                        is ChatEvent.Thinking, is ChatEvent.ToolCall,
-                        is ChatEvent.ToolResult, is ChatEvent.Search -> {
+                        is ChatEvent.Thinking -> {
+                            if (traceBuffer.acceptThinkingForPublication(ev)) streamUi.publishTrace(traceBuffer)
+                        }
+                        is ChatEvent.ToolCall, is ChatEvent.ToolResult, is ChatEvent.Search -> {
                             if (traceBuffer.accept(ev)) streamUi.publishTrace(traceBuffer)
                         }
                         // 审批帧独立确认卡展示，不进入过程面板。
