@@ -94,6 +94,7 @@ def test_completed_only_opt_in_one_shot_and_late_scope_discard(tmp_path):
 
 def test_model_output_safety_and_no_calls_for_drafts_partial_events_background(tmp_path):
     run_node(tmp_path, r"""
+    assert.deepEqual(safeModelSuggestions({source:"model",suggestions:["普通问题？","含\x60符号？","含\\符号？"]}),["普通问题？"]);
     turn();syncSuggestionPreference();toggle.checked=true;changeSuggestionPreference(toggle);
     document.visibilityState="hidden";recordCompletedSuggestionTurn(composerScope(),"m","question");
     assert.equal(requests.length,0);document.visibilityState="visible";refreshSuggestions();

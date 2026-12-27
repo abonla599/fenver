@@ -3164,7 +3164,7 @@ function safeModelSuggestions(reply) {
   if (reply?.source !== "model" || !Array.isArray(reply.suggestions) || reply.suggestions.length > 3) return [];
   return [...new Set(reply.suggestions.filter(v=>typeof v==="string")
     .map(v=>v.trim()).filter(v=>v.length>=2 && v.length<=60 && /[?？]$/.test(v) &&
-      !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069<>\\`]|https?:\/\/|www\.|@|密码|口令|密钥|验证码|\d{5,}|\b(?:api[_ -]?key|password|bearer|token|secret|curl|wget|sudo|rm|cmd|powershell|bash)\b/i.test(v)))];
+      !/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069<>\\\x60]|https?:\/\/|www\.|@|密码|口令|密钥|验证码|\d{5,}|\b(?:api[_ -]?key|password|bearer|token|secret|curl|wget|sudo|rm|cmd|powershell|bash)\b/i.test(v)))];
 }
 function currentSuggestionTurn(scope) {
   const turn = completedSuggestionTurn, rows = state.messages;

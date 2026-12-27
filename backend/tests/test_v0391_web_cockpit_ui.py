@@ -288,10 +288,10 @@ def test_budget_provider_id_is_the_single_source_for_ring_outbound_and_send():
 
 def test_relay_queue_ui_and_auto_send_guards():
     html, js = _html(), _js()
-    if 'id="queueStrip"' in html:
-        assert re.search(r'id="queueStrip"[^>]*class="[^"]*hidden', html)
+    # The separate queue is retired, not merely hidden; no dangling element lookup.
+    assert 'id="queueStrip"' not in html and '"queueStrip"' not in js
     strip = _function_body(js, "renderQueueStrip")
-    assert 'classList.add("hidden")' in strip
+    assert '$("messages")' in strip and 'querySelector(".messages-inner")' in strip
     assert "renderPendingChatRows(inner)" in strip and "renderMessages" not in strip
     send = _function_body(js, "sendComposerIntent")
     assert "enqueueQueueItem(" in send and "return true" in send and "return false" in send
