@@ -191,7 +191,7 @@ def test_mismatched_installed_apk_prevents_ui(host, tmp_path):
 
 
 @pytest.mark.parametrize("attribute,replacement,expected", [
-    ('class="android.widget.EditText"', 'class="android.view.View"', "class=android.view.View"),
+    ('class="android.widget.EditText"', 'class="android.widget.TextView"', "class=android.widget.TextView"),
     ('class="android.widget.EditText"', 'class="unknown.private.class"', "class=other"),
     ('enabled="true"', 'enabled="false"', "enabled=false"),
     ('package="xyz.fenever.assistant.offline"', 'package="unknown.private.app"', "package_match=false"),
@@ -208,3 +208,23 @@ def test_wrong_composer_diagnostic_preserves_refusal(host, attribute, replacemen
     assert expected in str(err.value)
     assert "SENSITIVE_SENTINEL" not in str(err.value) and "unknown.private.app" not in str(err.value)
     assert "unknown.private.class" not in str(err.value)
+
+
+def test_compose_view_probe_with_exact_marker_and_draft(host):
+    # The actual Android 14 run reported the exact target's marker under
+    # android.view.View (no editable descendants) before the initial tap.
+    draft = "610250"
+    frames = [xml(host, "hidden"), xml(host, "visible"),
+              xml(host, "visible", draft), xml(host, "hidden", draft)]
+    frames = iter(frame.replace("android.widget.EditText", "android.view.View") for frame in frames)
+
+    def shell(*args):
+        if args[0] == "cat":
+            return next(frames, "<hierarchy/>")
+
+    host["shell"] = Mock(side_effect=shell)
+    host["time"] = Mock()
+    host["time"].monotonic.side_effect = iter(range(100))
+    row = host["journey"](set(), draft)
+    assert row["states"] == ["composer:hidden", "composer:visible", "composer:visible", "composer:hidden"]
+    assert row["text_lengths"] == [0, 0, 6, 6]

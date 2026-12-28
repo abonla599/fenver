@@ -199,7 +199,11 @@ def observe(expected, draft, session=None):
         package_match = node.get("package") == TARGET
         clazz = node.get("class")
         enabled = node.get("enabled")
-        if not (package_match and clazz == "android.widget.EditText" and enabled == "true"):
+        # Android 14 exposes this Compose semantics marker as View before
+        # focus even though the underlying widget is BasicTextField. The
+        # exact installed APK, target package, fixture/session probe, focus,
+        # rendered text and geometry remain the actual acceptance predicates.
+        if not (package_match and clazz in {"android.widget.EditText", "android.view.View"} and enabled == "true"):
             # Report fixed shape metadata only. Never print XML, package names,
             # text, probe/session IDs or arbitrary accessibility strings.
             known_classes = {"android.widget.EditText", "android.view.View", "android.view.ViewGroup",
@@ -215,6 +219,7 @@ def observe(expected, draft, session=None):
         sha, current, state = node.get("content-desc").split("/")
         check(sha == HASH and re.fullmatch("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", current),
               "invalid probe")
+        check(state in {"composer:hidden", "composer:visible", "composer:pending"}, "invalid probe state")
         check(session is None or current == session, "session changed")
         left, top, right, bottom = map(int, re.fullmatch(
             r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", "")).groups())

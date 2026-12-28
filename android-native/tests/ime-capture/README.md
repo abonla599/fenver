@@ -86,7 +86,9 @@ gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
    每种目标三轮，每轮重启 Activity，六个会话标识必须唯一。按输入框边界点击，
    读取目标三帧稳定探针的 hidden → visible → hidden，同轮保持会话和焦点。
    draft 还要在展开后输入固定合成数字，核对展开和返回收起后的原文。每次观察限
-   15 秒，含 UIAutomator 抓取开销，只做功能判断。ADB 或 XML 失败、缺样、状态
+   15 秒，含 UIAutomator 抓取开销，只做功能判断。实测 Android 14 的 Compose
+   探针可呈现为 View，仍要求精确目标包、夹具摘要、会话、有效边界、焦点与本文。
+   ADB 或 XML 失败、缺样、状态
    不符、草稿丢失均不生成成功结果。用完卸载，结束模拟器，随 runner 丢弃临时文件。
 
 成功时日志 `FEI9_SYNTHETIC_UI` 含 commit、tree、三包及测试证书摘要、夹具摘要、
