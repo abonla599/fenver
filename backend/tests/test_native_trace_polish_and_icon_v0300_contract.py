@@ -2,6 +2,7 @@
 import re
 import struct
 from pathlib import Path
+from tests._installer_release_contract import assert_declared_installer_release
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" / \
@@ -10,7 +11,6 @@ CHAT = UI / "ChatUi.kt"
 PRESENTATION = UI / "ConversationPresentation.kt"
 ICONS = UI / "Icons.kt"
 RES = REPO_ROOT / "android-native" / "app" / "src" / "main" / "res"
-BUILD = REPO_ROOT / "android-native" / "app" / "build.gradle"
 RELEASE_DOC = REPO_ROOT / "docs" / "releases" / "v0.30.0.md"
 ICON_TOOL = REPO_ROOT / "tools" / "render-app-icon.ps1"
 WEB_ICON = REPO_ROOT / "backend" / "app" / "web" / "static" / "icon.png"
@@ -321,10 +321,7 @@ def test_web_icon_and_manifest_still_agree():
 
 
 def test_version_bumped_and_release_notes_brief():
-    gradle = _text(BUILD)
-    # Verify the current installer version.
-    assert "versionCode 85" in gradle and 'versionName "0.45.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 85 / 0.45.0，且必须与 docs/releases/v0.45.0.md 同时存在"
+    assert_declared_installer_release(REPO_ROOT)
     doc = _text(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)
