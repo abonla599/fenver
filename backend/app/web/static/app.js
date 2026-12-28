@@ -1434,12 +1434,15 @@ function isAdmin() {
 
 async function loadWho() {
   const generation = state.composerAuthGeneration;
+  const previousOwner = state.me?.user_id;
   try {
     const me = await API.me();
     if (generation !== state.composerAuthGeneration) return null;
-    if (state.me?.user_id !== me?.user_id && typeof resetMemoryView === "function") resetMemoryView();
     state.me = me;
     setStatus("");      // 认出人了：上一轮"还没登录/连不上"那句已经过期
+    // The auth generation rejects stale login probes. On the same owner,
+    // keep the memory form and list; on a changed owner, clear before rendering.
+    if (previousOwner !== me?.user_id && typeof resetMemoryView === "function") resetMemoryView();
     ensureIdentityFromMe(state.me);   // 清单还空着就先把他记进来，否则下面三行全是空转
     touchIdentity(state.me);
     // 冷启动已登录、以及切换之后都走这一条：服务端说他是谁，壳那边就按谁隔离提醒
