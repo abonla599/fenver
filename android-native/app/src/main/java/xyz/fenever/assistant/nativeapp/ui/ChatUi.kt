@@ -1138,6 +1138,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     if (!picked.grantCurrent()) throw SecurityException("attachment grant retired")
                                     picked.read(::ioCurrent)
                                 },
+                                grantCurrent = picked.grantCurrent,
                                 onAccepted = { bucket.complete(token, it) },
                                 onFailure = { error ->
                                     bucket.fail(token, when (error) {
@@ -2749,6 +2750,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     val systemVoiceSlot = remember(navigationStore) { ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>() }
     DisposableEffect(pressSlot) { onDispose { pressSlot.dispose() } }
     DisposableEffect(micSlot, systemVoiceSlot) { onDispose { micSlot.dispose(); systemVoiceSlot.dispose() } }
+    DisposableEffect(voice, lifecycleOwner, pressSlot) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                // No release is required to end a press or a pending final result.
+                pressSlot.consume()
+                voice.finish(false)
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
     fun takePress() = pressSlot.consume()?.takeIf { voiceCurrent(it.origin) }
     fun captureVoiceComposer() = VoiceComposerLease(voiceOrigin, composer.capture(),
         composer.rows, currentReply()?.lease)

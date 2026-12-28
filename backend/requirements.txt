@@ -29,6 +29,8 @@ charset-normalizer==3.4.7
 chromadb==1.5.9
 click==8.3.3
 colorama==0.4.6
+# The signed website APK entry now verifies ECDSA at runtime; keep the existing locked version.
+cryptography==50.0.2
 distro==1.9.0
 durationpy==0.10
 fastapi==0.133.1

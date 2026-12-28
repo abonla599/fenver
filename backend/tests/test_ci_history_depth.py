@@ -479,7 +479,7 @@ def workflow_run_bodies(path, where: str = "", withs: bool = False) -> str:
         if withs:
             for step in steps:
                 if isinstance(step, dict) and isinstance(step.get("with"), dict):
-                    out.extend(_with_surface(step["with"], label))
+                    out.extend(_with_surface(step["with"], label, step.get("uses")))
     return "\n".join(out)
 
 
@@ -496,9 +496,17 @@ _WITH_KEYS_EXECUTABLE = ("arg", "args", "command", "commands", "commandtorun",
 # 真树 `with:` 键名的快照（归一形态，由
 # `test_the_with_key_registry_is_a_snapshot_of_the_real_tree` 现场复量）：登记它才允许出现在面
 # 之外，没登记的键名一律红（C 层）。
-_WITH_KEYS_SEEN_IN_TREE = ("distribution", "fetch_depth", "gradle_version",
+_WITH_KEYS_SEEN_IN_TREE = ("cache_disabled", "distribution", "fetch_depth", "gradle_version",
                            "if_no_files_found", "java_version", "name", "path",
-                           "persist_credentials", "python_version", "retention_days")
+                           "persist_credentials", "python_version", "ref", "retention_days")
+# Official pinned action.yml contracts: checkout selects a branch/tag/SHA;
+# setup-gradle disables cache reads AND writes when cache-disabled is true.
+# The new keys are not a generic allowance for an unrelated action with a
+# same-named executable input. Keep their exact reviewed usage fail-closed.
+_REVIEWED_WITH_INPUTS = {
+    "ref": ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "${{ github.sha }}"),
+    "cache_disabled": ("gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a", True),
+}
 # B 层的值形状：既含被禁的闸门命令串、又像一条会被执行的命令。
 _WITH_TOKEN_SHAPE = "tools/pre_tag_gate.py"
 _WITH_COMMAND_SHAPE = re.compile(r"^\s*(?:python3?|bash|sh|pwsh)\b|--expect")
@@ -508,7 +516,7 @@ def _with_key_norm(key) -> str:
     return str(key).replace("-", "_").lower()
 
 
-def _with_surface(step_with: dict, label: str) -> list:
+def _with_surface(step_with: dict, label: str, action=None) -> list:
     """一个步骤的 `with:` 映射里进入判据面的值，三层各回一句**不同的**红话。
 
     - **A 键名层**：键名在 `_WITH_KEYS_EXECUTABLE` 里 ⇒ 值原样进面。这一层不抛红，命中由调用方
@@ -538,6 +546,11 @@ def _with_surface(step_with: dict, label: str) -> list:
                                  "静默跳过等于给这条命令留一扇没人看的门。要么把它改成标量，"
                                  "要么先写清这个 action 对结构化输入的执行语义再登记。")
         if norm in _WITH_KEYS_SEEN_IN_TREE:
+            if norm in _REVIEWED_WITH_INPUTS:
+                expected_action, expected_value = _REVIEWED_WITH_INPUTS[norm]
+                assert action == expected_action and type(value) is type(expected_value) and value == expected_value, (
+                    label + " 的 `with:` 已审输入 " + str(key) + " 与固定 action/值不符；"
+                    "必须重新核对实际 action.yml，不能凭同名输入放行。")
             continue
         if (isinstance(value, str) and _WITH_TOKEN_SHAPE in value
                 and _WITH_COMMAND_SHAPE.search(value)):
@@ -1153,6 +1166,28 @@ def test_the_with_key_registry_is_a_snapshot_of_the_real_tree():
         "真树的 `with:` 里出现了可执行字段 " + str(executable_in_tree) + "：A 层那一格不再是空集，"
         "GATE_TOKEN 的禁面从此会在真树上命中，射程声明得跟着重写（先确认那个 action 真会把这个"
         "输入交给 shell，再把它留在名单里）。")
+
+
+@pytest.mark.parametrize("key,action,value", [
+    ("ref", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "${{ github.sha }}"),
+    ("cache-disabled", "gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a", True),
+])
+def test_reviewed_candidate_with_inputs_are_bound_to_pinned_action_and_type(key, action, value):
+    assert _with_surface({key: value}, "approved", action) == []
+    for wrong in (None, "unknown/action@v1", action.rsplit("@", 1)[0] + "@v1"):
+        with pytest.raises(AssertionError, match="已审输入"):
+            _with_surface({key: value}, "wrong action", wrong)
+    for wrong_value in (False, 1, "true", "python tools/pre_tag_gate.py --expect v0.45.0", {"value": value}):
+        if type(wrong_value) is type(value) and wrong_value == value:
+            continue
+        with pytest.raises(AssertionError, match="已审输入"):
+            _with_surface({key: wrong_value}, "wrong value", action)
+    assert _with_surface({"script": "python tools/pre_tag_gate.py"}, "executable", action) == [
+        "python tools/pre_tag_gate.py"]
+    with pytest.raises(AssertionError, match="没登记"):
+        _with_surface({"unreviewed_input": "text"}, "unknown key", action)
+    with pytest.raises(AssertionError, match="带着命令"):
+        _with_surface({"unreviewed_input": "python tools/pre_tag_gate.py --expect v0.45.0"}, "unknown command", action)
 
 
 def test_the_surface_carries_no_job_level_with_entry_today():

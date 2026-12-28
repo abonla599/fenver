@@ -182,6 +182,9 @@ def main():
             raise ValueError(reason)
         require_public_installable(REPO, manifest["version"])
         require_public_release_docs(REPO, manifest["version"])
+        from public_apk import required, verify_public_distribution
+        if required(args.tag):
+            verify_public_distribution(args.tag, manifest)
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print(f"RELEASE-APK-PROVENANCE=fail: {exc}", file=sys.stderr)
         return 1
