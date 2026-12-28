@@ -48,6 +48,37 @@ SIGNALS: list[tuple[str, str, re.Pattern]] = [
         r"|我的计划|我的目标|还差|没(完成|做完|背)|进度)", re.I)),
 ]
 
+# 明确的「不要记/忘掉」属于隐私控制，不是值得长期存储的事实。
+# 先扫整轮：先说「记住」又改口，不能被前面的正向信号抢先写入。
+# 只拦常见明确请求（宁可不自动存这一轮）。「别忘记/不要忘记」是正向指令，
+# 「我不记得」是自述，均不应被这组否定形状误拦。
+# 这里仅决定本轮自动新增，不删除已有记录，也不改变聊天历史或上下文检索。
+_NO_STORE = re.compile(
+    r"(?:不要|别|不用|不必|无需|不需要|请勿|不准|不许|禁止|不想让你|不希望你)"
+    r"\s*(?:你\s*)?(?:再\s*)?(?:自动\s*)?"
+    r"(?:记住|记下来|记下|记录|记(?:这(?:些|条|段|句|个)|它|我叫|(?=[，,。！？!?；;\s]|$))|"
+    r"(?:保存|存|写|加入)(?:到|进|入|在)(?:长期)?记忆)"
+    r"|(?:不要|别|请勿)\s*(?:再\s*)?(?:把|将)[^。！？!?；;\n\r]{1,40}?"
+    r"(?:记住|记录下来|存进(?:长期)?记忆)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:please\s+)?"
+    r"(?:do\s+not|don['’]t|never)\s+(?:remember|memori[sz]e)\b"
+    r"|\bI\s+(?:do\s+not|don['’]t)\s+want\s+you\s+to\s+(?:remember|memori[sz]e)\b"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:please\s+)?"
+    r"(?:do\s+not|don['’]t|never)\s+(?:save|store|record)\s+"
+    r"[^.!?;\n\r]{0,48}\bmemor(?:y|ies)\b",
+    re.I,
+)
+_FORGET = re.compile(
+    r"(?:^|[。！？!?；;.,，:：\n\r])\s*(?:请(?:你)?|帮我|请帮我)?\s*"
+    r"(?:忘掉|忘记|(?:删除|删掉|清除|清空|擦除|移除)[^。！？!?；;\n\r]{0,48}记忆)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:please\s+)?"
+    r"(?:forget\b|(?:delete|remove|clear)\s+[^.!?;\n\r]{0,48}\bmemor(?:y|ies)\b)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:请(?:你)?|帮我|请帮我)?\s*"
+    r"从(?:长期)?记忆(?:里|中)?\s*(?:删除|删掉|清除|移除)",
+    re.I,
+)
+
+
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n\r]+")
 _NOTHING_BUT_NOISE = re.compile(
     r"[\s。．.，,、：:；;！!？?…·—~_\-「」『』“”\"‘’'()（）【】\[\]《》<>]+"
@@ -57,6 +88,8 @@ _NOTHING_BUT_NOISE = re.compile(
 def classify(text: str) -> Signal | None:
     """这句话值不值得记。值得就返回 (kind, scope, 原文里的那一句)，否则 None。"""
     if not text or not text.strip():
+        return None
+    if _NO_STORE.search(text) or _FORGET.search(text):
         return None
     for sentence in _SENTENCE_SPLIT.split(text):
         sentence = sentence.strip()

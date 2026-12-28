@@ -145,6 +145,28 @@ def test_an_ordinary_turn_writes_nothing(pipe, mm):
     assert _rows(mm) == []
 
 
+def test_opt_out_or_forget_does_not_reenter_real_store(pipe, mm, monkeypatch):
+    # An explicit opt-out is a privacy decision, not a memory instruction.
+    # Leave existing rows for both owners untouched; explicit deletion is a
+    # different action (/v1/memory/delete), not implied by this classifier.
+    mm.add_memory("u_signal", "synthetic existing memory")
+    mm.add_memory("u_other", "synthetic other memory")
+    before = mm.collection.get()
+    lookups = []
+    original_search = mm.search_memory
+
+    def observed_search(*args, **kwargs):
+        lookups.append(args)
+        return original_search(*args, **kwargs)
+
+    monkeypatch.setattr(mm, "search_memory", observed_search)
+    pipe.save_interaction("请不要记住，我叫测试姓名")
+    pipe.save_interaction("记住我叫测试姓名。最后不要记住。")
+    pipe.save_interaction("忘掉我叫测试姓名")
+    assert lookups == []
+    assert mm.collection.get() == before
+
+
 def test_repeating_the_same_instruction_does_not_grow_the_store(pipe, mm):
     for _ in range(3):
         pipe.save_interaction("我叫本人")
