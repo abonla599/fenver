@@ -1031,7 +1031,9 @@ def chat_suggestions(request: SuggestionsRequest, http: Request,
         return empty
 
     def gate():
-        if request.base_revision is not None and current_context() != data:
+        # Recheck the legacy request as well: provider resolution may have
+        # raced a newly committed message or conversation deletion.
+        if current_context() != data:
             raise HTTPException(409, "对话已变化")
         _shadow_gate(principal)
         _throttle_chat(http, principal)

@@ -479,6 +479,7 @@ internal data class ScheduledCardSnapshot(
     val proposals: List<ScheduledProposal> = emptyList(),
     val pending: Set<String> = emptySet(),
     val errors: Map<String, String> = emptyMap(),
+    val awaitingVerification: Set<String> = emptySet(),
 )
 
 internal class ProposalCommand internal constructor(
@@ -493,6 +494,11 @@ internal class ScheduledProposalBook(
 ) {
     private var snapshot = ScheduledCardSnapshot()
     private val commands = mutableMapOf<String, ProposalCommand>()
+    // Keep terminal facts even if a later list omits/filters that row. The
+    // server caps proposals per account; bound defensive memory to the wire
+    // list limit too, and fail closed rather than evict an irreversible fact.
+    private val historyLimit = 2000
+    private val terminals = mutableMapOf<String, Pair<ProposalState, String?>>()
     private var active = true
     private var readEpoch = 0L
 
@@ -506,21 +512,32 @@ internal class ScheduledProposalBook(
         active && current && epoch == readEpoch && commands.isEmpty()
     fun acceptRead(epoch: Long, rows: List<ScheduledProposal>, current: Boolean): Boolean {
         if (!readCurrent(epoch, current) || rows.any { it.sessionId != sessionId }) return false
-        // A newer GET must never silently turn a verified terminal proposal
-        // into a pending, executable card (for example a stale restored store).
-        for (old in snapshot.proposals.filter { it.state != ProposalState.Pending }) {
-            val next = rows.find { it.proposalId == old.proposalId } ?: continue
-            if (next.state != old.state || next.automationId != old.automationId) return false
+        // An omitted terminal is still terminal. A restored/stale list must
+        // not revive it even after several intervening reads.
+        for (next in rows) {
+            val terminal = terminals[next.proposalId] ?: continue
+            if (terminal != (next.state to next.automationId)) return false
         }
+        val terminalRows = rows.filter { it.state != ProposalState.Pending }
+        if ((terminals.keys + terminalRows.map { it.proposalId }).size > historyLimit) return false
+        terminalRows.forEach { terminals[it.proposalId] = it.state to it.automationId }
+        val observed = rows.mapTo(mutableSetOf()) { it.proposalId }
         update(snapshot.copy(proposals = rows,
             errors = snapshot.errors.filterKeys { id -> rows.any { it.proposalId == id && it.state == ProposalState.Pending } }
-                .mapValues { "尚未确认创建，可核对后重试。" }))
+                .mapValues { "尚未确认创建，可核对后重试。" },
+            awaitingVerification = snapshot.awaitingVerification - observed))
         return true
     }
+    fun canBegin(proposal: ScheduledProposal, current: Boolean): Boolean =
+        active && current && proposal.sessionId == sessionId && proposal.state == ProposalState.Pending &&
+            proposal.assistantMessageId != null && proposal.proposalId !in commands &&
+            proposal.proposalId !in terminals && proposal.proposalId !in snapshot.awaitingVerification &&
+            terminals.size + commands.size < historyLimit &&
+            snapshot.awaitingVerification.size + commands.size < historyLimit &&
+            snapshot.proposals.any { it == proposal }
+
     fun begin(proposal: ScheduledProposal, decision: ProposalDecision, current: Boolean): ProposalCommand? {
-        if (!active || !current || proposal.sessionId != sessionId || proposal.state != ProposalState.Pending ||
-            proposal.assistantMessageId == null || commands.containsKey(proposal.proposalId) ||
-            snapshot.proposals.none { it == proposal }) return null
+        if (!canBegin(proposal, current)) return null
         ++readEpoch
         return ProposalCommand(proposal, decision).also {
             commands[proposal.proposalId] = it
@@ -536,6 +553,7 @@ internal class ScheduledProposalBook(
         require((expected == ProposalState.Confirmed) == (receipt.automationId != null))
         receipt.automationId?.let(ScheduledWire::id)
         // Only a matching authenticated receipt changes a proposal into success.
+        terminals[receipt.proposalId] = receipt.state to receipt.automationId
         update(snapshot.copy(proposals = snapshot.proposals.map {
             if (it.proposalId == receipt.proposalId)
                 it.copy(state = receipt.state, automationId = receipt.automationId)
@@ -545,7 +563,8 @@ internal class ScheduledProposalBook(
     }
     fun fail(command: ProposalCommand, current: Boolean) {
         if (owns(command, current)) update(snapshot.copy(errors = snapshot.errors +
-            (command.proposal.proposalId to "确认结果未核实，请刷新或重新打开会话。")))
+            (command.proposal.proposalId to "确认结果未核实，请刷新或重新打开会话。"),
+            awaitingVerification = snapshot.awaitingVerification + command.proposal.proposalId))
     }
     fun finish(command: ProposalCommand, current: Boolean) {
         if (commands[command.proposal.proposalId] !== command) return

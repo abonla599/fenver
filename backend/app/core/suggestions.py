@@ -7,6 +7,7 @@ import time
 from collections import OrderedDict
 
 from app.core.llm_client import get_llm_response
+from app.session.session_store import ORDINARY_ANSWER_BINDING
 
 MAX_CONTEXT_MESSAGES = 4
 MAX_CONTEXT_CHARS = 320
@@ -59,27 +60,30 @@ def context(store, owner, sid, ref, *, base_revision=None):
     last = rows[-1]
     if last.get("role") != "assistant" or last.get("message_ref") != ref or not isinstance(last.get("content"), str) or not last["content"].strip():
         return {}
-    if base_revision is not None:
-        # New Web preview requires canonical proof of a completed ordinary turn.
-        # Do not reinterpret legacy rows, partials, or automation/task results.
-        if store.history_revision(sid, session) != base_revision:
+    # All clients share the ordinary-text boundary. Legacy Android requests
+    # omit a revision, but that must not turn independently delivered task
+    # notices or private enriched content into optional model context.
+    if len(rows) < 2 or not isinstance(rows[-2], dict) or rows[-2].get("role") != "user":
+        return {}
+    if base_revision is not None or ORDINARY_ANSWER_BINDING in last:
+        # Strict clients require genuine proof. Preserve compatibility for
+        # unproven legacy plain text, never reinterpret a known cancelled or
+        # invalid server-bound answer as completed merely by omitting revision.
+        revision = store.history_revision(sid, session)
+        if base_revision is not None and revision != base_revision:
             return {}
-        proof = store.get_ordinary_answer_provenance(sid, owner, ref, base_revision=base_revision)
-        if (not proof or proof["status"] != "completed" or len(rows) < 2
-                or not isinstance(rows[-2], dict) or rows[-2].get("role") != "user"
+        proof = store.get_ordinary_answer_provenance(sid, owner, ref, base_revision=revision)
+        if (not proof or proof["status"] != "completed"
                 or rows[-2].get("message_ref") != proof["user_message_ref"]):
             return {}
-        for m in rows[-MAX_CONTEXT_MESSAGES:]:
-            if (not isinstance(m, dict) or m.get("role") not in ("user", "assistant")
-                    or any(m.get(k) for k in ("task_result_id", "automation_id", "automation_event_id",
-                                             "attachments", "upload_ids", "reply_to", "memory_ids"))
-                    or not isinstance(m.get("content"), str) or "[附件]" in m["content"]):
-                return {}
     recent = []
     for m in rows[-MAX_CONTEXT_MESSAGES:]:
         if (not isinstance(m, dict) or m.get("role") not in ("user", "assistant")
-                or not isinstance(m.get("content"), str)):
-            continue
+                or any(m.get(k) for k in ("task_result_id", "automation_id", "automation_event_id",
+                                         "attachments", "upload_ids", "reply_to", "reply_user_ref",
+                                         "memory_ids"))
+                or not isinstance(m.get("content"), str) or "[附件]" in m["content"]):
+            return {}
         # Inspect the whole row before trimming, so a secret past the
         # excerpt boundary still suppresses the entire prediction.
         cleaned = _context_text(m["content"])

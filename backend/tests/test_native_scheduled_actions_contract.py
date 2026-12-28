@@ -101,3 +101,16 @@ def test_confirmation_notice_opens_related_detail_only_from_real_scoped_event():
     assert 'confirmedTarget.sessionId == sessionId' in chat
     assert 'scheduledTarget = confirmedTarget' in chat
     assert 'openSettingsCenter("automations")' in chat
+
+
+def test_chat_proposal_buttons_fail_closed_while_read_is_unverified():
+    ui = (NATIVE / "ui/ScheduledActionsUi.kt").read_text(encoding="utf-8")
+    controller = ui.split("internal class ScheduledChatCards(", 1)[1].split("internal data class ScheduledForeground", 1)[0]
+    card = ui.split("internal fun ScheduledCardsForMessage(", 1)[1].split("private enum class ScheduledListTab", 1)[0]
+    # Both the controller's click entry and both visible buttons enforce the same guard.
+    assert "fun canConfirm(proposal: ScheduledProposal)" in controller
+    assert "if (!canConfirm(proposal)) return" in controller.split("fun confirm(", 1)[1].split("scope.launch", 1)[0]
+    assert "book.canBegin(proposal, current())" in controller
+    assert "book.readCurrent(ticket, current())" in controller.split("catch (_: Exception)", 1)[1].split("} finally", 1)[0]
+    assert card.count("enabled = cards.canConfirm(proposal)") == 2
+    assert "确认结果待核对" in card

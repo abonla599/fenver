@@ -229,3 +229,47 @@ def test_timeout_not_replayed_after_cooldown(client, enforced, scenario, monkeyp
         assert post(client, owner, session_id=sid, message_ref=ref).json()["source"] == "none"
     assert len(calls) == len(usage) == 1
     assert usage[0]["ok"] is False
+
+
+@pytest.mark.parametrize("kind", ["task", "automation"])
+def test_legacy_event_context_never_resolves_provider_or_consumes_cooldown(
+        client, enforced, scenario, monkeypatch, kind):
+    store, calls, usage, _ = scenario
+    owner = enforced("后台事件隔离")
+    oid = uid(client, owner)
+    sid, _ = turn(store, oid, "普通学习")
+    if kind == "task":
+        result, ref = store.publish_task_result(sid, oid, "fixture-task", "后台结果")
+    else:
+        result, ref = store.publish_automation_notice(
+            sid, oid, "fixture-plan", "fixture-event", "自动通知")
+    assert result == "published"
+    with monkeypatch.context() as patch:
+        def forbidden(**kw):
+            pytest.fail("event must not enter the optional model route")
+        patch.setattr(main.provider_store, "resolve", forbidden)
+        assert post(client, owner, session_id=sid, message_ref=ref).json() == {
+            "suggestions": [], "source": "none"}
+    assert not calls and not usage
+    sid, ref = turn(store, oid, "新的普通问题")
+    assert post(client, owner, session_id=sid, message_ref=ref).json()["source"] == "model"
+    assert len(calls) == len(usage) == 1
+
+
+def test_legacy_context_changed_during_provider_resolution_never_dispatches(
+        client, enforced, scenario, monkeypatch):
+    store, calls, usage, _ = scenario
+    owner = enforced("预测解析竞态")
+    oid = uid(client, owner)
+    sid, ref = turn(store, oid, "普通学习")
+    resolve = main.provider_store.resolve
+    def changed(**kw):
+        provider = resolve(**kw)
+        assert store.add_message(sid, oid, "user", "已发起新问题")
+        return provider
+    monkeypatch.setattr(main.provider_store, "resolve", changed)
+    # A slow result merely discarded after spending tokens is not enough:
+    # when the old source is already stale before dispatch, no call is due.
+    assert post(client, owner, session_id=sid, message_ref=ref).json() == {
+        "suggestions": [], "source": "none"}
+    assert not calls and not usage

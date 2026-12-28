@@ -90,18 +90,25 @@ internal class ScheduledChatCards(
             catch (_: Exception) {
                 // Keep only last verified cards for this scope, and make their
                 // freshness visible rather than pretending the server is live.
-                if (current()) refreshFailed = true
+                if (book.readCurrent(ticket, current())) refreshFailed = true
             } finally { reading = false }
         } while (refreshAgain && current())
     }
 
+    fun canConfirm(proposal: ScheduledProposal): Boolean =
+        !refreshFailed && book.canBegin(proposal, current())
+
     fun confirm(proposal: ScheduledProposal, decision: ProposalDecision) {
+        if (!canConfirm(proposal)) return
         val command = book.begin(proposal, decision, current()) ?: return
         scope.launch {
             try {
                 val receipt = repository.confirm(proposal, decision) { book.owns(command, current()) }
                 book.settle(command, receipt, current())
-            } catch (e: CancellationException) { throw e }
+            } catch (e: CancellationException) {
+                book.fail(command, current())
+                throw e
+            }
             catch (_: Exception) { book.fail(command, current()) }
             finally { book.finish(command, current()) }
             // Do not replay a mutation. Read the authoritative result even
@@ -274,15 +281,17 @@ internal fun ScheduledCardsForMessage(cards: ScheduledChatCards, sessionId: Stri
                         color = scheme.onSurfaceVariant)
                     when (proposal.state) {
                         ProposalState.Pending -> {
-                            Text("待确认，尚未创建", style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
+                            Text(if (proposal.proposalId in cards.snapshot.awaitingVerification)
+                                "确认结果待核对" else "待确认，尚未创建",
+                                style = MaterialTheme.typography.labelMedium, color = scheme.onSurfaceVariant)
                             cards.snapshot.errors[proposal.proposalId]?.let {
                                 Text(it, color = scheme.error, style = MaterialTheme.typography.bodySmall)
                             }
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FenverButton("拒绝", { cards.confirm(proposal, ProposalDecision.Reject) },
-                                    FenverButtonKind.Ghost, enabled = !pending && cards.current(), modifier = Modifier.weight(1f))
+                                    FenverButtonKind.Ghost, enabled = cards.canConfirm(proposal), modifier = Modifier.weight(1f))
                                 FenverButton(if (pending) "确认中…" else "确认创建",
-                                    { cards.confirm(proposal, ProposalDecision.Allow) }, enabled = !pending && cards.current(),
+                                    { cards.confirm(proposal, ProposalDecision.Allow) }, enabled = cards.canConfirm(proposal),
                                     modifier = Modifier.weight(1f))
                             }
                         }

@@ -227,6 +227,65 @@ class ScheduledActionsTest {
         assertFalse(book.acceptRead(book.beginRead(true)!!,listOf(p.copy(sessionId="other")),true))
     }
 
+    @Test fun previouslyVerifiedTerminalsCannotReappearAsPendingAfterOmission() {
+        val pending = parsedProposal()
+        for (terminal in listOf(
+            pending.copy(state=ProposalState.Confirmed, automationId=aid),
+            pending.copy(state=ProposalState.Rejected),
+            pending.copy(state=ProposalState.Expired),
+        )) {
+            var view = ScheduledCardSnapshot()
+            val book = ScheduledProposalBook(sid) { view = it }
+            assertTrue(book.acceptRead(book.beginRead(true)!!,listOf(terminal),true))
+            // A filtered, incomplete or stale list may omit the proposal.
+            assertTrue(book.acceptRead(book.beginRead(true)!!,emptyList(),true))
+            assertTrue(view.proposals.isEmpty())
+            val before = view
+            assertFalse(book.acceptRead(book.beginRead(true)!!,listOf(pending),true))
+            assertEquals(before,view)
+            assertNull(book.begin(pending,ProposalDecision.Allow,true))
+            assertTrue(book.acceptRead(book.beginRead(true)!!,listOf(terminal),true))
+        }
+    }
+
+    @Test fun verifiedConfirmationSurvivesAnInterveningEmptyList() {
+        val pending = parsedProposal()
+        var view = ScheduledCardSnapshot()
+        val book = ScheduledProposalBook(sid) { view = it }
+        assertTrue(book.acceptRead(book.beginRead(true)!!,listOf(pending),true))
+        val command = book.begin(pending,ProposalDecision.Allow,true)!!
+        assertTrue(book.settle(command,ScheduledWire.confirm(receipt(),pending,ProposalDecision.Allow),true))
+        book.finish(command,true)
+        assertTrue(book.acceptRead(book.beginRead(true)!!,emptyList(),true))
+        assertFalse(book.acceptRead(book.beginRead(true)!!,listOf(pending),true))
+        assertTrue(view.proposals.isEmpty())
+    }
+
+    @Test fun uncertainConfirmationDoesNotUnlockUntilFreshReadVerifiesTheProposal() {
+        val p = parsedProposal()
+        val other = p.copy(proposalId=request)
+        val book = ScheduledProposalBook(sid) { }
+        assertTrue(book.acceptRead(book.beginRead(true)!!,listOf(p,other),true))
+        val command = book.begin(p,ProposalDecision.Allow,true)!!
+        book.fail(command,true)
+        book.finish(command,true)
+        // A failed request may have committed. Neither decision is available
+        // until a fresh authenticated read proves this exact proposal pending.
+        assertNull(book.begin(p,ProposalDecision.Allow,true))
+        assertNull(book.begin(p,ProposalDecision.Reject,true))
+        val stale = book.beginRead(true)!!
+        assertFalse(book.acceptRead(stale,listOf(p.copy(sessionId="other")),true))
+        assertNull(book.begin(p,ProposalDecision.Reject,true))
+        // A separate verified card is still independent.
+        val independent = book.begin(other,ProposalDecision.Reject,true)!!
+        book.finish(independent,true)
+        assertFalse(book.acceptRead(stale,listOf(p),true))
+        assertNull(book.begin(p,ProposalDecision.Reject,true))
+        assertTrue(book.acceptRead(book.beginRead(true)!!,emptyList(),true))
+        assertTrue(book.acceptRead(book.beginRead(true)!!,listOf(p),true))
+        assertNotNull(book.begin(p,ProposalDecision.Reject,true))
+    }
+
     private fun configuredRow(recurrence: String = "once", interval: String = "null",
                               max: Int = 1, timezone: String = "Asia/Shanghai",
                               revision: Int = 1, notify: Boolean = true): String {
