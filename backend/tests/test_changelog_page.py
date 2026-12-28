@@ -136,9 +136,19 @@ def _changelog_is_not_behind(newest_entry: str, version_name: str) -> bool:
 
 
 def _draft_development_consistent(public, drafts, declared, manifest, ref, base_ref=""):
-    return (
+    # The literal code85 signing-candidate branch is still an unpublished
+    # draft, with the prior signed download seed. This is not a formal
+    # release-prep allowance for any other branch, tag, version or PR base.
+    exact_candidate = (
+        ref == "refs/heads/release-prep/v0450-final-code85-candidate"
+        and not base_ref and declared == "0.45.0" and manifest == "0.44.0"
+    )
+    development = (
         ref != "refs/heads/main" and base_ref != "main"
         and not ref.startswith(("refs/tags/", "refs/heads/release-prep/"))
+    )
+    return (
+        (development or exact_candidate)
         and len(drafts) == 1 and drafts[0]["version"] == declared
         and not drafts[0]["server_only"]
         and _version_order(declared, manifest) > 0
@@ -1086,15 +1096,16 @@ def test_the_web_offers_no_apk_download_except_the_single_latest_endpoint():
         for path in root.rglob("*.html"):
             html = _strip_html_comments(path.read_text(encoding="utf-8", errors="replace"))
             hrefs = re.findall(r'href="([^"]+)"', html)
+            expected = "/site/download/android.apk" if root.name == "site" else "/site/android.apk"
             for href in hrefs:
                 if href.endswith(".apk") or "/releases/download/" in href:
-                    if href != "/site/android.apk":
+                    if href != expected:
                         offenders.append((path.relative_to(REPO_ROOT).as_posix(), href))
-            if 'href="/site/android.apk"' in html:
+            if expected in hrefs:
                 surfaces_with_endpoint.append(path.relative_to(REPO_ROOT).as_posix())
 
     assert not offenders, (
-        "官网/网页端出现了除 /site/android.apk 以外的 APK 下载入口；"
+        "官网/网页端出现了未经批准的 APK 下载入口；"
         "旧包与站外 release 下载链接必须清掉：" + repr(offenders))
     assert "backend/app/web/site/index.html" in surfaces_with_endpoint
     assert "backend/app/web/site/changelog.html" in surfaces_with_endpoint
@@ -1170,6 +1181,30 @@ def test_candidate_log_is_not_a_claim_about_current_download():
     historical = next(row for row in output["listKids"] if row.startswith("article|v0.9.0|"))
     assert "候选说明 · 尚未发布" in candidate
     assert "候选说明 · 尚未发布" not in historical
+
+
+def test_exact_code85_candidate_draft_context_stays_private():
+    ref = "refs/heads/release-prep/v0450-final-code85-candidate"
+    official = [{"version": "0.44.0", "server_only": False}]
+    draft = {"version": "0.45.0", "server_only": False, "sections": [{"heading": "Draft"}]}
+    assert _draft_development_consistent(official, [draft], "0.45.0", "0.44.0", ref)
+    # No other release-prep branch, tag, main or PR base receives this exact exception.
+    for wrong in ("refs/heads/main", "refs/tags/v0.45.0",
+                  "refs/heads/release-prep/v0.45.0", ref + "-copy", ref + "/extra"):
+        assert not _draft_development_consistent(official, [draft], "0.45.0", "0.44.0", wrong)
+    for base in ("main", "dev/unpublished"):
+        assert not _draft_development_consistent(official, [draft], "0.45.0", "0.44.0", ref, base)
+    # Other version pairs are independently internally consistent; the candidate
+    # exception must nevertheless refuse them, not rely on another check to fail.
+    for declared, manifest in (("0.46.0", "0.45.0"), ("0.45.0", "0.43.0"), ("0.46.0", "0.44.0")):
+        assert not _draft_development_consistent(
+            [{"version": manifest, "server_only": False}], [dict(draft, version=declared)],
+            declared, manifest, ref)
+    for bad_drafts in ([], [draft, draft], [dict(draft, server_only=True)],
+                       [dict(draft, sections=[])], [dict(draft, version="0.46.0")]):
+        assert not _draft_development_consistent(official, bad_drafts, "0.45.0", "0.44.0", ref)
+    for bad_public in ([], [dict(official[0], version="0.43.0")], official + [draft]):
+        assert not _draft_development_consistent(bad_public, [draft], "0.45.0", "0.44.0", ref)
 
 
 def test_development_draft_cannot_relax_formal_version_gate(tmp_path):

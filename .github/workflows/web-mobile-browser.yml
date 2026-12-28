@@ -7,6 +7,8 @@ on:
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - '.github/workflows/web-mobile-browser.yml'
+      # Candidate-signing workflow changes also need ordinary, exact-head CI.
+      - '.github/workflows/release-apk.yml'
   pull_request:
     paths:
       - 'backend/app/web/static/**'
