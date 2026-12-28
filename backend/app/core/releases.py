@@ -899,7 +899,9 @@ def download_plan():
     别的平台的产物或上一次误传的旧包（`_pick_asset` 同一个理由），而且这条正则顺带
     保证了它放进 Content-Disposition 是安全的——没有 CR/LF、没有引号、没有分号。
     """
-    snapshot, reason, _stale = _snapshot()
+    snapshot, reason, stale = _snapshot()
+    if stale:
+        return None, reason or "expired APK manifest"
     if not snapshot:
         return None, reason or "还没有一次成功过的版本清单读取"
     version = snapshot.get("version") or ""

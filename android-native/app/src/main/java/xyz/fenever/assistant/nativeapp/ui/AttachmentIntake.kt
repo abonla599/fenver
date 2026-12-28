@@ -61,6 +61,7 @@ internal suspend fun completeAttachmentUpload(
     },
     ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     onPrepared: (AttachmentPayload) -> Unit = {},
+    grantCurrent: () -> Boolean = { true },
 ) {
     if (!attachmentCurrent(ticket)) return
     try {
@@ -72,6 +73,9 @@ internal suspend fun completeAttachmentUpload(
         onPrepared(payload)
         if (!attachmentCurrent(ticket)) return
         val u = transport(payload, ticket.scope)
+        // A provider can revoke access while the response waits for Main.
+        if (!attachmentCurrent(ticket)) return
+        if (!grantCurrent()) throw SecurityException("attachment grant retired")
         if (attachmentCurrent(ticket)) onAccepted(AttItem(u.id, u.name, u.kind, u.size))
     } catch (e: CancellationException) {
         throw e

@@ -8,6 +8,8 @@ on:
     paths:
       - "android-native/**"
       - ".github/workflows/build-native-apk.yml"
+      # Candidate-signing workflow changes also need ordinary, exact-head CI.
+      - ".github/workflows/release-apk.yml"
 
 jobs:
   apk:
@@ -79,3 +81,66 @@ jobs:
             grep -E "^e: |error:|FAILURE|> Task .* FAILED" native-staging-build.log | head -n 30 |
               while IFS= read -r line; do echo "::error::${line}"; done
           fi
+
+      # 0.51 的两个隔离 IME 模块默认未注册，普通 :app 构建不能证明它们编译成功。
+      # 仅在本仓库精确 0.51 分支 push 复用本 job 的 SDK、JDK 和 Gradle。
+      # 0.52 的 hosted smoke 自己构建并运行，不在其上重复这一步。
+      - name: Compile and inspect isolated IME benchmark APKs (0.51 only)
+        if: github.repository == 'abonla599/fenver' && github.event_name == 'push' && github.ref == 'refs/heads/dev/v051-ime-benchmark-20261228'
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = abonla599/fenver
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/dev/v051-ime-benchmark-20261228
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          if [[ ! -s "$ANDROID_HOME/platforms/android-34/android.jar" ||
+                ! -x "$tools/aapt" || ! -x "$tools/apksigner" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;android-34" "build-tools;34.0.0"
+          fi
+          test -s "$ANDROID_HOME/platforms/android-34/android.jar"
+          test -x "$tools/aapt"
+          test -x "$tools/apksigner"
+          # Explicit isolated temporary Android home for the benchmark test-key.
+          # No signing secrets, device, artifact distribution or release operation.
+          work="$(mktemp -d "$RUNNER_TEMP/fenver-ime-compile.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          export ANDROID_USER_HOME="$work"
+          gradle -p android-native --no-daemon --stacktrace \
+            -PimeBenchmark=true :ime-target:assembleImeBenchmark :ime-benchmark:assembleImeBenchmark
+          shopt -s nullglob
+          target=(android-native/ime-benchmark/target/build/outputs/apk/imeBenchmark/*.apk)
+          driver=(android-native/ime-benchmark/build/outputs/apk/imeBenchmark/*.apk)
+          test "${#target[@]}" -eq 1
+          test "${#driver[@]}" -eq 1
+          test -s "${target[0]}"
+          test -s "${driver[0]}"
+          target_badging="$("$tools/aapt" dump badging "${target[0]}")"
+          driver_badging="$("$tools/aapt" dump badging "${driver[0]}")"
+          grep -Fq "package: name='xyz.fenever.assistant.native.staging.p8afeba6a2bcfaf73dd9c388a.imebench'" <<< "$target_badging"
+          grep -Fq "package: name='xyz.fenever.assistant.imebench'" <<< "$driver_badging"
+          target_permissions="$("$tools/aapt" dump permissions "${target[0]}")"
+          driver_permissions="$("$tools/aapt" dump permissions "${driver[0]}")"
+          if grep -Fq android.permission.INTERNET <<< "$target_permissions"; then exit 1; fi
+          if grep -Fq android.permission.QUERY_ALL_PACKAGES <<< "$driver_permissions"; then exit 1; fi
+          target_signer="$("$tools/apksigner" verify --verbose --print-certs "${target[0]}")"
+          driver_signer="$("$tools/apksigner" verify --verbose --print-certs "${driver[0]}")"
+          test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' <<< "$target_signer")" -eq 1
+          test "$(grep -Ec '^Signer #[0-9]+ certificate SHA-256 digest:' <<< "$driver_signer")" -eq 1
+          target_cert="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' <<< "$target_signer")"
+          driver_cert="$(awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}' <<< "$driver_signer")"
+          [[ "$target_cert" =~ ^[0-9a-fA-F]{64}$ ]]
+          test "$target_cert" = "$driver_cert"
+          test -s "$ANDROID_USER_HOME/debug.keystore"
+          # Export only the public certificate of this temporary Android debug
+          # key (AGP's standard built-in test password, not a repository secret).
+          test_cert="$(keytool -exportcert -keystore "$ANDROID_USER_HOME/debug.keystore" \
+            -storepass android -alias androiddebugkey | sha256sum | cut -d' ' -f1)"
+          test "$target_cert" = "$test_cert"
+          echo "Isolated benchmark test certificate SHA-256: $target_cert"
+          sha256sum "${target[0]}" "${driver[0]}"
+          echo "Isolated IME APK build verified for $GITHUB_SHA; no device or performance measurement."

@@ -52,6 +52,8 @@ NETWORK_BOUND_ENDPOINTS = [
     # 官网代取 APK：一次点击要朝 GitHub 搬一百来 KB（超时上限 20s），
     # 写成 async 就是拿整台服务换这一个下载。
     "/site/android.apk",
+    "/site/download/android.apk",
+    "/site/apk/{version}/{digest}.apk",
     # 壳「检查更新」的透传端点：与 /v1/release/latest 共用同一份快照，
     # 缓存过期那次请求同样会朝 GitHub 走一趟（上限 5s）。
     "/v1/update/info",

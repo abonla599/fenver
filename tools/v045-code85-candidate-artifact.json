@@ -1,0 +1,12 @@
+{
+  "run_id": 52249551224,
+  "run_attempt": 1,
+  "artifact_id": 18032400273,
+  "archive_size": 8404470,
+  "apk_size": 8770807,
+  "head_sha": "f3e92a50f5007abf35343905759cc887ec004177",
+  "built_tree": "cf3f215557efe0aa016a783a8e40522eed1dd73c",
+  "android_tree": "b633a6c340d6061a7fcea8884fb17cac60e3c5b5",
+  "archive_sha256": "bb7506a77d62ac0991cee985bd12bd97722c2e6219f4d90a8f9138ccdeae8b14",
+  "apk_sha256": "f1e010ef726f0194dbdf354aedf8edc1d2b8021d81f2068ad3c4c3fb5f15c83f"
+}
