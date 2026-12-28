@@ -65,6 +65,7 @@ def get_llm_response(
     *, max_tokens: int = None, timeout: float = None, expected_provider: dict = None,
     private_messages_factory: Optional[Callable[[], List[Dict[str, Any]]]] = None,
     private_dispatch_gate: Optional[Callable[[], None]] = None,
+    suggestion_dispatch_gate: Optional[Callable[[], None]] = None,
 ) -> str:
     """统一 LLM 调用。
 
@@ -127,10 +128,15 @@ def get_llm_response(
     # the billed call block. It cannot restore a consumed reference.
     if private_dispatch_gate is not None:
         private_dispatch_gate()
+    if suggestion_dispatch_gate is not None:
+        # Provider resolution and client setup may have raced a history write.
+        # A rejected suggestion is neither a dispatch nor a failed usage entry.
+        require_current_route(store)
+        suggestion_dispatch_gate()
     usage_reported = False
     ok = True
     try:
-        if private_messages_factory is None:
+        if private_messages_factory is None and suggestion_dispatch_gate is None:
             require_current_route(store)
         response = client.chat.completions.create(**params)
         u = getattr(response, "usage", None)

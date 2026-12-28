@@ -117,6 +117,10 @@ def parse(raw):
     return out
 
 
+class StaleContext(Exception):
+    """History changed before an optional prediction was dispatched."""
+
+
 class Predictor:
     def __init__(self):
         self.lock = threading.Lock()
@@ -124,7 +128,7 @@ class Predictor:
         self.last = OrderedDict()
         self.inflight = set()
 
-    def predict(self, owner, sid, ref, data, provider, gate):
+    def predict(self, owner, sid, ref, data, provider, gate, check_context):
         # Never cache source text or credentials, and scope by owner even for
         # identical public prompts. Config changes invalidate cached output.
         digest = hashlib.sha256(json.dumps([sid, ref, data, provider],
@@ -145,6 +149,7 @@ class Predictor:
             if len(self.last) > MAX_CACHE:
                 self.last.popitem(last=False)
         result = []
+        stale = False
         cacheable = False
         try:
             gate()
@@ -153,8 +158,13 @@ class Predictor:
                 model=provider["model"], provider_id=provider["id"], user_id=owner,
                 messages=[{"role": "system", "content": _SYSTEM},
                           {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
-                temperature=0.3, max_tokens=192, timeout=8.0, expected_provider=provider)
+                temperature=0.3, max_tokens=192, timeout=8.0, expected_provider=provider,
+                suggestion_dispatch_gate=check_context)
             result = parse(raw)
+        except StaleContext:
+            # No attempt was made. Release this owner's reservation without
+            # caching a negative result or delaying another session.
+            stale = True
         except Exception:
             # A hint must never break the conversation; do not log private source
             # text or upstream body. Paid call accounting remains in llm_client.
@@ -162,7 +172,9 @@ class Predictor:
         finally:
             with self.lock:
                 self.inflight.discard(owner)
-                if cacheable:
+                if stale:
+                    self.last.pop(owner, None)
+                elif cacheable:
                     self.cache[key] = (time.monotonic() + CACHE_TTL, tuple(result))
                     self.cache.move_to_end(key)
                     while len(self.cache) > MAX_CACHE:
