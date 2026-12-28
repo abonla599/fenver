@@ -125,3 +125,27 @@ def test_real_api_owner_bound_four_routes_refuse_reauth_retry_or_legacy_receipt(
       status=200;protocol=false;await assert.rejects(op('owner-a'),/未核对/);
     }
     """, source=API)
+
+
+def test_confirmed_identity_probe_preserves_same_owner_draft_and_clears_changed_or_failed_owner(tmp_path):
+    who = JS[JS.index("async function loadWho("):JS.index("function applyRole()")]
+    source = HARNESS + UI + who + r"""
+    API.me=()=>issue('me',[]);
+    const ensureIdentityFromMe=me=>{pref.userId=me.user_id};
+    const touchIdentity=()=>{}, applyRole=()=>{}, SHELL={setOwner:()=>{}};
+    """
+    run_node(tmp_path,r"""
+    const first=loadMemories();calls[0].resolve({memories:[row('a','A private')]});await first;
+    $('memoryInput').value='same owner draft';$('memoryQuery').value='same query';
+    const same=loadWho();calls[1].resolve({user_id:'owner-a'});await same;
+    assert.equal($('memoryInput').value,'same owner draft');assert.equal($('memoryQuery').value,'same query');
+    assert.deepEqual(texts(),['A private']);assert.equal(notes.at(-1)[0],'');
+    const changed=loadWho();calls[2].resolve({user_id:'owner-b'});await changed;
+    assert.equal(pref.userId,'owner-b');assert.equal($('memoryInput').value,'');
+    assert.deepEqual(texts(),[]);assert.equal($('memoryVal').textContent,'');
+    const stale=loadWho();switchTo('owner-a');switchTo('owner-b');$('memoryInput').value='fresh B draft';
+    calls[3].resolve({user_id:'owner-b'});assert.equal(await stale,null);
+    assert.equal($('memoryInput').value,'fresh B draft');
+    const failed=loadWho();calls[4].reject(Object.assign(new Error('signed out'),{status:401}));await failed;
+    assert.equal(state.me,null);assert.equal($('memoryInput').value,'');assert.deepEqual(texts(),[]);
+    """,source=source)
