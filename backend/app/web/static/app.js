@@ -2185,7 +2185,7 @@ function renderModelChip() {
     main.onclick = () => { if (sameProviderView(view)) switchModel(p.id); };
     row.appendChild(main);
     if (p.usable) {
-      const advanced = fvEl("button", "mm-more", "⋯");
+      const advanced = fvEl("button", "mm-more", "高级");
       advanced.type = "button";
       advanced.dataset.modelId = p.id;
       advanced.dataset.modelAction = "advanced";
@@ -2213,7 +2213,7 @@ function focusModelRow(id, action) {
   const button = Array.from(list.querySelectorAll("button"))
     .find(el => el.dataset.modelId === id && el.dataset.modelAction === action && !el.disabled)
     || list.querySelector(".mm-row-main.current:not(:disabled), .mm-row-main:not(:disabled)");
-  button?.focus({ preventScroll: true });
+  button?.focus();
 }
 
 function toggleModelDetail(id) {
@@ -2225,6 +2225,7 @@ function toggleModelDetail(id) {
   for (const button of $("modelList").querySelectorAll(".mm-more"))
     button.setAttribute("aria-expanded", String(button.dataset.modelId === id));
   showModelDetail(id);
+  $("modelMenu").scrollTop = 0;
   $("modelDetail").querySelector(".mm-back")?.focus({ preventScroll: true });
 }
 

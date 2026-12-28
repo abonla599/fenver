@@ -5504,7 +5504,7 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
         // 清单 + 展开的卡同列滚动，高级设置不再是选择模型的必经步骤。
         Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 560.dp)
             .fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).selectableGroup()) {
-            models.forEach { m ->
+            models.sortedByDescending { it.id == currentId }.forEach { m ->
                 key(m.id) {
                     val cur = m.id == currentId
                     val open = m.id == card.openId
@@ -5528,10 +5528,6 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
                                     Text(compactModelCapabilityLabel(m.thinking_status, m.supports_vision),
                                         fontSize = 12.sp, color = scheme.onSurfaceVariant,
                                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                                    if (card.clampId == m.id && card.clampFrom > card.clampTo) {
-                                        Text("历史预算已调整为 ${card.clampTo}K", fontSize = 12.sp,
-                                            color = scheme.error, maxLines = 2)
-                                    }
                                 }
                                 if (cur) FenverIcon(FenverIcon.Check, scheme.primary, Modifier.size(18.dp))
                             }
