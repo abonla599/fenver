@@ -828,7 +828,7 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
             SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
         }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
         SetRow(FenverIcon.Notification, "消息通知设置", divider = false, valSlot = {
-            SetValText(if (notifGranted) "已开启" else "已关闭")
+            SetValText(if (notifGranted) "提醒通知已开启" else "提醒通知未开启")
         }) {
             if (!openSystemNotificationSettings(appCtx))
                 onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
@@ -2162,7 +2162,7 @@ private fun RemindersPage(identity: RenewalIdentity, hostCurrent: () -> Boolean,
     Spacer(Modifier.height(12.dp))
     // 状态卡排在表单之前、且空列表时也在（网页注释原话：它回答的是"为什么不响"）
     SetCard {
-        ReminderStatusRow("通知", notifGranted, "已授权", "没授权：到点发不出去",
+        ReminderStatusRow("提醒通知", notifGranted, "已开启", "通知权限、应用通知或提醒渠道未开启，无法收到提醒",
             onGo = {
                 if (!current()) return@ReminderStatusRow
                 val ok = runCatching {
@@ -2179,7 +2179,7 @@ private fun RemindersPage(identity: RenewalIdentity, hostCurrent: () -> Boolean,
                 }.isSuccess
                 if (!ok) onNote("打不开系统那一页，请到系统设置里搜「Fenver」", true)
             })
-        ReminderStatusRow("闹钟", exactOk, "能准点", "没给精准闹钟：可能被省电推迟",
+        ReminderStatusRow("精准闹钟", exactOk, "已允许，仍可能受系统限制", "未允许，提醒可能延迟",
             divider = false,
             onGo = {
                 if (!current()) return@ReminderStatusRow
@@ -2365,10 +2365,15 @@ private fun ReminderStatusRow(label: String, granted: Boolean, okText: String,
     Row(Modifier.fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f))
-        SetValText(if (granted) okText else badText)
+        Column(Modifier.weight(1f).padding(vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(label, style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurface)
+            Text(if (granted) okText else badText,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (granted) MaterialTheme.colorScheme.onSurfaceVariant
+                    else MaterialTheme.colorScheme.error)
+        }
         SetMini("去设置", onClick = onGo)
     }
     if (divider) {

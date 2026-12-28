@@ -34,3 +34,23 @@ def test_logout_and_receiver_use_current_persisted_owner_without_fallback():
     assert "ReminderStore.advance(r, now)" in REMINDERS
     assert "scheduleReminderAlarm(exactAllowed(ctx)" in REMINDERS
     assert "manager?.areNotificationsEnabled() ?: false" in REMINDERS
+
+
+def test_reminder_status_distinguishes_delivery_from_alarm_timing():
+    page = SETTINGS.split("private fun RemindersPage(", 1)[1].split("/* reminderStatusCard", 1)[0]
+    assert 'ReminderStatusRow("提醒通知", notifGranted, "已开启", "通知权限、应用通知或提醒渠道未开启，无法收到提醒"' in page
+    assert 'ReminderStatusRow("精准闹钟", exactOk, "已允许，仍可能受系统限制", "未允许，提醒可能延迟"' in page
+    assert page.index('ReminderStatusRow("提醒通知"') < page.index('FormRow("提醒我什么"')
+    assert 'Lifecycle.Event.ON_RESUME && current()' in page
+    assert 'Settings.ACTION_APP_NOTIFICATION_SETTINGS' in page
+    assert 'Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM' in page
+
+
+def test_reminder_status_copy_can_wrap_and_general_settings_does_not_claim_all_channels():
+    row = SETTINGS.split("private fun ReminderStatusRow(", 1)[1].split("/** fmtReminderAt", 1)[0]
+    assert 'Column(Modifier.weight(1f)' in row
+    assert 'Text(if (granted) okText else badText' in row
+    assert 'SetValText(' not in row
+    assert 'maxLines' not in row
+    assert 'SetMini("去设置", onClick = onGo)' in row
+    assert 'SetValText(if (notifGranted) "提醒通知已开启" else "提醒通知未开启")' in SETTINGS
