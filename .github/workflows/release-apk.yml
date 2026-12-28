@@ -5,6 +5,42 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    # Optional for the existing historical lanes. The dedicated code85
+    # candidate job rejects missing/incorrect inputs before exposing keys.
+    inputs:
+      expected_commit:
+        description: "Code85 candidate exact commit"
+        type: string
+        required: false
+      expected_tree:
+        description: "Code85 candidate exact source tree"
+        type: string
+        required: false
+      expected_android_tree:
+        description: "Code85 candidate exact Android tree"
+        type: string
+        required: false
+      ci_backend:
+        description: "Code85 exact Backend Tests run ID"
+        type: string
+        required: false
+      ci_android:
+        description: "Code85 exact Android build run ID"
+        type: string
+        required: false
+      ci_web:
+        description: "Code85 exact Web browser QA run ID"
+        type: string
+        required: false
+      ci_secret:
+        description: "Code85 exact Secret Scan run ID"
+        type: string
+        required: false
+      candidate_sign:
+        description: "Code85 sign candidate (false only verifies official evidence)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -12,6 +48,8 @@ permissions:
 
 jobs:
   scope:
+    # The isolated code85 branch never enters the privileged legacy jobs.
+    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate'
     runs-on: ubuntu-24.04
     outputs:
       server_only: ${{ steps.read.outputs.server_only }}
@@ -51,6 +89,8 @@ jobs:
 
   release:
     needs: scope
+    # A skipped scope dependency skips this job (implicit success()).
+    # Keep the historical publication predicate and all its guards unchanged.
     if: needs.scope.outputs.server_only != 'true'
     runs-on: ubuntu-24.04
     steps:
@@ -619,3 +659,102 @@ jobs:
           else
             gh release create "$tag" "$file" --title "Fenver $ver（安卓原生）" --notes-file notes.md
           fi
+
+  # 0.45 candidate signing only. The existing tag release path is not wired
+  # for code85 and remains closed; this job has no release write permission.
+  code85_candidate:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'abonla599/fenver' && github.ref == 'refs/heads/release-prep/v0450-final-code85-candidate'
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: fenver-code85-candidate-signing
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      V045_EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      V045_EXPECTED_TREE: ${{ inputs.expected_tree }}
+      V045_EXPECTED_ANDROID_TREE: ${{ inputs.expected_android_tree }}
+      V045_CI_BACKEND: ${{ inputs.ci_backend }}
+      V045_CI_ANDROID: ${{ inputs.ci_android }}
+      V045_CI_WEB: ${{ inputs.ci_web }}
+      V045_CI_SECRET: ${{ inputs.ci_secret }}
+      V045_CANDIDATE_SIGN: ${{ inputs.candidate_sign }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: inputs.candidate_sign == true
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No Gradle cache export from the candidate signing job.
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        if: inputs.candidate_sign == true
+        with:
+          gradle-version: "8.7"
+          cache-disabled: true
+
+      - name: Verify code85 dispatch and authoritative CI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/verify_v045_candidate_dispatch.py verify
+
+      - name: Build exact code85 candidate with existing signing key
+        if: inputs.candidate_sign == true
+        shell: bash
+        env:
+          KEY_B64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+          EXPECTED_SHA: 7b62bf68a3427963c6f8d8ecbe5fa6164458eb0020f3dc608216e14e1952c5a5
+        run: |
+          set -euo pipefail
+          if [ "${V045_CANDIDATE_SIGN:-}" != true ]; then
+            echo "::error::Code85 signing intent is not explicit."
+            exit 1
+          fi
+          if [ -z "${KEY_B64:-}" ] || [ -z "${APK_KEYSTORE_PASSWORD:-}" ] || [ -z "${APK_KEY_ALIAS:-}" ] || [ -z "${APK_KEY_PASSWORD:-}" ]; then
+            echo "::error::Existing code85 signing material unavailable."
+            exit 1
+          fi
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/fenver-code85-key-XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEY_B64" | base64 -d > "$key"
+          unset KEY_B64
+          if [ "$(sha256sum "$key" | cut -d' ' -f1)" != "$EXPECTED_SHA" ]; then
+            echo "::error::Code85 signing key does not match the existing pinned fingerprint."
+            exit 1
+          fi
+          export APK_KEYSTORE="$key"
+          # Do not transfer signing variables or diagnostics to later steps;
+          # SDK verification of the copied APK is an independent non-secret step.
+          if ! gradle -p android-native --no-daemon assembleRelease >/dev/null 2>&1; then
+            echo "::error::Code85 candidate build failed; do not print signing diagnostics."
+            exit 1
+          fi
+
+      - name: Recheck and stage official code85 candidate
+        if: inputs.candidate_sign == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/verify_v045_candidate_dispatch.py stage
+
+      - name: Upload code85 candidate only
+        if: inputs.candidate_sign == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-0.45.0-code85-signed-candidate
+          path: |
+            candidate-output/fenver-0.45.0.apk
+            candidate-output/fenver-0.45.0.apk.sha256
+          retention-days: 3
+          if-no-files-found: error
