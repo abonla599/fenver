@@ -112,6 +112,19 @@ class TaskCenterReadsTest {
         assertEquals(10000L, TaskCenterReadPolicy.refreshInterval(done, selectedWaiting))
     }
 
+    @Test fun selectedCompletedPendingChatReceiptKeepsOnlyReadRefreshUntilDelivered() {
+        val done = TaskCenter.page(page(row("done")), "u")
+        fun delivery(status: String, ref: String = "null") = TaskCenter.detail(
+            """{"task_id":"done","user_id":"u","status":"completed","background":true,
+                "final_answer":"synthetic result","steering":{"session_id":"11111111-1111-4111-8111-111111111111"},
+                "result_publication":{"status":"$status","message_ref":$ref}}""", "u", "done")
+        assertEquals(10000L, TaskCenterReadPolicy.refreshInterval(done, delivery("pending")))
+        assertNull(TaskCenterReadPolicy.refreshInterval(done, delivery("published", "\"22222222-2222-5222-8222-222222222222\"")))
+        assertNull(TaskCenterReadPolicy.refreshInterval(done, delivery("conflict")))
+        assertNull(TaskCenterReadPolicy.refreshInterval(done, delivery("future")))
+        assertNull(TaskCenterReadPolicy.refreshInterval(done, null))
+    }
+
     @Test fun liveRepositoryCannotReadWrongOwnerOrWrongDetailId() {
         var serverResponse = row("private", owner = "other")
         val calls = mutableListOf<String>()

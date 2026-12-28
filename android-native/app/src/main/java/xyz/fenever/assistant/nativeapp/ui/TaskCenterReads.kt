@@ -86,6 +86,7 @@ internal object TaskCenterReadPolicy {
         detail?.row?.running == true -> 3000L
         rows.refreshMs != 0L -> rows.refreshMs
         detail?.row?.waiting == true -> 10000L
+        detail?.publicationPending == true -> 10000L
         else -> null
     }
 }

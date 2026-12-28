@@ -520,6 +520,8 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
                     style = MaterialTheme.typography.bodyLarge) }
             }
         }
+        if (task.publicationLine.isNotBlank()) Text(task.publicationLine,
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         if (task.issue.isNotBlank()) Text(task.issue, color = scheme.error)
         if (task.usage.isNotBlank()) Text(task.usage, style = MaterialTheme.typography.bodySmall,
             color = scheme.onSurfaceVariant)

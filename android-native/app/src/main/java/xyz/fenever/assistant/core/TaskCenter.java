@@ -135,6 +135,8 @@ public final class TaskCenter {
         public final int done;
         public final String checkpoint, outcome, issue, usage, statusLine, steeringSessionId;
         public final boolean canStop, canDecide, canSupplement;
+        public final String publicationLine;
+        public final boolean publicationPending;
         public final String approvalPlan;
         public final long approvalDeadline;
 
@@ -184,9 +186,37 @@ public final class TaskCenter {
             } else if ("cancelled".equals(row.status)) state = card.state;
             statusLine = state + (steps.isEmpty() ? "" : " · 已完成 " + done + " / " + steps.size() + " 步");
             outcome = text(record, "final_answer");
+            Map<?, ?> publication = record.get("result_publication") instanceof Map
+                    ? (Map<?, ?>) record.get("result_publication") : Collections.emptyMap();
+            publicationLine = resultDeliveryLine(record, row, steeringSessionId, outcome, publication);
+            publicationPending = !publicationLine.isEmpty() && "pending".equals(text(publication, "status"));
             String error = text(record, "error");
             issue = paused && uncertain ? (error + "\n工具可能已经执行，请先核对结果，避免重复操作。").trim() : error;
             usage = usageLine(record.get("task_usage"));
+        }
+    }
+
+    /** A completed task and a delivered result are independent server facts. */
+    private static String resultDeliveryLine(Map<?, ?> record, Row row, String session,
+            String outcome, Map<?, ?> publication) {
+        if (!"completed".equals(row.status) || !row.background || row.interrupted || row.stopping
+                || Boolean.TRUE.equals(record.get("cancelled")) || outcome.trim().isEmpty()
+                || session.trim().isEmpty() || session.length() > 128 || !publication.containsKey("message_ref")) return "";
+        String status = text(publication, "status");
+        Object ref = publication.get("message_ref");
+        if ("published".equals(status)) {
+            return ref instanceof String && ((String) ref).matches("[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")
+                    ? "结果已写入相关聊天。" : "";
+        }
+        if (ref != null) return "";
+        switch (status) {
+            case "pending": return "结果待写入相关聊天，可先在这里查看。";
+            case "session_missing": return "相关聊天已不可用，结果保留在此。";
+            case "conflict": return "聊天送达未确认，结果保留在此。";
+            case "too_large": return "结果太长，未写入聊天，可在这里查看。";
+            case "capacity": return "聊天记录已达上限，结果保留在此。";
+            case "not_ready": return "结果未确认写入聊天。";
+            default: return "";
         }
     }
 

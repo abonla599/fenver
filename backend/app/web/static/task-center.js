@@ -213,6 +213,33 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     });
   }
 
+  /** Completion and delivery are two different server facts. Old or
+   * unlinked details, and malformed receipts, add no inferred delivery state. */
+  function taskPublicationView(detail) {
+    const blank = { line: "", pending: false };
+    const p = detail?.result_publication, sid = detail?.steering?.session_id;
+    if (detail?.status !== "completed" || detail.background !== true ||
+        detail.interrupted_by_restart === true || detail.stop_requested === true || detail.cancelled === true ||
+        typeof detail.final_answer !== "string" || !detail.final_answer.trim() ||
+        typeof sid !== "string" || !sid.trim() || sid.length > 128 ||
+        !p || !Object.prototype.hasOwnProperty.call(p, "message_ref")) return blank;
+    if (p.status === "published") {
+      return typeof p.message_ref === "string" &&
+        /^[a-f0-9]{8}-[a-f0-9]{4}-5[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(p.message_ref)
+        ? { line: "结果已写入相关聊天。", pending: false } : blank;
+    }
+    if (p.message_ref !== null) return blank;
+    switch (p.status) {
+      case "pending": return { line: "结果待写入相关聊天，可先在这里查看。", pending: true };
+      case "session_missing": return { line: "相关聊天已不可用，结果保留在此。", pending: false };
+      case "conflict": return { line: "聊天送达未确认，结果保留在此。", pending: false };
+      case "too_large": return { line: "结果太长，未写入聊天，可在这里查看。", pending: false };
+      case "capacity": return { line: "聊天记录已达上限，结果保留在此。", pending: false };
+      case "not_ready": return { line: "结果未确认写入聊天。", pending: false };
+      default: return blank;
+    }
+  }
+
   function paintTaskInfo(detail) {
     $("taskInfo").classList.toggle("hidden", !detail);
     const d = detail || {};
@@ -230,6 +257,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     $("taskTitle").textContent = String(d.goal || "");
     $("taskSummary").textContent = label + (steps.length ? " · 已完成 " + done + " / " + steps.length + " 步" : "");
     $("taskOutcome").textContent = String(d.final_answer || "");
+    const publication = $("taskPublication"), publicationLine = taskPublicationView(detail).line;
+    if (publication) {
+      if (publication.textContent !== publicationLine) publication.textContent = publicationLine;
+      publication.classList.toggle("hidden", !publicationLine);
+    }
     const uncertain = (d.interrupted_by_restart || d.status === "failed") && !d.checkpoint_id
       && (d.phase === "tool" || d.phase === "answer");
     $("taskIssue").textContent = [d.error,
@@ -547,6 +579,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     const epoch = state.taskEpoch;
     const read = state.taskDetailRead = Symbol();
     const previous = state.taskDetail;
+    const wasPendingDelivery = taskPublicationView(previous).pending;
+    if (!quiet && wasPendingDelivery) clearTimeout(state.taskRefreshTimer);
     const input = $("taskAnswerInput");
     if (state.taskOpenId !== id) {
       input.value = "";
@@ -584,6 +618,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
     }
     paintTasks();
+    if (!quiet && state.taskDetail && (wasPendingDelivery || taskPublicationView(state.taskDetail).pending))
+      watchTasks();
   }
 
   /** 错误怎么说法：404 有自己那句话（归属的事），其余照服务端给的原因说，
@@ -602,11 +638,18 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     const visible = state.taskDetail ? state.tasks.concat(state.taskDetail) : state.tasks;
     const running = visible.some(t => !t.interrupted_by_restart
       && (t.status === "running" || t.status === "pending"));
-    if ((!running && !visible.some(t => t.status === "waiting_user"))
+    const waiting = visible.some(t => t.status === "waiting_user");
+    const selected = state.taskDetail;
+    const pendingDelivery = taskBelongsToMe(selected) && selected.task_id === state.taskOpenId &&
+      taskPublicationView(selected).pending;
+    if ((!running && !waiting && !pendingDelivery)
         || document.visibilityState !== "visible" || !tasksPageOpen()) return;
-    const epoch = state.taskEpoch;
+    const epoch = state.taskEpoch, selection = state.taskDetailRead;
+    const deliveryOnly = !running && !waiting;
     state.taskRefreshTimer = setTimeout(() => {
       if (epoch !== state.taskEpoch || document.visibilityState !== "visible" || !tasksPageOpen()) return;
+      if (deliveryOnly && (selection !== state.taskDetailRead || !taskBelongsToMe(state.taskDetail) ||
+          state.taskDetail.task_id !== state.taskOpenId || !taskPublicationView(state.taskDetail).pending)) return;
       if (state.taskPending.size || state.taskCreating) watchTasks();
       else loadTasks(false, true);
     }, running ? 3000 : 10000);

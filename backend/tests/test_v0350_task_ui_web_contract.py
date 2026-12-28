@@ -279,7 +279,7 @@ def _task_module_source() -> str:
         src, flags=re.M | re.S))
     assert "TASK_CARD_TITLE" in consts, "任务面的文案常量一条都没扫到——那条正则坏了"
     names = ("taskStatusText", "taskProgressLine", "taskWaitingLine", "taskStatusLine",
-             "taskCardView", "paintTaskCard", "taskErrorLine")
+             "taskCardView", "paintTaskCard", "taskErrorLine", "taskPublicationView")
     return consts + "\n" + "\n".join(_js_function(src, n) for n in names)
 
 

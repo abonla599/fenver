@@ -8,6 +8,43 @@ public class TaskCenterTest {
     private static final String WAITING = OWNER + "\"status\":\"waiting_user\",\"background\":true,"
             + "\"waiting_since\":\"when\",\"can_resume\":true,\"resume_cursor\":{\"question\":\"哪一天？\"}}";
 
+
+    @Test public void linkedTaskDeliveryUsesOnlyExplicitReceiptAndKeepsTaskOutcome() {
+        String linked = OWNER + "\"status\":\"completed\",\"background\":true,"
+                + "\"final_answer\":\"synthetic result\",\"steering\":{\"session_id\":\"s\"}";
+        String ref = "\"22222222-2222-5222-8222-222222222222\"";
+        String[][] cases = {
+                {"pending", "null", "结果待写入相关聊天，可先在这里查看。"},
+                {"published", ref, "结果已写入相关聊天。"},
+                {"session_missing", "null", "相关聊天已不可用，结果保留在此。"},
+                {"conflict", "null", "聊天送达未确认，结果保留在此。"},
+                {"too_large", "null", "结果太长，未写入聊天，可在这里查看。"},
+                {"capacity", "null", "聊天记录已达上限，结果保留在此。"},
+                {"not_ready", "null", "结果未确认写入聊天。"},
+                {"published", "null", ""},
+                {"pending", ref, ""},
+                {"future", "null", ""}
+        };
+        for (String[] value : cases) {
+            String raw = linked + ",\"result_publication\":{\"status\":\"" + value[0]
+                    + "\",\"message_ref\":" + value[1] + "}}";
+            TaskCenter.Detail result = TaskCenter.detail(raw, "u", "task-1");
+            assertEquals(value[2], result.publicationLine);
+            assertEquals("pending".equals(value[0]) && !value[2].isEmpty(), result.publicationPending);
+            assertEquals("completed", result.row.status);
+            assertEquals("synthetic result", result.outcome);
+        }
+        String pending = linked + ",\"result_publication\":{\"status\":\"pending\",\"message_ref\":null}}";
+        for (String raw : new String[]{linked + "}", pending.replace("\"session_id\":\"s\"", "\"session_id\":\"\""),
+                pending.replace("\"completed\"", "\"running\""),
+                pending.replace("\"final_answer\":\"synthetic result\"", "\"final_answer\":\"\""),
+                pending.replace("\"background\":true", "\"background\":false")}) {
+            TaskCenter.Detail result = TaskCenter.detail(raw, "u", "task-1");
+            assertEquals("", result.publicationLine);
+            assertFalse(result.publicationPending);
+        }
+    }
+
     @Test public void taskMutationScopeRequiresSameOwnerServerAndToken() {
         assertTrue(TaskCenter.sameRequestScope("a", "https://one", "old", "a", "https://one", "old"));
         assertFalse(TaskCenter.sameRequestScope("a", "https://one", "old", "b", "https://one", "old"));
