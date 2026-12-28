@@ -8,6 +8,8 @@ on:
     paths:
       - "android-native/**"
       - ".github/workflows/build-native-apk.yml"
+      # Candidate-signing workflow changes also need ordinary, exact-head CI.
+      - ".github/workflows/release-apk.yml"
 
 jobs:
   apk:

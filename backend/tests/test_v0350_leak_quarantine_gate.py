@@ -41,6 +41,7 @@
 """
 import hashlib
 import importlib.util
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -188,6 +189,25 @@ def _main_at(gate, repo, monkeypatch, extra=()):
     monkeypatch.setattr(gate, "check_announcement_materials",
                         lambda root_, ver: (True, "ok", "stubbed：本用例只核泄露隔离那一格"))
     monkeypatch.setattr(gate, "fetch_build", lambda url, timeout: (TAG, "ok"))
+    # The v0.46+ distribution gate precedes the leak gate. Supply two equal
+    # synthetic manifests and isolate the external proof, rather than disabling
+    # the gate or changing its production order. Independent HTTP and signing
+    # regressions are covered by test_public_apk.py.
+    import public_apk
+    fixture = {"version": TAG[1:], "apk_name": "fenver-" + TAG[1:] + ".apk",
+               "sha256": hashlib.sha256(b"fixture-only").hexdigest(),
+               "size": len(b"fixture-only"), "url": public_apk.ORIGIN + public_apk.FIXED}
+    runtime = Path(repo) / "fixture-runtime.json"
+    seed = Path(gate.seed_manifest_path(str(repo)))
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    for path in (runtime, seed):
+        path.write_text(json.dumps(fixture), encoding="utf-8")
+    monkeypatch.setenv("RELEASE_MANIFEST_PATH", str(runtime))
+
+    def fixture_public(tag, manifest, timeout):
+        assert tag == TAG and manifest == fixture
+
+    monkeypatch.setattr(public_apk, "verify_public_distribution", fixture_public)
     return gate.main(["--expect", TAG, "--no-versionname-check"] + list(extra))
 
 
