@@ -400,6 +400,14 @@ def preflight(serial: str, digest: str, directory: Path) -> None:
             "dedicated hosted API34 AVD required")
     require(adb("shell", "getprop", "ro.kernel.qemu") == "1", "emulator check failed")
     require(adb("shell", "getprop", "ro.build.version.sdk") == "34", "API34 emulator required")
+    # The CA path alone cannot distinguish a properly constructed image from
+    # one with a runtime trust-store modification. Only read observable guest
+    # state, and fail closed when the emulator cannot report a verified boot.
+    # These properties are not hardware attestation or build provenance.
+    require(adb("shell", "id", "-u") == "2000", "non-root Android shell required")
+    require(adb("shell", "getenforce") == "Enforcing", "SELinux enforcing required")
+    require(adb("shell", "getprop", "ro.boot.verifiedbootstate") in ("green", "yellow"),
+            "locked verified boot state not proven")
     require(adb("shell", "am", "get-current-user") == "0", "expected primary user")
     path = adb("shell", "pm", "path", rejection.PACKAGE)
     match = re.fullmatch(r"package:(/data/app/[A-Za-z0-9_./=~+-]+/base\.apk)", path)

@@ -1,6 +1,6 @@
 # Android 独立 staging 启动门禁烟测
 
-用一次性、解锁、无账号无代理的 Android 14 AVD，禁用外网，独占本机默认 ADB。
+用一次性、屏幕已解锁、无账号无代理的 Android 14 AVD（不是解锁 bootloader），禁用外网，独占本机默认 ADB。
 只允许本机回环 HTTPS 18443，启动前该端口须空闲。不要用日常设备、生产安装包或已有数据的模拟器。
 仅跑下方 Python 入口，直接执行 YAML 会跳过预检和夹具。不要并发换包或更换设备。
 
@@ -84,8 +84,15 @@ Maestro 2.14.0 下载后须按上方摘要校验。准备工具与依赖需要�
 **当前可信 CA 安装路径未获验证，默认工作流不启用这项待验收场景。** 只有新的、
 独占、可销毁 AOSP API 34 AVD 已通过受控测试镜像配置预置本轮 CA，
 才允许运行。脚本不执行 root、remount、nsenter、系统 CA 安装或设备清空；
-仅核对镜像名称、API、唯一序列号、已安装 staging 包摘要及
-`/apex/com.android.conscrypt/cacerts/<subject_hash_old>.0` 内容摘要。
+在任何反向映射、合成夹具或 Maestro 启动之前，只读核对镜像名称、API、唯一序列号、
+已安装 staging 包摘要及 `/apex/com.android.conscrypt/cacerts/<subject_hash_old>.0`
+内容摘要；并要求普通 Android shell UID 2000、SELinux `Enforcing`、Verified Boot
+报告 `green` 或 `yellow`（已锁定且校验启动，后者对应自定义 AVB 签名根，
+与 TLS 根 CA 不同）。
+见 [AOSP SELinux 验证](https://source.android.com/docs/security/features/selinux/validate)
+和 [Verified Boot 状态](https://source.android.com/docs/security/features/verifiedboot/boot-flow)。
+无法取得状态、橙/红状态、root shell 或 permissive 一律阻塞，不尝试修复或改变设备。
+这些 guest 自报状态仅是必要守卫，不等价于镜像来源证明、硬件远程证明或 TLS 成功。
 Android 进程实际信任仍必须通过原 APK 的 HTTPS 门禁验证，根证书文件存在不算通过。
 若缺少合适的安全镜像构造路径则保持 BLOCKED；不得改用跳过验证的证书、
 改用生产域名，或在个人设备上试验信任库。
@@ -200,3 +207,29 @@ CA bundle、叶私钥、patch、镜像或含合成凭据的日志；测试结束
 正常 backend CI 的主机包装器新增此源码预备的合成 Git/真实 OpenSSL 回归
 `python3 -B android-native/tests/staging-smoke/test_avd_trust_source.py -v`。
 它只验证源码和证书边界，不替代任何真机或模拟器门禁。
+
+
+### 免费托管环境资源门禁
+
+目前的标准 GitHub-hosted public Linux runner（包括现有 `ubuntu-24.04`）
+[官方资源规格](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+为 4 CPU、16 GB RAM、14 GB SSD；支持普通 SDK AVD 的 KVM 并不等于具备
+完整 AOSP 源码构建资源。Android [当前完整源码构建参考](https://source.android.com/docs/setup/start/requirements)
+给出至少 400 GB 可用磁盘和 64 GB RAM；这是保守资源参考，不是对旧 Android 14
+pin 的精确空间/时间测量，不能据此猜测构建完成。原 CI 不增加 AOSP 下载或构建。
+
+在确认有独占授权、无需新增付费、源码和输出使用同一指定目录的文件系统后，可先运行：
+
+```sh
+python3 android-native/tests/staging-smoke/check_avd_build_resources.py \
+  --workspace "$DISPOSABLE_BUILD_WORKSPACE"
+```
+
+只读取磁盘可用字节、Linux 可见可用内存及 KVM 字符设备访问状态。不联网、不安装、
+不启动 ADB/模拟器或构建、不触碰现有设备和文件。资源不够或未知返回非零；
+达到参考阈值也只给出 `RESOURCE_SCREEN_ONLY_NOT_BUILT_OR_BOOTED`，
+还要核实容器配额、完整匹配的源码和构建输出、真实签名与启动证据。
+公开 CA 不可以为保留 IP 地址签发通用受信证书（见
+[CA/Browser Forum Baseline Requirements §4.2.2](https://cabforum.org/working-groups/server/baseline-requirements/requirements/)）；
+因此当前固定的 127.0.0.1 一次性夹具不能直接通过公开证书解决，也不改用生产域名、
+用户 CA 或应用专用 TLS 配置来冒充原产品 APK 验收。

@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import prepare_avd_trust_source as plan
 import trusted_fixture
+import check_avd_build_resources as resources
 
 
 class SourcePreparation(unittest.TestCase):
@@ -204,6 +205,52 @@ class SourcePreparation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "check refused"):
                 self.prepare()
         self.assertFalse(self.output.exists())
+
+
+class BuildResourceScreen(unittest.TestCase):
+    def test_standard_hosted_runner_reference_stays_blocked(self):
+        result = resources.resource_screen(14 * 10**9, 16 * 10**9, True)
+        self.assertEqual(result["status"], "BLOCKED_RESOURCE_SCREEN")
+        self.assertEqual(result["blockers"], ["FULL_AOSP_REFERENCE_DISK_NOT_MET",
+                                             "FULL_AOSP_REFERENCE_RAM_NOT_MET"])
+        self.assertFalse(result["image_built"])
+        self.assertFalse(result["app_tls_verified"])
+        self.assertFalse(result["physical_device_verified"])
+
+    def test_resources_alone_never_prove_image_or_boot(self):
+        result = resources.resource_screen(resources.REFERENCE_DISK_BYTES,
+                                           resources.REFERENCE_RAM_BYTES, True)
+        self.assertEqual(result["status"], "RESOURCE_SCREEN_ONLY_NOT_BUILT_OR_BOOTED")
+        self.assertEqual(result["blockers"], [])
+        for key in ("image_built", "image_booted", "app_tls_verified", "physical_device_verified"):
+            self.assertFalse(result[key])
+
+    def test_missing_kvm_blocks_combined_build_and_boot_screen(self):
+        result = resources.resource_screen(resources.REFERENCE_DISK_BYTES,
+                                           resources.REFERENCE_RAM_BYTES, False)
+        self.assertEqual(result["blockers"], ["KVM_NOT_ACCESSIBLE_FOR_AVD_BOOT"])
+
+    def test_visible_available_memory_must_be_reported_unambiguously(self):
+        self.assertEqual(resources.available_ram("MemTotal: 6000 kB\nMemAvailable: 1234 kB\n"), 1234 * 1024)
+        for invalid in ("", "MemTotal: 100 kB", "MemAvailable: 1 kB\nMemAvailable: 2 kB", "MemAvailable: unknown"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resources.available_ram(invalid)
+
+    def test_invalid_capacity_rejected(self):
+        for inputs in ((-1, 10, True), (10, -1, True), (10, 10, 1), (True, 10, True)):
+            with self.subTest(inputs=inputs), self.assertRaises(ValueError):
+                resources.resource_screen(*inputs)
+
+    def test_real_screen_on_existing_path_is_read_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            sentinel = directory / "sentinel"
+            sentinel.write_text("keep")
+            result = resources.check(directory)
+            self.assertIsInstance(result["free_disk_bytes"], int)
+            self.assertIsInstance(result["visible_available_ram_bytes"], int)
+            self.assertEqual(list(directory.iterdir()), [sentinel])
+            self.assertEqual(sentinel.read_text(), "keep")
 
 
 if __name__ == "__main__":
