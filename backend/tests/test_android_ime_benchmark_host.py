@@ -188,3 +188,23 @@ def test_mismatched_installed_apk_prevents_ui(host, tmp_path):
     with pytest.raises(ValueError, match="installed APK"):
         host["smoke"](Mock(), tmp_path, {"target": "b"*64})
     host["journey"].assert_not_called()
+
+
+@pytest.mark.parametrize("attribute,replacement,expected", [
+    ('class="android.widget.EditText"', 'class="android.view.View"', "class=android.view.View"),
+    ('class="android.widget.EditText"', 'class="unknown.private.class"', "class=other"),
+    ('enabled="true"', 'enabled="false"', "enabled=false"),
+    ('package="xyz.fenever.assistant.offline"', 'package="unknown.private.app"', "package_match=false"),
+])
+def test_wrong_composer_diagnostic_preserves_refusal(host, attribute, replacement, expected):
+    raw = xml(host, "hidden", text="SENSITIVE_SENTINEL")
+    if attribute.startswith("package="):
+        attribute = f'package="{host["TARGET"]}"'
+    assert attribute in raw
+    raw = raw.replace(attribute, replacement)
+    host["shell"] = Mock(return_value=raw)
+    with pytest.raises(ValueError, match="wrong composer") as err:
+        host["observe"]("hidden", "")
+    assert expected in str(err.value)
+    assert "SENSITIVE_SENTINEL" not in str(err.value) and "unknown.private.app" not in str(err.value)
+    assert "unknown.private.class" not in str(err.value)

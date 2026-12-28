@@ -196,8 +196,22 @@ def observe(expected, draft, session=None):
         if not nodes:
             continue
         node, = nodes
-        check(node.get("package") == TARGET and node.get("class") == "android.widget.EditText"
-              and node.get("enabled") == "true", "wrong composer")
+        package_match = node.get("package") == TARGET
+        clazz = node.get("class")
+        enabled = node.get("enabled")
+        if not (package_match and clazz == "android.widget.EditText" and enabled == "true"):
+            # Report fixed shape metadata only. Never print XML, package names,
+            # text, probe/session IDs or arbitrary accessibility strings.
+            known_classes = {"android.widget.EditText", "android.view.View", "android.view.ViewGroup",
+                             "android.widget.TextView", "android.widget.FrameLayout"}
+            label = clazz if clazz in known_classes else "other"
+            flag = enabled if enabled in {"true", "false"} else "other"
+            editable_children = sum(
+                child is not node and child.get("class") == "android.widget.EditText"
+                and child.get("package") == TARGET for child in node.iter("node"))
+            raise ValueError("wrong composer: package_match=" + str(package_match).lower()
+                             + " class=" + label + " enabled=" + flag
+                             + " target_editable_descendants=" + str(editable_children))
         sha, current, state = node.get("content-desc").split("/")
         check(sha == HASH and re.fullmatch("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", current),
               "invalid probe")
