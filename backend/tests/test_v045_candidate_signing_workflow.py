@@ -96,6 +96,16 @@ def test_only_exact_code85_dispatch_job_and_read_only_permissions():
         assert "secrets.APK_" not in str(step)
 
 
+@pytest.mark.parametrize("path", ["build-native-apk.yml", "web-mobile-browser.yml"])
+def test_signing_workflow_change_triggers_ordinary_exact_head_ci(path):
+    doc = yaml.safe_load((ROOT / ".github/workflows" / path).read_text())
+    triggers = doc.get("on", doc.get(True))
+    assert "workflow_dispatch" in triggers
+    paths = triggers["push"]["paths"]
+    assert ".github/workflows/" + path in paths
+    assert paths.count(".github/workflows/release-apk.yml") == 1
+
+
 def test_optional_inputs_preserve_old_dispatch_and_never_enter_shell():
     doc = workflow()
     triggers = doc.get("on", doc.get(True))
