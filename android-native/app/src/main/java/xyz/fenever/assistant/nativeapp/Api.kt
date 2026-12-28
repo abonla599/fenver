@@ -1225,20 +1225,29 @@ object Api {
     }
 
     // ---------- 记忆 ----------
-    suspend fun addMemory(content: String): JsonElement =
+    // The original scope is captured by the settings view, not inferred again
+    // when the coroutine finally invokes the authenticated transport.
+    internal suspend fun addMemory(content: String, identity: RenewalIdentity): JsonElement =
         json.parseToJsonElement(call("/v1/memory/add", "POST",
-            obj(listOf("content" to s(content), "summarize" to JsonPrimitive(false)))))
+            obj(listOf("content" to s(content), "summarize" to JsonPrimitive(false))),
+            expectedIdentity = identity))
 
-    suspend fun listMemory(limit: Int = 50): JsonElement =
-        json.parseToJsonElement(call("/v1/memory/list?limit=$limit"))
+    internal suspend fun listMemory(limit: Int, identity: RenewalIdentity): JsonElement =
+        json.parseToJsonElement(call("/v1/memory/list?limit=$limit", expectedIdentity = identity))
 
-    suspend fun searchMemory(query: String, topK: Int = 10): JsonElement =
-        callJson<JsonElement>("/v1/memory/search", "POST",
-            obj(listOf("query" to s(query), "top_k" to JsonPrimitive(topK.coerceIn(1, 20)))))
+    internal suspend fun searchMemory(query: String, topK: Int, identity: RenewalIdentity): JsonElement =
+        json.parseToJsonElement(call("/v1/memory/search", "POST",
+            obj(listOf("query" to s(query), "top_k" to JsonPrimitive(topK.coerceIn(1, 20)))),
+            expectedIdentity = identity))
 
-    suspend fun deleteMemory(ids: List<String>) {
-        call("/v1/memory/delete", "DELETE",
-            obj(listOf("memory_ids" to arr(ids))))
+    internal suspend fun deleteMemory(ids: List<String>, identity: RenewalIdentity): Int {
+        val result = json.parseToJsonElement(call("/v1/memory/delete", "DELETE",
+            obj(listOf("memory_ids" to arr(ids))), expectedIdentity = identity)).jsonObject
+        val count = (result["deleted_count"] as? JsonPrimitive)?.takeUnless { it.isString }
+            ?.content?.toIntOrNull()
+        if ((result["status"] as? JsonPrimitive)?.content != "success" || count == null || count !in 0..ids.size)
+            throw ApiException(502, "删除结果未确认，请刷新后检查")
+        return count
     }
 
     // ---------- 日程：与 api.js 的 getSchedule/putSchedule 同两条路 ----------

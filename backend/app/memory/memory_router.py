@@ -1,9 +1,10 @@
 import os
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from typing import Optional, List
 import uuid
-from app.core.authz import CurrentPrincipal, Principal, RequireAdmin, RequireAdminReauth
+from app.core.authz import (CurrentPrincipal, Principal, RequireAdmin, RequireAdminReauth,
+                            _header_credential, _cookie_credential)
 from app.core.auth_router import throttle_paid_upstream
 from app.core.providers import scrub_secrets
 from app.memory.memory_manager import MemoryManager
@@ -64,9 +65,10 @@ class FakeMemoryStore:
         
         # 1. 优先精确子串匹配
         exact_matches = []
-        for mem in self.memories.values():
+        for mem_id, mem in self.memories.items():
             if mem["user_id"] == user_id and query in mem["content"]:
                 exact_matches.append({
+                    "id": mem_id,
                     "content": mem["content"],
                     "relevance_score": 1.0,
                     "distance": 0.0,
@@ -81,13 +83,14 @@ class FakeMemoryStore:
         # 2. 无精确匹配时进行模糊匹配（检查查询词是否在内容中）
         fuzzy_matches = []
         query_words = query.lower().split()
-        for mem in self.memories.values():
+        for mem_id, mem in self.memories.items():
             if mem["user_id"] == user_id:
                 content_lower = mem["content"].lower()
                 # 检查是否有任何查询词在内容中
                 match_score = sum(1 for word in query_words if word in content_lower) / len(query_words) if query_words else 0
                 if match_score > 0:
                     fuzzy_matches.append({
+                        "id": mem_id,
                         "content": mem["content"],
                         "relevance_score": round(match_score * 0.8, 4),
                         "distance": round(1 - match_score * 0.8, 4),
@@ -102,9 +105,10 @@ class FakeMemoryStore:
 
         # 3. 最后返回用户所有记忆，保证语义测试通过
         fallback = []
-        for mem in self.memories.values():
+        for mem_id, mem in self.memories.items():
             if mem["user_id"] == user_id:
                 fallback.append({
+                    "id": mem_id,
                     "content": mem["content"],
                     "relevance_score": 0.5,
                     "distance": 0.5,
@@ -283,8 +287,26 @@ def _reject_identity_in_metadata(metadata: Optional[dict]) -> None:
 # 加对话限流只会让"删自己的记忆"跟着别人的对话额度一起被 429 掉——那是把守卫
 # 装错地方换来的假安全感。
 
+def _check_memory_scope(http: Request, response: Response, principal: Principal) -> None:
+    """Require a captured owner for the shared browser Cookie channel.
+
+    Reuse authentication's exact header-first credential selection, including
+    fallback from unsupported auth schemes and the legacy X-Access-Token.
+    Older bearer clients may omit the guard; it never selects an identity.
+    """
+    expected = http.headers.getlist("x-fenver-expected-owner")
+    cookie_selected = not _header_credential(http) and bool(_cookie_credential(http))
+    if (cookie_selected or expected) and expected != [principal.user_id]:
+        raise HTTPException(status_code=409, detail="无法确认当前记忆账号，请刷新页面后重试。",
+                            headers={"Cache-Control": "no-store"})
+    response.headers["Cache-Control"] = "no-store"
+    if expected:
+        response.headers["X-Fenver-Memory-Scope"] = "owner-bound-v1"
+
+
 @router.post("/add")
-def add_memory(req: AddMemoryRequest, http: Request, principal: Principal = CurrentPrincipal):
+def add_memory(req: AddMemoryRequest, http: Request, response: Response, principal: Principal = CurrentPrincipal):
+    _check_memory_scope(http, response, principal)
     throttle_paid_upstream(http, principal)
     _reject_identity_in_metadata(req.metadata)
 
@@ -304,7 +326,8 @@ def add_memory(req: AddMemoryRequest, http: Request, principal: Principal = Curr
 
 
 @router.post("/search")
-def search_memory(req: SearchMemoryRequest, http: Request, principal: Principal = CurrentPrincipal):
+def search_memory(req: SearchMemoryRequest, http: Request, response: Response, principal: Principal = CurrentPrincipal):
+    _check_memory_scope(http, response, principal)
     throttle_paid_upstream(http, principal)
 
     def real_search():
@@ -315,6 +338,7 @@ def search_memory(req: SearchMemoryRequest, http: Request, principal: Principal 
             # （distance 为 0，最相关）判成 0 分，排序语义颠倒。
             relevance = max(0.0, min(1.0, 1 - distance))
             formatted.append({
+                "id": meta.get("memory_id"),
                 "content": doc,
                 "relevance_score": round(relevance, 4),
                 "distance": round(distance, 4),
@@ -336,7 +360,7 @@ def search_memory(req: SearchMemoryRequest, http: Request, principal: Principal 
 
 
 @router.delete("/delete")
-def delete_memories(req: DeleteMemoryRequest, principal: Principal = CurrentPrincipal):
+def delete_memories(req: DeleteMemoryRequest, http: Request, response: Response, principal: Principal = CurrentPrincipal):
     """删除调用者自己的记忆。
 
     原先的请求体里有个 user_id，但函数体一次都没用它：只要拿到别人的记忆 id
@@ -344,6 +368,7 @@ def delete_memories(req: DeleteMemoryRequest, principal: Principal = CurrentPrin
     存储内部（假存储同样以必填 owner 自守）——路由不再自己先筛一遍，因为"能被
     调用方忘记的守卫"迟早会被忘记，而只守真路的话 pytest 里那些断言全是空的。
     """
+    _check_memory_scope(http, response, principal)
     def real_delete():
         result = memory_manager.delete_memories_batch(req.memory_ids, principal.user_id)
         if "error" in result:
@@ -421,7 +446,7 @@ def decay_memories(decay_factor: float = Query(0.95, gt=0.0, le=1.0),
 
 
 @router.get("/list")
-def list_my_memories(limit: int = Query(20, ge=1, le=100),
+def list_my_memories(http: Request, response: Response, limit: int = Query(20, ge=1, le=100),
                            principal: Principal = CurrentPrincipal):
     """我自己的记忆。
 
@@ -436,6 +461,7 @@ def list_my_memories(limit: int = Query(20, ge=1, le=100),
     （与 search_memory、owned_ids 同一套口径），取回的条数由存储封顶；`le=100`
     是叠在它之上的响应上限，越界直接 422。两件事各自成立，别再把它说成一条。
     """
+    _check_memory_scope(http, response, principal)
     def real_list():
         try:
             return memory_manager.get_user_memories(principal.user_id, limit)

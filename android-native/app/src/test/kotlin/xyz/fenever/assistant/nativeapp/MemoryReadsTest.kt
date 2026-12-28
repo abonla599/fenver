@@ -34,10 +34,12 @@ class MemoryReadsTest {
 
     @Test fun immutableReadDispatchesOriginalQueryWithExistingLimits() {
         val calls = mutableListOf<String>()
-        val repository = MemoryReadRepository({ limit ->
+        val repository = MemoryReadRepository({ scope, limit ->
+            assertEquals(a, scope)
             calls += "list:$limit"
             "list"
-        }, { query, limit ->
+        }, { scope, query, limit ->
+            assertEquals(a, scope)
             calls += "search:$query:$limit"
             "search"
         })
@@ -53,7 +55,8 @@ class MemoryReadsTest {
         val cycle = MemoryReadCycle(a)
         lateinit var delayed: Continuation<String>
         var searchCalls = 0
-        val repository = MemoryReadRepository({ "all" }, { query, limit ->
+        val repository = MemoryReadRepository({ _, _ -> "all" }, { scope, query, limit ->
+            assertEquals(a, scope)
             assertEquals("selected", query)
             assertEquals(20, limit)
             searchCalls++
@@ -77,10 +80,10 @@ class MemoryReadsTest {
         var currentScope: MemoryScopeKey? = a
         lateinit var delayed: Continuation<String>
         var calls = 0
-        val repository = MemoryReadRepository({ _ ->
+        val repository = MemoryReadRepository({ _, _ ->
             calls++
             suspendCoroutine { delayed = it }
-        }, { _, _ -> error("unexpected search") })
+        }, { _, _, _ -> error("unexpected search") })
         val read = cycle.begin("", a)!!
         val active = { cycle.current(read, currentScope) }
         val late = Run { repository.read(read, active) }
@@ -101,10 +104,10 @@ class MemoryReadsTest {
         var calls = 0
         val cycle = MemoryReadCycle(a)
         val ticket = cycle.begin("", a)!!
-        val repository = MemoryReadRepository<String>({ _ ->
+        val repository = MemoryReadRepository<String>({ _, _ ->
             calls++
             throw CancellationException("cancel")
-        }, { _, _ -> error("unexpected search") })
+        }, { _, _, _ -> error("unexpected search") })
         assertThrows(CancellationException::class.java) {
             Run { repository.read(ticket) { true } }.value()
         }
@@ -218,8 +221,8 @@ class MemoryReadsTest {
         assertNull(cache.publishList(old, listOf("stale"), a))
         val failing = cycle.begin("", a)!!
         cache.beginList(failing)
-        val repository = MemoryReadRepository<String>({ _ -> error("fake offline") },
-            { _, _ -> error("unexpected search") })
+        val repository = MemoryReadRepository<String>({ _, _ -> error("fake offline") },
+            { _, _, _ -> error("unexpected search") })
         assertThrows(IllegalStateException::class.java) {
             Run { repository.read(failing) { cycle.current(failing, a) } }.value()
         }
@@ -227,4 +230,29 @@ class MemoryReadsTest {
         assertTrue(cache.snapshot(a).loaded)
         assertEquals("1 条", cache.snapshot(a).count)
     }
+
+    @Test fun acknowledgedOrUncertainMutationRetiresWarmSnapshotAndBothReadLanes() {
+        val cache = ScopedMemoryCache<String>()
+        val cycle = MemoryReadCycle(a)
+        cache.adopt(a)
+        val warm = cache.beginList(cycle.begin("", a)!!)!!
+        cache.publishList(warm, listOf("selected", "keep"), a)
+        val old = cycle.begin("", a)!!
+        val oldList = cache.beginList(old)!!
+        val oldCount = cache.beginCount(old)!!
+        cycle.invalidate()
+        assertTrue(cache.invalidate(a))
+        assertFalse(cycle.current(old, a))
+        assertFalse(cache.snapshot(a).loaded)
+        assertTrue(cache.snapshot(a).items.isEmpty())
+        assertNull(cache.publishList(oldList, listOf("selected"), a))
+        assertFalse(cache.publishCount(oldCount, "2 条", a))
+        // A late old-scope mutation must not invalidate the new owner's cache.
+        cache.adopt(b)
+        val current = cache.beginList(MemoryReadCycle(b).begin("", b)!!)!!
+        cache.publishList(current, listOf("other"), b)
+        assertFalse(cache.invalidate(a))
+        assertEquals(listOf("other"), cache.snapshot(b).items)
+    }
+
 }

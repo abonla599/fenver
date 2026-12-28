@@ -176,8 +176,10 @@ private fun currentMemoryScope(): MemoryScopeKey? = Prefs.requestIdentity().take
 }
 
 private val memoryCache = ScopedMemoryCache<JsonObject>()
+private fun MemoryScopeKey.renewalIdentity() = RenewalIdentity(owner, server, generation)
 private val memoryReads = MemoryReadRepository<JsonElement>(
-    { limit -> Api.listMemory(limit) }, { query, topK -> Api.searchMemory(query, topK) }
+    { scope, limit -> Api.listMemory(limit, scope.renewalIdentity()) },
+    { scope, query, topK -> Api.searchMemory(query, topK, scope.renewalIdentity()) }
 )
 
 private val SET_PAGES = mapOf(
@@ -1517,16 +1519,25 @@ private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) ->
     val scope = rememberCoroutineScope()
     val reads = remember(memoryScope) { MemoryReadCycle(memoryScope) }
     DisposableEffect(reads) { onDispose { reads.dispose() } }
-    var query by remember { mutableStateOf("") }      // state.memoryQuery（已提交）
-    var qInput by remember { mutableStateOf("") }
-    var addInput by remember { mutableStateOf("") }
+    var query by remember(memoryScope) { mutableStateOf("") }      // state.memoryQuery（已提交）
+    var qInput by remember(memoryScope) { mutableStateOf("") }
+    var addInput by remember(memoryScope) { mutableStateOf("") }
     val cached = memoryCache.snapshot(memoryScope)
     var items by remember(memoryScope) { mutableStateOf(cached.items) }
     // A successful empty list is distinct from a list never loaded.
     var loading by remember(memoryScope) { mutableStateOf(!cached.loaded) }
-    var err by remember { mutableStateOf("") }
+    var err by remember(memoryScope) { mutableStateOf("") }
+    var mutating by remember(memoryScope) { mutableStateOf(false) }
 
     fun stillMounted() = reads.mounted(currentMemoryScope())
+    fun invalidateMemoryView() {
+        reads.invalidate()
+        memoryCache.invalidate(memoryScope)
+        if (stillMounted()) {
+            items = emptyList()
+            onCountChanged("")
+        }
+    }
     fun reload(backgroundWarmStart: Boolean = false) {
         // Capture the submitted query and invalidate previous reads before launching.
         val ticket = reads.begin(query, currentMemoryScope()) ?: return
@@ -1566,21 +1577,30 @@ private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) ->
     // .row #memoryAddForm（添加在前，搜索在后——index.html 就这个序）
     FormRow("让助手记住一件事，例如：我叫张三", addInput, { addInput = it }, "添加") {
         val t = addInput.trim()
-        if (t.isEmpty() || !stillMounted()) return@FormRow
+        if (t.isEmpty() || mutating || !stillMounted()) return@FormRow
+        val original = addInput
+        mutating = true
+        invalidateMemoryView()
         scope.launch {
-            if (!stillMounted()) return@launch
             try {
-                Api.addMemory(t)
-                if (stillMounted()) { addInput = ""; reload() }
+                if (!stillMounted()) return@launch
+                val ack = Api.addMemory(t, memoryScope.renewalIdentity()) as? JsonObject
+                if ((ack?.get("status") as? JsonPrimitive)?.content != "success" ||
+                    (ack?.get("memory_id") as? JsonPrimitive)?.contentOrNull.isNullOrBlank())
+                    throw ApiException(502, "添加结果未确认，请刷新后检查")
+                if (stillMounted() && addInput == original) addInput = ""
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (stillMounted()) onNote("添加记忆失败：" + (e.message ?: ""))
+            } finally {
+                invalidateMemoryView()
+                if (stillMounted()) { mutating = false; reload() }
             }
         }
     }
     FormRow("语义搜索记忆…", qInput, { qInput = it }, "搜索") {
-        query = qInput.trim(); reload()
+        if (!mutating) { query = qInput.trim(); reload() }
     }
     if (err.isNotEmpty()) {
         Text(err, fontSize = 13.sp, color = MaterialTheme.colorScheme.error,
@@ -1592,17 +1612,18 @@ private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) ->
     // - 首次失败（err 非空 && !loaded）：错误文案保留在上面的 Text(err) 行里。
     // 判据用 loading/items.isEmpty()/err.isEmpty()，不另加状态——缓存 loaded
     // 与条数无关，只有确认的未搜索清单才置真。
-    if (loading && items.isEmpty() && err.isEmpty()) {
+    if ((loading || mutating) && items.isEmpty() && err.isEmpty()) {
         Text("正在读取记忆…", fontSize = 14.sp, color = text3Color(),
             modifier = Modifier.padding(vertical = 8.dp))
     }
-    if (!loading && items.isEmpty() && err.isEmpty()) {
+    if (!loading && !mutating && items.isEmpty() && err.isEmpty()) {
         Text(if (query.isNotBlank()) "没有匹配的记忆" else "还没有记忆",
             fontSize = 14.sp, color = text3Color(),
             modifier = Modifier.padding(vertical = 8.dp))
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items.forEach { m ->
+        val shown = items
+        shown.forEach { m ->
             val content = m["content"]?.jsonPrimitive?.contentOrNull ?: ""
             val wEl = m["weight"] ?: (m["metadata"] as? JsonObject)?.get("weight")
             val weight = (wEl as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 1.0
@@ -1610,15 +1631,23 @@ private fun MemoryPage(memoryScope: MemoryScopeKey?, onCountChanged: (String) ->
                 ?: m["memory_id"]?.jsonPrimitive?.contentOrNull
             MemRow(weight, content, onDelete = {
                 if (id == null) { onNote("这条记忆没有 id，无法删除"); return@MemRow }
+                if (items !== shown || loading || mutating || !stillMounted()) return@MemRow
+                mutating = true
+                invalidateMemoryView()
                 scope.launch {
-                    if (!stillMounted()) return@launch
                     try {
-                        Api.deleteMemory(listOf(id))
-                        if (stillMounted()) reload()
+                        if (!stillMounted()) return@launch
+                        val deleted = Api.deleteMemory(listOf(id), memoryScope.renewalIdentity())
+                        if (stillMounted() && deleted == 0) onNote("本次未确认删除任何记录，请刷新后检查")
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
                         if (stillMounted()) onNote("删除失败：" + (e.message ?: ""))
+                    } finally {
+                        // Retire old cache/read receipts even if the page has closed.
+                        // A cancellation is not proof the server did not perform the write.
+                        invalidateMemoryView()
+                        if (stillMounted()) { mutating = false; reload() }
                     }
                 }
             })

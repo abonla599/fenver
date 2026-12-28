@@ -1434,11 +1434,15 @@ function isAdmin() {
 
 async function loadWho() {
   const generation = state.composerAuthGeneration;
+  const previousOwner = state.me?.user_id;
   try {
     const me = await API.me();
     if (generation !== state.composerAuthGeneration) return null;
     state.me = me;
     setStatus("");      // 认出人了：上一轮"还没登录/连不上"那句已经过期
+    // The auth generation rejects stale login probes. On the same owner,
+    // keep the memory form and list; on a changed owner, clear before rendering.
+    if (previousOwner !== me?.user_id && typeof resetMemoryView === "function") resetMemoryView();
     ensureIdentityFromMe(state.me);   // 清单还空着就先把他记进来，否则下面三行全是空转
     touchIdentity(state.me);
     // 冷启动已登录、以及切换之后都走这一条：服务端说他是谁，壳那边就按谁隔离提醒
@@ -1446,6 +1450,7 @@ async function loadWho() {
     SHELL.setOwner(state.me.user_id);
   } catch (e) {
     if (generation !== state.composerAuthGeneration) return null;
+    if (typeof resetMemoryView === "function") resetMemoryView();
     state.me = null;
     // 401/403 是"这台设备还没登录"这一种正常状态；其余（连不上、服务端没配凭据
     // 的 503）得照原样抛出去，由 boot 说成后端连接问题。
@@ -2955,6 +2960,7 @@ async function ensureSession(scope = composerScope()) {
     messageViewEpoch += 1;
     const current = composerScope();
     state.messages = [];
+    state.composerTextRoute = current;
     state.composerReady = current;
     state.composerCreate = null;
     if (typeof migrateAttachmentDraft === "function") migrateAttachmentDraft(scope, current);
@@ -3012,7 +3018,7 @@ async function switchSession(id) {
 }
 
 async function newChat() {
-  if (state.composerAuthBlocked || pref.userId !== state.me?.user_id) return;
+  if (state.composerAuthBlocked || state.composerCreate || pref.userId !== state.me?.user_id) return;
   stashComposerDraft(composerScope());
   resetMessageScope();
   retireComposerRoute();
@@ -3021,6 +3027,11 @@ async function newChat() {
   state.pending = [];
   $("attRow").innerHTML = "";
   const scope = composerScope();
+  // Explicit New Chat starts a fresh local slot, as on Android.
+  // Preserve named drafts, but never adopt an abandoned unnamed draft into
+  // this new server session. A failed create keeps the current editor for retry.
+  composerTextDrafts.delete(composerDraftKey(scope));
+  discardAttachmentDraft(scope);
   restoreComposerText(scope);
   markComposerReady(scope);
   renderMessages();
@@ -3605,23 +3616,33 @@ function sameComposerScope(scope) {
 function composerDraftKey(scope) { return JSON.stringify([scope.origin, scope.owner, scope.sid]); }
 function stashComposerDraft(scope) {
   if (!sameComposerRoute(scope)) return;
-  const text = $("input").value;
-  if (text) composerTextDrafts.set(composerDraftKey(scope), text);
-  else composerTextDrafts.delete(composerDraftKey(scope));
-  if (typeof stashAttachmentDraft === "function") stashAttachmentDraft(scope);
-  else clearPending();
+  // The localStorage session pointer may have changed in another tab before
+  // its storage event reaches us. Use the actual displayed editor route,
+  // never relabel visible text or attachments under that newer pointer.
+  const visible = state.composerTextRoute || state.composerReady;
+  if (visible && visible.owner === scope.owner && visible.origin === scope.origin &&
+      visible.authGen === scope.authGen && visible.epoch === scope.epoch) {
+    const text = $("input").value;
+    if (text) composerTextDrafts.set(composerDraftKey(visible), text);
+    else composerTextDrafts.delete(composerDraftKey(visible));
+    if (typeof stashAttachmentDraft === "function") stashAttachmentDraft(visible);
+    else clearPending();
+  } else clearPending();
+  state.composerTextRoute = null;
 }
 function restoreComposerText(scope) {
   if (!sameComposerRoute(scope)) return;
   $("input").value = composerTextDrafts.get(composerDraftKey(scope)) || "";
   composerTextDrafts.delete(composerDraftKey(scope));
+  state.composerTextRoute = scope;
   autosize($("input"));
 }
 function onComposerStorageChanged(e) {
   if ((e.key === CURRENT_KEY || e.key === ID_KEY) && pref.userId !== state.me?.user_id)
     globalThis.profileAvatar?.reset();
   if (e.key !== ID_KEY && e.key !== CURRENT_KEY) return;
-  const ready = state.composerReady;
+  if (typeof resetMemoryView === "function") resetMemoryView();
+  const ready = state.composerTextRoute || state.composerReady;
   if (!ready || sameComposerRoute(ready)) return;
   invalidateComposerAuth();
   state.messages = [];
@@ -3629,7 +3650,9 @@ function onComposerStorageChanged(e) {
   setStatus("账号或会话在另一标签页变更，请重新打开页面。",true);
 }
 function markComposerReady(scope) {
-  if (!sameComposerRoute(scope)) return false;
+  if (!sameComposerRoute(scope) ||
+      (state.composerTextRoute && !sameComposerRoute(state.composerTextRoute))) return false;
+  state.composerTextRoute = scope;
   state.composerReady = scope;
   if (sameComposerScope(scope) && typeof restoreAttachmentDraft === "function")
     restoreAttachmentDraft(scope);
@@ -3655,6 +3678,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  if (typeof resetMemoryView === "function") resetMemoryView();
   globalThis.FenverHomeDeck?.reset();
   globalThis.profileAvatar?.reset();
   state.composerAuthBlocked = true;
@@ -3662,6 +3686,7 @@ function invalidateComposerAuth() {
   resetMessageScope();
   retireComposerRoute();
   composerTextDrafts.clear();
+  state.composerTextRoute = null;
   if (typeof clearAttachmentDrafts === "function") clearAttachmentDrafts();
   else clearPending();
   $("input").value = "";
@@ -6254,21 +6279,88 @@ function emptyItem(text) {
   return li;
 }
 
+// The DOM and mutation intents are bound to the authenticated owner, origin,
+// auth generation and a unique submitted-query ticket (including A -> B -> A).
+let memoryReadTicket = null;
+let memoryMutation = null;
+function captureMemoryScope() {
+  const owner = state.me?.user_id;
+  return owner && owner === pref.userId && !state.composerAuthBlocked && !state.switching
+    ? { owner, origin: location.origin, generation: state.composerAuthGeneration || 0 } : null;
+}
+function currentMemoryScope(scope) {
+  const current = captureMemoryScope();
+  return !!scope && !!current && scope.owner === current.owner && scope.origin === current.origin &&
+    scope.generation === current.generation;
+}
+function currentMemoryRead(ticket) {
+  return memoryReadTicket === ticket && currentMemoryScope(ticket?.scope);
+}
+function resetMemoryView() {
+  memoryReadTicket = null;
+  memoryMutation = null;
+  state.memoryQuery = "";
+  for (const id of ["memoryQuery", "memoryInput"]) { const el = $(id); if (el) el.value = ""; }
+  const list = $("memoryList"), count = $("memoryVal");
+  if (list) list.innerHTML = "";
+  if (count) count.textContent = "";
+}
+async function mutateMemory(ticket, operation) {
+  if (!currentMemoryRead(ticket) || !ticket.ready || memoryMutation) return;
+  const scope = ticket.scope, mutation = {};
+  memoryMutation = mutation;
+  memoryReadTicket = null; // an older completed read cannot regain mutation rights
+  $("memoryList").innerHTML = "";
+  $("memoryVal").textContent = "";
+  const current = () => memoryMutation === mutation && currentMemoryScope(scope);
+  try {
+    await operation(scope, current);
+  } catch (e) {
+    if (current()) setStatus(e.message || "记忆操作结果未确认", true);
+  } finally {
+    if (current()) {
+      memoryMutation = null;
+      // Reload the current query even after an ambiguous receipt; never assume success.
+      loadMemories();
+    }
+  }
+}
+async function submitMemoryAdd() {
+  const ticket = memoryReadTicket, el = $("memoryInput"), original = el.value;
+  const content = original.trim();
+  if (!content) return;
+  if (!ticket || !ticket.ready || !currentMemoryRead(ticket)) {
+    setStatus("请先刷新长期记忆，确认当前账号后再添加", true);
+    return;
+  }
+  await mutateMemory(ticket, async (scope, current) => {
+    const ack = await API.addMemory(content, scope.owner);
+    if (ack?.status !== "success" || typeof ack.memory_id !== "string" || !ack.memory_id)
+      throw new Error("添加结果未确认，请刷新后检查");
+    if (current() && el.value === original) el.value = "";
+  });
+}
 async function loadMemories() {
-  const ul = $("memoryList");
+  const scope = captureMemoryScope(), ul = $("memoryList");
+  if (!scope) return;
+  // Every request has an immutable query and unique ticket; only the newest
+  // response may draw rows, update the count, or expose a delete button.
+  const query = state.memoryQuery;
+  const ticket = { scope, query, ready: false };
+  memoryReadTicket = ticket;
   ul.innerHTML = "";
   try {
-    // 20 = 后端肯给的条数上限（api.js 的 MEMORY_TOP_K_MAX，两处由测试对齐）。
-    // 以前这里发 30，后端 le=20 直接 422：搜索框永远是坏的，而看起来只是"没结果"。
-    const data = state.memoryQuery
-      ? await API.searchMemory(state.memoryQuery, 20)
-      : await API.listMemory(50);
-    const items = data.memories || data.results || [];
-    // 行上的值只在"浏览全部"时写：搜索态那个数是筛选结果，不是库存量，写进去就是骗人。
-    // listMemory 的上限是 50，正好 50 条说明后面还有，不能报成"50 条"。
-    if (!state.memoryQuery) $("memoryVal").textContent = items.length >= 50 ? "50+ 条" : `${items.length} 条`;
+    const data = query
+      ? await API.searchMemory(query, 20, scope.owner)
+      : await API.listMemory(50, scope.owner);
+    if (!currentMemoryRead(ticket)) return;
+    const items = query ? data.results : data.memories;
+    if (!Array.isArray(items)) throw new Error("记忆清单结果未确认");
+    ticket.ready = true;
+    // 搜索结果数不是库存量；只有完整清单允许写入 count。
+    if (!query) $("memoryVal").textContent = items.length >= 50 ? "50+ 条" : `${items.length} 条`;
     if (!items.length) {
-      ul.appendChild(emptyItem(state.memoryQuery ? "没有匹配的记忆" : "还没有记忆"));
+      ul.appendChild(emptyItem(query ? "没有匹配的记忆" : "还没有记忆"));
       return;
     }
     items.forEach((m) => {
@@ -6283,15 +6375,24 @@ async function loadMemories() {
       del.textContent = "×";
       del.setAttribute("aria-label", "删除这条记忆");
       del.onclick = async () => {
+        if (!currentMemoryRead(ticket)) return;
         const id = m.id || m.memory_id;
-        if (!id) { setStatus("这条记忆没有 id，无法删除", true); return; }
-        await API.deleteMemory([id]).catch((e) => setStatus("删除失败：" + e.message, true));
-        loadMemories();
+        if (typeof id !== "string" || !id) { setStatus("这条记忆没有 id，无法删除", true); return; }
+        await mutateMemory(ticket, async (scope, current) => {
+          const ack = await API.deleteMemory([id], scope.owner);
+          if (ack?.status !== "success" || ![0, 1].includes(ack.deleted_count))
+            throw new Error("删除结果未确认，请刷新后检查");
+          if (current() && ack.deleted_count === 0)
+            setStatus("本次未确认删除任何记录，请刷新后检查", true);
+        });
       };
       li.append(w, txt, del);
       ul.appendChild(li);
     });
   } catch (e) {
+    if (!currentMemoryRead(ticket)) return;
+    ticket.ready = false;
+    if (!query) $("memoryVal").textContent = "";
     ul.appendChild(emptyItem(memoryListErrorText(e)));
   }
 }
@@ -6962,10 +7063,7 @@ function bind() {
   // 预算的落点是上下文账本与模型卡，两处读写同一份 map，不再有第三份。
   $("memoryAddForm").onsubmit = async (e) => {
     e.preventDefault();
-    const el = $("memoryInput");
-    if (!el.value.trim()) return;
-    try { await API.addMemory(el.value.trim()); el.value = ""; loadMemories(); }
-    catch (err) { setStatus("添加记忆失败：" + err.message, true); }
+    await submitMemoryAdd();
   };
   $("memorySearchForm").onsubmit = (e) => {
     e.preventDefault();
@@ -7113,6 +7211,9 @@ async function restore() {
   state.composerReady = null;
   const scope = composerScope();
   if (!sameComposerRoute(scope)) return null;
+  // Text typed while the initial history request is in flight already
+  // belongs to this editor, although sends are not yet authorized.
+  if (!state.composerTextRoute) state.composerTextRoute = scope;
   if (!pref.sessionId) { state.messages = []; markComposerReady(scope); return null; }
   try {
     const full = await API.getSession(scope.sid, scope.owner);
@@ -7128,7 +7229,12 @@ async function restore() {
   } catch (e) {
     if (!sameComposerRoute(scope)) return null;
     if (e.status === 404) {
+      // A removed history cannot donate its visible draft to a replacement.
+      composerTextDrafts.delete(composerDraftKey(scope));
+      discardAttachmentDraft(scope);
+      clearPending();
       pref.sessionId = ""; state.messages = [];
+      restoreComposerText(composerScope());
       markComposerReady(composerScope()); return null;
     }
     state.composerReady = null; updateSendEnabled();

@@ -1035,16 +1035,19 @@ def chat_suggestions(request: SuggestionsRequest, http: Request,
     except ProviderError:
         return empty
 
-    def gate():
+    def check_context():
         # Recheck the legacy request as well: provider resolution may have
         # raced a newly committed message or conversation deletion.
         if current_context() != data:
-            raise HTTPException(409, "对话已变化")
+            raise contextual_suggestions.StaleContext()
+
+    def gate():
+        check_context()
         _shadow_gate(principal)
         _throttle_chat(http, principal)
 
     result = contextual_suggestions.predictor.predict(
-        owner, request.session_id, request.message_ref, data, provider, gate)
+        owner, request.session_id, request.message_ref, data, provider, gate, check_context)
     # A slow result must not reappear after deletion or a later committed turn.
     if result and current_context() == data:
         return {"suggestions": result, "source": "model"}

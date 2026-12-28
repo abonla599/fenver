@@ -22,6 +22,8 @@ internal class MemoryReadCycle(private val scope: MemoryScopeKey?) {
     fun current(ticket: MemoryReadTicket, currentScope: MemoryScopeKey?): Boolean =
         mounted(currentScope) && active === ticket && ticket.scope == scope
 
+    fun invalidate() { active = null }
+
     fun dispose() {
         mounted = false
         active = null
@@ -31,12 +33,12 @@ internal class MemoryReadCycle(private val scope: MemoryScopeKey?) {
 /** Read-only endpoint contract: list 50, search 20. No retries or writes are
  * added here. The existing Api transport remains the authentication authority. */
 internal class MemoryReadRepository<T : Any>(
-    private val listRaw: suspend (Int) -> T,
-    private val searchRaw: suspend (String, Int) -> T,
+    private val listRaw: suspend (MemoryScopeKey, Int) -> T,
+    private val searchRaw: suspend (MemoryScopeKey, String, Int) -> T,
 ) {
     suspend fun read(ticket: MemoryReadTicket, current: () -> Boolean): T? {
         if (!current()) return null
-        val result = if (ticket.query.isBlank()) listRaw(50) else searchRaw(ticket.query, 20)
+        val result = if (ticket.query.isBlank()) listRaw(ticket.scope, 50) else searchRaw(ticket.scope, ticket.query, 20)
         return result.takeIf { current() }
     }
 }
@@ -74,6 +76,18 @@ internal class ScopedMemoryCache<T : Any> {
     @Synchronized
     fun snapshot(currentScope: MemoryScopeKey?): MemoryCacheSnapshot<T> =
         if (currentScope != null && scope == currentScope) snapshot else MemoryCacheSnapshot()
+
+    /** A memory write may already have reached the server even if a later
+     * read fails or the settings page closes. Retire warm values and both
+     * in-flight read lanes, but never invalidate another identity's cache. */
+    @Synchronized
+    fun invalidate(currentScope: MemoryScopeKey): Boolean {
+        if (scope != currentScope) return false
+        snapshot = MemoryCacheSnapshot()
+        latestCount = null
+        latestList = null
+        return true
+    }
 
     @Synchronized
     fun beginCount(read: MemoryReadTicket): MemoryCacheTicket? {

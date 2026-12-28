@@ -116,9 +116,9 @@ def test_models_and_memory_refresh_run_in_parallel():
     assert "modelsRepository.read(ticket)" in model and "memoryReads.read(ticket, ::current)" in memory
     assert "memoryReads.read(" not in model and "modelsRepository.read(" not in memory
     assert 'countReads.begin("", currentMemoryScope())' in memory
-    assert "Api.listMemory(limit)" in s and "Api.searchMemory(query, topK)" in s
+    assert "Api.listMemory(limit, scope.renewalIdentity())" in s and "Api.searchMemory(query, topK, scope.renewalIdentity())" in s
     repo = _block(_memory_reads(), "internal class MemoryReadRepository")
-    assert "if (ticket.query.isBlank()) listRaw(50) else searchRaw(ticket.query, 20)" in repo
+    assert "if (ticket.query.isBlank()) listRaw(ticket.scope, 50) else searchRaw(ticket.scope, ticket.query, 20)" in repo
 
 
 def test_memory_page_has_no_blank_loading_first_frame():
@@ -438,3 +438,22 @@ def test_providers_page_uses_loaded_bit_not_empty_heuristic():
     assert "var catalog by remember(providerScope) { mutableStateOf(cached) }" in s
     assert "val cached = providerCache.snapshot(providerScope)" in s
     assert "mutableStateOf(shared.isNotEmpty()" not in s
+
+
+def test_memory_mutations_use_captured_identity_and_retire_warm_values():
+    api = _code(NATIVE / "Api.kt")
+    for name in ("addMemory", "listMemory", "searchMemory", "deleteMemory"):
+        # All four memory operations must hand the original page identity to
+        # call(), which rejects a different token/account/server/generation.
+        start = api.index("internal suspend fun " + name + "(")
+        end = api.find("\n    internal suspend fun ", start + 1)
+        if end < 0:
+            end = api.index("suspend fun getSchedule(", start)
+        assert "expectedIdentity = identity" in api[start:end]
+    page = _block(_settings(), "private fun MemoryPage(")
+    assert "Api.deleteMemory(listOf(id), memoryScope.renewalIdentity())" in page
+    assert "Api.addMemory(t, memoryScope.renewalIdentity())" in page
+    assert "reads.invalidate()" in page and "memoryCache.invalidate(memoryScope)" in page
+    assert "if (stillMounted() && deleted == 0)" in page
+    for field in ("query", "qInput", "addInput", "err"):
+        assert f"var {field} by remember(memoryScope)" in page

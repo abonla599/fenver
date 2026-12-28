@@ -146,10 +146,10 @@ def test_memory_list_shape_matches_frontend(enforced):
 # 上一轮就真这么绕过去了（一个被忽略的前导形参留在 api.js 里，把没接完的线
 # 藏成了"看起来已经接完"）。所以断的是形参表本身，名字对不上就红。
 MEMORY_WRAPPERS = {
-    "addMemory": ["content"],
-    "listMemory": ["limit"],
-    "searchMemory": ["query", "topK"],
-    "deleteMemory": ["memoryIds"],
+    "addMemory": ["content", "expectedOwner"],
+    "listMemory": ["limit", "expectedOwner"],
+    "searchMemory": ["query", "topK", "expectedOwner"],
+    "deleteMemory": ["memoryIds", "expectedOwner"],
 }
 
 IDENTITY_TOKENS = ("userid", "user_id", "uid", "owner", "principal", "legacy")
@@ -170,13 +170,9 @@ def _call_args(src: str, name: str) -> list:
     return out
 
 
-def test_memory_wrappers_take_no_identity_parameter():
-    """记忆接口的身份只来自令牌，前端函数也就不能收身份参数。
-
-    后端已经不读请求里的 user_id（见 memory_router 的请求模型），这条钉的是另
-    一半：前端别再把它发出去，更别留一个"被忽略的前导身份形参"——那既骗人，
-    又让调用点看起来已经接完。
-    """
+def test_memory_wrappers_take_expected_owner_guard_only():
+    """归属只来自凭据；唯一额外参数是已认证账号的 expected-owner 前置核对，
+    防止另一个标签页替换 Cookie 后误读/误写。不能选择请求体中的身份。"""
     src = _js("api.js")
     for name, expected in MEMORY_WRAPPERS.items():
         declared = _wrapper_params(src, name)
@@ -184,8 +180,8 @@ def test_memory_wrappers_take_no_identity_parameter():
     assert "_legacyId" not in src, "历史兼容形参必须随调用点一起清掉，不能留"
 
 
-def test_app_js_passes_no_identity_into_memory_calls():
-    """app.js 不再把本机随机标识当身份传给任何记忆调用。"""
+def test_app_js_passes_captured_scope_into_memory_calls():
+    """每次操作绑定捕获的认证身份；业务参数仍不携带目标用户。"""
     api_src = _js("api.js")
     app_src = _js()
 
@@ -196,9 +192,9 @@ def test_app_js_passes_no_identity_into_memory_calls():
         total += len(calls)
         for args in calls:
             assert args, f"API.{name}() 一个参数都不传，等于把 limit/query 丢了"
-            assert len(args) <= len(declared), \
-                f"API.{name} 只收 {len(declared)} 个参数（{declared}），实参却是 {args}"
-            for a in args:
+            assert len(args) == len(declared) and args[-1] == "scope.owner", \
+                f"API.{name} 必须携带已捕获的账号前置条件（{declared}），实参却是 {args}"
+            for a in args[:-1]:
                 lowered = a.lower()
                 assert not any(t in lowered for t in IDENTITY_TOKENS), \
                     f"API.{name} 仍在传身份参数: {a}"
@@ -3727,6 +3723,8 @@ const state = { messages: [], sessions: [], providers: [], me: { role: "user",us
 const pref = { sessionId: SC.sessionId || "", provider: "p1", userId: "fixture-owner" };
 const location = {origin:"https://fixture.invalid"};
 const updateSendEnabled = ()=>{};
+const composerTextDrafts = new Map(), editor = {value:""};
+const $ = ()=>editor, autosize=()=>{}, discardAttachmentDraft=()=>{}, clearPending=()=>{};
 let messageViewEpoch = 0;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function beat(tag, ms, failStatus) {
@@ -3833,6 +3831,7 @@ def _run_boot_js(scenario: dict) -> dict:
                         ("hydrateImageUrls", "messageScope", "sameMessageScope", "historyWriteSignature",
                          "rememberHistoryRevision", "messageMeta", "isServerEvent",
                          "composerScope", "sameComposerRoute", "sameComposerScope", "markComposerReady",
+                         "composerDraftKey", "restoreComposerText",
                          "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")

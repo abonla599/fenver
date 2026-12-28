@@ -146,6 +146,9 @@ class TrustedFixture(unittest.TestCase):
             ("adb", "-s", serial, "emu", "avd", "name"): "fenver_ci_api34\nOK",
             ("adb", "-s", serial, "shell", "getprop", "ro.kernel.qemu"): "1",
             ("adb", "-s", serial, "shell", "getprop", "ro.build.version.sdk"): "34",
+            ("adb", "-s", serial, "shell", "id", "-u"): "2000",
+            ("adb", "-s", serial, "shell", "getenforce"): "Enforcing",
+            ("adb", "-s", serial, "shell", "getprop", "ro.boot.verifiedbootstate"): "yellow",
             ("adb", "-s", serial, "shell", "am", "get-current-user"): "0",
             ("adb", "-s", serial, "shell", "pm", "path", trusted.rejection.PACKAGE): "package:" + apk,
             ("adb", "-s", serial, "shell", "sha256sum", apk): digest + "  " + apk,
@@ -157,16 +160,26 @@ class TrustedFixture(unittest.TestCase):
                 patch.object(trusted, "command", side_effect=lambda *args: outputs[args]) as runner:
             trusted.preflight(serial, digest, self.bundle)
             self.assertEqual(runner.call_args_list[-1].args, ("adb", "-s", serial, "shell", "sha256sum", cert))
+            with patch.dict(outputs, {("adb", "-s", serial, "shell", "getprop", "ro.boot.verifiedbootstate"): "green"}):
+                trusted.preflight(serial, digest, self.bundle)
             for key, wrong in [(("adb", "-s", serial, "shell", "sha256sum", cert), "b" * 64 + "  " + cert),
                                (("adb", "-s", serial, "shell", "sha256sum", apk), "b" * 64 + "  " + apk),
                                (("adb", "-s", serial, "emu", "avd", "name"), "other\nOK"),
                                (("adb", "devices"), "List of devices attached\n" + serial + "\tdevice\nphone\tdevice"),
-                               (("adb", "-s", serial, "reverse", "--list"), "preexisting mapping")]:
+                               (("adb", "-s", serial, "reverse", "--list"), "preexisting mapping"),
+                               (("adb", "-s", serial, "shell", "id", "-u"), "0"),
+                               (("adb", "-s", serial, "shell", "getenforce"), "Permissive"),
+                               (("adb", "-s", serial, "shell", "getenforce"), ""),
+                               (("adb", "-s", serial, "shell", "getprop", "ro.boot.verifiedbootstate"), "orange"),
+                               (("adb", "-s", serial, "shell", "getprop", "ro.boot.verifiedbootstate"), "red"),
+                               (("adb", "-s", serial, "shell", "getprop", "ro.boot.verifiedbootstate"), "")]:
                 with self.subTest(key=key), patch.dict(outputs, {key: wrong}):
-                    with patch.object(trusted, "drive_maestro") as drive:
+                    with patch.object(trusted, "drive_maestro") as drive, \
+                            patch.object(trusted, "running_fixture", side_effect=AssertionError("fixture must not start")) as server:
                         with self.assertRaises(RuntimeError):
                             trusted.run_acceptance(serial, digest, self.bundle)
                         drive.assert_not_called()
+                        server.assert_not_called()
             self.assertTrue(all(c.args in outputs for c in runner.call_args_list))
 
     def test_acceptance_cleanup_on_failed_driver(self):
