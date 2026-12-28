@@ -49,7 +49,7 @@ permissions:
 jobs:
   scope:
     # The isolated code85 branch never enters the privileged legacy jobs.
-    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate'
+    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate' && github.ref != 'refs/tags/v0.45.0'
     runs-on: ubuntu-24.04
     outputs:
       server_only: ${{ steps.read.outputs.server_only }}
@@ -758,3 +758,47 @@ jobs:
             candidate-output/fenver-0.45.0.apk.sha256
           retention-days: 3
           if-no-files-found: error
+
+  code85_check:
+    if: github.event_name == 'push' && github.repository == 'abonla599/fenver' && github.ref == 'refs/tags/v0.45.0' && github.event.created == true && !github.event.deleted && !github.event.forced
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: check exact code85 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V045_APPROVAL: ${{ vars.V045_APPROVAL }}
+        run: python3 tools/promote_v045_candidate.py check
+
+  code85_publish:
+    if: github.event_name == 'push' && github.repository == 'abonla599/fenver' && github.ref == 'refs/tags/v0.45.0' && github.event.created == true && !github.event.deleted && !github.event.forced
+    needs: code85_check
+    environment: fenver-v045-production
+    concurrency:
+      group: fenver-code85-publication
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: publish exact code85 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V045_APPROVAL: ${{ vars.V045_APPROVAL }}
+          V045_ACCEPTED_COMMIT: ${{ vars.V045_ACCEPTED_COMMIT }}
+        run: python3 tools/promote_v045_candidate.py publish
