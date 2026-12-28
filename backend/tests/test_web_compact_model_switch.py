@@ -56,6 +56,7 @@ def test_model_switch_real_browser(tmp_path, engine):
          "supports_vision":True, "supports_thinking":True, "thinking_status":"verified", "thinking_levels":["均衡","深入"], "thinking_default":"均衡", "max_context_k":64, "priced":False, "can_edit":True},
         {"id":"p3", "name":"停用模型", "shared":False, "usable":False, "reason":"缺少配置", "can_edit":True},
     ]
+    extras = [{**models[0], "id":f"extra{i}", "name":f"候选模型{i}"} for i in range(16)]
     with pw.sync_playwright() as p:
         bt = getattr(p, engine)
         executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE") or bt.executable_path)
@@ -63,7 +64,8 @@ def test_model_switch_real_browser(tmp_path, engine):
             unavailable("browser executable missing")
         browser = bt.launch(executable_path=str(executable), headless=True)
         try:
-            for width, height in ((320,568),(719,889),(1440,900)):
+            for width, height, long_list in ((320,568,False),(719,889,False),(1440,900,False),
+                                             (320,568,True),(1440,900,True)):
                 context = browser.new_context(viewport={"width":width,"height":height}, service_workers="block", reduced_motion="reduce", **({"is_mobile":True,"has_touch":True} if width < 860 else {}))
                 saved_sessions, writes, unexpected, reads = [], [], [], []
                 def route_handler(route):
@@ -94,7 +96,7 @@ def test_model_switch_real_browser(tmp_path, engine):
                     elif path=="/v1/auth/avatar":
                         route.fulfill(headers={"X-Fenver-Avatar-Owner":"fixture-owner"},json={"preset_id":"moon","editable":True,"custom":False,"revision":"r-"+"a"*32}); return
                     elif path=="/v1/models":
-                        data={"models":models,"default":"p1","presets":{}}
+                        data={"models":models + extras if long_list else models,"default":"p1","presets":{}}
                     elif path=="/v1/me/providers" and req.method=="GET":
                         data={"shared":[],"mine":[{**models[1],"label":models[1]["name"],"base_url":"https://model.invalid/v1","has_key":True,"api_key_masked":"*","is_default":False,"thinking_profile":"none"}],"presets":{}}
                     elif path=="/v1/me/providers/default" and req.method=="POST":
@@ -124,7 +126,9 @@ def test_model_switch_real_browser(tmp_path, engine):
                 menu_rect=menu.bounding_box(); chip_rect=chip.bounding_box()
                 assert menu_rect["x"] >= 0 and menu_rect["x"]+menu_rect["width"] <= width+1
                 assert chip_rect["y"]+chip_rect["height"] <= menu_rect["y"]+1
-                assert menu_rect["height"] <= height*.8, menu_rect
+                if not long_list:
+                    assert menu_rect["height"] <= height*.8, menu_rect
+                assert menu_rect["y"] + menu_rect["height"] <= height, menu_rect
                 assert page.evaluate("document.documentElement.scrollWidth") <= width+1
                 pw.expect(page.locator("#modelDetail")).to_be_hidden()
                 assert page.get_by_text("模型管理",exact=True).count()==0
@@ -132,7 +136,7 @@ def test_model_switch_real_browser(tmp_path, engine):
                 assert reads.count("/v1/me/providers")==initial_reads, "quick list fetched full provider record"
                 unavailable_row=menu.get_by_role("button",name=re.compile("停用模型"))
                 pw.expect(unavailable_row).to_be_disabled()
-                page.screenshot(path=str(tmp_path/f"fenver-model-compact-{engine}-{width}.png"))
+                page.screenshot(path=str(tmp_path/f"fenver-model-compact-{engine}-{width}-{len(models) + (len(extras) if long_list else 0)}.png"))
                 # Shared user's advanced controls are discoverable, but ability edit isn't.
                 menu.get_by_role("button",name="高级选项：deepseek-flash").click()
                 pw.expect(page.locator("#modelDetail")).to_be_visible()
@@ -162,12 +166,29 @@ def test_model_switch_real_browser(tmp_path, engine):
                 page.locator("#modelDetail").get_by_role("button",name="编辑模型能力").click()
                 pw.expect(page.locator("#modelDetail").get_by_role("button",name="保存能力")).to_be_enabled()
                 assert reads.count("/v1/me/providers")==max(initial_reads,1)
-                page.screenshot(path=str(tmp_path/f"fenver-model-advanced-{engine}-{width}.png"))
+                page.screenshot(path=str(tmp_path/f"fenver-model-advanced-{engine}-{width}-{len(models) + (len(extras) if long_list else 0)}.png"))
                 page.keyboard.press("Escape")
                 pw.expect(menu).to_be_hidden()
                 chip.click()
                 pw.expect(page.locator("#modelDetail")).to_be_hidden()
                 pw.expect(page.locator("#modelList")).to_be_visible()
+                if long_list:
+                    last = menu.get_by_role("button", name="高级选项：候选模型15")
+                    pw.expect(last).to_have_text("高级")
+                    last.scroll_into_view_if_needed()
+                    if width < 860:
+                        last.tap()
+                    else:
+                        last.click()
+                    back = menu.get_by_role("button", name="返回模型选择")
+                    pw.expect(back).to_be_in_viewport(ratio=0.99)
+                    page.keyboard.press("Enter")
+                    pw.expect(last).to_be_focused()
+                    pw.expect(last).to_be_in_viewport(ratio=0.99)
+                    page.keyboard.press("Escape")
+                    pw.expect(menu).to_be_hidden()
+                    chip.click()
+                    pw.expect(menu.locator(".mm-row-main.current")).to_be_in_viewport(ratio=0.99)
                 assert not unexpected, unexpected
                 assert writes[len(baseline):]==[("POST","/v1/me/providers/default",{"provider_id":"p2"})]
                 context.close()

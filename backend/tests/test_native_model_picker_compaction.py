@@ -37,3 +37,9 @@ def test_advanced_edit_permission_is_not_widened():
     assert '共享模型配置只读' in ADVANCED
     assert '设为这条' not in ADVANCED
     assert '价格未定' in ADVANCED and '倍率未知' in ADVANCED
+
+
+def test_current_model_visible_first_and_clamp_details_only_in_advanced():
+    assert 'models.sortedByDescending { it.id == currentId }' in PICKER
+    assert 'card.clampTo' not in PICKER and '历史预算' not in PICKER
+    assert 'budgetClampNote(item.name, card.clampFrom, card.clampTo)' in ADVANCED
