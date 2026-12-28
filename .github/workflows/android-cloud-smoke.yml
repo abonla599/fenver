@@ -1,0 +1,84 @@
+name: Android isolated cloud emulator smoke
+
+# Candidate QA only; never sign, publish, register, or access production.
+# Restrict the automatic run to the independently reviewed smoke branch.
+on:
+  push:
+    branches:
+      - dev/v046-hosted-smoke
+
+permissions:
+  contents: read
+
+jobs:
+  staging-gate-emulator:
+    if: github.event_name == 'push' && github.event.repository.private == false && github.ref == 'refs/heads/dev/v046-hosted-smoke'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        with:
+          gradle-version: "8.7"
+      - name: Build staging-only APK and record provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD HEAD^{tree}
+          gradle -p android-native --no-daemon -PfenverStagingOrigin=https://127.0.0.1:18443 assembleStaging
+          sha256sum android-native/app/build/outputs/apk/staging/app-staging.apk
+      - name: Prepare Android 14 AVD and pinned Maestro
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          # Only the disposable standard hosted runner's virtual KVM device.
+          sudo chmod a+rw /dev/kvm
+          # The hosted runner's QEMU loader requires libpulse.so.0 even
+          # with -no-audio. Use only Ubuntu's signed package repositories.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
+          dpkg-query -W libpulse0
+          image='system-images;android-34;default;x86_64'
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$sdk/sdkmanager" --install emulator "$image"
+          cat "$ANDROID_HOME/system-images/android-34/default/x86_64/source.properties"
+          if ! "$ANDROID_HOME/emulator/emulator" -version; then
+            # Report the actual unresolved loader dependencies, not guesses.
+            ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" || true
+            exit 1
+          fi
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/fenver-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk/avdmanager" create avd --name fenver_ci_api34 --package "$image" --device pixel_2
+          curl --fail --location --retry 2 --connect-timeout 15 --max-time 180 \
+            https://github.com/mobile-dev-inc/Maestro/releases/download/cli-2.14.0/maestro.zip \
+            -o "$RUNNER_TEMP/maestro.zip"
+          echo "8ec4d45b57d8fe1cabac5063fba93fe8badd1b0768a01918be2c192b28b96500  $RUNNER_TEMP/maestro.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/maestro.zip" -d "$RUNNER_TEMP"
+          export MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true MAESTRO_DISABLE_UPDATE_CHECK=true
+          test "$("$RUNNER_TEMP/maestro/bin/maestro" --version)" = 2.14.0
+      - name: Cold-start and rejection/retry smoke (loopback-only isolated namespace)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only loopback exists inside this namespace. Fail rather than run
+          # the APK or test driver with internet routes if isolation fails.
+          # Use the normal unprivileged user; pass no CI credentials
+          # to the emulator, ADB server, Maestro, or synthetic fixture.
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i \
+              HOME="$2" PATH="$3" JAVA_HOME="$4" ANDROID_HOME="$5" \
+              ANDROID_SDK_ROOT="$5" ANDROID_AVD_HOME="$6" CI=true \
+              bash "$7"
+          ' _ "$(id -un)" "$RUNNER_TEMP/fenver-home" \
+            "$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$RUNNER_TEMP/maestro/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$JAVA_HOME" "$ANDROID_HOME" "$RUNNER_TEMP/fenver-avd" \
+            "android-native/tests/staging-smoke/run-hosted.sh"

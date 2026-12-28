@@ -60,6 +60,22 @@ def test_attachment_transport_and_picker_bind_original_scope():
     assert '.header("Authorization", "Bearer " + token)' in transport
     assert "Request.Builder().url(server.trimEnd('/') + path)" in transport
 
+def test_attachment_body_rechecks_lease_before_each_bounded_write():
+    transport = (NATIVE / "AttachmentTransport.kt").read_text()
+    # Revocation can happen after request dispatch as well as during a large
+    # body. A failed response check alone cannot undo bytes already written.
+    assert "ATTACHMENT_WRITE_CHUNK_BYTES = 64L * 1024" in transport
+    assert "AttachmentScopeChanged : IOException()" in transport
+    body = transport.split("override fun writeTo(", 1)[1].split("override fun isOneShot", 1)[0]
+    assert body.index("ensureCurrent()") < body.index("ForwardingSink(sink)")
+    chunks = body.split("while (remaining > 0)", 1)[1].split("override fun flush()", 1)[0]
+    assert chunks.index("ensureCurrent()") < chunks.index("super.write(source, next)")
+    assert "minOf(remaining, ATTACHMENT_WRITE_CHUNK_BYTES)" in chunks
+    assert "payload.writeTo(guarded)" in body
+    assert body.index("ensureCurrent()", body.index("payload.writeTo(guarded)")) < body.index("guarded.emit()")
+    assert "guarded.close(" not in body
+
+
 def test_attachment_draft_owner_and_transport_cap_match_server_contract():
     chat = (NATIVE / "ui/ChatUi.kt").read_text()
     book = (NATIVE / "ui/ConversationDraftBook.kt").read_text()

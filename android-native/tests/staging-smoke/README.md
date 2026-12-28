@@ -45,5 +45,22 @@ Maestro 本地驱动会安装辅助包、重启测试应用并拒绝权限。保
 脚本只放行 2.14.0，旧版和混合版本输出均拒绝。
 
 在仓库根目录执行 `python -m pytest backend/tests/test_android_staging_smoke_host.py -q -s`。
-现有 backend/tests 全量收集会调用同一包装器。六项主机测试只用本地回环和模拟命令，
-禁止启动外部 CLI，不要求安装 Maestro 或 Android SDK。
+现有 backend/tests 全量收集会调用同一包装器。主机测试只用本地回环和模拟设备命令，
+不调用真实 ADB 或 Maestro。命名空间守卫用例需要 Linux 和 Bash。
+
+## GitHub 托管模拟器验收
+
+仅向公开仓库的 `dev/v046-hosted-smoke` 分支推送时触发
+`android-cloud-smoke.yml`。不在 main、标签或 PR 上运行。
+标准 Ubuntu 24.04 runner 使用 JDK 17、Gradle 8.7、API 34 AOSP x86_64 和 KVM。
+构建仅限上述回环来源的 staging APK，记录提交、tree 和 APK SHA-256。
+Maestro 2.14.0 下载后须按上方摘要校验。准备工具与依赖需要联网。
+
+- 启动 ADB 前必须完成独立网络命名空间、空环境白名单及回环检查。
+  缺少 KVM、出现其他网卡或默认路由、无法读取路由时均须失败。
+- 全新模拟器拒绝应用权限。冷启动后展示独立测试版和回环地址。
+  两次点击均须经历验证中、TLS 失败和可重试状态，夹具恰好观察到两次握手。
+- 运行时不向外联网，不使用正式凭据、真实媒体、模型或第三方测试服务。
+  不覆盖真机、可信 TLS 成功、登录聊天或签名升级。结果只适用于日志中的提交。
+- 在仓库根执行 `python -m pytest -q backend/tests/test_android_staging_smoke_host.py`
+  检查工作流约束和主机守卫。该命令使用模拟设备命令，不能替代托管模拟器验收。

@@ -2819,15 +2819,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             "打开「语音帮助」检查权限，或试系统语音输入")
     }
     // 引擎连接失败时展示候选切换入口，多次连续失败可轮换候选；权限问题与引擎异常分别处理。
-    voice.engine = remember(ctx) {
+    // Keep the selected engine in screen state, not a frozen startup snapshot.
+    // Recomposition (including a newly scoped recorder) must not restore an old choice.
+    var selectedVoiceEngine by remember(ctx) {
         val p = Prefs.voiceEnginePkg; val c = Prefs.voiceEngineCls
-        if (p.isNotEmpty() && c.isNotEmpty()) ComponentName(p, c) else null
+        mutableStateOf(if (p.isNotEmpty() && c.isNotEmpty()) ComponentName(p, c) else null)
     }
+    voice.engine = selectedVoiceEngine
     fun applyEngine(info: SpeechServiceInfo?) {
         Prefs.voiceEnginePkg = info?.pkg.orEmpty()
         Prefs.voiceEngineCls = info?.cls.orEmpty()
-        voice.engine = info?.cls?.takeIf { it.isNotEmpty() }
+        selectedVoiceEngine = info?.cls?.takeIf { it.isNotEmpty() }
             ?.let { ComponentName(info.pkg, it) }
+        voice.engine = selectedVoiceEngine
         pressSlot.consume()
         voice.destroy()   // 拆掉旧 binder：下次长按重绑新引擎
         engineDeadStreak = 0
