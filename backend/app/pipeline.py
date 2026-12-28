@@ -146,6 +146,7 @@ class ChatPipeline:
         否则无法知道该给哪些记忆加权。
         """
         used_ids = []
+        self._stored_context_opted_out = signals.skip_stored_context(query)
 
         # 时间锚点排在最前，且走 _append_system：前端带着 persona 来时那条就是
         # messages[0]，这里既不许插出第二条 system，也不许把人家那段盖掉或挪到它前面。
@@ -155,6 +156,14 @@ class ChatPipeline:
         # 环境锚点紧跟日期：它和记忆/偏好一样是"附加说明"，不许挤掉日期那句的
         # 首位（test_today_context 锁的就是首段必须是"今天是 …"）。
         self._append_system(messages, _env_line())
+
+        # 此轮用户明确拒绝持久个性化检索：在任何存储/嵌入调用之前截断，
+        # 保留会话历史、显式 persona 与环境锚点；不代表删除已有记录。
+        if self._stored_context_opted_out:
+            self._append_system(
+                messages, "本轮未自动检索或注入长期记忆和历史偏好；也不会自动新增记忆。"
+                "未删除已有记忆，也不改变当前会话历史或显式角色设定。")
+            return messages, used_ids
 
         try:
             if self.memory is not None:
@@ -347,7 +356,9 @@ class ChatPipeline:
         说过的话，不是关于这个人的事实；会话历史里本来就有全文，把它截 100 字塞进
         向量库只制造检索噪声。
         """
-        if self.memory is None:
+        # 自动保存的去重本身也会检索已有记忆，故明确拒绝读取时不自动新增。
+        if (self.memory is None or getattr(self, "_stored_context_opted_out", False)
+                or signals.skip_stored_context(user_input)):
             return
         signal = signals.classify(user_input)
         if signal is None:

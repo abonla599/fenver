@@ -79,6 +79,53 @@ _FORGET = re.compile(
 )
 
 
+# Explicit, current-turn retrieval opt-out is distinct from saving/deletion.
+# Match commands, not arbitrary discussion of memory. Both persistent context
+# sources are fenced: a derived preference can expose the same personal facts.
+_READ_ZH_PREFIX = (
+    r"(?:^|[。！？!?；;，,\n\r])\s*"
+    r"(?:(?:本轮|这一轮|这次|本次|此次|当前轮次|当前这轮|这轮|本回合)\s*)?"
+    r"(?:请\s*)?"
+)
+_READ_ZH_TARGET = (
+    r"(?:(?:我的|用户的)?(?:长期记忆|历史记忆|以前的记忆|已保存的记忆|记忆库|"
+    r"历史偏好|已保存的偏好|过去的偏好|过去偏好|偏好摘要)|我的记忆)"
+)
+_READ_ZH_VERB = r"(?:读取|使用|参考|检索|调用|查询|访问|调取|利用|引入|注入|加载|依赖|基于|结合|遵循|依据|根据|用)"
+_READ_ZH_NEG = r"(?:不要|别|不用|不必|无需|不需要|请勿|勿)\s*(?:你\s*)?(?:再\s*)?(?:自动\s*)?"
+_NO_READ_ZH = re.compile(
+    _READ_ZH_PREFIX + r"(?:"
+    + _READ_ZH_NEG + _READ_ZH_VERB + r"\s*" + _READ_ZH_TARGET
+    + r"|(?:忽略|跳过)\s*" + _READ_ZH_TARGET
+    + r"|" + _READ_ZH_NEG + r"从\s*" + _READ_ZH_TARGET + r"(?:中|里)?\s*" + _READ_ZH_VERB
+    + r"|" + _READ_ZH_NEG + r"(?:把|将)\s*" + _READ_ZH_TARGET + r"\s*(?:注入|引入|加载|加入|带入)"
+    + r")"
+)
+_READ_EN_PREFIX = r"(?:^|[.,;!?\n\r])\s*(?:please\s+)?"
+_READ_EN_TARGET = (
+    r"(?:my\s+(?:(?:long[- ]term|stored|saved|historical|past)\s+)?memor(?:y|ies)"
+    r"|(?:my\s+)?(?:long[- ]term|stored|saved|historical|past)\s+(?:memor(?:y|ies)|preferences?))\b"
+)
+_READ_EN_VERB = r"(?:use|read|consult|retrieve|access|look\s+up|reference|load|refer\s+to|apply)"
+_NO_READ_EN = re.compile(
+    _READ_EN_PREFIX + r"(?:"
+    r"(?:(?:do\s+not|don['’]t|never)\s+|I\s+(?:do\s+not|don['’]t)\s+want\s+you\s+to\s+)"
+    + _READ_EN_VERB + r"\s+(?:from\s+)?" + _READ_EN_TARGET
+    + r"|(?:ignore|skip)\s+" + _READ_EN_TARGET
+    + r"|(?:answer|respond)(?:\s+(?:this|me|the\s+question))?\s+without\s+(?:using|reading|consulting)\s+"
+    + _READ_EN_TARGET + r")", re.I,
+)
+
+
+def skip_stored_context(text: str) -> bool:
+    """Recognize explicit retrieval opt-out; not deletion, history or save-only intent.
+
+    A deliberately bounded local rule, not a general semantic classifier or a
+    durable privacy setting. No model/embedding call or stored data is needed.
+    """
+    return bool(text and (_NO_READ_ZH.search(text) or _NO_READ_EN.search(text)))
+
+
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n\r]+")
 _NOTHING_BUT_NOISE = re.compile(
     r"[\s。．.，,、：:；;！!？?…·—~_\-「」『』“”\"‘’'()（）【】\[\]《》<>]+"
