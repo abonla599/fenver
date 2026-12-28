@@ -90,13 +90,19 @@ def _write_manifest(path, version=VERSION, sha=None, apk_bytes=b"fake apk bytes"
     if sha is None:
         sha = hashlib.sha256(apk_bytes).hexdigest()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({
+    payload = json.dumps({
         "version": version,
         "apk_name": "fenver-%s.apk" % version,
         "sha256": sha,
         "size": len(apk_bytes),
         "url": "https://ai.fenever.xyz/site/android.apk",
-    }), encoding="utf-8")
+    })
+    path.write_text(payload, encoding="utf-8")
+    # Future installer gates require two matching local announcements, even
+    # when the Android-only release leaves the server build unchanged.
+    seed = path.parent.parent / "backend" / "app" / "web" / "site" / "version.json"
+    seed.parent.mkdir(parents=True, exist_ok=True)
+    seed.write_text(payload, encoding="utf-8")
     return sha
 
 
@@ -116,7 +122,20 @@ def android_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "fetch_build", lambda url, timeout: (SERVER_BUILD, "ok"))
     monkeypatch.setattr(mod, "check_leak_quarantine",
                         lambda root_: (True, "ok", "stubbed：本用例只测第 3/5 关"))
-    return {"mod": mod, "root": root, "manifest": manifest, "apk_dir": apk_dir}
+    # Scope tests use synthetic APK bytes. Stub only the independent live
+    # distribution boundary, not the new local seed/runtime equality check.
+    # test_public_apk.py exercises signature, redirect and full bytes for real.
+    import public_apk
+    observed = []
+
+    def fixture_public(tag, seed, timeout):
+        assert tag == TAG
+        assert seed == json.loads(manifest.read_text(encoding="utf-8"))
+        observed.append(tag)
+
+    monkeypatch.setattr(public_apk, "verify_public_distribution", fixture_public)
+    return {"mod": mod, "root": root, "manifest": manifest, "apk_dir": apk_dir,
+            "public_calls": observed}
 
 
 def _run_gate(android_gate):
@@ -141,7 +160,23 @@ def test_android_only_with_complete_materials_passes_gate3(android_gate, capsys)
         "豁免没有留痕：%s" % out)
     assert "live-build-mismatch" not in out
     assert "apk-materials=ok" in out, "第 5 关没有真跑物料核：%s" % out
+    assert "public-apk=ok" in out and android_gate["public_calls"] == [TAG]
     assert "verdict=PASS" in out
+
+
+def test_android_only_runtime_and_seed_disagree_blocks_before_public_probe(android_gate, capsys):
+    apk = android_gate["apk_dir"] / (VERSION + ".apk")
+    apk.write_bytes(b"fake apk bytes")
+    _write_manifest(android_gate["manifest"])
+    seed_path = Path(android_gate["mod"].seed_manifest_path(str(android_gate["root"])))
+    seed = json.loads(seed_path.read_text(encoding="utf-8"))
+    seed["sha256"] = "0" * 64
+    seed_path.write_text(json.dumps(seed), encoding="utf-8")
+    assert _run_gate(android_gate) != 0
+    out = capsys.readouterr().out
+    assert "live-build=waived-scope" in out and "apk-materials=ok" in out
+    assert "public-apk: local runtime differs from signed seed" in out
+    assert "verdict=PASS" not in out and not android_gate["public_calls"]
 
 
 def test_android_only_without_announcement_is_refused(android_gate, capsys):

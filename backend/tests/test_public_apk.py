@@ -18,6 +18,7 @@ from tests.conftest import peer_client
 @pytest.mark.parametrize("fault", [
     None, "static", "runtime", "signature", "legacy", "size", "fixed", "pinned",
     "wrong-target", "cached-hop", "truncated", "extra", "partial", "redirect", "offline", "bad-seed",
+    "local-runtime",
 ])
 def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
@@ -40,10 +41,13 @@ def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
     if fault == "bad-seed":
         seed["size"] += 1
     manifest = tmp_path / "version.json"
-    manifest.write_text(json.dumps(seed))
+    seed_path = tmp_path / "seed.json"
+    seed_path.write_text(json.dumps(seed))
+    manifest.write_text(json.dumps(dict(seed, changelog="different-release-copy")
+                                   if fault == "local-runtime" else seed))
     monkeypatch.setenv("RELEASE_MANIFEST_PATH", str(manifest))
     monkeypatch.setenv("APK_CACHE_DIR", str(tmp_path / "apk"))
-    monkeypatch.setattr(gate, "seed_manifest_path", lambda root: str(manifest))
+    monkeypatch.setattr(gate, "seed_manifest_path", lambda root: str(seed_path))
     monkeypatch.setattr(gate, "note_scope_value", lambda *args: ("installer", None))
     monkeypatch.setattr(gate, "release_note_exists", lambda *args: True)
     monkeypatch.setattr(gate, "fetch_build", lambda *args: (tag, ""))
@@ -109,6 +113,8 @@ def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
         output = capsys.readouterr().out
         if fault:
             assert code != 0 and "verdict=BLOCK reason=public-apk" in output, output
+            if fault == "local-runtime":
+                assert "local runtime differs from signed seed" in output and not seen
         else:
             assert code == 0 and "public-apk=ok" in output, output
             assert seen == ["/site/version.json", "/v1/update/info", public.WEBSITE, public.FIXED,
