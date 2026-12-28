@@ -40,11 +40,20 @@ jobs:
           test -c /dev/kvm
           # Only the disposable standard hosted runner's virtual KVM device.
           sudo chmod a+rw /dev/kvm
+          # The hosted runner's QEMU loader requires libpulse.so.0 even
+          # with -no-audio. Use only Ubuntu's signed package repositories.
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
+          dpkg-query -W libpulse0
           image='system-images;android-34;default;x86_64'
           sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
           "$sdk/sdkmanager" --install emulator "$image"
           cat "$ANDROID_HOME/system-images/android-34/default/x86_64/source.properties"
-          "$ANDROID_HOME/emulator/emulator" -version
+          if ! "$ANDROID_HOME/emulator/emulator" -version; then
+            # Report the actual unresolved loader dependencies, not guesses.
+            ldd "$ANDROID_HOME/emulator/qemu/linux-x86_64/qemu-system-x86_64" || true
+            exit 1
+          fi
           export ANDROID_AVD_HOME="$RUNNER_TEMP/fenver-avd"
           mkdir -p "$ANDROID_AVD_HOME"
           printf 'no\n' | "$sdk/avdmanager" create avd --name fenver_ci_api34 --package "$image" --device pixel_2
