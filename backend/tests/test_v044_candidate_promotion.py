@@ -105,8 +105,29 @@ def test_paired_release_disallows_waivers_redirects_and_abbreviations(monkeypatc
     assert failure.value.code != 0
 
 
+def _historical_gate_fixture(monkeypatch, tmp_path):
+    # The historical gate must still execute against the exact code84 identity
+    # even after the live development tree moves to a later candidate.
+    gradle = tmp_path / "android-native/app/build.gradle"
+    gradle.parent.mkdir(parents=True)
+    gradle.write_text(VALID, encoding="utf-8")
+    monkeypatch.setattr(gate, "ROOT", tmp_path)
+
+
+def test_historical_gate_rejects_next_installer_identity_before_any_waiver(monkeypatch, tmp_path):
+    _historical_gate_fixture(monkeypatch, tmp_path)
+    (tmp_path / "android-native/app/build.gradle").write_text(
+        'versionName "0.45.0"\nversionCode 85\n', encoding="utf-8")
+    monkeypatch.setattr(base_gate, "main", lambda *a: pytest.fail("historical identity bypass"))
+    monkeypatch.setattr(gate, "check_v044_candidate_materials",
+                        lambda *a: pytest.fail("candidate checked before historical identity"))
+    assert gate.main(["--pre-build"]) == 1
+    assert gate.main(["--check-local"]) == 1
+
+
 @pytest.mark.parametrize("mode, runtime", [("--pre-build", False), ("--check-local", True)])
-def test_exact_candidate_precedes_unchanged_base_gate(monkeypatch, mode, runtime):
+def test_exact_candidate_precedes_unchanged_base_gate(monkeypatch, tmp_path, mode, runtime):
+    _historical_gate_fixture(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(base_gate, "note_scope_value", lambda *a: ("installer", None))
     monkeypatch.setattr(base_gate, "check_build_provenance",
@@ -124,7 +145,8 @@ def test_exact_candidate_precedes_unchanged_base_gate(monkeypatch, mode, runtime
 
 
 @pytest.mark.parametrize("phase", ["scope", "provenance", "candidate", "base"])
-def test_failed_paired_check_cannot_be_waived(monkeypatch, phase):
+def test_failed_paired_check_cannot_be_waived(monkeypatch, tmp_path, phase):
+    _historical_gate_fixture(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(base_gate, "note_scope_value",
                         lambda *a: ("android-only" if phase == "scope" else "installer", None))
