@@ -415,18 +415,20 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     if (!card) return; // Old cached markup never enables a new write path.
     const target = followupTarget(state.taskDetail, false);
     const accepting = followupTarget(state.taskDetail);
+    let prior = null;
     if (target) {
       for (const entry of state.taskFollowupIntents.values()) {
         if (!sameFollowupTarget(entry.target, target)) continue;
         const confirmed = followupReadback(state.taskDetail, target, entry.body);
         if (confirmed) entry.state = confirmed;
+        // 重开详情时优先提醒未确认的提交，否则显示最近一次补充的回执。
+        if (prior?.state !== "unknown") prior = entry;
       }
     }
     const draft = state.taskFollowupDraft;
     const same = !!draft && sameFollowupTarget(draft.lease.target, target) && followupCurrent(draft.lease);
     const attempt = same && draft.selected && state.taskFollowupIntents.get(followupKey(target, draft.selected.ref));
     const uncertain = attempt?.state === "unknown";
-    const prior = target && [...state.taskFollowupIntents.values()].find(row => sameFollowupTarget(row.target,target));
     card.classList.toggle("hidden", !target || (!accepting && !uncertain && !attempt && !prior));
     $("taskFollowupLoad").disabled = !accepting || !!state.taskFollowupBusy;
     $("taskFollowupChoice").classList.toggle("hidden", !same || !draft.rows.length);

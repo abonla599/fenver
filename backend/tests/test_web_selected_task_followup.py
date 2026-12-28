@@ -209,3 +209,25 @@ def test_http_scoped_task_header_and_mailbox_no_extra_model_charge(
         assert len(charges) == baseline # followup admission itself is not a paid upstream call
     finally:
         release.set()
+
+
+def test_reopened_detail_keeps_unconfirmed_followup_visible_until_readback():
+    run_task_js("""
+const second="77777777-7777-4777-8777-777777777777", secondRequest="88888888-8888-4888-8888-888888888888";
+messages.push({...messages[0],message_ref:second,content:"第二条补充"});
+await load();
+await center.submitTaskFollowup();
+crypto.randomUUID=()=>secondRequest;
+$("taskFollowupSelect").value=second;
+center.chooseTaskFollowup();
+API.addTaskFollowup=async(tid,owner,body)=>{writes.push([tid,owner,body]);throw Error("network")};
+await center.submitTaskFollowup();
+assert.match($("taskFollowupNotice").textContent,/尚未确认。只核对/);
+await center.openTaskDetail(id);
+assert.equal($("taskFollowupPreview").textContent,"");
+assert.match($("taskFollowupNotice").textContent,/未确认.*不要重复发送/);
+detail.steering.followups=[{request_id:secondRequest,message_ref:second,status:"included",replayed:false}];
+await center.openTaskDetail(id,true);
+assert.match($("taskFollowupNotice").textContent,/纳入一次模型输入/);
+assert.equal(writes.length,2);
+""")
