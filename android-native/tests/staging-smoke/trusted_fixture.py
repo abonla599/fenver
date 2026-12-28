@@ -104,7 +104,16 @@ def check_bundle(directory: Path) -> ssl.SSLContext:
 
 class Scenario:
     """In-memory state; callers only pass fixed synthetic text and generated credentials."""
-    def __init__(self):
+    def __init__(self, *, slot=None, shared_session_id=False):
+        if (slot not in (None, "a", "b") or type(shared_session_id) is not bool
+                or (shared_session_id and slot is None)):
+            raise ValueError("invalid synthetic account slot")
+        self.slot = slot
+        suffix = "-" + slot if slot else ""
+        self.owner = OWNER + suffix
+        self.session = SESSION if shared_session_id else SESSION + suffix
+        self.prompt = PROMPT + (" " + slot.upper() if slot else "")
+        self.reply = REPLY + (" " + slot.upper() if slot else "")
         self.username = "hostedqa" + secrets.token_hex(5)
         self.password = secrets.token_hex(20)
         self.token = secrets.token_hex(32)
@@ -124,14 +133,14 @@ class Scenario:
         return status, {"detail": "fixture refused request"}, {}
 
     def summary(self):
-        return dict(session_id=SESSION, title=PROMPT, model=MODEL, created_at=TIMESTAMP)
+        return dict(session_id=self.session, title=self.prompt, model=MODEL, created_at=TIMESTAMP)
 
     def rows(self):
         if not self.counts["stream"]:
             return []
         return [
-            dict(role="user", content=PROMPT, message_ref=self.user_ref, created_at=TIMESTAMP),
-            dict(role="assistant", content=REPLY, message_ref=self.answer_ref,
+            dict(role="user", content=self.prompt, message_ref=self.user_ref, created_at=TIMESTAMP),
+            dict(role="assistant", content=self.reply, message_ref=self.answer_ref,
                  message_id=self.message_id, model=MODEL, created_at=TIMESTAMP),
         ]
 
@@ -154,12 +163,12 @@ class Scenario:
                 if payload != {"username": self.username, "password": self.password}:
                     return self.deny(401)
                 self.counts["login"] += 1
-                return 200, {"token": self.token, "user_id": OWNER, "username": self.username, "role": "user"}, {}
+                return 200, {"token": self.token, "user_id": self.owner, "username": self.username, "role": "user"}, {}
             if not self.counts["login"] or not hmac.compare_digest(authorization or "", "Bearer " + self.token):
                 return self.deny(401)
             if method == "GET":
                 if path == "/v1/auth/me":
-                    return 200, dict(user_id=OWNER, username=self.username, role="user"), {}
+                    return 200, dict(user_id=self.owner, username=self.username, role="user"), {}
                 if path == "/v1/auth/avatar":
                     return 200, dict(preset_id="sprout", custom=False, revision="p-sprout", editable=True), {}
                 if path == "/v1/models":
@@ -171,7 +180,7 @@ class Scenario:
                     return 200, {"tasks": []}, {}
                 if path == "/v1/sessions":
                     return 200, {"sessions": [self.summary()] if self.counts["create"] else []}, {}
-                if path == "/v1/sessions/" + SESSION and self.counts["create"]:
+                if path == "/v1/sessions/" + self.session and self.counts["create"]:
                     rows = self.rows()
                     if rows:
                         self.counts["canonical"] += 1
@@ -190,19 +199,19 @@ class Scenario:
                 return 200, {**self.summary(), "messages": []}, {}
             if method == "POST" and path == "/v1/chat/stream":
                 # Deliberately one exact ordinary turn, no attachments, tools, or replay.
-                expected = {"session_id": SESSION, "provider": MODEL, "model": MODEL,
-                            "messages": [{"role": "user", "content": PROMPT}], "attachments": []}
+                expected = {"session_id": self.session, "provider": MODEL, "model": MODEL,
+                            "messages": [{"role": "user", "content": self.prompt}], "attachments": []}
                 if not self.counts["create"] or payload != expected or cursor is not None:
                     return self.deny(400)
                 if self.counts["stream"]:
                     return self.deny(409)
                 self.counts["stream"] += 1
-                pivot = len(REPLY) // 2
+                pivot = len(self.reply) // 2
                 frames = [
                     dict(type="start", model=MODEL, message_id=self.message_id, user_message_ref=self.user_ref),
-                    dict(type="content", text=REPLY[:pivot]),
-                    dict(type="content", text=REPLY[pivot:]),
-                    dict(type="done", full_text=REPLY, message_id=self.message_id,
+                    dict(type="content", text=self.reply[:pivot]),
+                    dict(type="content", text=self.reply[pivot:]),
+                    dict(type="done", full_text=self.reply, message_id=self.message_id,
                          model=MODEL, status="completed", resumable=True),
                 ]
                 raw = b"".join(
@@ -212,6 +221,71 @@ class Scenario:
                 )
                 return 200, raw, {"Content-Type": "text/event-stream"}
             return self.deny(404)
+
+
+class DualScenario:
+    """Host-only two synthetic owners with strict A -> B -> A read evidence.
+
+    Keep the original one-user acceptance entry point unchanged. Both users
+    get independent state machines, generated credentials and unique messages.
+    This fixture is not evidence that Android has actually switched accounts.
+    """
+
+    def __init__(self, *, shared_session_id=False):
+        self.accounts = (Scenario(slot="a", shared_session_id=shared_session_id),
+                         Scenario(slot="b", shared_session_id=shared_session_id))
+        self.lock = threading.RLock()
+        self.counts = Counter()
+        self.identity_path = []
+        self.canonical_path = []
+        if len({a.token for a in self.accounts}) != 2 or len({a.username for a in self.accounts}) != 2:
+            raise RuntimeError("synthetic credential collision")
+
+    @staticmethod
+    def _note(path, slot):
+        if not path or path[-1] != slot:
+            path.append(slot)
+
+    def deny(self, status):
+        self.counts["denied"] += 1
+        return status, {"detail": "fixture refused request"}, {}
+
+    def complete(self):
+        with self.lock:
+            return (self.counts["denied"] == 0
+                    and all(account.complete() for account in self.accounts)
+                    and self.identity_path == ["a", "b", "a"]
+                    and self.canonical_path == ["a", "b", "a"])
+
+    def request(self, method, path, authorization, payload, cursor=None):
+        with self.lock:
+            if method == "GET" and path == "/health" and authorization is None:
+                results = [account.request(method, path, None, payload, cursor) for account in self.accounts]
+                if any(result[0] != 200 for result in results):
+                    return self.deny(400)
+                self.counts["health"] += 1
+                return 200, {"status": "ok"}, {}
+            if method == "POST" and path == "/v1/auth/login":
+                if authorization is not None or not self.counts["health"]:
+                    return self.deny(403)
+                if not isinstance(payload, dict) or set(payload) != {"username", "password"}:
+                    return self.deny(401)
+                relevant = [account for account in self.accounts if payload["username"] == account.username]
+            elif isinstance(authorization, str) and authorization.isascii():
+                relevant = [account for account in self.accounts
+                            if hmac.compare_digest(authorization, "Bearer " + account.token)]
+            else:
+                relevant = []
+            if len(relevant) != 1:
+                return self.deny(401)
+            account, = relevant
+            status, body, headers = account.request(method, path, authorization, payload, cursor)
+            if status == 200 and method == "GET":
+                if path == "/v1/auth/me":
+                    self._note(self.identity_path, account.slot)
+                if path == "/v1/sessions/" + account.session and body.get("messages"):
+                    self._note(self.canonical_path, account.slot)
+            return status, body, headers
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -256,9 +330,12 @@ class Handler(BaseHTTPRequestHandler):
 class TLSServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, context: ssl.SSLContext):
+    def __init__(self, context: ssl.SSLContext, *, multi_account=False, shared_session_id=False):
+        if (type(multi_account) is not bool or type(shared_session_id) is not bool
+                or (shared_session_id and not multi_account)):
+            raise ValueError("invalid synthetic fixture mode")
         self.context = context
-        self.scenario = Scenario()
+        self.scenario = DualScenario(shared_session_id=shared_session_id) if multi_account else Scenario()
         super().__init__(("127.0.0.1", 0), Handler)
 
     def get_request(self):
@@ -276,8 +353,9 @@ class TLSServer(ThreadingHTTPServer):
 
 
 @contextmanager
-def running_fixture(directory: Path):
-    with TLSServer(check_bundle(directory)) as server:
+def running_fixture(directory: Path, *, multi_account=False, shared_session_id=False):
+    with TLSServer(check_bundle(directory), multi_account=multi_account,
+                   shared_session_id=shared_session_id) as server:
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:

@@ -215,6 +215,138 @@ class TrustedFixture(unittest.TestCase):
         self.assertNotIn("fenever.xyz", flow)
 
 
+
+    def _dual_login(self, server, ctx, account):
+        code, _, raw = self.request(server, ctx, "POST", "/v1/auth/login",
+                                    {"username": account.username, "password": account.password})
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["user_id"], account.owner)
+        return body["token"]
+
+    def _dual_identity(self, server, ctx, token, account):
+        code, _, raw = self.request(server, ctx, "GET", "/v1/auth/me", token=token)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["user_id"], account.owner)
+
+    def _dual_history(self, server, ctx, token, account):
+        code, _, raw = self.request(server, ctx, "GET", "/v1/sessions/" + account.session, token=token)
+        self.assertEqual(code, 200)
+        body = json.loads(raw)
+        self.assertEqual(body["session_id"], account.session)
+        rows = body["messages"]
+        self.assertEqual([(r["role"], r["content"]) for r in rows],
+                         [("user", account.prompt), ("assistant", account.reply)])
+        return rows
+
+    def _dual_turn(self, server, ctx, token, account):
+        self.assertEqual(self.request(server, ctx, "GET", "/v1/models", token=token)[0], 200)
+        code, _, raw = self.request(server, ctx, "GET", "/v1/sessions", token=token)
+        self.assertEqual((code, json.loads(raw)["sessions"]), (200, []))
+        code, _, raw = self.request(server, ctx, "POST", "/v1/sessions?model=" + trusted.MODEL, token=token)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw)["session_id"], account.session)
+        payload = {"session_id": account.session, "provider": trusted.MODEL, "model": trusted.MODEL,
+                   "messages": [{"role": "user", "content": account.prompt}], "attachments": []}
+        code, _, raw = self.request(server, ctx, "POST", "/v1/chat/stream", payload, token)
+        self.assertEqual(code, 200)
+        frames = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: ")]
+        self.assertEqual("".join(f["text"] for f in frames[1:-1]), account.reply)
+        return payload, self._dual_history(server, ctx, token, account)
+
+    def test_dual_account_real_tls_switch_and_canonical_revisit(self):
+        ctx = ssl.create_default_context(cafile=str(self.bundle / "ca.pem"))
+        with trusted.running_fixture(self.bundle, multi_account=True) as server:
+            fixture = server.scenario
+            a, b = fixture.accounts
+            self.assertNotEqual(a.owner, b.owner)
+            self.assertNotEqual(a.session, b.session)
+            self.assertEqual(self.request(server, ctx, "GET", "/health")[0], 200)
+            ta = self._dual_login(server, ctx, a)
+            self._dual_identity(server, ctx, ta, a)
+            _, first_a = self._dual_turn(server, ctx, ta, a)
+            tb = self._dual_login(server, ctx, b)
+            self.assertNotEqual(ta, tb)
+            self._dual_identity(server, ctx, tb, b)
+            _, first_b = self._dual_turn(server, ctx, tb, b)
+            self.assertFalse(fixture.complete(), "two logins alone do not prove returning to account A")
+            self.assertNotEqual(first_a, first_b)
+            self._dual_identity(server, ctx, ta, a)
+            self.assertEqual(self._dual_history(server, ctx, ta, a), first_a)
+            self.assertTrue(fixture.complete())
+            self.assertEqual(a.counts["stream"], 1)
+            self.assertEqual(b.counts["stream"], 1)
+
+    def test_dual_account_rejects_cross_owner_read_and_write(self):
+        ctx = ssl.create_default_context(cafile=str(self.bundle / "ca.pem"))
+        with trusted.running_fixture(self.bundle, multi_account=True) as server:
+            fixture = server.scenario
+            a, b = fixture.accounts
+            self.request(server, ctx, "GET", "/health")
+            ta = self._dual_login(server, ctx, a)
+            self._dual_identity(server, ctx, ta, a)
+            payload_a, first_a = self._dual_turn(server, ctx, ta, a)
+            tb = self._dual_login(server, ctx, b)
+            self._dual_identity(server, ctx, tb, b)
+            self.assertEqual(self.request(server, ctx, "GET", "/v1/models", token=tb)[0], 200)
+            self.assertEqual(self.request(server, ctx, "POST", "/v1/sessions?model=" + trusted.MODEL, token=tb)[0], 200)
+            for method, path, body in [
+                ("GET", "/v1/sessions/" + a.session, None),
+                ("POST", "/v1/chat/stream", payload_a),
+                ("PUT", "/v1/sessions/" + a.session + "/messages", {"messages": []}),
+            ]:
+                code, _, raw = self.request(server, ctx, method, path, body, tb)
+                self.assertGreaterEqual(code, 400)
+                self.assertNotIn(a.prompt, raw.decode())
+                self.assertNotIn(a.reply, raw.decode())
+                self.assertNotIn(a.session, raw.decode())
+            code, _, raw = self.request(server, ctx, "GET", "/v1/sessions", token=tb)
+            self.assertEqual(code, 200)
+            self.assertEqual([row["session_id"] for row in json.loads(raw)["sessions"]], [b.session])
+            self.assertEqual(self._dual_history(server, ctx, ta, a), first_a)
+            self.assertEqual((a.counts["stream"], b.counts["stream"]), (1, 0))
+            self.assertFalse(fixture.complete())
+
+
+
+    def test_dual_account_wrong_credentials_and_unissued_token(self):
+        ctx = ssl.create_default_context(cafile=str(self.bundle / "ca.pem"))
+        with trusted.running_fixture(self.bundle, multi_account=True) as server:
+            fixture = server.scenario
+            a, b = fixture.accounts
+            self.request(server, ctx, "GET", "/health")
+            self.assertEqual(self.request(server, ctx, "GET", "/v1/auth/me", token=b.token)[0], 401)
+            self.assertEqual(self.request(server, ctx, "POST", "/v1/auth/login",
+                                          {"username": a.username, "password": b.password})[0], 401)
+            ta = self._dual_login(server, ctx, a)
+            self.assertEqual(self.request(server, ctx, "POST", "/v1/auth/login",
+                                          {"username": b.username, "password": b.password}, token=ta)[0], 403)
+            self.assertEqual(self.request(server, ctx, "GET", "/v1/sessions", token="not-issued")[0], 401)
+            self.assertEqual(b.counts["login"], 0)
+            self.assertFalse(fixture.complete())
+
+
+
+    def test_dual_account_same_session_id_keeps_owner_scoped_rows(self):
+        ctx = ssl.create_default_context(cafile=str(self.bundle / "ca.pem"))
+        with trusted.running_fixture(self.bundle, multi_account=True, shared_session_id=True) as server:
+            fixture = server.scenario
+            a, b = fixture.accounts
+            self.assertEqual(a.session, b.session)
+            self.assertNotEqual(a.owner, b.owner)
+            self.request(server, ctx, "GET", "/health")
+            ta = self._dual_login(server, ctx, a)
+            self._dual_identity(server, ctx, ta, a)
+            _, rows_a = self._dual_turn(server, ctx, ta, a)
+            tb = self._dual_login(server, ctx, b)
+            self._dual_identity(server, ctx, tb, b)
+            _, rows_b = self._dual_turn(server, ctx, tb, b)
+            self.assertNotEqual(rows_a, rows_b)
+            self._dual_identity(server, ctx, ta, a)
+            self.assertEqual(self._dual_history(server, ctx, ta, a), rows_a)
+            self.assertTrue(fixture.complete())
+
+
 class TrustGuard(unittest.TestCase):
     def test_requires_host_isolation_before_adb(self):
         with patch.dict(trusted.os.environ, {"CI": "true"}, clear=True), \
