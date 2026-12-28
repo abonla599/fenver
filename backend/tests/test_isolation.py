@@ -1096,6 +1096,7 @@ def test_feedback_cannot_be_steered_at_another_users_memories(client, enforced, 
 
     sid = client.post("/v1/sessions", headers=intruder).json()["session_id"]
     planted = client.put(f"/v1/sessions/{sid}/messages", headers=intruder, json={
+        "base_revision": client.get(f"/v1/sessions/{sid}", headers=intruder).headers["X-Fenver-History-Revision"],
         "messages": [{"role": "assistant", "content": "伪造的一轮",
                       "message_id": "planted-1", "memory_ids": [victim_id, own_id]}]})
     assert planted.status_code == 200, planted.text

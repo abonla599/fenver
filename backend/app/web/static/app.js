@@ -2961,6 +2961,8 @@ async function switchSession(id) {
     renderSessions();
     renderQueueStrip();
     syncPersonaChip();
+    if (full.historyRevisionRequired && !full.historyRevision)
+      showHistoryVersionWarning();
   } catch (e) {
     if (!sameComposerRoute(scope)) return;
     state.composerReady = null;
@@ -3237,6 +3239,10 @@ function invalidateComposerAuth() {
   updateSendEnabled();
 }
 let historyWriteReceipt = null;
+function showHistoryVersionWarning() {
+  state.historyVersionWarning = "未能确认历史版本，暂时无法编辑或删除消息。请重新打开会话，若仍无效请刷新页面。";
+  setStatus(state.historyVersionWarning, true);
+}
 const answeredEditDrafts = new Map(); // in-memory drafts, keyed by owner/session/message
 // The token belongs to this exact owner/session/view and visible history, never just the session id.
 function historyWriteSignature(list) {
@@ -3386,6 +3392,8 @@ function clearReplyDraft() {
 function resetMessageScope() {
   if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;
+  if (state.historyVersionWarning && $("statusHint")?.textContent === state.historyVersionWarning) setStatus("");
+  state.historyVersionWarning = null;
   historyWriteReceipt = null;
   closeMessageMenu();
   clearReplyDraft();
@@ -6186,6 +6194,7 @@ async function restore() {
     await hydrateImageUrls(rows.flatMap(m => m.attachments || []));
     if (!sameComposerRoute(scope) || state.messages !== rows) return null;
     markComposerReady(scope);
+    if (full.historyRevisionRequired && !full.historyRevision) return { historyWarningRows: rows };
   } catch (e) {
     if (!sameComposerRoute(scope)) return null;
     if (e.status === 404) {
@@ -6236,7 +6245,9 @@ async function loadServerData() {
       scope.owner !== state.me?.user_id || scope.epoch !== messageViewEpoch ||
       scope.authGen !== (state.composerAuthGeneration || 0)) return;
   const lost = history.status === "fulfilled" ? history.value : null;
-  if (lost && !needsAuth(lost)) setStatus("会话加载失败：" + lost.message, true);
+  if (lost?.historyWarningRows) {
+    if (lost.historyWarningRows === state.messages) showHistoryVersionWarning();
+  } else if (lost && !needsAuth(lost)) setStatus("会话加载失败：" + lost.message, true);
   const first = [models, sessions, history].find((r) => r.status === "rejected");
   if (first) throw first.reason;
   if (!pref.sessionId && currentProvider() && state.composerReady) await ensureSession(composerScope());

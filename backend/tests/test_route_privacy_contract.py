@@ -242,7 +242,8 @@ def test_private_record_sentinels_are_invisible_to_other_user_and_admin(client, 
     upload_id = None
     try:
         assert client.put(f"/v1/sessions/{sid}/messages", headers=owner,
-                          json={"messages": [{"role": "user", "content": secrets["session"]}]}).status_code == 200
+                          json={"messages": [{"role": "user", "content": secrets["session"]}],
+                                "base_revision": client.get(f"/v1/sessions/{sid}", headers=owner).headers["X-Fenver-History-Revision"]}).status_code == 200
         up = client.post("/v1/uploads", headers=owner,
                          files={"file": ("secret.txt", secrets["upload"].encode(), "text/plain")})
         assert up.status_code == 200, up.text

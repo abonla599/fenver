@@ -58,8 +58,8 @@ def check_no_write(store, sid, client, payload, status, monkeypatch, **kwargs):
     return response
 
 
-@pytest.mark.parametrize("value", [None, "", "0"])
-def test_default_off_preserves_old_contract(tmp_path, monkeypatch, value):
+@pytest.mark.parametrize("value", [None, "", "1"])
+def test_default_and_explicit_on_require_revision(tmp_path, monkeypatch, value):
     if value is None:
         monkeypatch.delenv(HISTORY_POLICY_ENV, raising=False)
     else:
@@ -69,15 +69,18 @@ def test_default_off_preserves_old_contract(tmp_path, monkeypatch, value):
     with build_client(store) as client:
         path = f"/v1/sessions/{sid}"
         response = client.get(path)
-        assert POLICY not in response.headers
+        assert response.headers[POLICY] == "revision-required"
         assert response.headers[REVISION]
-        assert client.put(path + "/messages", json={"messages": [
-            {"role": "user", "content": "legacy append"}]}).status_code == 200
-        assert client.get(path).json()["messages"][0]["content"] == "legacy append"
+        rows = [{"role": "user", "content": "intentional append"}]
+        check_no_write(store, sid, client, {"messages": rows}, 409, monkeypatch)
+        assert client.put(path + "/messages", json={"messages": rows,
+            "base_revision": response.headers[REVISION]}).status_code == 200
+        assert client.get(path).json()["messages"][0]["content"] == "intentional append"
 
 
-def test_invalid_deployment_switch_does_not_silently_disable(tmp_path, monkeypatch):
-    monkeypatch.setenv(HISTORY_POLICY_ENV, "true")
+@pytest.mark.parametrize("value", ["0", "true"])
+def test_invalid_or_unsafe_deployment_switch_does_not_silently_disable(tmp_path, monkeypatch, value):
+    monkeypatch.setenv(HISTORY_POLICY_ENV, value)
     store = SessionStore(str(tmp_path / "sessions.json"))
     with pytest.raises(ValueError, match=HISTORY_POLICY_ENV):
         SessionRoutes(lambda: store)

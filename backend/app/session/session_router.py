@@ -10,7 +10,7 @@ import os
 from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.authz import CurrentPrincipal, Principal
 from app.core.limits import MAX_SESSION_MESSAGES
@@ -20,6 +20,9 @@ from app.session.session_store import (REACTION_EMOJI, SessionLimitError, Sessio
 
 
 class SessionMessagesRequest(BaseModel):
+    # Reject unknown fields in an unversioned ACK without changing the
+    # versioned mutation request shape.
+    model_config = ConfigDict(extra="allow")
     # 整份回写与单次聊天不是一个量：前端每次发消息都回写整份历史，500 条是
     # "会话还能正常存回去"的上限，不是"一次对话能带多少轮"。
     messages: List[Dict[str, Any]] = Field(default_factory=list,
@@ -39,17 +42,16 @@ HISTORY_POLICY_ENV = "FENVER_HISTORY_REVISION_REQUIRED"
 
 
 def _revision_required() -> bool:
-    """Opt-in startup gate, not a client-controlled flag.
+    """0.44 requires revision protection; never re-enable blind replacement.
 
-    Enable only after all deployed clients refresh revisions before edits,
-    stop legacy post-stream PUTs, and handle conflicts without resend.
-    Default/0 preserves the legacy contract; invalid configuration is an
-    explicit startup error, not a silent downgrade.
+    Missing/empty or explicit 1 all enforce protection. A stale explicit
+    opt-out from an earlier deployment must fail at startup rather than
+    silently reintroduce a cross-client history-loss path.
     """
-    value = os.getenv(HISTORY_POLICY_ENV, "0")
-    if value not in ("", "0", "1"):
-        raise ValueError(f"{HISTORY_POLICY_ENV} 必须为 0 或 1")
-    return value == "1"
+    value = os.getenv(HISTORY_POLICY_ENV, "1")
+    if value not in ("", "1"):
+        raise ValueError(f"{HISTORY_POLICY_ENV} 必须为 1；0.44 不允许关闭历史修订保护")
+    return True
 
 
 class SessionRoutes:
@@ -128,16 +130,20 @@ class SessionRoutes:
             return {"status": "deleted", "session_id": session_id}
         raise HTTPException(status_code=404, detail="会话不存在")
 
-    def replace_session_messages(self, session_id: str, req: SessionMessagesRequest,
+    def replace_session_messages(self, session_id: str, req: SessionMessagesRequest, http: Request,
                                  principal: Principal = CurrentPrincipal):
         """整体替换会话消息，使前端编辑/删除/重新生成后的视图与后端一致。"""
         try:
             store = self._get_store()
+            self._check_expected_owner(http, principal)
+            # A missing array is never an intentional clear, even with a valid
+            # revision. Only an explicitly provided [] may clear history.
+            if "messages" not in req.model_fields_set:
+                raise SessionMessageConflict("历史未修改，请重新打开会话，勿重复发送。")
             if req.base_revision is None:
-                if self._revision_required:
-                    replaced = store.confirm_legacy_snapshot(session_id, principal.user_id, req.messages)
-                else:
-                    replaced = store.replace(session_id, principal.user_id, req.messages)
+                if req.model_extra or http.query_params:
+                    raise SessionMessageConflict("历史未修改，请升级客户端并重新打开会话，勿重复发送。")
+                replaced = store.confirm_legacy_snapshot(session_id, principal.user_id, req.messages)
             else:
                 replaced = store.replace(session_id, principal.user_id, req.messages,
                                          base_revision=req.base_revision)

@@ -132,7 +132,8 @@ def test_session_replacement_accepts_the_history_cap_and_refuses_one_more(client
     """整份回写的上限是 500，不是单次聊天的 50：长会话每次发消息都整份回写。"""
     sid = client.post("/v1/sessions").json()["session_id"]
     messages = [{"role": "user", "content": "m"} for _ in range(MAX_SESSION_MESSAGES)]
-    at_cap = client.put(f"/v1/sessions/{sid}/messages", json={"messages": messages})
+    at_cap = client.put(f"/v1/sessions/{sid}/messages", json={"messages": messages,
+        "base_revision": client.get(f"/v1/sessions/{sid}").headers["X-Fenver-History-Revision"]})
     assert at_cap.status_code == 200, at_cap.text
     assert at_cap.json()["count"] == MAX_SESSION_MESSAGES
     over = client.put(f"/v1/sessions/{sid}/messages",
@@ -156,7 +157,8 @@ def test_a_store_level_session_limit_maps_to_422_not_404(client, monkeypatch):
     monkeypatch.setattr(main_module.sessions_store, "replace", boom)
     sid = client.post("/v1/sessions").json()["session_id"]
     res = client.put(f"/v1/sessions/{sid}/messages",
-                     json={"messages": [{"role": "user", "content": "m"}]})
+                     json={"messages": [{"role": "user", "content": "m"}],
+                           "base_revision": client.get(f"/v1/sessions/{sid}").headers["X-Fenver-History-Revision"]})
     assert res.status_code == 422, res.text
 
 

@@ -525,7 +525,8 @@ def test_regenerate_style_second_ask_is_a_real_paid_call(client, real_stream,
     assert res1.status_code == 200, res1.text
     rows = _session_rows(client, sid)
     keep = [{"role": m["role"], "content": m["content"]} for m in rows if m["role"] == "user"]
-    rep = client.put(f"/v1/sessions/{sid}/messages", headers=BOOT, json={"messages": keep})
+    rep = client.put(f"/v1/sessions/{sid}/messages", headers=BOOT, json={"messages": keep,
+        "base_revision": client.get(f"/v1/sessions/{sid}", headers=BOOT).headers["X-Fenver-History-Revision"]})
     assert rep.status_code == 200, rep.text
 
     res2 = client.post("/v1/chat/stream", headers=BOOT, json=body)

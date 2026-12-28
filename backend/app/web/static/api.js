@@ -418,6 +418,13 @@ const API = (() => {
     NetMinder.ok();
     noteSessionExpiry(res);
     sessionTick();                       // 续期在后台发生，不占这一请求的时间
+    if (historyWrite) {
+      // Only the session router's completed replacement acknowledges this edit.
+      const ack = res.status === 200 ? await res.json() : null;
+      if (ack?.status !== "updated" || ack.count !== body.messages.length)
+        throw Object.assign(new Error("历史写入未确认"), { status: 502 });
+      return ack;
+    }
     if (historyRead) {
       const data = await res.json();
       const revision = res.headers?.get("X-Fenver-History-Revision");
@@ -431,7 +438,8 @@ const API = (() => {
         res.headers?.get("X-Fenver-User-Edit-Stream") === "plain-text-edit-sse-v1";
       const currentChatStream = res.status === 200 && historyRevision &&
         res.headers?.get("X-Fenver-Current-Chat-Text-Stream") === "current-chat-text-sse-v1";
-      return { ...data, historyRevision, regenerationStream: !!regenerationStream,
+      const historyRevisionRequired = res.headers?.get("X-Fenver-History-Write-Policy") === "revision-required";
+      return { ...data, historyRevision, historyRevisionRequired, regenerationStream: !!regenerationStream,
         answerReplacementStream: !!answerReplacementStream, userEditStream: !!userEditStream,
         currentChatStream: !!currentChatStream };
     }

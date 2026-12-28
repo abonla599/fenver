@@ -7,6 +7,7 @@ import pytest
 from app import main
 from app.core import stream_events as se
 from app.session.session_store import SessionStore
+from tests.history_write_fixture import replace_history
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ def _messages(client, auth, sid):
 
 
 def _replace(client, auth, sid, messages):
-    return client.put(f"/v1/sessions/{sid}/messages", headers=auth, json={"messages": messages})
+    return replace_history(client, f"/v1/sessions/{sid}", messages, headers=auth)
 
 
 def _reaction(client, auth, sid, ref, emoji):
@@ -42,7 +43,8 @@ def test_reaction_is_owner_only_idempotent_persistent_and_survives_stale_put(
     assert _replace(client, owner, sid, [
         {"role": "user", "content": "提问"}, {"role": "assistant", "content": "回复",
          "message_id": "feedback-id-123", "memory_ids": ["legacy"]}]).status_code == 200
-    stale = _messages(client, owner, sid)
+    snapshot = client.get(f"/v1/sessions/{sid}", headers=owner)
+    stale = snapshot.json()["messages"]
     ref = stale[1]["message_ref"]
     assert stale[0]["message_ref"] != ref
     for auth in (other, {"Authorization": "Bearer boot-token"}):
@@ -52,6 +54,9 @@ def test_reaction_is_owner_only_idempotent_persistent_and_survives_stale_put(
     assert _reaction(client, owner, sid, ref, "👍").json() == {
         "message_ref": ref, "reaction": "👍"}
     assert _reaction(client, owner, sid, ref, "👍").status_code == 200
+    assert client.put(f"/v1/sessions/{sid}/messages", headers=owner, json={
+        "messages": stale, "base_revision": snapshot.headers["X-Fenver-History-Revision"]
+    }).status_code == 409
     assert _replace(client, owner, sid, stale).status_code == 200
     owner_id = client.get("/v1/auth/me", headers=owner).json()["user_id"]
     after = SessionStore(sessions.path).get(sid, owner_id)["messages"][1]
@@ -149,9 +154,12 @@ def test_reply_resolves_owned_target_without_client_metadata_or_history_pollutio
     assert user["content"] == "请解释"
     assert user["reply_to"] == {"message_ref": ref, "role": "assistant", "excerpt": quote[:500] + "…"}
     assert rows[2]["content"] == "答"
-    # Legacy client auto-persists whole history, omitting new metadata.
+    # A legacy client auto-persists whole history without knowing the new metadata;
+    # it must be rejected. The explicitly versioned mutation still preserves it.
     legacy = [{k: v for k, v in row.items() if k not in ("message_ref", "reply_to", "reaction")}
               for row in rows]
+    assert client.put(f"/v1/sessions/{sid}/messages", headers=owner,
+                      json={"messages": legacy}).status_code == 409
     assert _replace(client, owner, sid, legacy).status_code == 200
     assert _messages(client, owner, sid)[1]["reply_to"] == user["reply_to"]
 

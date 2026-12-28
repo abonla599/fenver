@@ -247,6 +247,47 @@ def get_run(run_id: str) -> Optional[StreamRun]:
         return _runs.get(run_id)
 
 
+def verify_recent_history_models(user_id: str, session_id: str,
+                                 expected: Dict[str, tuple[str, str]]) -> bool:
+    """Verify actual DONE model values absent from the durable message schema.
+
+    Legacy history ACKs supply message_id, not run_id. Take one owner/session
+    scoped registry snapshot, then inspect the unique matching runs under their
+    own condition locks. Never hold a SessionStore lock here; callers recheck
+    the durable revision after this process-local evidence check. No replay,
+    new receipt, provider lookup, or extension of the run retention window.
+    """
+    if not expected:
+        return True
+    with _lock:
+        matches = {}
+        for run in _runs.values():
+            if (run.user_id != user_id or run.session_id != session_id
+                    or run.message_id not in expected):
+                continue
+            if run.message_id in matches:
+                return False
+            matches[run.message_id] = run
+    if matches.keys() != expected.keys():
+        return False
+    for message_id, run in matches.items():
+        content, model = expected[message_id]
+        with run.cond:
+            now = time.time()
+            if (run.user_id != user_id or run.session_id != session_id or run.message_id != message_id
+                    or not run.finished or run.status != "completed" or not run._message_saved
+                    or not 0 < run.finished_at <= now
+                    or now - run.finished_at > FINISHED_RETAIN_SECONDS or not run.events):
+                return False
+            done = run.events[-1].get("payload")
+            if (not isinstance(done, dict) or done.get("type") != stream_events.FRAME_DONE
+                    or done.get("status") != "completed"
+                    or done.get("message_id") != message_id or done.get("full_text") != content
+                    or done.get("model") != model):
+                return False
+    return True
+
+
 def clear_all_for_tests() -> None:
     """进程内状态进用例前必须清——与 task_store/限流账本同一个规矩。"""
     with _lock:

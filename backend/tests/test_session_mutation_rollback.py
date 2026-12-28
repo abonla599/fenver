@@ -108,7 +108,8 @@ def test_failed_stream_user_save_cannot_call_upstream_or_leak_reply(
     sid = client.post("/v1/sessions", headers=owner).json()["session_id"]
     path = f"/v1/sessions/{sid}"
     assert client.put(path + "/messages", headers=owner,
-                      json={"messages": [{"role": "assistant", "content": "reference"}]}).status_code == 200
+                      json={"messages": [{"role": "assistant", "content": "reference"}],
+                            "base_revision": client.get(path, headers=owner).headers["X-Fenver-History-Revision"]}).status_code == 200
     before = client.get(path, headers=owner).json()
     ref = before["messages"][0]["message_ref"]
     fail_next_replace()
