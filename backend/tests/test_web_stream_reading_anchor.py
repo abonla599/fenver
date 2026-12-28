@@ -12,7 +12,7 @@ def test_stream_terminal_respects_viewport_policy(tmp_path, scenario):
     app = (STATIC / "app.js").read_text(encoding="utf-8")
     helpers = app[app.index("const MESSAGE_REACTIONS ="):app.index("function closeMessageMenu(")]
     render = app[app.index("function renderMessages("):app.index("function emptyState(")]
-    stream = app[app.index("async function runStream(holder)"):app.index("/* 停止是一个")]
+    stream = app[app.index("const STREAM_PAINT_MS ="):app.index("/* 停止是一个")]
     run_node(tmp_path, """
 const assert=require('node:assert/strict');
 const pref={sessionId:'s',userId:'owner'};
@@ -80,7 +80,7 @@ const API={
   if(scenario==='inserting') remote.splice(2,0,{role:'assistant',content:'task notice',message_ref:'result-ref',
    message_id:'result-ref',task_result_id:'task'});
   if(scenario==='removed') remote.splice(2,1);
-  settlement({session_id:'s',messages:remote});await promise;
+  settlement({session_id:'s',messages:remote});assert.equal((await promise).normal,true);
   if(scenario==='removed') {
    assert.equal(host.scrollTop,260,'an absent canonical anchor falls back to the prior scroll offset');
   } else {
@@ -92,12 +92,12 @@ const API={
   }
  } else if(scenario==='following') {
   assert.equal(host.scrollTop,400);
-  settlement({session_id:'s',messages:remote});await promise;
+  settlement({session_id:'s',messages:remote});assert.equal((await promise).normal,true);
   assert.equal(host.scrollTop,host.scrollHeight-host.clientHeight,'a bottom-following reader still sees final Markdown');
  } else {
   pref.sessionId='other';messageViewEpoch++;state.messages=history.slice(0,4);
   renderMessages();host.scrollTop=30;const view=inner;
-  settlement({session_id:'s',messages:remote});await promise;
+  settlement({session_id:'s',messages:remote});assert.equal((await promise).normal,false);
   assert.equal(inner,view);assert.equal(host.scrollTop,30,'stale completion cannot move another session');
  }
 })().catch(e=>{console.error(e);process.exit(1)});

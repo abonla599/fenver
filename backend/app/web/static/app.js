@@ -5031,7 +5031,7 @@ async function runStream(holder) {
   const body = node ? node.querySelector(".msg-body") : null;
   // 标记"这里正在流式渲染"：markdown.js 的 highlightPending() 补扫会跳过带
   // data-live 的容器——半截代码块此刻高亮是无效功，流结束后的全量渲染才补。
-  // 摘除在 finally 里，renderMessages 整棵重建之前。
+  // 等权威历史读回并重建后，在 finally 摘除旧节点上的标记：等待期间仍是纯文本。
   // is-streaming 是同一拍的样式开关：流式期 body 只有裸 textContent（见 paint），
   // pre-wrap 由 style.css 挂在这个类上——没有它，整段回答会被压成一行。
   if (body) {
@@ -5055,17 +5055,22 @@ async function runStream(holder) {
      是明说的取舍：排版由 finally 之后 persistCurrent() + renderMessages()
      走 messageNode 的完整 MD.render 一次性补回，字与样式都不丢）。
      闸门从 rAF 换成固定 STREAM_PAINT_MS 的 setTimeout 节流：paint 到点读的是
-     最新的 holder.content，尾随更新不丢最后一个 chunk；finally 里取消未决
-     timer，迟到的 paint 不会打到 renderMessages 重建后的旧节点。
+     最新的 holder.content；终帧抵达时立即补画未显示的正文，不让只读历史对账
+     的耗时遮住尾字。finally 取消未决 timer，且 paint 自身核对当前会话/节点。
      滚底仍只在本来贴底时做，上翻阅读不被打断；过程面板共用同一道闸门。 */
   const host = $("messages");
   let pending = 0;
+  let paintedContent = null;
   const paint = () => {
     pending = 0;
-    if (!body) return;
+    if (!body || body.isConnected === false || !streamStillCurrent()) return;
     // 贴底要先于渲染判断：渲染会撑高滚动区，渲染后再算就永远"不贴底"了。
     const stick = host.scrollHeight - host.scrollTop - host.clientHeight < 120;
-    body.textContent = holder.content;
+    // 工具/思考帧常常没有新正文；这时重写整段会多做一次 DOM 变更并中断文本选择。
+    if (paintedContent !== holder.content) {
+      body.textContent = holder.content;
+      paintedContent = holder.content;
+    }
     // 过程帧与正文共用这一条节流闸门：帧洪泛最多也就是每窗口重画一次，
     // 而且只补新步、只重画脏掉的那一步。
     paintTrace(node, holder);
@@ -5202,14 +5207,13 @@ async function runStream(holder) {
     // 未决的那拍要取消：流结束后 renderMessages 会整棵重建消息区，
     // 迟到的 paint 会打到已经摘掉的旧节点上。
     if (pending) { clearTimeout(pending); pending = 0; }
+    // 终帧可能在50ms窗口内就到。历史 GET 可能还要等几秒，先补齐这一轮的可见正文。
+    if (body && paintedContent !== holder.content && streamStillCurrent()) paint();
     if (state.controller === controllerAtSend) traceTickStop();
     // v0.31 审批超时定时器：流结束后不再需要，重建消息时 startApprovalExpiry 会重挂。
     if (holder._approvalTimer) { clearTimeout(holder._approvalTimer); holder._approvalTimer = 0; }
     if (node) node.classList.remove("typing");
-    if (body) {
-      body.removeAttribute("data-live");
-      body.classList.remove("is-streaming");
-    }
+    // 旧纯文本节点的标记保留到对账重建结束，避免网络等待期塌掉换行/阅读位置。
     // 过程面板跟着落定：摘掉"进行中"的呼吸态、把没等到结果的步收落成一句话、
     // 默认折叠（人手动点过开合就不动它）。整块重画一次，因为 done.trace 已经换掉了
     // 本地累积的那份，步序与落盘的形状在这里对齐。
@@ -5221,18 +5225,28 @@ async function runStream(holder) {
   // 所有服务端流处理都由服务端落盘。普通、引用、停止、断线都只读核对；
   // 全量 PUT 会覆盖另一端在这一轮期间新发的消息甚至伪造停止文案。
   if (resumed && streamStillCurrent()) setStatus("这一轮接不上了，正在去会话里取回结果…");
-  const confirmed = streamStillCurrent() && await persistCurrent(scopeAtSend, snapshotAtSend, holder, lastUser,
-    receiptConflict ? null : receipt, terminal, { failed, aborted, resumed, receiptConflict },
-    streamStillCurrent);
-  // Identity switch may already have started a new controller; only release our own.
-  if (state.controller !== controllerAtSend) return { normal: false };
-  state.streaming = false;
-  state.controller = null;
-  state.currentRunId = null;
-  $("stopBtn").classList.add("hidden");
-  $("sendBtn").classList.remove("hidden");
-  if (!sameMessageScope(scopeAtSend)) return { normal: false };
-  renderMessages(false, snapshotAtSend);
+  let confirmed;
+  try {
+    confirmed = streamStillCurrent() && await persistCurrent(scopeAtSend, snapshotAtSend, holder, lastUser,
+      receiptConflict ? null : receipt, terminal, { failed, aborted, resumed, receiptConflict },
+      streamStillCurrent);
+    // Identity switch may already have started a new controller; only release our own.
+    if (state.controller !== controllerAtSend) return { normal: false };
+    state.streaming = false;
+    state.controller = null;
+    state.currentRunId = null;
+    $("stopBtn").classList.add("hidden");
+    $("sendBtn").classList.remove("hidden");
+    if (!sameMessageScope(scopeAtSend)) return { normal: false };
+    renderMessages(false, snapshotAtSend);
+  } finally {
+    // The reading anchor above was measured while old plain text still preserved line breaks.
+    // Cleanup is also scoped to this old node after a tab/account switch.
+    if (body) {
+      body.removeAttribute("data-live");
+      body.classList.remove("is-streaming");
+    }
+  }
   await loadSessions().catch(() => {});
   if (!sameMessageScope(scopeAtSend)) return { normal: false };
   if (hasUnsafeHistory()) requireConfirmedHistory();
