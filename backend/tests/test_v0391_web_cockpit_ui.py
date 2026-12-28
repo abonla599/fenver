@@ -352,15 +352,15 @@ def test_pending_presentation_never_publishes_fake_server_history():
 def test_web_model_card_management_and_settings_move():
     html = _html()
     js = _js()
-    assert 'id="modelDetail"' in html and 'id="modelManageBtn"' in html
+    assert 'id="modelDetail"' in html and 'id="modelManageBtn"' not in html
     assert 'id="ctxRange"' not in html, "设置页还在重复上下文滑杆：两个真相"
     assert 'id="provCtxK"' not in html, "模型服务表单还在重复模型上限"
     render = _function_body(js, "renderModelChip")
-    assert "thinking_status" in render and "can_edit" in render, \
-        "模型行没有能力/权限状态"
+    assert "thinking_status" in render and "supports_vision" in render, \
+        "模型行没有能力状态"
     detail = _function_body(js, "renderModelDetail")
-    assert "contextBudgetK(" in detail and "setContextBudget(" in detail, \
-        "模型卡没接本会话预算"
+    assert "contextBudgetK(" in detail and "setContextBudget(" in detail and "can_edit" in detail, \
+        "高级选项没接本会话预算与能力权限"
     _no_html_sinks(detail, "模型卡")
     assert "data-thinking" in js and "thinking_levels" in js, "思考三态/档位没有接线"
     assert "updateProviderCapabilities" in _js(), "能力写口没有 API 封装"
@@ -368,22 +368,24 @@ def test_web_model_card_management_and_settings_move():
     _no_html_sinks(render, "模型行")
 
 
-def test_model_menu_is_a_two_pane_container_with_one_manage_entry():
+def test_model_menu_has_direct_selection_and_one_explicit_advanced_entry():
     html = _html()
     js = _js()
     at = html.index('id="modelMenu"')
-    # v0.40：账本退场后，模型菜单的右边界不再是 #contextPanel——
-    # 改用 </form> 之后的第一个 attach-menu / 文件输入作为下界。
-    menu = html[at:html.index('id="imageInput"', at)]
-    for el in ('id="modelList"', 'id="modelDetail"', 'id="modelManageBtn"'):
-        assert el in menu, f"模型菜单的两栏容器缺 {el}：清单/详情/管理必须同在这一层"
-    assert '$("modelManageBtn")' in js, "「模型管理」按钮没接线"
+    menu = html[at:html.index('</header>', at)]
+    for el in ('id="modelList"', 'id="modelDetail"'):
+        assert el in menu, f"模型菜单缺少 {el}"
+    assert 'id="modelManageBtn"' not in html and '$("modelManageBtn")' not in js
+    render = _function_body(js, "renderModelChip")
+    assert "main.onclick = () => { if (sameProviderView(view)) switchModel(p.id); }" in render
+    assert "advanced.onclick = () => { if (sameProviderView(view)) toggleModelDetail(p.id); }" in render
+    assert "onmouseenter" not in render
+    detail = _function_body(js, "renderModelDetail")
+    assert "!state.modelCardOpen" in detail and "canEdit && state.modelManage" in detail
     manage = _function_body(js, "openModelManage")
-    assert "state.modelManage" in manage and "showModelDetail(" in manage, \
-        "模型管理没有落点：点一下只换个 class 等于没这个功能"
-    # 行上的管理入口只在 can_edit 时给（服务端说不许改，就别留一个必然 403 的键）
-    assert "openModelManage(" in _function_body(js, "renderModelChip")
-    assert "openModelManage(" in _function_body(js, "renderModelDetail")
+    assert "state.modelManage = true" in manage and "showModelDetail(" in manage
+    assert "item?.can_edit !== true" in manage, "不能绕过服务端编辑权限"
+    assert "openModelManage(" in detail
 
 
 def test_capability_write_path_is_scoped_and_reads_one_record_source():
@@ -776,7 +778,7 @@ _HIDE_MENU_HARNESS = r"""
 const fs = require("fs"), vm = require("vm");
 const nodes = {};
 const mk = (id) => (nodes[id] || (nodes[id] = {
-  id,
+  id, firstChild: null, contains: () => false, setAttribute() {}, querySelectorAll: () => [],
   // 一开始既没有 hidden 也没有 open/card-open：判据看的是 hideModelMenu 跑完之后的状态，
   // 预置成"已经收起来"会让"忘了 add(hidden)"这种写法照样绿。
   classList: { _s: new Set(),
@@ -787,6 +789,7 @@ const mk = (id) => (nodes[id] || (nodes[id] = {
 const ctx = {};
 vm.createContext(ctx);
 ctx.$ = (id) => mk(id);
+ctx.document = { activeElement: null };
 ctx.state = { modelPinned: "p1", modelCardOpen: true, modelManage: true, modelDetailId: "p1" };
 vm.runInContext(fs.readFileSync(process.argv[2], "utf8"), ctx);
 ctx.hideModelMenu();
@@ -809,7 +812,7 @@ def test_hiding_the_model_menu_keeps_the_manage_section():
     「收起管理」按钮与换身份两处该清的都在。这条真跑把三个本机态各自的去向钉住，
     下一次"顺手补一行清理"会当场红。
     """
-    out = _run_js(("hideModelMenu",), _HIDE_MENU_HARNESS, "hide-menu")
+    out = _run_js(("hideModelMenu", "clearNode"), _HIDE_MENU_HARNESS, "hide-menu")
     assert out["pinned"] == "" and out["cardOpen"] is False, out
     assert out["menuHidden"] is True and out["cardOpenClass"] is False and out["chipOpen"] is False, out
     assert out["manage"] is True, \
@@ -907,7 +910,7 @@ def test_model_menu_uses_group_semantics_not_menu_semantics():
         "去掉 menu 时把 aria-label 一起删了：读屏连「选择模型」都不报了（可见行为：分组名仍播报）"
     assert "menuitem" not in _function_body(js, "renderModelChip"), \
         "行上还挂着 menuitem：它只在 menu/menubar/tree 之下才是合法角色"
-    attach = html[html.index('id="attachMenu"'):html.index('id="modelMenu"')]
+    attach = html[html.index('id="attachMenu"'):html.index('id="imageInput"')]
     assert 'role="menu"' in attach and 'role="menuitem"' in attach, \
         "附件菜单那套合法的 menu/menuitem 被顺手改掉了：本单射程只有模型菜单"
 

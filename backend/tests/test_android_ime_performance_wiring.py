@@ -52,7 +52,9 @@ def test_explicit_typing_intent_hands_off_and_cancels_stale_ime_hides():
     assert "if (focused)" in focus and "imeStash.removeCallbacksAndMessages(null)" in focus
     assert "if (hardwareKeyboardConnected) hardwareInputLease = true" in focus
     assert "hardwareInputLease = false" in focus and "if (lostFocus) fieldPending = false" in focus
-    assert ".onFocusChanged { onComposerFocus(it.isFocused) }" in CHAT
+    focus_callback = CHAT.split(".onFocusChanged {", 1)[1].split("}", 1)[0]
+    assert "predictionFocused = it.isFocused" in focus_callback
+    assert "onComposerFocus(it.isFocused)" in focus_callback
     assert "!keyboardUp && !fieldPending && !hardwareTyping" in CHAT
 
 

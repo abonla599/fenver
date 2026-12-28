@@ -273,9 +273,9 @@ const state = {
   // 上一个人的 base_url/记录不许跟着下一次保存发出去。
   providerRecords: {},
   providerViewEpoch: 0, // invalidates in-flight model reads and receipts on identity reset
-  modelDetailId: "",        // 右栏现在画的是哪张卡（hover/点击/保存后都只改这一格）
-  modelPinned: "",          // 桌面点行钉住的那张卡；非空时 hover 别的行不抢走它
-  modelCardOpen: false,     // 手机（无 hover）：点行展开/收起同一张卡
+  modelDetailId: "",        // 高级选项所对应的模型
+  modelPinned: "",          // 本次高级选项固定到哪条模型
+  modelCardOpen: false,     // 默认只显示快切清单，显式打开高级选项才展开
   modelManage: false,       // 能力编辑区开没开（模型管理与模型卡共用同一份字段）
   modelDetailError: "",     // 服务端那句人话落在卡上，不弹窗
   // 保存成功那一句绑着**它属于哪张卡**：保存要等一次 PUT + 两次重读，期间 hover 到别的行
@@ -1849,26 +1849,18 @@ function applyCardBudget(recordId, k) {
   showModelDetail(state.modelDetailId || recordId);
 }
 
-function modelMenuIsTouch() {
-  return !(window.matchMedia && window.matchMedia("(hover: hover)").matches);
-}
-
-/* hover / 点击 / 保存后都只走这一个入口：换 #modelDetail 的内容，
- * 清单里任何一行都不重渲染（整表重画会让 hover 抖动、键盘焦点乱跳）。 */
+/* 快切与高级设置分开；高级编辑不通过 hover，也不会在用户切换模型时误触。 */
 function showModelDetail(id) {
   if (state.modelDetailId !== id) state.modelDetailError = "";
-  // modelSaved 不在这里清：它绑着"我保存的是哪一张"（{ id, text }），由打印它的那次
-  // 渲染消化。切走就清等于把成功句销毁——用户在 A 卡上按了保存、期间 hover 到 B 看一眼
-  // 再回来，本该还能看到那句"已保存"，而不是什么都没发生。
   state.modelDetailId = id;
   return renderModelDetail(id);
 }
 
-/* 模型管理 = 这张卡展开能力编辑区。与模型卡同一份字段、同一个 PUT，不另开一份表单
- * （设置页那份只管连接配置）。底部「模型管理」管当前这张卡，行上「管理」管那一行。 */
 function openModelManage(id) {
+  const item = state.providers.find(p => p.id === id && p.usable);
+  if (!state.modelCardOpen || state.modelDetailId !== id || item?.can_edit !== true) return;
   state.modelManage = true;
-  return showModelDetail(id || state.modelDetailId || budgetProviderId());
+  return showModelDetail(id);
 }
 
 function closeModelManage() {
@@ -1879,29 +1871,25 @@ function closeModelManage() {
 /* 一行的可操作性由服务端的 can_edit 决定，不由"看起来像谁的"决定。 */
 async function renderModelDetail(id) {
   const scope = providerViewScope();
-  const box = $("modelDetail");
-  if (!box) return;
+  const box = $("modelDetail"), menu = $("modelMenu");
+  if (!box || !menu || menu.classList.contains("hidden") || !state.modelCardOpen) return;
+  const active = document.activeElement;
+  const focusedLabel = box.contains(active) ? active.getAttribute("aria-label") : null;
   clearNode(box);
-  const item = state.providers.find((p) => p.id === id) || currentProvider();
-  if (!item) {
-    // 这句话只说得住现场：清单为空时芯片那侧已经把弹单收了，走到这里的是
-    // "当前那条不在清单里、服务端也没报出可用默认"，所以说"点左边一行"，
-    // 不许谎报成"还没有可用模型"。
-    box.appendChild(fvEl("p", "mm-note",
-      "还没定这一轮用哪个模型：清单里没有当前那条，服务端也没报出可用的默认。"
-      + "点左边任意一行就看它的卡。"));
-    return;
-  }
+  const item = state.providers.find((p) => p.id === id && p.usable);
+  if (!item) { closeModelDetail(); return; }
   const pid = item.id;
   const canEdit = item.can_edit === true;
-  // 完整记录只有 /v1/me/providers 那一份（PUT 是全量语义）。菜单没打开、管理区也没
-  // 展开时不发这一枪：卡片在后台只是画着，编辑入口还没露出来。缓存为空才去读一次，
-  // 读不到就把保存禁用并说明——不拿 /v1/models 的目录项凑，那里没有 base_url。
-  const menu = $("modelMenu");
-  const needRecord = canEdit && (state.modelManage
-    || !menu || !menu.classList.contains("hidden"));
+  const back = fvEl("button", "mm-back", "‹　高级选项");
+  back.type = "button";
+  back.setAttribute("aria-label", "返回模型选择");
+  back.onclick = closeModelDetail;
+  box.appendChild(back);
+  // 完整记录仅用于真正展开能力编辑，快切清单不需要读取连接配置。
+  const needRecord = canEdit && state.modelManage;
   const rec = needRecord ? await ensureProviderRecord(pid) : null;
-  if (!sameProviderView(scope) || state.modelDetailId !== id) return;
+  if (!sameProviderView(scope) || state.modelDetailId !== id || !state.modelCardOpen ||
+      menu.classList.contains("hidden") || !box.contains(back)) return;
   const ctl = thinkingControlState(item);
   const choice = thinkingChoice(pid, item);
   const capK = Math.max(1, Number(item.max_context_k) || 64);
@@ -1911,7 +1899,7 @@ async function renderModelDetail(id) {
   card.setAttribute("data-thinking", ctl.status);
   card.appendChild(fvEl("p", "mm-title", item.name));
   card.appendChild(fvEl("p", "mm-sub",
-    `上游 ${item.model || "未填"} · ${item.shared ? "共享模型" : "我的模型"} · `
+    `上游 ${item.model || "未填"} · ${item.shared ? (canEdit ? "共享模型" : "共享模型 · 能力只读") : "我的模型"} · `
     + `${item.priced ? (item.multiplier || "?x") : "未定价"}`));
 
   const chips = fvEl("div", "mm-chips");
@@ -1930,7 +1918,7 @@ async function renderModelDetail(id) {
 
   // 本会话预算：与上下文账本那只滑杆读写同一份 map（上限之外的快捷档夹到上限）。
   const bRow = fvEl("div", "mm-row");
-  bRow.appendChild(fvEl("span", "mm-lbl", "本会话预算（k）"));
+  bRow.appendChild(fvEl("span", "mm-lbl", "本机会话长度（K token）"));
   const bRange = fvEl("input", "mm-range");
   bRange.type = "range";
   bRange.min = "1";
@@ -2009,43 +1997,22 @@ async function renderModelDetail(id) {
   const staleLevelNote = thinkingStaleLevelNote(item, choice);
   if (staleLevelNote) card.appendChild(fvEl("p", "mm-note", staleLevelNote));
 
-  // 模型上限：只读时把话说清（谁能改、为什么不能改），可改时给管理入口。
-  // 底部那颗「模型管理」对谁都给，所以这里必须给一句实话，不能点了没反应。
-  if (state.modelManage) {
-    if (canEdit) {
-      card.appendChild(modelManageSection(item, rec, capK));
-    } else {
-      card.appendChild(fvEl("p", "mm-note",
-        "这一条是共享模型：思考能力与模型上限由管理员维护，你这里只能读。"
-        + "上面那栏的本会话预算仍然归你改——那是这台设备自己的设置，不动别人的配置。"));
-    }
+  // 能力只读状态已经在高级页标题下声明；可以编辑时才显示写口。
+  if (state.modelManage && canEdit) {
+    card.appendChild(modelManageSection(item, rec, capK));
   } else {
     const capRow = fvEl("div", "mm-row");
     capRow.append(fvEl("span", "mm-lbl", "模型上限（K token）"),
                   fvEl("b", "mm-val", String(capK)));
     card.appendChild(capRow);
     if (canEdit) {
-      const mg = fvEl("button", "mm-mini", "管理此模型");
+      const mg = fvEl("button", "mm-mini", "编辑模型能力");
       mg.type = "button";
-      mg.setAttribute("aria-label", `管理 ${item.name} 的模型上限与思考能力`);
+      mg.setAttribute("aria-label", "编辑模型能力");
       mg.onclick = () => openModelManage(pid);
       card.appendChild(mg);
-    } else {
-      card.appendChild(fvEl("p", "mm-note",
-        "共享模型的能力与上限由管理员维护，这一栏只读；你的本会话预算仍然自己说了算——"
-        + "那是这台设备自己的设置。"));
     }
   }
-
-  const actions = fvEl("div", "mm-actions");
-  const pick = fvEl("button", "mm-pick", "设为这条");
-  pick.type = "button";
-  pick.onclick = () => switchModel(pid);
-  actions.appendChild(pick);
-  if (item.id !== pref.provider) {
-    actions.appendChild(fvEl("span", "mm-sub", "当前这条不是正在用的模型"));
-  }
-  card.appendChild(actions);
 
   if (state.modelDetailError) card.appendChild(fvEl("p", "mm-err", state.modelDetailError));
   else if (state.modelSaved && state.modelSaved.id === pid) {
@@ -2055,10 +2022,13 @@ async function renderModelDetail(id) {
     state.modelSaved = null;   // 一句话一次，印过就不再跟着下次渲染跑
   }
   box.appendChild(card);
-  // 底部那颗的按下态跟着卡片一起画：它和卡上的「管理此模型」是同一个开关的两张脸，
-  // 状态不许各留一份（各留一份就会出现"按钮亮着而卡上没有编辑区"）。
-  const mgBtn = $("modelManageBtn");
-  if (mgBtn) mgBtn.classList.toggle("on", !!state.modelManage);
+  // 重画预算或思考选项后，键盘焦点留在原控件；若控件消失则回到高级页返回键。
+  const restored = focusedLabel && Array.from(box.querySelectorAll("[aria-label]"))
+    .find(el => el.getAttribute("aria-label") === focusedLabel && !el.disabled);
+  if (focusedLabel && (!document.activeElement || document.activeElement === document.body)) {
+    (restored || back).focus({ preventScroll: true });
+  }
+
 }
 
 /* 能力编辑区（模型管理展开的就是这一节）：字段与卡片同源，写口与卡片同一个
@@ -2163,117 +2133,145 @@ function modelManageSection(item, rec, capK) {
   return sec;
 }
 
-/* ---------------- 发送框旁的快速切换模型 ----------------
- * 芯片显示"当前会用哪个"（currentProvider 口径，与发送时真正用的一致），
- * 点开是两栏：左列 usable 模型行（模型名 / 共享或我的 / 思考三态 / 上限 / 倍率），
- * 右列就是上面那张卡（renderModelDetail）。
- * 桌面 hover 左行只换右栏内容，绝不重渲染整张清单；手机没有 hover，点行展开/收起。
- * 换模型本身仍走 switchModel：它写本机 pref.provider 并同步服务端「我的默认」。 */
+/* ---------------- 顶栏快速切换模型 ----------------
+ * 普通行点一次就切换，独立的高级选项不切换模型、不写服务端默认。
+ * 默认仅展示能力提示，不把 token 上限、价格倍率与管理表单放进选择过程。 */
 function renderModelChip() {
   const usable = state.providers.filter((p) => p.usable);
   const chip = $("modelChip");
   if (!usable.length) {
     hideModelMenu();
     chip.classList.add("hidden");
-    renderContextRing();   // 清单空了环也要跟上（无可用模型时 renderContextRing 自己判空）
+    renderContextRing();
     return;
   }
   chip.classList.remove("hidden");
-  const cur = currentProvider();
+  const cur = currentProvider(), list = $("modelList");
+  const view = providerViewScope();
+  const active = document.activeElement;
+  const previous = list.contains(active) ? { ...active.dataset } : null;
   $("modelChipName").textContent = cur ? cur.name : "选择模型";
-  const list = $("modelList");
   clearNode(list);
-  usable.forEach((p) => {
+  list.appendChild(fvEl("p", "mm-list-title", "选择模型"));
+  const ordered = usable.concat(state.providers.filter(p => !p.usable));
+  ordered.forEach((p) => {
     const isCur = !!cur && p.id === cur.id;
     const status = p.thinking_status || "unsupported";
     const row = fvEl("div", "mm-item");
     row.setAttribute("data-thinking", status);
     const main = fvEl("button", "mm-row-main");
     main.type = "button";
-    // 行就是普通按钮：#modelMenu 现在是 role="group"（不是 menu），
-    // `menuitem` 只允许出现在 role="menu"/"menubar"/"tree" 之下，挂在这儿是半套 ARIA
-    // ——读屏会把容器念成分组、却把行念成菜单项，而方向键契约（menu 要求实现
-    // ↑↓ 与 Home/End）谁也没做。规范冲突按"去掉不适用的语义"修，见修复轮报告 I-4。
+    main.dataset.modelId = p.id;
+    main.dataset.modelAction = "select";
+    main.disabled = !p.usable;
+    main.setAttribute("aria-pressed", String(isCur));
     if (isCur) main.classList.add("current");
-    main.append(
-      fvEl("span", "mm-name", (isCur ? "✓ " : "") + p.name),
-      fvEl("span", "mm-sub", p.shared ? "共享" : "我的模型"),
-      (() => {
-        const c = fvEl("span", "mm-chip", thinkingStatusLabel(status));
-        c.setAttribute("data-thinking", status);
-        return c;
-      })(),
-      // 上限与倍率是选模型时真正比的两个数：一个决定能带多少历史，一个决定花多少。
-      fvEl("span", "mm-sub", `${p.max_context_k || 64}K · ${p.multiplier || "?x"}`)
-    );
-    main.onmouseenter = () => {
-      if (modelMenuIsTouch()) return;
-      // 已经钉住另一张卡时 hover 不抢：看一眼别的模型不该改掉用户打开的那一张。
-      if (state.modelPinned && state.modelPinned !== p.id) return;
-      showModelDetail(p.id);
-    };
-    main.onclick = () => toggleModelDetail(p.id);
+    const info = fvEl("span", "mm-model-info");
+    info.appendChild(fvEl("span", "mm-name", p.name));
+    const capability = fvEl("span", "mm-sub mm-summary", p.usable
+      ? (p.supports_vision ? "支持图片" : "文字对话") : "暂不可用");
+    if (!p.usable && p.reason) main.title = p.reason;
+    info.appendChild(capability);
+    if (p.usable && status !== "unsupported") {
+      const c = fvEl("span", "mm-chip", status === "verified" ? "思考选项可用" : "思考未核实");
+      c.setAttribute("data-thinking", status);
+      info.appendChild(c);
+    }
+    const mark = fvEl("span", "mm-check", isCur ? "✓" : "");
+    mark.setAttribute("aria-hidden", "true");
+    main.append(info, mark);
+    main.onclick = () => { if (sameProviderView(view)) switchModel(p.id); };
     row.appendChild(main);
-    if (p.can_edit) {
-      const mg = fvEl("button", "mm-mini", "管理");
-      mg.type = "button";
-      mg.setAttribute("aria-label", `管理 ${p.name} 的模型上限与思考能力`);
-      mg.onclick = () => openModelManage(p.id);
-      row.appendChild(mg);
+    if (p.usable) {
+      const advanced = fvEl("button", "mm-more", "⋯");
+      advanced.type = "button";
+      advanced.dataset.modelId = p.id;
+      advanced.dataset.modelAction = "advanced";
+      advanced.setAttribute("aria-label", `高级选项：${p.name}`);
+      advanced.setAttribute("aria-controls", "modelDetail");
+      advanced.setAttribute("aria-expanded", String(state.modelCardOpen && state.modelDetailId === p.id));
+      advanced.title = "高级选项";
+      advanced.onclick = () => { if (sameProviderView(view)) toggleModelDetail(p.id); };
+      row.appendChild(advanced);
     }
     list.appendChild(row);
   });
-  // 卡片默认开哪一张：只用 currentProvider()（内部已按服务端 /v1/models 的 default 兜底），
-  // 不在这里按清单顺序自己挑一条——两侧各挑一次就是"界面显示 B、实际用 A"那条漂移。
-  showModelDetail(state.modelPinned || state.modelDetailId || (cur ? cur.id : ""));
-  renderContextRing();   // 换模型/刷清单：预算与上限都跟着当前模型走，环同步重画
+  // 只在弹层可见、且确实打开了高级选项时重画，避免后台消耗一次性提示。
+  if (state.modelCardOpen) {
+    if (usable.some(p => p.id === state.modelDetailId)) showModelDetail(state.modelDetailId);
+    else closeModelDetail();
+  } else if (previous && !$('modelMenu').classList.contains("hidden")) {
+    focusModelRow(previous.modelId, previous.modelAction);
+  }
+  renderContextRing();
 }
 
-/* 手机：点行展开/收起同一张卡（一次只有一张开着的）。
- * 桌面：点行把这张卡钉住，再点同一行放回"跟着 hover 走"。 */
+function focusModelRow(id, action) {
+  const list = $("modelList");
+  const button = Array.from(list.querySelectorAll("button"))
+    .find(el => el.dataset.modelId === id && el.dataset.modelAction === action && !el.disabled)
+    || list.querySelector(".mm-row-main.current:not(:disabled), .mm-row-main:not(:disabled)");
+  button?.focus({ preventScroll: true });
+}
+
 function toggleModelDetail(id) {
-  if (modelMenuIsTouch()) {
-    const collapse = state.modelCardOpen && state.modelDetailId === id;
-    state.modelCardOpen = !collapse;
-    $("modelMenu").classList.toggle("card-open", state.modelCardOpen);
-    if (!collapse) showModelDetail(id);
-    return;
-  }
-  state.modelPinned = state.modelPinned === id ? "" : id;
+  if (!state.providers.some(p => p.id === id && p.usable)) return;
+  if (state.modelDetailId !== id) state.modelManage = false;
+  state.modelPinned = id;
+  state.modelCardOpen = true;
+  $("modelMenu").classList.add("card-open");
+  for (const button of $("modelList").querySelectorAll(".mm-more"))
+    button.setAttribute("aria-expanded", String(button.dataset.modelId === id));
   showModelDetail(id);
+  $("modelDetail").querySelector(".mm-back")?.focus({ preventScroll: true });
+}
+
+function closeModelDetail() {
+  const id = state.modelDetailId;
+  state.modelPinned = "";
+  state.modelCardOpen = false;
+  state.modelManage = false;
+  $("modelMenu").classList.remove("card-open");
+  clearNode($("modelDetail"));
+  for (const button of $("modelList").querySelectorAll(".mm-more")) button.setAttribute("aria-expanded", "false");
+  focusModelRow(id, "advanced");
 }
 
 function switchModel(id) {
+  // 即使目录刚刷新、旧按钮仍持有回调，也不能快切到不可用/未知模型。
+  if (!state.providers.some(p => p.id === id && p.usable)) return;
+  if ($("modelMenu").contains(document.activeElement)) $("modelChip").focus({ preventScroll: true });
   setModelMenu(false);
   if (id === pref.provider) return;
   pref.provider = id;
   API.setMyDefaultProvider(id).catch(() => {});
   setStatus("");
-  renderModelSelect();   // 芯片与设置页下拉一起跟上，别留一份旧渲染
+  renderModelSelect();
 }
 
 function setModelMenu(open) {
   if (!open) { Layers.close("modelMenu"); return; }
   $("modelMenu").classList.remove("hidden");
   $("modelChip").classList.add("open");
+  $("modelChip").setAttribute("aria-expanded", "true");
   Layers.open("modelMenu", hideModelMenu);
+  focusModelRow(currentProvider()?.id, "select");
 }
 
 function hideModelMenu() {
-  $("modelMenu").classList.add("hidden");
-  $("modelChip").classList.remove("open");
-  // 收起来就把"钉住/展开"这两个本机态清掉：下次打开该跟着当前模型走，
-  // 而不是接着上一次的展开状态（那会让人以为卡片没换是 bug）。
+  const menu = $("modelMenu"), chip = $("modelChip");
+  const returnFocus = menu.contains(document.activeElement);
+  menu.classList.add("hidden");
+  chip.classList.remove("open");
+  chip.setAttribute("aria-expanded", "false");
+  // 每次打开都是清单。之前明确打开的同一模型高级编辑模式可以继续访问，
+  // 但绝不让它在普通快速选择中自动露出。
   state.modelPinned = "";
   state.modelCardOpen = false;
-  // state.modelManage **故意不清**，这是行为不是遗漏：收起弹单不等于"退出管理"。
-  // 管理员改一条模型要「展开管理 → 改 → 保存」，中途关一下菜单（去看清单、切到
-  // 设置页）回来还得接着改；清掉等于把他刚点开的那一节收走，还得再按一次。
-  // 真正该清的地方都清了：「收起管理」按钮（closeModelManage）与换身份
-  // （resetViewForIdentity）——后者是另一个人的编辑区，必须归零。
-  // 这条由 test_hiding_the_model_menu_keeps_the_manage_section 真跑一遍钉住（收起 → 断言
-  // modelPinned/modelCardOpen 归零、modelManage 原样），别再往这里加"顺手清一行"。
-  $("modelMenu").classList.remove("card-open");
+  menu.classList.remove("card-open");
+  clearNode($("modelDetail"));
+  for (const button of $("modelList").querySelectorAll(".mm-more")) button.setAttribute("aria-expanded", "false");
+  if (returnFocus) chip.focus({ preventScroll: true });
 }
 
 function serverDefaultProvider() {
@@ -2811,6 +2809,7 @@ function updateSendEnabled() {
   $("sendBtn").disabled = !ready || (!state.streaming && !(text || state.pending.length));
   const microphone = $("voiceComposeBtn");
   if (microphone) microphone.disabled = !ready || !!text;
+  if (typeof refreshComposerPrediction === "function") refreshComposerPrediction();
 }
 
 /* 图片预览并发取（2026-09-22）。原先是 `for (const a of atts) { a.url = await ... }`：
@@ -3291,6 +3290,147 @@ function renderSuggestions(show) {
     });
   }
   if (turn) requestModelSuggestionOnce(turn);
+  if (typeof refreshComposerPrediction === "function") refreshComposerPrediction();
+}
+
+// While typing, suggest only an appendable suffix from local, authored prompts.
+// The current completed turn's local suggestions may rank first, never the raw
+// history or a model/network call; an unconfirmed turn cannot influence this UI.
+const COMPOSER_COMPLETION_PRESETS = [
+  "帮我整理一下重点", "帮我制定一个清晰的计划", "帮我把这段文字改得更自然",
+  "帮我列一份检查清单", "帮我写一条简洁有礼貌的消息", "帮我想几个新点子",
+  "请用简单的话解释一下", "请给我一个具体的例子", "请帮我分析一下优缺点",
+  "继续展开说说", "还有哪些需要注意的地方？", "能不能换一种更简单的方式？",
+  "怎么验证这个方案？", "接下来应该先做什么？",
+  "Could you give me an example?", "Please explain in simpler terms",
+  "Help me make a plan", "Help me summarize the key points",
+];
+let composerPrediction = null, composerPredictionDismissed = null;
+let composerPredictionComposing = false, composerPredictionPointer = null;
+function computeComposerPrediction() {
+  const input = $("input"), button = $("composerCompletion");
+  if (!input || !button || input.disabled || input.readOnly ||
+      (document.activeElement !== input && document.activeElement !== button) ||
+      composerPredictionComposing || document.visibilityState !== "visible") return null;
+  const prefix = input.value;
+  if (prefix.length > 64 || Array.from(prefix).length < 2 || !prefix.trim() ||
+      /^[\s]/.test(prefix) || /[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/.test(prefix) ||
+      input.selectionStart !== prefix.length || input.selectionEnd !== prefix.length) return null;
+  const scope = composerScope(), key = suggestionRouteKey(scope);
+  if (!sameComposerScope(scope) || !attachmentDraftReady(scope) || state.streaming ||
+      (typeof Layers !== "undefined" && Layers.depth() > 0) ||
+      (typeof openMessageMenu !== "undefined" && openMessageMenu) ||
+      state.composerPreparing || state.regeneration || state.pendingDispatch || hasUnsafeHistory() ||
+      state.pending.length || replyDraft || attachmentOperationsBusy() || pendingChatRows(scope).length ||
+      ["settings","attachMenu","modelMenu"].some(id=>!$(id)?.classList.contains("hidden"))) return null;
+  if (composerPredictionDismissed?.key === key && composerPredictionDismissed.prefix === prefix) return null;
+  const folded = prefix.toLowerCase();
+  // English case folding is only for matching; acceptance always preserves
+  // the user's original bytes by appending the suffix (no selection replace).
+  const isLongerMatch = phrase => typeof phrase === "string" && phrase.length > prefix.length &&
+    phrase.toLowerCase().startsWith(folded);
+  const presets = state.messages.length
+    ? [...GENERAL_TURN_PROMPTS,...COMPOSER_COMPLETION_PRESETS]
+    : [...HOME_PROMPT_GROUPS.flat(),...COMPOSER_COMPLETION_PRESETS];
+  // Only inspect the scoped local follow-ups if a potential match exists;
+  // avoid repeatedly checking the entire durable history on unrelated input.
+  const cached = completedSuggestionTurn;
+  const local = cached?.local?.some(isLongerMatch) && currentSuggestionTurn(scope) === cached
+    ? cached.local : [];
+  const candidates = [...local,...presets];
+  if (candidates.some(text=>text.toLowerCase() === folded)) return null;
+  const match = candidates.find(isLongerMatch);
+  return match ? {scope,key,prefix,suffix:match.slice(prefix.length),turn:local.includes(match) ? cached : null} : null;
+}
+function setComposerPredictionDescription(input, shown) {
+  if (!input) return;
+  const before = (input.getAttribute?.("aria-describedby") || "").split(/\s+/).filter(Boolean);
+  const after = before.filter(id=>id !== "composerCompletion");
+  if (shown) after.push("composerCompletion");
+  if (before.join(" ") === after.join(" ")) return;
+  if (after.length) input.setAttribute?.("aria-describedby",after.join(" "));
+  else input.removeAttribute?.("aria-describedby");
+}
+function hideComposerPrediction() {
+  composerPrediction = null;
+  composerPredictionPointer = null;
+  const button = $("composerCompletion");
+  if (button && !button.hidden) {
+    button.hidden = true;
+    $("composerCompletionTail").textContent = "";
+    button.removeAttribute("aria-label");
+  }
+  setComposerPredictionDescription($("input"),false);
+}
+function resetComposerPrediction() {
+  composerPredictionDismissed = null;
+  hideComposerPrediction();
+}
+function refreshComposerPrediction() {
+  const input = $("input"), button = $("composerCompletion");
+  if (!input || !button) return;
+  if (composerPredictionDismissed &&
+      (composerPredictionDismissed.prefix !== input.value ||
+       composerPredictionDismissed.key !== suggestionRouteKey(composerScope())))
+    composerPredictionDismissed = null;
+  const next = computeComposerPrediction();
+  if (!next) { hideComposerPrediction(); return; }
+  if (composerPrediction && next.key === composerPrediction.key &&
+      next.prefix === composerPrediction.prefix && next.suffix === composerPrediction.suffix &&
+      next.turn === composerPrediction.turn && !button.hidden) return;
+  composerPrediction = next;
+  composerPredictionPointer = null;
+  $("composerCompletionTail").textContent = next.suffix;
+  const touch = window.matchMedia?.("(pointer: coarse), (hover: none)")?.matches;
+  button.setAttribute("aria-label","补全为：" + next.prefix + next.suffix +
+    (touch ? "，点击接受" : "，按 Tab 或点击接受"));
+  button.hidden = false;
+  setComposerPredictionDescription(input,true);
+}
+function visibleComposerPrediction() {
+  const button = $("composerCompletion");
+  if (!composerPrediction || !button?.isConnected || button.hidden ||
+      !button.getClientRects().length || getComputedStyle(button).visibility !== "visible") return false;
+  const rect = button.getBoundingClientRect(), vv = window.visualViewport;
+  const left = vv?.offsetLeft ?? 0, top = vv?.offsetTop ?? 0;
+  return rect.width > 0 && rect.height > 0 && rect.bottom > top && rect.right > left &&
+    rect.top < top + (vv?.height ?? window.innerHeight) && rect.left < left + (vv?.width ?? window.innerWidth);
+}
+function acceptComposerPrediction(lease) {
+  if (!lease || lease !== composerPrediction || !visibleComposerPrediction()) return false;
+  const next = computeComposerPrediction();
+  if (!next || !sameComposerScope(lease.scope) || next.key !== lease.key ||
+      next.prefix !== lease.prefix || next.suffix !== lease.suffix || next.turn !== lease.turn) {
+    hideComposerPrediction(); return false;
+  }
+  const input = $("input");
+  // Insert the suffix only. No send, transport, draft overwrite or synthetic
+  // submit action. Preserve the native editor and its normal input observers.
+  hideComposerPrediction();
+  input.focus({preventScroll:true});
+  const refocused = computeComposerPrediction();
+  if (!refocused || refocused.key !== lease.key || refocused.prefix !== lease.prefix ||
+      refocused.suffix !== lease.suffix || refocused.turn !== lease.turn) { hideComposerPrediction(); return false; }
+  const end = input.value.length;
+  input.setRangeText(lease.suffix,end,end,"end");
+  input.dispatchEvent(new Event("input",{bubbles:true}));
+  return true;
+}
+function handleComposerPredictionKey(e) {
+  if (e.isComposing || e.keyCode === 229 || composerPredictionComposing ||
+      e.altKey || e.ctrlKey || e.metaKey || !visibleComposerPrediction()) return false;
+  if (e.key === "Tab" && !e.shiftKey) {
+    if (!acceptComposerPrediction(composerPrediction)) return false;
+  } else if (e.key === "Escape") {
+    const next = computeComposerPrediction();
+    if (!next || next.key !== composerPrediction.key || next.prefix !== composerPrediction.prefix ||
+        next.suffix !== composerPrediction.suffix || next.turn !== composerPrediction.turn) { hideComposerPrediction(); return false; }
+    composerPredictionDismissed = {key:next.key,prefix:next.prefix};
+    hideComposerPrediction();
+  } else return false;
+  e.preventDefault();
+  e.stopPropagation();
+  return true;
 }
 
 /* ---------- v0.31 审批确认卡片 ----------
@@ -3430,6 +3570,7 @@ function markComposerReady(scope) {
   return true;
 }
 function retireComposerRoute() {
+  if (typeof resetComposerPrediction === "function") resetComposerPrediction();
   if (typeof cancelIdleEventPoll === "function") cancelIdleEventPoll();
   if (typeof retireAttachmentOperations === "function") retireAttachmentOperations();
   if (typeof retireVoiceOperations === "function") retireVoiceOperations();
@@ -3932,6 +4073,7 @@ function clearReplyDraft() {
   $("replyDraftText").textContent = "";
 }
 function resetMessageScope() {
+  if (typeof resetComposerPrediction === "function") resetComposerPrediction();
   if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;
   if (state.historyVersionWarning && $("statusHint")?.textContent === state.historyVersionWarning) setStatus("");
@@ -4074,6 +4216,8 @@ function closeMessageMenu(restoreFocus = false) {
     (active === open.node || open.tools.contains(active));
   openMessageMenu = null;
   open.tools.classList.add("hidden");
+  const feedback = open.tools.querySelector(".msg-feedback");
+  if (feedback?.open) feedback.open = false;
   open.node.classList.remove("menu-open");
   if (returnFocus) open.node.focus({ preventScroll: true });
   return true;
@@ -4093,7 +4237,12 @@ function bindMessageMenu(node, m, index, tools) {
       node.classList.add("menu-open");
     }
     // The keyboard shortcut must enter the actions even if already visible.
-    if (focus) tools.querySelector("button:not(.hidden)")?.focus();
+    if (focus) {
+      const first = Array.from(tools.querySelectorAll("button,summary")).find(control =>
+        !control.disabled && control.getClientRects().length &&
+        (!control.closest("details:not([open])") || control.tagName === "SUMMARY"));
+      first?.focus();
+    }
   };
   // 消息自身是键盘焦点，不再占用一个常驻的三点按钮。
   node.tabIndex = 0;
@@ -4201,10 +4350,32 @@ function messageNode(m, index) {
   retry.textContent = replaceAnswer ? (historyWriteReceipt?.replacementOffer?.contextPolicy
     ? "按当前对话重新生成" : "重新生成") : "重试回答";
   retry.classList.toggle("hidden", !complete || !(replaceAnswer || canRetryAnswer(index)));
-  tools.querySelector('[data-act="good"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
-  tools.querySelector('[data-act="bad"]').classList.toggle("hidden", m.role !== "assistant" || isServerEvent(m));
-  if (m.feedback === 1) tools.querySelector('[data-act="good"]').classList.add("on");
-  if (m.feedback === -1) tools.querySelector('[data-act="bad"]').classList.add("on");
+  let feedback = tools.querySelector(".msg-feedback");
+  // HTML can remain cached briefly while the new script arrives. Wrap the
+  // previous template's exact buttons instead of crashing on a missing node.
+  if (!feedback) {
+    const good = tools.querySelector('[data-act="good"]'), bad = tools.querySelector('[data-act="bad"]');
+    if (good && bad) {
+      feedback = document.createElement("details"); feedback.className = "msg-feedback";
+      const summary = document.createElement("summary"); summary.textContent = "评价回复";
+      summary.setAttribute("aria-label", "评价回复，影响后续回答");
+      const controls = document.createElement("div"); controls.className = "msg-feedback-controls";
+      controls.setAttribute("role", "group"); controls.setAttribute("aria-label", "评价回复");
+      const caution = document.createElement("p"); caution.textContent = "用于改进后续回答";
+      tools.insertBefore(feedback, good);
+      controls.append(caution, good, bad); feedback.append(summary, controls);
+    }
+  }
+  if (feedback) {
+    feedback.classList.toggle("hidden", !complete || m.role !== "assistant" ||
+      isServerEvent(m) || !m.message_ref || !m.message_id || m.ref_unverified ||
+      !scopeAtRender.sid || !scopeAtRender.owner);
+    feedback.querySelectorAll("button[data-act]").forEach(b => {
+      const selected = m.feedback === (b.dataset.act === "good" ? 1 : -1);
+      b.classList.toggle("on", selected);
+      b.setAttribute("aria-pressed", String(selected));
+    });
+  }
   tools.querySelectorAll("button[data-act]").forEach((btn) => {
     btn.onclick = () => onTool(btn.dataset.act, index, btn, m, scopeAtRender);
   });
@@ -4260,6 +4431,9 @@ async function onTool(act, index, btn, expected, scope) {
     if (canEditAnsweredUser(index)) openAnsweredEdit(index);
     else await editMessage(index, btn);
   } else if (act === "good" || act === "bad") {
+    // Ratings change later answers; a visible reaction must never imply
+    // consent to that separate write. The user opens this disclosure first.
+    if (!btn.closest("details.msg-feedback")?.open) return;
     await sendFeedback(index, act === "good" ? 1 : -1, btn);
   }
 }
@@ -5909,7 +6083,10 @@ function resetViewForIdentity() {
   $("modelDetail").innerHTML = "";
   $("modelSel").innerHTML = "";
   $("modelChip").classList.add("hidden");
+  $("modelChip").classList.remove("open");
+  $("modelChip").setAttribute("aria-expanded", "false");
   $("modelMenu").classList.add("hidden");
+  $("modelMenu").classList.remove("card-open");
   state.modelDetailId = "";
   state.modelPinned = "";
   state.modelCardOpen = false;
@@ -6556,6 +6733,7 @@ function bind() {
 
   const input = $("input");
   input.addEventListener("keydown", (e) => {
+    if (handleComposerPredictionKey(e)) return;
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 860) {
       e.preventDefault();
       $("chatForm").requestSubmit();
@@ -6563,6 +6741,57 @@ function bind() {
   });
   input.addEventListener("input", () => { autosize(input); updateSendEnabled(); });
   input.addEventListener("input", refreshSuggestions);
+  input.addEventListener("compositionstart", () => {
+    composerPredictionComposing = true; hideComposerPrediction();
+  });
+  input.addEventListener("compositionend", () => {
+    composerPredictionComposing = false; refreshComposerPrediction();
+  });
+  // A composing input event is an additional guard for engines with odd IME
+  // event order; ordinary input/selection listeners never accept a candidate.
+  input.addEventListener("input", e=>{
+    if (e.isComposing) { composerPredictionComposing = true; hideComposerPrediction(); }
+  },true);
+  input.addEventListener("focus", refreshComposerPrediction);
+  input.addEventListener("blur", e=>{
+    composerPredictionComposing = false;
+    if (e.relatedTarget !== $("composerCompletion")) hideComposerPrediction();
+  });
+  input.addEventListener("select",refreshComposerPrediction);
+  input.addEventListener("selectionchange",refreshComposerPrediction);
+  input.addEventListener("keyup",refreshComposerPrediction);
+  input.addEventListener("click",refreshComposerPrediction);
+  document.addEventListener("selectionchange",()=>{
+    if (document.activeElement === input) refreshComposerPrediction();
+  });
+  document.addEventListener("visibilitychange",refreshComposerPrediction);
+  window.addEventListener("pagehide", resetComposerPrediction);
+  const completion = $("composerCompletion");
+  completion.addEventListener("pointerdown",e=>{
+    if (e.button !== 0 || !visibleComposerPrediction()) return;
+    // Pointer admission captures the visible proposal. A route/draft switch
+    // between press and click invalidates this lease.
+    composerPredictionPointer = composerPrediction;
+    e.preventDefault();
+  });
+  completion.addEventListener("pointercancel",()=>{ composerPredictionPointer = null; });
+  completion.addEventListener("click",e=>{
+    const lease = e.detail > 0 ? composerPredictionPointer : composerPrediction;
+    composerPredictionPointer = null;
+    acceptComposerPrediction(lease);
+  });
+  completion.addEventListener("keydown",e=>{
+    if (e.key === "Escape") handleComposerPredictionKey(e);
+  });
+  completion.addEventListener("blur",e=>{
+    if (e.relatedTarget !== input) hideComposerPrediction();
+  });
+  document.addEventListener("pointerdown",e=>{
+    if (e.target !== input && !completion.contains(e.target)) hideComposerPrediction();
+  });
+  document.addEventListener("focusin",e=>{
+    if (e.target !== input && e.target !== completion) hideComposerPrediction();
+  });
   $("followUpModelEnabled")?.addEventListener("change", e=>changeSuggestionPreference(e.target));
   // 手机宽度上根本没有 Shift+Enter（上面那颗回车键用的就是同一条 860 分界），
   // 提示不该留着（v0.21 双端同契约）。v0.22 起窄屏真的能按住说话——但只有
@@ -6594,7 +6823,8 @@ function bind() {
   };
   document.addEventListener("click", (e) => {
     const menu = $("modelMenu");
-    if (!menu.classList.contains("hidden") && !menu.contains(e.target) && e.target !== $("modelChip")) {
+    if (!menu.classList.contains("hidden") && Layers.top() === "modelMenu" &&
+        !menu.contains(e.target) && !$("modelChip").contains(e.target)) {
       setModelMenu(false);
     }
   });
@@ -6603,12 +6833,6 @@ function bind() {
   // 现在没有环也没有面板，三组监听一并删掉——留着它们只会绑到 null 上报错。
   // 预算本身仍在：contextBudgetK 照旧按模型夹逼、outbound 照旧按它截断，
   // 只是用户再也看不见、也调不动那个数字。自动压缩见 ensureContextFits()。
-  // 模型卡与清单同在一个容器里（Task 9）：底部那颗是"能力编辑区"的总开关。
-  // 管的是当前这张卡；能不能真写得下去，由卡里的 can_edit 与服务端那道门说了算。
-  $("modelManageBtn").onclick = () => {
-    if (state.modelManage) closeModelManage();
-    else openModelManage(state.modelDetailId || budgetProviderId());
-  };
   // v0.40：「轻量整理」「恢复完整发送」两颗按钮随账本一起退场。
   // 它们原本是"手动把最早几条移出发送范围"，现在这件事由 ensureContextFits()
   // 在每次发送前自动做，用户不必再理解"发送范围"这个概念。

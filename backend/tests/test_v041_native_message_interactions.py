@@ -45,8 +45,9 @@ def test_completed_message_menu_and_text_selection():
     assert "Api.answerReplacement.readEligibility(detail, fixed, ::selected, edit = edit)" in request
     assert "(if (edit) receipt.userRef else receipt.assistantRef) != ref" in request
     assert "history.bindReplacement(read, identity" in request
-    assert 'ToolBtn(icon = FenverIcon.ThumbUp' in dialog
-    assert 'ToolBtn(icon = FenverIcon.ThumbDown' in dialog
+    assert 'MessageMenuAction("评价回答", enabled = feedbackEnabled, onClick = onOpenFeedback)' in dialog
+    assert 'MessageMenuAction("有帮助", enabled = enabled, chosen = rating == 1)' in dialog
+    assert 'MessageMenuAction("没有帮助", enabled = enabled, chosen = rating == -1)' in dialog
     assert 'val supported = !m.transient && !m.messageRef.isNullOrBlank()' in dialog
     assert 'if (mine && editing) {' in row
     assert row.count("menuOpen = true") == 2

@@ -334,6 +334,9 @@ def test_optional_offline_browser_mobile_matrix(tmp_path, engine):
                     playwright.expect(page.locator("#modelChipName")).to_have_text("deepseek-flash")
                     page.locator("#sessionGroups .sb-item.active").wait_for(state="attached")
                     playwright.expect(page.locator("#input")).to_have_value("")
+                    if width in (390, 1280) and color == "dark":
+                        from .test_web_composer_prediction import check_real_composer_prediction
+                        check_real_composer_prediction(page, width, playwright.expect, writes)
                     playwright.expect(page.locator("#sendBtn")).to_be_disabled()
                     assert page.evaluate("document.documentElement.scrollWidth") <= width + 1
                     assert page.evaluate("getComputedStyle(document.querySelector('.empty-state img')).display") == "none"
@@ -1803,4 +1806,193 @@ function messageNode(m,i){
             assert not denied, denied
         finally:
             context.close()
+            browser.close()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_desktop_empty_heading_and_message_action_declutter(tmp_path, engine):
+    """Real Web entry: no deck fallback, accessible identity row and distinct rating/reaction."""
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    def unavailable(reason):
+        if required:
+            pytest.fail(f"Required {engine} action validation unavailable: {reason}")
+        pytest.skip(reason)
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        unavailable("Playwright not installed")
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+                          or browser_type.executable_path)
+        if not executable.is_file():
+            unavailable(f"{engine} binary not installed")
+        browser = browser_type.launch(executable_path=str(executable), headless=True)
+        origin = "https://fenver-actions-fixture.invalid"
+        sid = "decd2e0e-a91c-4ddd-a17a-a645ad44eae8"
+        session = {"session_id": sid, "title": "新对话", "model": "synthetic-model",
+                   "created_at": "2026-12-27T00:00:00Z", "messages": []}
+        try:
+            # A real desktop pointer at the user's narrow window size is not
+            # a touch device. Firefox lacks Playwright mobile emulation.
+            layouts = ((1447, 889, False), (719, 889, False))
+            if engine != "firefox":
+                layouts += ((390, 844, True),)
+            for width, height, touch in layouts:
+                context = browser.new_context(viewport={"width": width, "height": height},
+                    **({"is_mobile": True, "has_touch": True} if touch else {}),
+                    service_workers="block", reduced_motion="reduce")
+                writes, denied, errors = [], [], []
+                def route(r):
+                    req = r.request
+                    if req.url.startswith(f"blob:{origin}/"):
+                        r.continue_(); return
+                    target = urlparse(req.url)
+                    path = unquote(target.path)
+                    if f"{target.scheme}://{target.netloc}" != origin:
+                        denied.append(req.url); r.abort(); return
+                    if path.startswith("/app/"):
+                        name = path[len("/app/"):] or "index.html"
+                        asset = (STATIC / name).resolve()
+                        if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                            r.fulfill(status=404, body=""); return
+                        if name == "index.html":
+                            r.fulfill(content_type="text/html; charset=utf-8",
+                                body=asset.read_text(encoding="utf-8").replace("__ASSET_TOKEN__", "fixture"))
+                        elif name == "home-deck.js":
+                            # Explicit no-deck fallback (production can lack a
+                            # valid deck on an older/cached client).
+                            r.fulfill(content_type="application/javascript", body="")
+                        elif name == "sw.js":
+                            r.fulfill(content_type="application/javascript", body='const V="fixture";')
+                        else:
+                            r.fulfill(content_type=mimetypes.guess_type(name)[0] or
+                                      "application/octet-stream", body=asset.read_bytes())
+                        return
+                    if req.method not in ("GET", "HEAD"):
+                        writes.append((req.method, path, req.post_data_json))
+                    headers = {}
+                    status = 200
+                    if path == "/v1/auth/me":
+                        payload = {"username": "合成验收", "user_id": "fixture-owner", "role": "user"}
+                    elif path == "/v1/auth/avatar":
+                        headers["X-Fenver-Avatar-Owner"] = "fixture-owner"
+                        payload = {"preset_id": "moon", "editable": True, "custom": False, "revision": "r-"+"a"*32}
+                    elif path == "/v1/models":
+                        payload = {"models": [{"id": "synthetic-model", "name": "deepseek-flash",
+                                    "usable": True, "supports_vision": False}],
+                                    "default": "synthetic-model", "presets": {}}
+                    elif path == "/v1/tasks":
+                        payload = {"tasks": []}
+                    elif path == "/v1/sessions" and req.method == "POST":
+                        payload = session
+                    elif path == "/v1/sessions":
+                        payload = {"sessions": [session]}
+                    elif path == f"/v1/sessions/{sid}":
+                        payload = session
+                    elif path == f"/v1/sessions/{sid}/messages/ref-a/reaction":
+                        assert req.method == "PUT"
+                        payload = {"message_ref": "ref-a", "reaction": req.post_data_json["emoji"]}
+                    elif path == "/v1/feedback/scoped":
+                        assert req.method == "POST"
+                        payload = {"status": "success", "replayed": False, **req.post_data_json}
+                    else:
+                        payload, status = {"detail": "fixture endpoint blocked"}, 404
+                    r.fulfill(status=status, headers=headers, json=payload)
+                context.route("**/*", route)
+                page = context.new_page()
+                page.on("pageerror", lambda err: errors.append(str(err)))
+                page.goto(origin + "/app/", wait_until="domcontentloaded")
+                expect = playwright.expect
+                expect(page.locator("#authModal")).to_be_hidden()
+                expect(page.locator("#userName")).to_have_text("合成验收")
+                expect(page.locator("#sessionGroups .sb-item.active")).to_have_count(1)
+                heading = page.locator(".empty-state")
+                expect(heading.locator("p")).to_have_text("开始一段对话")
+                if not touch:
+                    pane = page.locator("#messages").bounding_box()
+                    h = heading.bounding_box()
+                    assert abs((h["x"] + h["width"]/2) - (pane["x"] + pane["width"]/2)) <= 2, (h,pane)
+                    assert abs((h["y"] + h["height"]/2) - (pane["y"] + pane["height"]/2)) <= 2, (h,pane)
+                    page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-plain-centered.png"))
+                if width <= 860:
+                    page.locator("#openSidebar").click()
+                row = page.locator("#whoRow")
+                expect(row).to_be_visible()
+                assert row.locator(".who-cta,.who-gear").count() == 0
+                expect(row).to_have_accessible_name("合成验收 打开设置")
+                row.focus()
+                page.keyboard.press("Enter")
+                expect(page.locator("#settings")).to_be_visible()
+                page.locator("#closeSettings").click()
+                expect(page.locator("#settings")).to_be_hidden()
+
+                # Exercise actual messageNode/renderMessages and both
+                # ownership-gated transports with isolated synthetic rows.
+                page.evaluate("""() => {
+                    state.messages = [
+                      {role:'user', content:'Synthetic user'},
+                      {role:'assistant', content:'Synthetic answer', message_ref:'ref-a', message_id:'id-a'}
+                    ];
+                    renderMessages();
+                }""")
+                # There are no reaction buttons on the legacy user row.
+                # The first keyboard action must skip the desktop-only
+                # hidden selection button, while touch keeps that action.
+                user = page.locator(".msg.user")
+                user.focus()
+                page.keyboard.press("Shift+F10")
+                first_action = "select" if touch else "copy"
+                expect(user.locator(f'[data-act="{first_action}"]')).to_be_focused()
+                page.keyboard.press("Escape")
+                expect(user).to_be_focused()
+                message = page.locator(".msg.assistant")
+                tools = message.locator(".msg-tools")
+                message.focus()
+                page.keyboard.press("Shift+F10")
+                expect(tools).to_be_visible()
+                select = tools.locator('[data-act="select"]')
+                if touch:
+                    expect(select).to_be_visible()
+                else:
+                    expect(select).to_be_hidden()
+                good = tools.locator('[data-act="good"]')
+                bad = tools.locator('[data-act="bad"]')
+                expect(good).to_be_hidden()
+                expect(bad).to_be_hidden()
+                # Ordinary emoji-like changes only the conversation reaction;
+                # it must not submit private memory/model feedback.
+                thumbs = tools.locator('[data-emoji="👍"]')
+                thumbs.click()
+                expect(message.locator(".msg-reaction-badge")).to_have_text("👍")
+                calls = [(m,p,b) for m,p,b in writes if p.endswith("/reaction") or p == "/v1/feedback/scoped"]
+                assert calls == [("PUT", f"/v1/sessions/{sid}/messages/ref-a/reaction", {"emoji": "👍"})]
+                message.focus()
+                page.keyboard.press("Shift+F10")
+                disclosure = tools.locator("details.msg-feedback")
+                expect(disclosure.locator("summary")).to_be_visible()
+                if engine == "chromium":
+                    disclosure.locator("summary").press("Enter")
+                else:
+                    disclosure.locator("summary").click()
+                expect(good).to_be_visible()
+                expect(bad).to_be_visible()
+                page.screenshot(path=str(tmp_path / f"fenver-{engine}-{width}-rating-disclosure.png"))
+                good.click()
+                expect(message.locator(".msg-reaction-badge")).to_have_text("👍")
+                page.wait_for_function("state.messages[1].feedback===1")
+                calls = [(m,p,b) for m,p,b in writes if p.endswith("/reaction") or p == "/v1/feedback/scoped"]
+                assert calls[-1] == ("POST", "/v1/feedback/scoped",
+                    {"session_id":sid,"message_ref":"ref-a","message_id":"id-a","rating":1})
+                assert len(calls) == 2
+                message.focus()
+                page.keyboard.press("Shift+F10")
+                expect(good).to_be_hidden()
+                disclosure.locator("summary").click()
+                expect(good).to_have_attribute("aria-pressed", "true")
+                good.click()
+                assert len([1 for _,p,_ in writes if p == "/v1/feedback/scoped"]) == 1
+                assert not denied and not errors, (denied,errors)
+                context.close()
+        finally:
             browser.close()

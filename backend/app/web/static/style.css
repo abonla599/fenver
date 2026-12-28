@@ -250,10 +250,7 @@ button:focus-visible, a:focus-visible, select:focus-visible,
           color: var(--accent); font-size: 13px; font-weight: 600; text-transform: uppercase; }
 .who-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
             white-space: nowrap; color: var(--text); }
-.who-gear { display: flex; flex: none; color: var(--text-3); }
-/* 侧栏底部那颗"服务状态"圆点删了：它没有文字说明，hover 才有 title，手机上永远
-   读不出来；连接问题本来就会在输入框上方那行状态里说人话。 */
-.who-cta { margin-left: auto; font-size: 13px; color: var(--text-2); flex: none; }
+.who-row:focus-visible { outline: 2px solid var(--fv-accent); outline-offset: 2px; }
 
 .main { flex: 1; min-width: 0; display: flex; flex-direction: column; background: transparent; }
 
@@ -679,34 +676,46 @@ a.trace-result-title:hover { text-decoration: underline; }
 .model-chip:hover, .model-chip.open { border-color: var(--accent); background: var(--accent-soft); }
 .model-chip .chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-chip .chip-caret { font-size: 12px; opacity: .7; }
+/* The picker belongs to its trigger in the header; it never takes space from
+   the editor or covers the whole conversation. Same one-column interaction
+   for touch and mouse. Advanced settings are explicitly disclosed. */
+.app .topbar { position: relative; }
 .model-menu {
-  display: flex; flex-direction: column; gap: 2px;
-  max-width: 780px; margin: 0 auto 8px;
+  position: absolute; z-index: 12; top: calc(100% + 6px);
+  right: calc(12px + var(--safe-right)); width: min(356px, calc(100% - 24px - var(--safe-left) - var(--safe-right)));
+  display: flex; flex-direction: column; gap: 4px; margin: 0;
+  max-height: min(560px, calc(var(--fv-visual-viewport-height, 100vh) - 80px));
+  overflow: auto; overscroll-behavior: contain;
   padding: 6px; border: 1px solid var(--line); border-radius: var(--fv-radius-lg);
   background: var(--surface); box-shadow: var(--shadow);
   animation: pop var(--fv-dur-standard) var(--fv-ease);
 }
 .model-menu button {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
   border: 0; background: transparent; color: var(--text);
-  border-radius: var(--fv-radius-xs); padding: 10px 12px; font-size: 14px; cursor: pointer; text-align: left;
+  border-radius: var(--fv-radius-xs); padding: 8px 10px; font-size: 14px; cursor: pointer; text-align: left;
 }
-.model-menu button:hover { background: var(--bg-hover); }
-.model-menu button.current { color: var(--accent); font-weight: 600; }
-.model-menu .mm-sub { font-size: 12px; opacity: .65; flex: none; }
-
-/* v0.39.1 Task 9：模型卡两栏。左列是可用模型行（52dp 热区，与 .set-row 同规格），
-   右列是同一张卡（16 圆角，走 --fv-radius-lg）。三态配色只认 [data-thinking]
-   这一枚属性——unsupported / unverified / verified 各一色，全部取既有 token，
-   不加第三强调色（verified=强调绿、unverified=AI 紫、unsupported=弱化灰）。
-   手机（无 hover）默认收起右栏，点行加 .card-open 才展开；桌面见文末的 hover 段。 */
+.model-menu button:hover:not(:disabled) { background: var(--bg-hover); }
+.model-menu button.current { color: var(--accent); font-weight: 600; background: var(--fv-surface-2); }
+.model-menu button:focus-visible, .model-menu input:focus-visible,
+.model-menu select:focus-visible { outline: 2px solid var(--fv-accent); outline-offset: -2px; }
+.model-menu button:disabled { color: var(--text-3); cursor: not-allowed; }
+.model-menu .mm-sub { font-size: 12px; color: var(--text-2); overflow-wrap: anywhere; }
 .model-menu .mm-list { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.model-menu .mm-item { display: flex; align-items: center; gap: 6px; min-height: 52px; }
-.model-menu .mm-row-main { flex: 1; min-width: 0; }
-.model-menu .mm-name { flex: 1; min-width: 0; overflow: hidden;
-  text-overflow: ellipsis; white-space: nowrap; }
+.model-menu .mm-list-title { margin: 6px 10px; font-size: 12px; color: var(--text-2); font-weight: 600; }
+.model-menu .mm-item { display: flex; align-items: center; gap: 2px; min-height: 48px; }
+.model-menu .mm-row-main { flex: 1 1 0; min-width: 0; min-height: 48px; }
+.model-menu .mm-model-info { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; flex: 1; min-width: 0; }
+.model-menu .mm-name { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
+.model-menu .mm-summary { font-weight: 400; }
+.model-menu .mm-check { flex: none; width: 18px; color: var(--accent); }
+.model-menu .mm-more { display: grid; place-items: center; padding: 0; width: 44px; min-height: 44px; flex: none; font-size: 22px; color: var(--text-2); }
 .model-menu .mm-detail { display: none; min-width: 0; }
-.model-menu.card-open .mm-detail { display: block; }
+.model-menu.card-open .mm-list { display: none; }
+.model-menu.card-open .mm-detail { display: flex; flex-direction: column; gap: 6px; }
+.model-menu .mm-back { min-height: 44px; justify-content: flex-start; color: var(--text-2); }
+.model-menu .mm-row, .model-menu .mm-thinking { flex-wrap: wrap; }
+.model-menu .mm-chips, .model-menu .mm-note { white-space: normal; overflow-wrap: anywhere; }
 .mm-card { display: flex; flex-direction: column; gap: 8px;
   border: 1px solid var(--line); border-radius: var(--fv-radius-lg);
   padding: 10px 12px; background: var(--fv-surface-2); }
@@ -732,7 +741,7 @@ a.trace-result-title:hover { text-decoration: underline; }
 .mm-card .mm-val { font-size: 13px; }
 .mm-quick { display: flex; flex-wrap: wrap; gap: 4px; }
 .mm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.model-menu .mm-mini, .model-menu .mm-pick, .model-menu .mm-manage-btn {
+.model-menu .mm-mini, .model-menu .mm-pick {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   border: 1px solid var(--line); background: var(--bg-soft); color: var(--text);
   border-radius: var(--fv-radius-xs); padding: 4px 10px; font-size: 12px; cursor: pointer; flex: none; }
@@ -741,8 +750,6 @@ a.trace-result-title:hover { text-decoration: underline; }
 .model-menu .mm-mini:disabled, .model-menu .mm-pick:disabled,
 .model-menu .mm-input:disabled, .model-menu .mm-switch:disabled { opacity: .5; cursor: not-allowed; }
 .model-menu .mm-pick { border-color: var(--fv-accent); color: var(--fv-accent); font-weight: 600; }
-.model-menu .mm-manage-btn { align-self: stretch; justify-content: center; min-height: 36px; }
-.model-menu .mm-manage-btn.on { border-color: var(--fv-accent); color: var(--fv-accent); }
 .model-menu .mm-input { flex: 1; min-width: 0; background: var(--fv-surface-3);
   border: 1px solid var(--line); border-radius: var(--fv-radius-xs); color: var(--text);
   padding: 4px 8px; font-size: 12.5px; }
@@ -1351,18 +1358,6 @@ a.set-mini { text-decoration: none; }
 .context-panel .set-row:hover { background: transparent; }
 .context-panel .ctx-budget-row .set-val input[type="range"] { width: 148px; }
 
-/* 桌面（有 hover 的设备）：清单与卡片并成两栏，「模型管理」横跨整行。
-   hover 左行只换右栏内容——JS 侧那条纪律（不重渲染整张清单）在这里兑现成布局。
-   手机没有 hover，右栏默认收起、点行加 .card-open 展开，所以这一栏只在
-   (hover: hover) 下常开；两栏都吃 max-height 让长清单在弹层里能滚。 */
-@media (hover: hover) {
-  .model-menu { display: grid; grid-template-columns: minmax(230px, 44%) minmax(280px, 1fr);
-    gap: 10px 14px; align-items: start; }
-  .model-menu .mm-detail { display: block; }
-  .model-menu .mm-list { max-height: 58vh; overflow-y: auto; }
-  .model-menu .mm-manage-btn { grid-column: 1 / -1; }
-}
-
 /* ---------- Fenver 私人工作室 ----------
  * 仅调整应用工作区的呈现层。官网、安卓与管理台的令牌仍以根色板为准；
  * 更深的阅读底、细线与留白都从已有色阶派生，不增加主题状态和新资源。
@@ -1490,6 +1485,31 @@ a.set-mini { text-decoration: none; }
   padding: 9px 10px; font-size: 16px; line-height: 1.5;
 }
 .app #input::placeholder { color: var(--fv-text-2); opacity: 1; }
+/* A single contextual append action inside the composer, never over its
+   editable text/caret or the real status/send controls. */
+.app .composer-completion[hidden] { display: none !important; }
+.app .composer-completion {
+  display: flex; align-items: center; gap: 8px; justify-content: space-between;
+  min-width: 0; max-width: 100%; min-height: 32px; margin: 0;
+  padding: 5px 10px; border: 1px solid transparent; border-radius: var(--fv-radius-xs);
+  background: transparent; color: var(--fv-text-2); text-align: left;
+  font: inherit; font-size: 13px; line-height: 1.45; cursor: pointer;
+}
+.app .composer-completion:hover { background: var(--fv-surface-2); color: var(--fv-text); }
+.app .composer-completion:focus-visible { outline: 2px solid var(--fv-accent); outline-offset: -2px; }
+.app .composer-completion-tail { min-width: 0; flex: 1 1 auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.app .composer-completion kbd, .app .composer-completion-tap {
+  flex: 0 0 auto; font: inherit; font-size: 11px; border: 1px solid var(--line-strong);
+  border-radius: 5px; padding: 2px 6px;
+}
+.app .composer-completion-tap { display: none; }
+@media (max-width: 860px), (pointer: coarse) {
+  .app .composer-completion { min-height: 44px; }
+}
+@media (pointer: coarse), (hover: none) {
+  .app .composer-completion kbd { display: none; }
+  .app .composer-completion-tap { display: inline-block; }
+}
 .app .input-foot { gap: 6px; padding-top: 0; min-width: 0; }
 .app .input-foot .hint {
   min-width: 0; white-space: normal; overflow-wrap: anywhere; line-height: 1.4;
@@ -1514,20 +1534,25 @@ a.set-mini { text-decoration: none; }
    menus fall back to the normal, scrollable conversation viewport.
    Older Safari without :has keeps the base flex layout and both composer rows. */
 @supports selector(.main:has(.empty-state)) {
-  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
-    .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
-    .attach-menu:not(.hidden), .model-menu:not(.hidden), #stopBtn:not(.hidden))) .messages {
-    flex: 0 1 auto;
+  /* Touch keeps its established compact fallback beside the starter rows.
+     A desktop pointer, including a narrow desktop window, leaves the
+     composer anchored below a freely sized message viewport instead. */
+  @media (hover: none), (pointer: coarse) {
+    .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
+      .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
+      .attach-menu:not(.hidden), #stopBtn:not(.hidden))) .messages {
+      flex: 0 1 auto;
+    }
+    .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
+      .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
+      .attach-menu:not(.hidden), #stopBtn:not(.hidden))) .composer {
+      display: flex; flex-direction: column; flex: 1 1 auto;
+    }
+    .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)) .composer > * {
+      width: 100%;
+    }
+    .app .main:has(.empty-state:not(.native-home-deck)) .composer > .input-card { margin-top: auto; }
   }
-  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)):not(:has(
-    .att-row:not(:empty), .queue-strip:not(.hidden), .reply-draft:not(.hidden),
-    .attach-menu:not(.hidden), .model-menu:not(.hidden), #stopBtn:not(.hidden))) .composer {
-    display: flex; flex-direction: column; flex: 1 1 auto;
-  }
-  .app .main:has(.empty-state:not(.native-home-deck)):has(#input:placeholder-shown:not(:focus)) .composer > * {
-    width: 100%;
-  }
-  .app .main:has(.empty-state:not(.native-home-deck)) .composer > .input-card { margin-top: auto; }
   /* Empty, unfocused messages keep the attachment and send controls beside the
      text field. Focus, status or a running turn restores the full-width editor
      with its normal action row; no controls or status messages are removed. */
@@ -1657,6 +1682,32 @@ a.set-mini { text-decoration: none; }
   border-bottom: 1px solid var(--fv-line); padding-bottom: 5px; margin-bottom: 2px; }
 .app .msg-reactions button { font-size: 21px; min-width: 44px; padding: 4px; }
 .app .msg-reactions button[aria-pressed="true"] { background: var(--fv-surface-3); outline: 1px solid var(--fv-accent); }
+/* Emoji reactions remain conversation metadata. Deliberate model feedback
+   stays available, without a second visible thumbs-up/down action row. */
+.app .msg-feedback { flex: 0 1 auto; max-width: 100%; min-width: 0; }
+.app .msg-feedback[open] { flex-basis: 100%; }
+.app .msg-feedback > summary {
+  display: flex; align-items: center; gap: 6px; min-height: 44px;
+  width: fit-content; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  border-radius: 7px; color: var(--fv-text-2); list-style: none;
+}
+.app .msg-feedback > summary::-webkit-details-marker { display: none; }
+.app .msg-feedback > summary::after {
+  content: ""; width: 6px; height: 6px; border: solid currentColor;
+  border-width: 0 1px 1px 0; transform: rotate(45deg);
+}
+.app .msg-feedback[open] > summary::after { transform: rotate(225deg); }
+.app .msg-feedback > summary:hover { background: var(--fv-surface-2); color: var(--fv-text); }
+.app .msg-feedback > summary:focus-visible { outline: 2px solid var(--fv-accent); outline-offset: 2px; }
+.app .msg-feedback-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.app .msg-feedback-controls p { margin: 0 6px; color: var(--fv-text-2); font-size: 12px; }
+.app .msg-feedback-controls button.on { color: var(--fv-accent); background: var(--fv-accent-soft); }
+
+/* A mouse already has native selection. Touch keeps the explicit action,
+   and keyboard navigation enters whichever actions are actually visible. */
+@media (hover: hover) and (pointer: fine) {
+  .app .msg-tools [data-act="select"] { display: none; }
+}
 .app .msg-reaction-badge { align-self: flex-start; background: var(--fv-surface-2);
   border: 1px solid var(--fv-line); border-radius: var(--fv-radius-pill); padding: 3px 10px; font-size: 18px; }
 .app .msg.user .msg-reaction-badge { align-self: flex-end; }
@@ -1855,3 +1906,20 @@ a.set-mini { text-decoration: none; }
 .scheduled-chat-card .approval-summary { white-space: normal; overflow: visible; overflow-wrap: anywhere; }
 .scheduled-chat-card .approval-actions { flex-wrap: wrap; }
 .scheduled-chat-card .approval-actions button { min-height: 44px; min-width: 44px; }
+
+/* A plain empty conversation has no cards: center its title in the usable
+   message pane, not the whole screen and not the composer or top bar.
+   With actual messages, orphan edit drafts or a mounted deck, keep normal
+   scrolling and the deck's own proven layout. Auto margins remain safe on
+   short viewports: oversized content starts at the top and can scroll. */
+@media (hover: hover) and (pointer: fine) {
+  @supports selector(.messages:has(.empty-state)) {
+    .app .messages:has(> .messages-inner > .empty-state:only-child:not(.native-home-deck)) {
+      padding-block: 14px;
+    }
+    .app .messages-inner:has(> .empty-state:only-child:not(.native-home-deck)) { min-height: 100%; }
+    .app .messages-inner > .empty-state:only-child:not(.native-home-deck) {
+      margin-block: auto; padding-block: 0;
+    }
+  }
+}

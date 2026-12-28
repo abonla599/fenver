@@ -287,8 +287,9 @@ function fakeNode(){
   focus(){focused='message';document.activeElement=this;},closest:()=>null};
 }
 const node=fakeNode(),tools=fakeNode();
-const action={focus(){focused='action';document.activeElement=this;}};
+const action={focus(){focused='action';document.activeElement=this;},getClientRects:()=>[{}],closest:()=>null};
 tools.querySelector=()=>action;
+tools.querySelectorAll=()=>[action];
 tools.contains=target=>target===action;
 node.contains=target=>target===node||tools.contains(target);
 tools.classList.add('hidden');
@@ -376,6 +377,8 @@ function el(parent=null){
 }
 const outside=el(), node=el(), tools=el(node), first=el(tools), second=el(tools);
 tools.querySelector=()=>first;
+tools.querySelectorAll=()=>[first,second];
+first.getClientRects=second.getClientRects=()=>[{}];
 tools.classList.add('hidden');
 function key(target,key,shiftKey=false){
   let prevented=false;
