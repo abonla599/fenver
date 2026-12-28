@@ -2258,6 +2258,19 @@ function setModelMenu(open) {
   focusModelRow(currentProvider()?.id, "select");
 }
 
+function closeModelMenuOnOutsideClick(e) {
+  const menu = $("modelMenu");
+  // The event path survives synchronous re-rendering: the advanced Back
+  // button, selection row and editing controls can all detach during click.
+  // Checking the live DOM alone would mistake those clicks for outside clicks
+  // and request a second history traversal after the target handled the event.
+  const path = e.composedPath();
+  if (!menu.classList.contains("hidden") && Layers.top() === "modelMenu" &&
+      !path.includes(menu) && !path.includes($("modelChip"))) {
+    setModelMenu(false);
+  }
+}
+
 function hideModelMenu() {
   const menu = $("modelMenu"), chip = $("modelChip");
   const returnFocus = menu.contains(document.activeElement);
@@ -3307,6 +3320,7 @@ const COMPOSER_COMPLETION_PRESETS = [
 ];
 let composerPrediction = null, composerPredictionDismissed = null;
 let composerPredictionComposing = false, composerPredictionPointer = null;
+let composerPredictionTouch = null;
 function computeComposerPrediction() {
   const input = $("input"), button = $("composerCompletion");
   if (!input || !button || input.disabled || input.readOnly ||
@@ -3354,6 +3368,7 @@ function setComposerPredictionDescription(input, shown) {
 function hideComposerPrediction() {
   composerPrediction = null;
   composerPredictionPointer = null;
+  composerPredictionTouch = null;
   const button = $("composerCompletion");
   if (button && !button.hidden) {
     button.hidden = true;
@@ -3380,6 +3395,7 @@ function refreshComposerPrediction() {
       next.turn === composerPrediction.turn && !button.hidden) return;
   composerPrediction = next;
   composerPredictionPointer = null;
+  composerPredictionTouch = null;
   $("composerCompletionTail").textContent = next.suffix;
   const touch = window.matchMedia?.("(pointer: coarse), (hover: none)")?.matches;
   button.setAttribute("aria-label","补全为：" + next.prefix + next.suffix +
@@ -3431,6 +3447,54 @@ function handleComposerPredictionKey(e) {
   e.preventDefault();
   e.stopPropagation();
   return true;
+}
+
+function bindComposerPredictionActivation(completion) {
+  completion.addEventListener("pointerdown",e=>{
+    if (e.pointerType === "touch" || e.button !== 0 || !visibleComposerPrediction()) return;
+    // Pointer admission captures the visible proposal. A route/draft switch
+    // between press and click invalidates this lease.
+    composerPredictionPointer = composerPrediction;
+    e.preventDefault();
+  });
+  completion.addEventListener("pointercancel",()=>{ composerPredictionPointer = null; });
+  completion.addEventListener("click",e=>{
+    const lease = e.detail > 0 ? composerPredictionPointer : composerPrediction;
+    composerPredictionPointer = null;
+    acceptComposerPrediction(lease);
+  });
+  // Touch must not depend on a compatibility mouse click after pointerdown:
+  // WebKit may omit that click or focus the button and blur the editor first.
+  // Cancel the native activation only on this explicit action. Accept once,
+  // on release over it, while the same visible draft/scope is still valid.
+  const moved = (gesture,touch) =>
+    Math.hypot(gesture.x-touch.clientX,gesture.y-touch.clientY) > 12;
+  completion.addEventListener("touchstart",e=>{
+    composerPredictionTouch = null;
+    composerPredictionPointer = null;
+    if (!e.cancelable || e.touches.length !== 1 || e.changedTouches.length !== 1 ||
+        !visibleComposerPrediction()) return;
+    const touch = e.changedTouches[0];
+    composerPredictionTouch = {lease:composerPrediction,id:touch.identifier,x:touch.clientX,y:touch.clientY};
+    e.preventDefault();
+  },{passive:false});
+  completion.addEventListener("touchmove",e=>{
+    const gesture = composerPredictionTouch;
+    if (!gesture) return;
+    const touch = Array.from(e.touches).find(t=>t.identifier === gesture.id);
+    if (e.touches.length !== 1 || !touch || moved(gesture,touch)) composerPredictionTouch = null;
+  },{passive:true});
+  completion.addEventListener("touchcancel",()=>{ composerPredictionTouch = null; });
+  completion.addEventListener("touchend",e=>{
+    const gesture = composerPredictionTouch;
+    composerPredictionTouch = null;
+    if (!gesture || !e.cancelable || e.touches.length !== 0 || e.changedTouches.length !== 1) return;
+    const touch = e.changedTouches[0];
+    if (touch.identifier !== gesture.id || moved(gesture,touch) ||
+        !completion.contains(document.elementFromPoint(touch.clientX,touch.clientY))) return;
+    e.preventDefault();
+    acceptComposerPrediction(gesture.lease);
+  },{passive:false});
 }
 
 /* ---------- v0.31 审批确认卡片 ----------
@@ -6767,19 +6831,7 @@ function bind() {
   document.addEventListener("visibilitychange",refreshComposerPrediction);
   window.addEventListener("pagehide", resetComposerPrediction);
   const completion = $("composerCompletion");
-  completion.addEventListener("pointerdown",e=>{
-    if (e.button !== 0 || !visibleComposerPrediction()) return;
-    // Pointer admission captures the visible proposal. A route/draft switch
-    // between press and click invalidates this lease.
-    composerPredictionPointer = composerPrediction;
-    e.preventDefault();
-  });
-  completion.addEventListener("pointercancel",()=>{ composerPredictionPointer = null; });
-  completion.addEventListener("click",e=>{
-    const lease = e.detail > 0 ? composerPredictionPointer : composerPrediction;
-    composerPredictionPointer = null;
-    acceptComposerPrediction(lease);
-  });
+  bindComposerPredictionActivation(completion);
   completion.addEventListener("keydown",e=>{
     if (e.key === "Escape") handleComposerPredictionKey(e);
   });
@@ -6821,13 +6873,7 @@ function bind() {
     e.stopPropagation();
     setModelMenu($("modelMenu").classList.contains("hidden"));
   };
-  document.addEventListener("click", (e) => {
-    const menu = $("modelMenu");
-    if (!menu.classList.contains("hidden") && Layers.top() === "modelMenu" &&
-        !menu.contains(e.target) && !$("modelChip").contains(e.target)) {
-      setModelMenu(false);
-    }
-  });
+  document.addEventListener("click", closeModelMenuOnOutsideClick);
   // v0.40：上下文环与账本整块退场（用户点名「上下文长度不要了」）。
   // 原来这里挂的是环的开合、面板外的收起、预算滑杆的 oninput 三组监听。
   // 现在没有环也没有面板，三组监听一并删掉——留着它们只会绑到 null 上报错。

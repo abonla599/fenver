@@ -15,6 +15,14 @@ import pytest
 STATIC = Path(__file__).resolve().parents[1] / "app/web/static"
 HTML = (STATIC / "index.html").read_text(encoding="utf-8")
 JS = (STATIC / "app.js").read_text(encoding="utf-8")
+CSS = (STATIC / "style.css").read_text(encoding="utf-8")
+
+
+def test_model_chip_mobile_hover_stays_transparent():
+    # Touch browsers may keep :hover after a tap; the resting trigger must not
+    # keep a tinted pill until the next action. Only an open layer is tinted.
+    hover = CSS[CSS.index("  .app .model-chip:hover"):].split("}", 1)[0]
+    assert "background: transparent" in hover
 
 
 def test_model_switch_is_near_header_and_not_duplicate_management():
@@ -142,6 +150,9 @@ def test_model_switch_real_browser(tmp_path, engine):
                 pw.expect(page.locator("#modelChipName")).to_have_text("qwen3.8-flash (MaaS)")
                 pw.expect(chip).to_have_attribute("aria-expanded","false")
                 pw.expect(chip).to_be_focused()
+                if width < 860:
+                    chip.hover()
+                    pw.expect(chip).to_have_css("background-color", "rgba(0, 0, 0, 0)")
                 assert writes[len(baseline):]==[("POST","/v1/me/providers/default",{"provider_id":"p2"})]
                 chip.click()
                 menu.get_by_role("button",name="高级选项：qwen3.8-flash (MaaS)").click()
@@ -205,7 +216,7 @@ const $=id=>nodes[id];
 const pref={provider:'p1'}; const writes=[],reads=[];
 const state={providers:[{id:'p1',name:'Deepseek',usable:true,shared:true,thinking_status:'unsupported',supports_vision:false,max_context_k:1000,can_edit:false},{id:'p2',name:'Qwen',usable:true,shared:false,thinking_status:'verified',supports_vision:true,max_context_k:64,can_edit:true,thinking_levels:['均衡']},{id:'p3',name:'Disabled',usable:false,can_edit:true}],modelCardOpen:false,modelPinned:'',modelDetailId:'',modelManage:false,modelDetailError:'',modelSaved:null};
 const API={setMyDefaultProvider:id=>{writes.push(id);return Promise.resolve()}};
-const Layers={topId:null,hide:null,open(id,hide){this.topId=id;this.hide=hide},close(id){if(this.topId===id){this.topId=null;this.hide()}}};
+const Layers={topId:null,hide:null,top(){return this.topId},open(id,hide){this.topId=id;this.hide=hide},close(id){if(this.topId===id){this.topId=null;this.hide()}}};
 const currentProvider=()=>state.providers.find(p=>p.id===pref.provider&&p.usable);
 const budgetProviderId=()=>pref.provider;
 let epoch=1;const providerViewScope=()=>({owner:'u',epoch}),sameProviderView=scope=>scope.epoch===epoch;
@@ -234,7 +245,14 @@ function allText(n){return n.textContent+' '+n.children.map(allText).join(' ')}
   assert.equal(nodes.modelDetail.querySelector('.mm-switch').disabled,true);
   assert.equal(nodes.modelDetail.querySelectorAll('button').some(n=>n.textContent==='编辑模型能力'),false);
   assert.equal(reads.length,0); assert.equal(writes.length,0);
-  nodes.modelDetail.querySelector('.mm-back').onclick();
+  const back=nodes.modelDetail.querySelector('.mm-back');
+  // Native click propagation keeps the original composed path even when
+  // its target removes itself in the target handler (advanced -> list).
+  const backEvent={target:back,composedPath:()=>[back,nodes.modelDetail,nodes.modelMenu,document]};
+  back.onclick();
+  assert.equal(nodes.modelMenu.contains(back),false);
+  closeModelMenuOnOutsideClick(backEvent);
+  assert.equal(nodes.modelMenu.classList.contains('hidden'),false,'detached back button is still an internal click');
   assert.equal(document.activeElement,row('p1','advanced')); assert.equal(state.modelCardOpen,false);
   row('p2','select').focus();row('p2','select').onclick();
   assert.deepEqual(writes,['p2']);assert.equal(pref.provider,'p2');assert.equal(nodes.modelChipName.textContent,'Qwen');
@@ -253,6 +271,10 @@ function allText(n){return n.textContent+' '+n.children.map(allText).join(' ')}
   assert.equal(nodes.modelDetail.querySelector('.mm-manage').getAttribute('data-record'),'real');
   closeModelDetail(); assert.equal(state.modelManage,false);assert.equal(nodes.modelDetail.children.length,0);
   assert.deepEqual(writes,['p2']);
+  const outside={target:document.body,composedPath:()=>[document.body,document]};
+  closeModelMenuOnOutsideClick(outside);
+  assert.equal(nodes.modelMenu.classList.contains('hidden'),true,'outside click still closes');
+  setModelMenu(true);
   const stale=row('p1','select');epoch++;renderModelChip();stale.onclick();
   assert.deepEqual(writes,['p2'],'stale prior identity row must not change default');
   const historyOps=[],closed=[];const history={replaceState(s){historyOps.push(['replace',s.layers])},pushState(s){historyOps.push(['push',s.layers])},go(){throw Error('no history rewind expected for a yielding layer')}};
