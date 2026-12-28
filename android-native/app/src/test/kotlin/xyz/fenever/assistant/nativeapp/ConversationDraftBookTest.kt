@@ -213,6 +213,46 @@ class ConversationDraftBookTest {
         assertFalse(now.owns(tok))
     }
 
+    @Test fun sameAccountProcessRestartCannotReuseOldEditorOrUnsentAttachment() {
+        val key = DraftAccountKey("owner", "https://fixture.invalid", "incarnation")
+        val before = Host("a")
+        before.input = Draft("private old draft", 4)
+        val oldBucket = before.book.active
+        val oldEditor = oldBucket.state.editorLease
+        val capture = before.book.capture()
+        val token = before.reserve("pending file").single()
+        val oldProcess = AccountDraftHandoff()
+        val lease = oldProcess.register(key) {
+            before.book.ordinaryDraftValues().mapValues { (_, d) ->
+                PlainAccountDraft(d.text, d.selection, d.selection)
+            }
+        }
+        // An ordinary same-process background/foreground retains drafts, but
+        // destroying the process is not an explicit local account switch.
+        before.book.select("b")
+        before.input = Draft("other conversation")
+        before.book.select("a")
+        assertEquals(Draft("private old draft", 4), before.input)
+        oldProcess.retire(lease)
+        before.book.dispose()
+        assertFalse(token.alive())
+
+        val after = Host("a")
+        val newProcess = AccountDraftHandoff()
+        after.book.restoreOrdinaryDraftValues(newProcess.take(key).mapValues { (_, d) ->
+            Draft(d.text, d.start)
+        })
+        assertEquals(Draft(""), after.input)
+        assertTrue(after.book.rows.isEmpty())
+        assertFalse(after.book.ownsActiveEditor(oldEditor))
+        assertFalse(after.book.owns(capture))
+        after.input = Draft("new session input", 2)
+        oldBucket.complete(token, File("late old file"))
+        after.book.accepted(capture, "private old draft", listOf(File("late old file")))
+        assertEquals(Draft("new session input", 2), after.input)
+        assertTrue(after.book.rows.isEmpty())
+    }
+
     @Test fun boundedReadRejectsOversizeAndStopsOnRetirement() {
         val bytes = byteArrayOf(1, 2, 3, 4)
         assertArrayEquals(bytes, readBoundedAttachment(ByteArrayInputStream(bytes), 4) { true })

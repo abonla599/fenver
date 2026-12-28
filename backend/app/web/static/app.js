@@ -2955,6 +2955,7 @@ async function ensureSession(scope = composerScope()) {
     messageViewEpoch += 1;
     const current = composerScope();
     state.messages = [];
+    state.composerTextRoute = current;
     state.composerReady = current;
     state.composerCreate = null;
     if (typeof migrateAttachmentDraft === "function") migrateAttachmentDraft(scope, current);
@@ -3012,7 +3013,7 @@ async function switchSession(id) {
 }
 
 async function newChat() {
-  if (state.composerAuthBlocked || pref.userId !== state.me?.user_id) return;
+  if (state.composerAuthBlocked || state.composerCreate || pref.userId !== state.me?.user_id) return;
   stashComposerDraft(composerScope());
   resetMessageScope();
   retireComposerRoute();
@@ -3021,6 +3022,11 @@ async function newChat() {
   state.pending = [];
   $("attRow").innerHTML = "";
   const scope = composerScope();
+  // Explicit New Chat starts a fresh local slot, as on Android.
+  // Preserve named drafts, but never adopt an abandoned unnamed draft into
+  // this new server session. A failed create keeps the current editor for retry.
+  composerTextDrafts.delete(composerDraftKey(scope));
+  discardAttachmentDraft(scope);
   restoreComposerText(scope);
   markComposerReady(scope);
   renderMessages();
@@ -3605,23 +3611,32 @@ function sameComposerScope(scope) {
 function composerDraftKey(scope) { return JSON.stringify([scope.origin, scope.owner, scope.sid]); }
 function stashComposerDraft(scope) {
   if (!sameComposerRoute(scope)) return;
-  const text = $("input").value;
-  if (text) composerTextDrafts.set(composerDraftKey(scope), text);
-  else composerTextDrafts.delete(composerDraftKey(scope));
-  if (typeof stashAttachmentDraft === "function") stashAttachmentDraft(scope);
-  else clearPending();
+  // The localStorage session pointer may have changed in another tab before
+  // its storage event reaches us. Use the actual displayed editor route,
+  // never relabel visible text or attachments under that newer pointer.
+  const visible = state.composerTextRoute || state.composerReady;
+  if (visible && visible.owner === scope.owner && visible.origin === scope.origin &&
+      visible.authGen === scope.authGen && visible.epoch === scope.epoch) {
+    const text = $("input").value;
+    if (text) composerTextDrafts.set(composerDraftKey(visible), text);
+    else composerTextDrafts.delete(composerDraftKey(visible));
+    if (typeof stashAttachmentDraft === "function") stashAttachmentDraft(visible);
+    else clearPending();
+  } else clearPending();
+  state.composerTextRoute = null;
 }
 function restoreComposerText(scope) {
   if (!sameComposerRoute(scope)) return;
   $("input").value = composerTextDrafts.get(composerDraftKey(scope)) || "";
   composerTextDrafts.delete(composerDraftKey(scope));
+  state.composerTextRoute = scope;
   autosize($("input"));
 }
 function onComposerStorageChanged(e) {
   if ((e.key === CURRENT_KEY || e.key === ID_KEY) && pref.userId !== state.me?.user_id)
     globalThis.profileAvatar?.reset();
   if (e.key !== ID_KEY && e.key !== CURRENT_KEY) return;
-  const ready = state.composerReady;
+  const ready = state.composerTextRoute || state.composerReady;
   if (!ready || sameComposerRoute(ready)) return;
   invalidateComposerAuth();
   state.messages = [];
@@ -3629,7 +3644,9 @@ function onComposerStorageChanged(e) {
   setStatus("账号或会话在另一标签页变更，请重新打开页面。",true);
 }
 function markComposerReady(scope) {
-  if (!sameComposerRoute(scope)) return false;
+  if (!sameComposerRoute(scope) ||
+      (state.composerTextRoute && !sameComposerRoute(state.composerTextRoute))) return false;
+  state.composerTextRoute = scope;
   state.composerReady = scope;
   if (sameComposerScope(scope) && typeof restoreAttachmentDraft === "function")
     restoreAttachmentDraft(scope);
@@ -3662,6 +3679,7 @@ function invalidateComposerAuth() {
   resetMessageScope();
   retireComposerRoute();
   composerTextDrafts.clear();
+  state.composerTextRoute = null;
   if (typeof clearAttachmentDrafts === "function") clearAttachmentDrafts();
   else clearPending();
   $("input").value = "";
@@ -7113,6 +7131,9 @@ async function restore() {
   state.composerReady = null;
   const scope = composerScope();
   if (!sameComposerRoute(scope)) return null;
+  // Text typed while the initial history request is in flight already
+  // belongs to this editor, although sends are not yet authorized.
+  if (!state.composerTextRoute) state.composerTextRoute = scope;
   if (!pref.sessionId) { state.messages = []; markComposerReady(scope); return null; }
   try {
     const full = await API.getSession(scope.sid, scope.owner);
@@ -7128,7 +7149,12 @@ async function restore() {
   } catch (e) {
     if (!sameComposerRoute(scope)) return null;
     if (e.status === 404) {
+      // A removed history cannot donate its visible draft to a replacement.
+      composerTextDrafts.delete(composerDraftKey(scope));
+      discardAttachmentDraft(scope);
+      clearPending();
       pref.sessionId = ""; state.messages = [];
+      restoreComposerText(composerScope());
       markComposerReady(composerScope()); return null;
     }
     state.composerReady = null; updateSendEnabled();

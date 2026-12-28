@@ -3727,6 +3727,8 @@ const state = { messages: [], sessions: [], providers: [], me: { role: "user",us
 const pref = { sessionId: SC.sessionId || "", provider: "p1", userId: "fixture-owner" };
 const location = {origin:"https://fixture.invalid"};
 const updateSendEnabled = ()=>{};
+const composerTextDrafts = new Map(), editor = {value:""};
+const $ = ()=>editor, autosize=()=>{}, discardAttachmentDraft=()=>{}, clearPending=()=>{};
 let messageViewEpoch = 0;
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 async function beat(tag, ms, failStatus) {
@@ -3833,6 +3835,7 @@ def _run_boot_js(scenario: dict) -> dict:
                         ("hydrateImageUrls", "messageScope", "sameMessageScope", "historyWriteSignature",
                          "rememberHistoryRevision", "messageMeta", "isServerEvent",
                          "composerScope", "sameComposerRoute", "sameComposerScope", "markComposerReady",
+                         "composerDraftKey", "restoreComposerText",
                          "projectCanonicalWebRow", "restore", "loadServerData"))
     d = Path(tempfile.mkdtemp(prefix="boot-js-"))
     (d / "fns.js").write_text(snippet, encoding="utf-8")
