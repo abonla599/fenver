@@ -9,6 +9,7 @@ from verify_release_apk import verify_signature
 
 ORIGIN = "https://ai.fenever.xyz"
 FIXED = "/site/android.apk"
+WEBSITE = "/site/download/android.apk"
 
 
 def required(tag):
@@ -16,6 +17,11 @@ def required(tag):
 
 
 class _Direct(urllib.request.HTTPRedirectHandler):
+    def http_error_307(self, req, fp, code, msg, headers):
+        # Inspect the website hop without ever requesting an untrusted Location.
+        return fp
+
+
     def redirect_request(self, *args, **kwargs):
         return None
 
@@ -83,6 +89,15 @@ def verify_public_distribution(tag, seed, timeout=30):
                 or asset.get("browser_download_url") != ORIGIN + FIXED):
             raise ValueError("/v1/update/info invalid APK asset")
         names.remove(asset["name"])
-    for path in (FIXED, f"/site/apk/{version}/{sha}.apk"):
+    pinned = f"/site/apk/{version}/{sha}.apk"
+    try:
+        with opener.open(urllib.request.Request(ORIGIN + WEBSITE), timeout=timeout) as hop:
+            directives = {d.strip().lower() for d in hop.headers.get("Cache-Control", "").split(",")}
+            if (hop.status != 307 or hop.headers.get("Location") != pinned
+                    or "no-store" not in directives):
+                raise ValueError(f"{WEBSITE}: expected uncached redirect to signed APK")
+    except (HTTPException, OSError) as exc:
+        raise ValueError(f"{WEBSITE}: {type(exc).__name__}") from exc
+    for path in (FIXED, pinned):
         if _read(opener, path, size, timeout, apk=True) != sha:
             raise ValueError(f"{path}: wrong SHA256")

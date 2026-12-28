@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.responses import FileResponse as StarletteFileResponse
 
-from app.core import apk_cache, releases
+from app.core import apk_cache, release_signature, releases
 from app.core.auth_router import _client_ip
 
 # APK 的 MIME 只写这一次；浏览器认的是它 + Content-Disposition，两样缺一就变成
@@ -636,6 +636,34 @@ def _pinned_bytes(path: str, size: int, digest: str) -> bytes:
     return data
 
 
+def _website_apk_plan():
+    """Resolve on every click and origin miss, independent of the updater's 30s snapshot."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    try:
+        manifest, _, _ = releases.load_manifest()
+        if not manifest or not manifest.get("signature"):
+            return None
+        version = manifest["version"]
+        if (not isinstance(version, str) or version != releases.normalize_version(version)
+                or manifest["url"] not in {"https://" + host + releases.SELF_APK_PATH
+                                          for host in releases.SELF_HOST_DOMAINS}):
+            return None
+        key = serialization.load_der_public_key(bytes.fromhex(release_signature.PUBLIC_KEY_HEX))
+        key.verify(bytes.fromhex(manifest["signature"]),
+                   release_signature.canonical_for_manifest(manifest), ec.ECDSA(hashes.SHA256()))
+    except (InvalidSignature, ValueError):
+        return None
+    return {"version": version, "name": manifest["apk_name"],
+            "sha256": manifest["sha256"], "size": manifest["size"]}
+
+
+def _pinned_path(plan):
+    return f'/site/apk/{plan["version"]}/{plan["sha256"]}.apk'
+
+
 def reset_apk_gates_for_tests() -> None:
     """把三样闸门的进程级状态一次清空（测试用它等价于"换一台刚起来的机器"）。"""
     with _APK_RELAY_LOCK:
@@ -669,6 +697,22 @@ def install_site(app: FastAPI) -> None:
 
     # 这条必须注册在 /site 那个 Mount **之前**：Mount 是按前缀匹配的，排在后面的
     # 精确路由永远轮不到——症状不是报错，是"点了安卓版 404"。
+    @app.get("/site/download/android.apk", include_in_schema=False)
+    def website_android_apk(request: Request):
+        # Native navigation works without scripts. Only the final digest URL can be cached.
+        headers = {"Cache-Control": "no-store"}
+        if retry := _apk_throttled(_client_ip(request)):
+            return Response(status_code=429, headers={**headers, "Retry-After": str(retry)})
+        plan = _website_apk_plan()
+        if plan:
+            path = apk_cache.cached_file(plan["version"], plan["sha256"])
+            try:
+                if path and os.path.getsize(path) == plan["size"]:
+                    return RedirectResponse(_pinned_path(plan), status_code=307, headers=headers)
+            except OSError:
+                pass
+        return Response(status_code=503, headers={**headers, "Retry-After": "30"})
+
     @app.get("/site/apk/{version}/{digest}.apk", include_in_schema=False)
     def versioned_android_apk(request: Request, version: str, digest: str):
         # Never use a request component as a filesystem path or fall back to latest.
@@ -705,7 +749,10 @@ def install_site(app: FastAPI) -> None:
         慢的不是源站（本机 10~30ms），是 Cloudflare 边缘每趟都得把 7.9MB 经家庭上行
         再传一遍，而这个端点过去从不回 304，边缘无从省掉那趟传输。
         """
-        plan, why = releases.download_plan()
+        if pinned:
+            plan = _website_apk_plan()
+        else:
+            plan, why = releases.download_plan()
         if pinned and (not plan or pinned != (plan["version"], plan.get("sha256"))):
             return Response(status_code=404, headers={"Cache-Control": "no-store"})
         if not plan:
@@ -728,8 +775,7 @@ def install_site(app: FastAPI) -> None:
             而它们连一个包都没下。字节照出（200/206）的每一趟仍然照扣，红线条寸不动。
             """
             if not pinned and plan.get("sha256") and response.status_code in (200, 206, 304):
-                response.headers["Link"] = (
-                    f'</site/apk/{plan["version"]}/{plan["sha256"]}.apk>; rel="alternate"')
+                response.headers["Link"] = f'<{_pinned_path(plan)}>; rel="alternate"'
             if response.status_code in (200, 206):
                 _APK_DOWNLOADS[ip].append(time.monotonic())
             return response

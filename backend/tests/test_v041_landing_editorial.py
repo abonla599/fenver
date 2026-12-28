@@ -35,9 +35,9 @@ def test_editorial_layout_has_accessible_first_party_navigation():
     page.feed(PAGE)
     assert len(page.ids) == len(set(page.ids))
     assert all(a["href"][1:] in page.ids for a in page.links if a.get("href", "").startswith("#"))
-    for href in ("/site/android.apk", "https://ai.fenever.xyz/app/", "/changelog"):
+    for href in ("/site/download/android.apk", "https://ai.fenever.xyz/app/", "/changelog"):
         assert any(a.get("href") == href for a in page.links)
-    assert all("download" in a for a in page.links if a.get("href") == "/site/android.apk")
+    assert all("download" in a for a in page.links if a.get("href") == "/site/download/android.apk")
     assert all(path.startswith("/site/") for path in page.resources)
     assert '<section id="shots" class="demo-panel" aria-labelledby="proofTitle">' in PAGE
     assert 'class="skip" href="#can-do"' in PAGE
@@ -123,7 +123,7 @@ def test_bold_editorial_layout_keeps_mobile_and_archive_navigation():
     archive = (SITE / "changelog.html").read_text(encoding="utf-8")
     assert '<body class="archive">' in archive
     assert 'class="brand-symbol"' in archive
-    assert 'href="/site/android.apk" download' in archive
+    assert 'href="/site/download/android.apk" download' in archive
     assert 'id="logSearch"' in archive and 'id="logKind"' in archive
     assert 'prefers-reduced-motion: reduce' in CSS
     js = (SITE / "site.js").read_text(encoding="utf-8")

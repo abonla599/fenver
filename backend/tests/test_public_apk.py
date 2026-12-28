@@ -9,7 +9,7 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from app.core import apk_cache, releases
+from app.core import apk_cache, release_signature, releases
 from app.web import web_router
 from tests.conftest import peer_client
 
@@ -17,7 +17,7 @@ from tests.conftest import peer_client
 @pytest.mark.skipif(not shutil.which("openssl"), reason="requires system OpenSSL")
 @pytest.mark.parametrize("fault", [
     None, "static", "runtime", "signature", "legacy", "size", "fixed", "pinned",
-    "truncated", "extra", "partial", "redirect", "offline", "bad-seed",
+    "wrong-target", "cached-hop", "truncated", "extra", "partial", "redirect", "offline", "bad-seed",
 ])
 def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
@@ -35,6 +35,7 @@ def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
     der = key.public_key().public_bytes(serialization.Encoding.DER,
                                         serialization.PublicFormat.SubjectPublicKeyInfo)
     monkeypatch.setattr(verify, "PUBLIC_KEY_HEX", der.hex())
+    monkeypatch.setattr(release_signature, "PUBLIC_KEY_HEX", der.hex())
     seed["signature"] = key.sign(verify.canonical_for_manifest(seed), ec.ECDSA(hashes.SHA256())).hex()
     if fault == "bad-seed":
         seed["size"] += 1
@@ -65,6 +66,16 @@ def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
                 if fault == "offline":
                     raise TimeoutError
                 body = json.dumps(dict(seed, version="0.45.0") if fault == "static" else seed).encode()
+            elif path == public.WEBSITE:
+                response = client.get(path, follow_redirects=False)
+                result = io.BytesIO(response.content)
+                result.status = response.status_code
+                result.headers = response.headers
+                if fault == "wrong-target":
+                    result.headers["Location"] = "https://example.invalid/wrong.apk"
+                if fault == "cached-hop":
+                    result.headers["Cache-Control"] = "public, max-age=60"
+                return result
             elif path == "/v1/update/info":
                 info = client.get(path).json()
                 if fault == "runtime":
@@ -100,7 +111,7 @@ def test_public_pre_tag_gate(tmp_path, monkeypatch, capsys, fault):
             assert code != 0 and "verdict=BLOCK reason=public-apk" in output, output
         else:
             assert code == 0 and "public-apk=ok" in output, output
-            assert seen == ["/site/version.json", "/v1/update/info", public.FIXED,
+            assert seen == ["/site/version.json", "/v1/update/info", public.WEBSITE, public.FIXED,
                             f"/site/apk/{version}/{sha}.apk"]
     finally:
         releases.reset_for_tests()

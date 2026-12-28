@@ -1096,15 +1096,16 @@ def test_the_web_offers_no_apk_download_except_the_single_latest_endpoint():
         for path in root.rglob("*.html"):
             html = _strip_html_comments(path.read_text(encoding="utf-8", errors="replace"))
             hrefs = re.findall(r'href="([^"]+)"', html)
+            expected = "/site/download/android.apk" if root.name == "site" else "/site/android.apk"
             for href in hrefs:
                 if href.endswith(".apk") or "/releases/download/" in href:
-                    if href != "/site/android.apk":
+                    if href != expected:
                         offenders.append((path.relative_to(REPO_ROOT).as_posix(), href))
-            if 'href="/site/android.apk"' in html:
+            if expected in hrefs:
                 surfaces_with_endpoint.append(path.relative_to(REPO_ROOT).as_posix())
 
     assert not offenders, (
-        "官网/网页端出现了除 /site/android.apk 以外的 APK 下载入口；"
+        "官网/网页端出现了未经批准的 APK 下载入口；"
         "旧包与站外 release 下载链接必须清掉：" + repr(offenders))
     assert "backend/app/web/site/index.html" in surfaces_with_endpoint
     assert "backend/app/web/site/changelog.html" in surfaces_with_endpoint
