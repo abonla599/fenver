@@ -479,7 +479,7 @@ def workflow_run_bodies(path, where: str = "", withs: bool = False) -> str:
         if withs:
             for step in steps:
                 if isinstance(step, dict) and isinstance(step.get("with"), dict):
-                    out.extend(_with_surface(step["with"], label, step.get("uses")))
+                    out.extend(_with_surface(step["with"], label, step.get("uses"), workflow_path=path))
     return "\n".join(out)
 
 
@@ -507,6 +507,30 @@ _REVIEWED_WITH_INPUTS = {
     "ref": ("actions/checkout@11d5960a326750d5838078e36cf38b85af677262", "${{ github.sha }}"),
     "cache_disabled": ("gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a", True),
 }
+# Separate review of the exact FEI-38 synthetic QA checkout steps only.
+# Pinned action input semantics: https://github.com/actions/checkout/blob/3d3c42e5aac5ba805825da76410c181273ba90b1/action.yml
+# ref selects an immutable repository commit; path is a workspace-relative
+# directory; persist-credentials=false does not retain checkout credentials.
+# This is not a general allowance for literal SHAs or another workflow.
+_FEI38_WORKFLOW = REPO_ROOT / ".github/workflows/fei38-web-performance-pair.yml"
+_FEI38_CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+_FEI38_CHECKOUT_REFS = {
+    "baseline": "85ebf45889bf0c5063fa99b1e50e8c2e60f1b73b",
+    "candidate": "29cb2d7db76ceda70dc40b0a824a18383f43c51a",
+}
+
+
+def _reviewed_fei38_checkout_ref(step_with, workflow_path, action, value):
+    if workflow_path is None or Path(workflow_path) != _FEI38_WORKFLOW or action != _FEI38_CHECKOUT:
+        return False
+    if set(step_with) != {"path", "ref", "persist-credentials"}:
+        return False
+    path = step_with["path"]
+    return (type(path) is str and path in _FEI38_CHECKOUT_REFS
+            and type(value) is str and value == _FEI38_CHECKOUT_REFS[path]
+            and step_with["persist-credentials"] is False)
+
+
 # B 层的值形状：既含被禁的闸门命令串、又像一条会被执行的命令。
 _WITH_TOKEN_SHAPE = "tools/pre_tag_gate.py"
 _WITH_COMMAND_SHAPE = re.compile(r"^\s*(?:python3?|bash|sh|pwsh)\b|--expect")
@@ -516,7 +540,7 @@ def _with_key_norm(key) -> str:
     return str(key).replace("-", "_").lower()
 
 
-def _with_surface(step_with: dict, label: str, action=None) -> list:
+def _with_surface(step_with: dict, label: str, action=None, workflow_path=None) -> list:
     """一个步骤的 `with:` 映射里进入判据面的值，三层各回一句**不同的**红话。
 
     - **A 键名层**：键名在 `_WITH_KEYS_EXECUTABLE` 里 ⇒ 值原样进面。这一层不抛红，命中由调用方
@@ -548,7 +572,11 @@ def _with_surface(step_with: dict, label: str, action=None) -> list:
         if norm in _WITH_KEYS_SEEN_IN_TREE:
             if norm in _REVIEWED_WITH_INPUTS:
                 expected_action, expected_value = _REVIEWED_WITH_INPUTS[norm]
-                assert action == expected_action and type(value) is type(expected_value) and value == expected_value, (
+                original_review = (action == expected_action and type(value) is type(expected_value)
+                                   and value == expected_value)
+                fei38_review = (norm == "ref"
+                                and _reviewed_fei38_checkout_ref(step_with, workflow_path, action, value))
+                assert original_review or fei38_review, (
                     label + " 的 `with:` 已审输入 " + str(key) + " 与固定 action/值不符；"
                     "必须重新核对实际 action.yml，不能凭同名输入放行。")
             continue
@@ -1188,6 +1216,71 @@ def test_reviewed_candidate_with_inputs_are_bound_to_pinned_action_and_type(key,
         _with_surface({"unreviewed_input": "text"}, "unknown key", action)
     with pytest.raises(AssertionError, match="带着命令"):
         _with_surface({"unreviewed_input": "python tools/pre_tag_gate.py --expect v0.45.0"}, "unknown command", action)
+
+
+@pytest.mark.parametrize("path,ref,path_mismatch", [
+    ("baseline", "85ebf45889bf0c5063fa99b1e50e8c2e60f1b73b", "candidate"),
+    ("candidate", "29cb2d7db76ceda70dc40b0a824a18383f43c51a", "baseline"),
+])
+def test_fei38_checkout_ref_review_is_exact_and_workflow_scoped(tmp_path, path, ref, path_mismatch):
+    label = str(REPO_ROOT / ".github/workflows/fei38-web-performance-pair.yml")
+    action = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+    approved = {"path": path, "ref": ref, "persist-credentials": False}
+    actual_path = REPO_ROOT / ".github/workflows/fei38-web-performance-pair.yml"
+    assert _with_surface(approved, label, action, workflow_path=actual_path) == []
+    for wrong_action in (None, "actions/checkout@v7", "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"):
+        with pytest.raises(AssertionError, match="已审输入"):
+            _with_surface(approved, label, wrong_action, workflow_path=actual_path)
+    # The label is only diagnostics, never an authorization for another file.
+    with pytest.raises(AssertionError, match="已审输入"):
+        _with_surface(approved, label, action, workflow_path=tmp_path / Path(label).name)
+    with pytest.raises(AssertionError, match="已审输入"):
+        _with_surface(approved, label, action)
+    for bad in ({**approved, "ref": "main"}, {**approved, "ref": "0" * 40},
+                {**approved, "ref": "${{ github.sha }}"}, {**approved, "ref": {"value": ref}},
+                {**approved, "ref": "python tools/pre_tag_gate.py --expect v0.45.0"},
+                {**approved, "path": path_mismatch}, {**approved, "path": "."},
+                {**approved, "persist-credentials": True}, {**approved, "persist-credentials": 0},
+                {**approved, "persist-credentials": "false"}, {"ref": ref, "path": path},
+                {**approved, "fetch-depth": 0}, {**approved, "script": "python tools/pre_tag_gate.py"}):
+        with pytest.raises(AssertionError, match="已审输入"):
+            _with_surface(bad, label, action, workflow_path=actual_path)
+
+
+def test_fei38_workflow_review_cannot_be_reused_by_a_display_label(tmp_path):
+    real = REPO_ROOT / ".github/workflows/fei38-web-performance-pair.yml"
+    copied = tmp_path / real.name
+    copied.write_bytes(real.read_bytes())
+    with pytest.raises(AssertionError, match="已审输入"):
+        workflow_run_bodies(copied, where=str(real), withs=True)
+
+
+def test_fei38_reviewed_workflow_keeps_exact_read_only_isolated_checkouts():
+    path = REPO_ROOT / ".github/workflows/fei38-web-performance-pair.yml"
+    doc = _load_doc(path, str(path))
+    assert doc["on"] == {"push": {"branches": ["qa/fei38-web-perf-29cb2d7-20261229"],
+                                  "paths": [".github/workflows/fei38-web-performance-pair.yml"]}}
+    assert doc["permissions"] == {"contents": "read"}
+    assert set(doc["jobs"]) == {"synthetic-pair"}
+    job = doc["jobs"]["synthetic-pair"]
+    assert "permissions" not in job
+    assert job["if"] == (
+        "github.event_name == 'push' && github.repository == 'abonla599/fenver' && "
+        "github.event.repository.private == false && "
+        "github.ref == 'refs/heads/qa/fei38-web-perf-29cb2d7-20261229'")
+    assert job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == 15
+    checkouts = [step for step in job["steps"]
+                 if str(step.get("uses", "")).startswith("actions/checkout@")]
+    assert len(checkouts) == 3
+    assert all(step["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+               and step["with"]["persist-credentials"] is False for step in checkouts)
+    assert [step["with"] for step in checkouts] == [
+        {"path": "control", "persist-credentials": False},
+        {"path": "baseline", "ref": "85ebf45889bf0c5063fa99b1e50e8c2e60f1b73b", "persist-credentials": False},
+        {"path": "candidate", "ref": "29cb2d7db76ceda70dc40b0a824a18383f43c51a", "persist-credentials": False},
+    ]
+    # The review of ref values does not remove this workflow from the token surface.
+    assert "tools/pre_tag_gate.py" not in workflow_run_bodies(path, where=str(path), withs=True)
 
 
 def test_the_surface_carries_no_job_level_with_entry_today():
