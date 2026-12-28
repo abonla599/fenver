@@ -76,7 +76,8 @@ gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
    脚本把 HEAD 的 android-native 导出至临时目录，用独立 ANDROID_USER_HOME
    生成一次性 debug 测试钥匙，保留原始 target、driver。原始输入框固定为空且丢弃输入，
    因此脚本仅在导出副本中精确替换这一段，再离线构建一个同包名的 draft 目标，
-   只在 Compose 内存中接受最多六位数字。匹配不到唯一原段即失败。三包分别核对包名、
+   只在 Compose 内存中接受最多六位数字，并由实际 TextFieldValue 发布长度和 SHA-256
+   探针，不从输入命令生成预期状态。匹配不到唯一原段或标记即失败。三包分别核对包名、
    权限、唯一签名证书指纹，两个目标还必须非 debuggable 且唯一夹具与固定摘要和
    prepare 字节相同。记录 `FEI9_BUILD`，不连接设备。
 2. `run-hosted.sh run` 仅供该工作流调用。全新 GitHub hosted KVM、Android 14
@@ -89,7 +90,9 @@ gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
    15 秒，含 UIAutomator 抓取开销，只做功能判断。实测 Android 14 的 Compose
    探针可呈现为 View，其无障碍 focused 属性不等同实际 Compose 焦点。
    同会话可见/再收起探针由真实 onFocusChanged 门控；构建与运行复核该源码门控摘要，
-   EditText 仍需 focused=true，任何形式均要求精确包、夹具摘要、会话、有效边界和原文。
+   EditText 仍需 focused=true 和原文；View 可缺少无障碍文本字段，但必须由当前
+   TextFieldValue 的长度及哈希逐次证明原文一致，若暴露非空文本亦必须一致。任何形式
+   均要求精确包、夹具摘要、会话、有效边界。该探针不替代像素或实体机验收。
    ADB 或 XML 失败、缺样、状态
    不符、草稿丢失均不生成成功结果。用完卸载，结束模拟器，随 runner 丢弃临时文件。
 

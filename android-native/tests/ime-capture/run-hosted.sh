@@ -32,7 +32,11 @@ new = """            var draft by remember { mutableStateOf(TextFieldValue()) }
 body = source.read_text()
 if body.count(old) != 1:
     raise SystemExit("offline field changed")
-source.write_text(body.replace(old, new))
+marker = 'contentDescription = "$HASH/$session/composer:${probe.state}"'
+suffix = ' + "/draft:" + draft.text.length + ":" + MessageDigest.getInstance("SHA-256").digest(draft.text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }'
+if body.count(marker) != 1:
+    raise SystemExit("offline probe changed")
+source.write_text(body.replace(old, new).replace(marker, marker + suffix))
 DRAFT
     "${build[@]}" --offline
     cp "$pair"/target/build/outputs/apk/imeBenchmark/*.apk "$work/draft.apk"
@@ -106,7 +110,10 @@ def identity(expected, actual, signer, cert, data, permissions):
     check(permissions <= allowed, "unexpected permissions")
 
 
-def probe_focus_contract(source):
+DRAFT_SUFFIX = ' + "/draft:" + draft.text.length + ":" + MessageDigest.getInstance("SHA-256").digest(draft.text.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }'
+
+
+def probe_focus_contract(source, draft_source=False):
     # In this isolated fixture the marker exists while Compose focus is
     # active, or only before the first-ever focus while the IME is hidden.
     # A visible marker in an observed session therefore attests actual
@@ -121,7 +128,16 @@ def probe_focus_contract(source):
                             contentDescription = "$HASH/$session/composer:${probe.state}"
                         }
                     }"""
-    check(source.count(gate) == 1 and source.count("focused =") == 1
+    expected_gate = gate
+    if draft_source:
+        marker = 'contentDescription = "$HASH/$session/composer:${probe.state}"'
+        check(gate.count(marker) == 1 and source.count(DRAFT_SUFFIX) == 1
+              and source.count("var draft by remember { mutableStateOf(TextFieldValue()) }") == 1
+              and source.count("value = draft,") == 1
+              and source.count("onValueChange = { if (it.text.length <= 6 && it.text.all { c -> c in '0'..'9' }) draft = it },") == 1,
+              "draft state probe source changed")
+        expected_gate = gate.replace(marker, marker + DRAFT_SUFFIX)
+    check(source.count(expected_gate) == 1 and source.count("focused =") == 1
           and source.count("started =") == 1 and source.count("contentDescription =") == 1
           and source.count("private val session = UUID.randomUUID().toString()") == 1,
           "focus probe source changed")
@@ -133,7 +149,8 @@ PROBE_SOURCE = Path("android-native/ime-benchmark/target/src/main/java/OfflineAc
 
 def audit(work):
     focus_gate = probe_focus_contract(PROBE_SOURCE.read_text())
-    check(probe_focus_contract((work / PROBE_SOURCE).read_text()) == focus_gate,
+    draft_source = (work / PROBE_SOURCE).read_text()
+    check(probe_focus_contract(draft_source, draft_source=True) == focus_gate,
           "draft focus probe differs")
     cert = digest((work / "debug.der").read_bytes())
     hashes = {}
@@ -166,6 +183,7 @@ def audit(work):
     check(len(set(hashes.values())) == 3, "duplicate APK")
     return dict(apk_sha256=hashes, debug_cert_sha256=cert, fixture_sha256=HASH,
                 target_package=TARGET, driver_package=DRIVER, focus_probe_sha256=focus_gate,
+                draft_probe_source_sha256=digest(draft_source.encode()),
                 commit=cmd("git", "rev-parse", "HEAD"), tree=cmd("git", "rev-parse", "HEAD^{tree}"))
 
 
@@ -213,7 +231,8 @@ def guard(proc, installed=False):
            name, shell("dumpsys", "account"), shell("pm", "list", "packages"), installed)
 
 
-def observe(expected, draft, session=None):
+def observe(expected, draft, session=None, draft_probe=False):
+    check(not draft or (draft_probe and re.fullmatch(r"[0-9]{1,6}", draft)), "invalid synthetic draft")
     # A fresh file for each query prevents re-reading a previous successful dump.
     deadline = time.monotonic() + 15
     while time.monotonic() < deadline:
@@ -244,7 +263,12 @@ def observe(expected, draft, session=None):
             raise ValueError("wrong composer: package_match=" + str(package_match).lower()
                              + " class=" + label + " enabled=" + flag
                              + " target_editable_descendants=" + str(editable_children))
-        sha, current, state = node.get("content-desc").split("/")
+        parts = node.get("content-desc").split("/")
+        check(len(parts) == (4 if draft_probe else 3), "wrong probe variant")
+        sha, current, state = parts[:3]
+        if draft_probe:
+            attested = re.fullmatch(r"draft:([0-6]):([0-9a-f]{64})", parts[3])
+            check(attested is not None, "invalid draft probe")
         check(sha == HASH and re.fullmatch("[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", current),
               "invalid probe")
         check(state in {"composer:hidden", "composer:visible", "composer:pending"}, "invalid probe state")
@@ -252,34 +276,46 @@ def observe(expected, draft, session=None):
         left, top, right, bottom = map(int, re.fullmatch(
             r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", "")).groups())
         check(right > left and bottom > top, "empty composer")
-        if state == "composer:" + expected and node.get("text") == draft:
+        rendered_text = node.get("text")
+        if draft_probe:
+            # The generic View omits the text field: compare the independent
+            # digest of the actual Compose TextFieldValue, never the input
+            # command or a predicted value. Nonempty UI text must also match.
+            text_match = int(attested.group(1)) == len(draft) and attested.group(2) == digest(draft.encode())
+            text_match = text_match and (rendered_text == draft or
+                         (clazz == "android.view.View" and rendered_text == ""))
+            observed_length = int(attested.group(1))
+        else:
+            text_match = rendered_text == draft
+            observed_length = len(rendered_text or "")
+        if state == "composer:" + expected and text_match:
             if session is not None and node.get("focused") != "true":
                 check(clazz == "android.view.View", "lost focus")
                 probe_focus_contract(PROBE_SOURCE.read_text())
                 # same-session, visible then hidden marker can only be emitted
                 # by the source-bound actual Compose onFocusChanged gate.
             check(time.monotonic() <= deadline, "late observation")
-            return current, state, str((left + right)//2), str((top + bottom)//2), node.get("text")
+            return current, state, str((left + right)//2), str((top + bottom)//2), observed_length
     raise ValueError("missing IME or draft observation")
 
 
 def journey(used, draft):
     component = TARGET + "/xyz.fenever.assistant.offline.OfflineActivity"
     shell("am", "start", "-W", "-S", "-n", component)
-    initial = observe("hidden", "")
+    initial = observe("hidden", "", draft_probe=bool(draft))
     session, _, x, y, _ = initial
     check(session not in used, "repeated session")
     used.add(session)
     shell("input", "tap", x, y)
-    shown = observe("visible", "", session)
+    shown = observe("visible", "", session, draft_probe=bool(draft))
     samples = [initial, shown]
     if draft:
         shell("input", "text", draft)
-        samples.append(observe("visible", draft, session))
+        samples.append(observe("visible", draft, session, draft_probe=True))
     shell("input", "keyevent", "KEYCODE_BACK")
-    samples.append(observe("hidden", draft, session))
+    samples.append(observe("hidden", draft, session, draft_probe=bool(draft)))
     return dict(session=session, states=[s[1] for s in samples],
-                text_lengths=[len(s[4]) for s in samples])
+                text_lengths=[s[4] for s in samples])
 
 
 def smoke(proc, work, hashes):

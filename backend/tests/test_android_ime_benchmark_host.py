@@ -98,8 +98,10 @@ def test_identity(host):
             validate(target, actual, sig, cert, data, permissions)
 
 
-def xml(host, state, text="", session="deadbeef", package=None):
+def xml(host, state, text="", session="deadbeef", package=None, draft_probe=False):
     desc = host["HASH"] + "/" + session + "-1234-4123-abcd-0123456789ab/composer:" + state
+    if draft_probe:
+        desc += "/draft:" + str(len(text)) + ":" + host["digest"](text.encode())
     return (f'<hierarchy><node package="{package or host["TARGET"]}" content-desc="{desc}" '
             f'class="android.widget.EditText" text="{text}" enabled="true" focused="true" '
             'bounds="[10,20][30,60]"/></hierarchy>')
@@ -107,20 +109,20 @@ def xml(host, state, text="", session="deadbeef", package=None):
 
 @pytest.mark.parametrize("fault", [
     None, "missing", "duplicate", "changed", "wrong_package", "wrong_fixture",
-    "not_shown", "lost_draft", "wrong_draft", "not_hidden", "replay",
+    "not_shown", "lost_draft", "wrong_draft", "wrong_hash", "not_hidden", "replay",
 ])
 def test_journey(host, fault):
     draft = "610250"
-    frames = [xml(host, "hidden"), xml(host, "visible"),
-              xml(host, "visible", draft), xml(host, "hidden", draft)]
+    frames = [xml(host, "hidden", draft_probe=True), xml(host, "visible", draft_probe=True),
+              xml(host, "visible", draft, draft_probe=True), xml(host, "hidden", draft, draft_probe=True)]
     if fault == "missing":
         frames[-1] = "<hierarchy/>"
     elif fault == "duplicate":
         frames[1] = "<root>" + frames[1] * 2 + "</root>"
     elif fault == "changed":
-        frames[-1] = xml(host, "hidden", draft, "beefbeef")
+        frames[-1] = xml(host, "hidden", draft, "beefbeef", draft_probe=True)
     elif fault == "wrong_package":
-        frames[1] = xml(host, "visible", package="other")
+        frames[1] = xml(host, "visible", package="other", draft_probe=True)
     elif fault == "wrong_fixture":
         frames[1] = frames[1].replace(host["HASH"], "0"*64)
     elif fault == "not_shown":
@@ -128,7 +130,9 @@ def test_journey(host, fault):
     elif fault == "lost_draft":
         frames[-1] = frames[0]
     elif fault == "wrong_draft":
-        frames[-1] = xml(host, "hidden", "610251")
+        frames[-1] = xml(host, "hidden", "610251", draft_probe=True)
+    elif fault == "wrong_hash":
+        frames[-1] = frames[-1].replace(host["digest"](draft.encode()), "0"*64)
     elif fault == "not_hidden":
         frames[-1] = frames[2]
     used = {"deadbeef-1234-4123-abcd-0123456789ab"} if fault == "replay" else set()
@@ -214,8 +218,8 @@ def test_compose_view_probe_with_exact_marker_and_draft(host):
     # The actual Android 14 run reported the exact target's marker under
     # android.view.View (no editable descendants) before the initial tap.
     draft = "610250"
-    frames = [xml(host, "hidden"), xml(host, "visible"),
-              xml(host, "visible", draft), xml(host, "hidden", draft)]
+    frames = [xml(host, "hidden", draft_probe=True), xml(host, "visible", draft_probe=True),
+              xml(host, "visible", draft, draft_probe=True), xml(host, "hidden", draft, draft_probe=True)]
     frames = iter(frame.replace("android.widget.EditText", "android.view.View") for frame in frames)
 
     def shell(*args):
@@ -253,3 +257,28 @@ def test_probe_focus_contract_rejects_fixture_drift(host, mutation):
     assert mutation[0] in raw
     with pytest.raises(ValueError, match="focus probe source changed"):
         host["probe_focus_contract"](raw.replace(*mutation))
+
+
+def test_draft_view_attests_actual_state_when_xml_text_is_empty(host):
+    import hashlib
+    session = "deadbeef-1234-4123-abcd-0123456789ab"
+    state = "610250"
+    marker = "/draft:6:" + hashlib.sha256(state.encode()).hexdigest()
+    raw = xml(host, "visible").replace("/composer:visible", "/composer:visible" + marker)
+    raw = raw.replace("android.widget.EditText", "android.view.View")
+    host["shell"] = Mock(return_value=raw)
+    assert host["observe"]("visible", state, session, draft_probe=True)[4] == 6
+
+
+def test_real_temporary_draft_patch_binds_textfield_value(host, tmp_path, monkeypatch):
+    import sys
+    source = tmp_path / "OfflineActivity.kt"
+    original = host["PROBE_SOURCE"].read_text()
+    source.write_text(original)
+    patcher = SCRIPT.read_text().split("<<'DRAFT'\n")[1].split("\nDRAFT")[0]
+    monkeypatch.setattr(sys, "argv", ["draft", str(source)])
+    exec(compile(patcher, str(SCRIPT), "exec"), {"__name__": "__main__"})
+    draft = source.read_text()
+    assert host["probe_focus_contract"](draft, draft_source=True) == host["probe_focus_contract"](original)
+    with pytest.raises(ValueError, match="draft state probe source changed"):
+        host["probe_focus_contract"](draft.replace("draft.text.toByteArray(Charsets.UTF_8)", '"610250".toByteArray(Charsets.UTF_8)'), draft_source=True)
