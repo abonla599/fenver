@@ -71,6 +71,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -4017,11 +4019,48 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             }
                         }
                     }
+                    // Typed completion is a local suggestion only. It borrows no paid
+                    // prediction, editor ownership, reply, task or attachment state.
+                    fun completionAllowed(rows: List<UiMsg>) = composerRenderCurrent() && drawerCurrent() && foreground &&
+                        !historyWritesBlocked() && !sessionLoading && !busy && !streamVisible && !streamActive &&
+                        !preparingSend && !awaitingReplySync && !hasDraftAttachments() && currentReply() == null &&
+                        selectedTaskFollowup == null && homeRecommendationFocus == null &&
+                        taskView?.visible != true && streamApproval == null &&
+                        !voice.listening && !voice.finalizing && !voiceMode && !voiceArmed &&
+                        !micSlot.occupied && !pressSlot.occupied && !systemVoiceSlot.occupied &&
+                        !pickerSlot.occupied && !cameraSlot.occupied &&
+                        !attachOpen && !modelMenuOpen && settingsPage == null && editingLocalId == null &&
+                        drawerState.currentValue == DrawerValue.Closed && drawerState.targetValue == DrawerValue.Closed &&
+                        relayDispatch.active == null && relayQueue.items(queueKeyOf(sessionId)).isEmpty() &&
+                        (if (sessionId.isBlank()) rows.isEmpty()
+                        else history.ready(catalogIdentity, sessionId, sessionEpoch, rows))
+                    val completionRowsAtRender = messages
+                    val completionProposal = if (input.text.length >= 2 && input.composition == null) {
+                        val rows = remember(messages) { historyRows() }
+                        if (completionAllowed(rows)) localComposerCompletion(input.text, input.selection.start,
+                            input.selection.end, input.composition != null,
+                            if (turnPredictionKey != null) localTurnPrompts else emptyList(),
+                            if (rows.isEmpty()) HOME_QUICK_PROMPT_GROUPS.flatten() else emptyList())
+                        else null
+                    } else null
+                    val completionCapture = if (completionProposal != null) bucketAtRender.state.capture() else null
                     InputCard(
                         input = input, editorLease = editorLeaseAtRender, onInput = { edited ->
                             if (composerRenderCurrent()) {
                                 homeRecommendationFocus = homeRecommendationFocus?.recordEdit(input.text, edited.text)
                                 input = edited
+                            }
+                        },
+                        completion = completionProposal,
+                        onCompletion = { proposal ->
+                            val capture = completionCapture
+                            if (capture != null && proposal == completionProposal && composerHadFocus[0] &&
+                                composerRenderCurrent() && bucketAtRender.state.current(capture) &&
+                                completionRowsAtRender == messages && completionAllowed(historyRows())) {
+                                proposal.appendIfCurrent(input.text, input.selection.start,
+                                    input.selection.end, input.composition != null)?.let { completed ->
+                                    input = TextFieldValue(completed, selection = TextRange(completed.length))
+                                }
                             }
                         },
                         focusRequester = inputFocus,
@@ -4298,8 +4337,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         modelCardError, budgetClamped?.first ?: "",
                         budgetClamped?.second ?: 0, budgetClamped?.third ?: 0),
                     onOpenCard = { id ->
-                        // 点行展开/收起同一张卡（窄屏一次只开一张，同网页 toggleModelDetail
-                        // 的触屏支）；要改能力的那一条才去读完整记录，别白打一枪。
+                        // 高级选项独立于选择动作；一次只展开一张卡。
+                        // 需要个人能力设置时才读完整记录，普通选模型不提前加载。
                         val next = if (modelCardOpen == id) "" else id
                         modelCardOpen = next
                         if (next.isNotEmpty()) {
@@ -4790,6 +4829,7 @@ private fun EngineRow(name: String, selected: Boolean = false, onClick: () -> Un
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFieldValue) -> Unit,
+                      completion: ComposerCompletion?, onCompletion: (ComposerCompletion) -> Unit,
                       focusRequester: FocusRequester,
                       bodyRecommendationFocus: Boolean, replying: Boolean,
                       onSendKey: () -> Unit,
@@ -4825,6 +4865,8 @@ private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFie
     }
     // 键盘显示、空框、语音门控关闭时，文本长按链未弹工具条才由粘贴观察器补位。
     val latestInput by rememberUpdatedState(input)
+    val latestCompletion by rememberUpdatedState(completion)
+    var predictionFocused by remember(editorLease) { mutableStateOf(false) }
     // The paste popup needs only the latest position on demand. Geometry changes
     // every inset frame but must not write to the Compose snapshot.
     val fieldRect = remember { arrayOfNulls<Rect>(1) }
@@ -4903,7 +4945,10 @@ private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFie
                                     .focusRequester(focusRequester)
                                     // A newly focused text field (also when a draft already exists)
                                     // cancels older delayed hides. Focus is NOT keyboard visibility.
-                                    .onFocusChanged { onComposerFocus(it.isFocused) }
+                                    .onFocusChanged {
+                                        predictionFocused = it.isFocused
+                                        onComposerFocus(it.isFocused)
+                                    }
                                     // 粘贴补位需要输入框根坐标以定位工具条。
                                     .onGloballyPositioned { fieldRect[0] = it.boundsInRoot() },
                                 // 网页：Enter 发送、Shift+Enter 换行。手机键盘对位：Send 键=发送，
@@ -4980,6 +5025,32 @@ private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFie
                     field.placeRelative(left, interpolateImePixel((compactHeight - field.height) / 2, 0, fraction))
                     voiceButton.placeRelative(0, controlY(voiceButton.height))
                     actions.placeRelative(width - actions.width, controlY(actions.height))
+                }
+            }
+            // A separate compact touch target keeps the native editor caret, selection
+            // and IME composing ranges intact; no pseudo text inside BasicTextField.
+            val proposal = completion?.takeIf { predictionFocused && !gateOn &&
+                it.appendIfCurrent(input.text, input.selection.start, input.selection.end,
+                    input.composition != null) != null }
+            if (proposal != null) {
+                Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Button) {
+                        val current = latestInput
+                        if (predictionFocused && !gateOn && latestCompletion == proposal &&
+                            proposal.appendIfCurrent(current.text, current.selection.start,
+                                current.selection.end, current.composition != null) != null)
+                            onCompletion(proposal)
+                    }.semantics(mergeDescendants = true) {
+                        contentDescription = "补全输入：${proposal.suffix}"
+                    }.padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text("…${proposal.suffix}", modifier = Modifier.weight(1f).clearAndSetSemantics {},
+                        color = scheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.width(8.dp))
+                    Text("补全", modifier = Modifier.clearAndSetSemantics {}, color = scheme.primary,
+                        style = MaterialTheme.typography.labelMedium)
                 }
             }
             // 语音异常时显示帮助入口，由帮助面板处理权限与引擎选择。
@@ -5377,7 +5448,7 @@ private fun ModelMiniPill(text: String, enabled: Boolean, selected: Boolean = fa
         selected -> scheme.primary
         else -> scheme.onSurface
     }
-    Box(Modifier.heightIn(min = 32.dp)
+    Box(Modifier.heightIn(min = 48.dp)
         .semantics {
             stateDescription = when {
                 !enabled -> if (disabledHint.isEmpty()) "不可用" else "不可用：$disabledHint"
@@ -5390,7 +5461,7 @@ private fun ModelMiniPill(text: String, enabled: Boolean, selected: Boolean = fa
         .border(BorderStroke(1.dp, if (selected) scheme.primary else scheme.outline),
             CircleShape)
         .clickable(enabled = enabled, onClick = onClick)
-        .padding(horizontal = 11.dp, vertical = 6.dp)) {
+        .padding(horizontal = 11.dp, vertical = 6.dp), contentAlignment = Alignment.Center) {
         Text(text, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = ink)
     }
 }
@@ -5414,51 +5485,57 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
                 FenverIcon(FenverIcon.Close, scheme.onSurface, Modifier.size(22.dp))
             }
         }
-        // 清单 + 展开的卡都在这一列里滚：卡片撑不破视口，靠的就是"不给它固定高度"。
-        Column(Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState())) {
+        // 清单 + 展开的卡同列滚动，高级设置不再是选择模型的必经步骤。
+        Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 560.dp)
+            .fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).selectableGroup()) {
             models.forEach { m ->
-                val cur = m.id == currentId
-                val open = m.id == card.openId
-                val status = m.thinking_status
-                val statusInk = when (status) {
-                    "verified" -> scheme.primary
-                    "unverified" -> scheme.onSurfaceVariant
-                    else -> text3Color()
-                }
-                Column(Modifier.fillMaxWidth()
-                    .background(if (open) hoverBg() else scheme.background,
-                        RoundedCornerShape(14.dp))) {
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp)
-                        .clickable { onOpenCard(m.id) }
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Box(Modifier.size(40.dp).background(scheme.surfaceVariant,
-                            RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
-                            Text(m.name.trim().take(1).ifEmpty { "?" }.uppercase(),
-                                fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
-                                color = scheme.onSurfaceVariant)
+                key(m.id) {
+                    val cur = m.id == currentId
+                    val open = m.id == card.openId
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)
+                        .background(if (open || cur) hoverBg() else scheme.background,
+                            RoundedCornerShape(14.dp))) {
+                        Row(Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Row(Modifier.weight(1f).heightIn(min = 64.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .selectable(selected = cur, role = Role.RadioButton,
+                                    onClick = { if (cur) onClose() else onPick(m.id) })
+                                .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(m.name, fontSize = 16.sp, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = if (cur) scheme.primary else scheme.onSurface,
+                                        fontWeight = if (cur) FontWeight.SemiBold else FontWeight.Medium)
+                                    Text(compactModelCapabilityLabel(m.thinking_status, m.supports_vision),
+                                        fontSize = 12.sp, color = scheme.onSurfaceVariant,
+                                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                    if (card.clampId == m.id && card.clampFrom > card.clampTo) {
+                                        Text("历史预算已调整为 ${card.clampTo}K", fontSize = 12.sp,
+                                            color = scheme.error, maxLines = 2)
+                                    }
+                                }
+                                if (cur) FenverIcon(FenverIcon.Check, scheme.primary, Modifier.size(18.dp))
+                            }
+                            // 高级按钮与模型选择是兄弟节点；点击它不会切换模型。
+                            Row(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(12.dp))
+                                .clickable(role = Role.Button, onClick = { onOpenCard(m.id) })
+                                .semantics {
+                                    contentDescription = "${m.name}高级选项"
+                                    stateDescription = if (open) "已展开" else "已收起"
+                                }.padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                Text("高级", fontSize = 12.sp, color = scheme.onSurfaceVariant)
+                                FenverIcon(if (open) FenverIcon.ChevronDown else FenverIcon.ChevronRight,
+                                    scheme.onSurfaceVariant, Modifier.size(16.dp))
+                            }
                         }
-                        // 一行装不下五件事（名/归属/三态/上限/倍率），窄屏改两行、各自省略
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(m.name, fontSize = 15.sp, maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = if (cur) scheme.primary else scheme.onSurface,
-                                fontWeight = if (cur) FontWeight.SemiBold else FontWeight.Normal)
-                            Text(thinkingStatusLabel(status), fontSize = 11.5.sp,
-                                maxLines = 2, overflow = TextOverflow.Ellipsis,
-                                color = statusInk)
-                            Text("${if (m.shared) "共享" else "我的"} · " +
-                                "${if (m.max_context_k > 0) m.max_context_k else 64}K · " +
-                                // multiplier 可空，按调用计价无倍数时显示未知占位。
-                                "${if (m.priced) (m.multiplier ?: "?x") else "未定价"}",
-                                fontSize = 11.5.sp, color = text3Color(), maxLines = 1,
-                                overflow = TextOverflow.Ellipsis)
-                        }
-                        if (cur) FenverIcon(FenverIcon.Check, scheme.primary, Modifier.size(18.dp))
+                        if (open) ModelCard(item = m, card = card, onToggleManage = onToggleManage,
+                            onBudgetTouched = onBudgetTouched, onSaveCaps = onSaveCaps)
                     }
-                    if (open) ModelCard(item = m, card = card, onToggleManage = onToggleManage,
-                        onBudgetTouched = onBudgetTouched, onSaveCaps = onSaveCaps, onPick = onPick)
                 }
             }
             if (models.isEmpty())
@@ -5468,7 +5545,8 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
     }
 }
 
-/* 模型卡：能力读数 + 本会话预算 + 思考三态 + 上限（can_edit 才给写口）+ 设为这条。
+/* 高级选项：能力读数 + 本会话预算 + 思考三态 + 上限（can_edit 才给写口）。
+ * 切换模型直接在列表完成，本卡只有高级配置。
  * 顺序有理由：预算那栏排在 can_edit 那道门**之前**——它是这台设备的设置，共享模型
  * 的用户照样能改（spec §4.2「can_edit 只约束能力字段与上限」），把门开在它前面
  * 就是"改不动别人的配置，连自己的窗口也调不了"。
@@ -5476,7 +5554,7 @@ private fun ModelPickerScreen(models: List<ModelInfo>, currentId: String?, card:
 @Composable
 private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boolean) -> Unit,
                       onBudgetTouched: () -> Unit,
-                      onSaveCaps: (String, JsonObject) -> Unit, onPick: (String) -> Unit) {
+                      onSaveCaps: (String, JsonObject) -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val rec = card.records[item.id]
     val canEdit = consumerCanEditModel(item.shared, item.can_edit)
@@ -5517,10 +5595,10 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
         modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(item.name, fontSize = 15.sp, fontWeight = FontWeight.SemiBold,
-                color = scheme.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("高级选项", fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
+                color = scheme.onSurface)
             Text("上游 ${item.model.ifEmpty { "未填" }} · ${if (item.shared) "共享模型" else "我的模型"} · " +
-                "${if (item.priced) (item.multiplier ?: "?x") else "未定价"}",
+                (if (item.priced) item.multiplier?.takeIf { it.isNotBlank() } ?: "倍率未知" else "价格未定"),
                 fontSize = 12.sp, color = text3Color(), maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
             Text("${thinkingStatusLabel(item.thinking_status)} · 模型上限 $capK K · " +
@@ -5606,10 +5684,10 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
 
             if (canEdit) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(if (card.manage) "模型上限与思考能力（保存到服务端）" else "",
-                        fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
-                        color = scheme.onSurface)
                     if (card.manage) {
+                        Text("模型上限与思考能力（保存到服务端）",
+                            fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold,
+                            color = scheme.onSurface)
                         FenverTextField(value = capDraft, onValueChange = { capDraft = it },
                             placeholder = "模型上限（K token）：1..10000，越界由服务端钳住",
                             keyboardType = KeyboardType.Number,
@@ -5651,7 +5729,7 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                                 }
                                 onSaveCaps(item.id, patch)
                             }
-                            ModelMiniPill("收起管理", enabled = true) { onToggleManage(false) }
+                            ModelMiniPill("结束编辑", enabled = true) { onToggleManage(false) }
                         }
                         Text("参数配方保持「${rec?.get("thinking_profile")
                             ?.jsonPrimitive?.contentOrNull ?: "none"}」：本版服务端白名单只有 none，" +
@@ -5664,19 +5742,13 @@ private fun ModelCard(item: ModelInfo, card: ModelCardUi, onToggleManage: (Boole
                                 fontSize = 12.sp, color = scheme.error, maxLines = 3)
                         }
                     } else {
-                        ModelMiniPill("管理此模型", enabled = true) { onToggleManage(true) }
+                        ModelMiniPill("编辑模型能力", enabled = true) { onToggleManage(true) }
                     }
                 }
             } else {
-                // 只读要说清谁能改、以及"你自己那一栏照样归你改"——不然是白挂一个禁用的控件
-                Text(if (item.shared)
-                        "共享模型配置只读；你仍可选择该模型并调整本机预算与思考偏好。"
-                    else "当前模型能力配置不可编辑；本机预算与思考偏好仍可调整。",
-                    fontSize = 11.5.sp, color = text3Color(), maxLines = 4)
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModelMiniPill("设为这条", enabled = true) { onPick(item.id) }
+                // 上面的本机设置仍然可用；只读仅指能力配置。
+                Text(if (item.shared) "共享模型配置只读" else "模型能力配置只读",
+                    fontSize = 11.5.sp, color = text3Color(), maxLines = 2)
             }
             if (card.error.isNotEmpty()) {
                 Text(card.error, fontSize = 12.sp, color = scheme.error, maxLines = 5)

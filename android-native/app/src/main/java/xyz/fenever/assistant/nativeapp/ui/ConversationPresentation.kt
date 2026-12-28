@@ -131,6 +131,11 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
     var draft by remember(editing) { mutableStateOf(seedDraft ?: m.content) }
     var menuOpen by remember(m.localId, active) { mutableStateOf(false) }
     var selectionOpen by remember(m.localId, active) { mutableStateOf(false) }
+    // Answer quality feedback is independent of the message reaction. Reset the
+    // disclosure whenever the addressed row or eligibility changes.
+    var feedbackOpen by remember(m.localId, m.messageRef, m.messageId, m.content, active, feedbackAvailable) {
+        mutableStateOf(false)
+    }
     fun copyText() {
         val ok = runCatching { clipboard.setText(AnnotatedString(m.content)); true }.getOrDefault(false)
         onCopy(ok)
@@ -269,7 +274,12 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
             // Consume the exact menu lease synchronously before retiring the dialog.
             onReplaceAnswer = { onReplaceAnswer(); menuOpen = false },
             onEdit = { onStartEdit(); menuOpen = false },
-            onFeedback = { rating -> menuOpen = false; onFeedback(rating) })
+            onOpenFeedback = { menuOpen = false; feedbackOpen = true })
+    }
+    if (active && feedbackOpen && !editing && feedbackAvailable) {
+        AnswerFeedbackDialog(m.feedback, feedbackEnabled,
+            onDismiss = { feedbackOpen = false },
+            onFeedback = { rating -> feedbackOpen = false; onFeedback(rating) })
     }
     if (active && selectionOpen && !editing) {
         Dialog(onDismissRequest = { selectionOpen = false }) {
@@ -299,7 +309,7 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                                  onCopy: () -> Unit,
                                  onDelete: () -> Unit, onRegen: () -> Unit,
                                  onReplaceAnswer: () -> Unit, onEdit: () -> Unit,
-                                 onFeedback: (Int) -> Unit) {
+                                 onOpenFeedback: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
     val supported = !m.transient && !m.messageRef.isNullOrBlank()
     // The native dialog dims and blocks the conversation underneath. Keep the selected
@@ -340,14 +350,9 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         else if (replaceAnswered) MessageMenuAction("重新生成", enabled = supported && !streaming,
                             icon = FenverIcon.Refresh, onClick = onReplaceAnswer)
                         if (feedbackAvailable) {
-                            // Model feedback is not the same as an emoji reaction.
-                            Row(Modifier.padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically) {
-                                Text("回答反馈", modifier = Modifier.weight(1f),
-                                    style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
-                                ToolBtn(icon = FenverIcon.ThumbUp, on = m.feedback == 1, enabled = feedbackEnabled) { onFeedback(1) }
-                                ToolBtn(icon = FenverIcon.ThumbDown, on = m.feedback == -1, enabled = feedbackEnabled) { onFeedback(-1) }
-                            }
+                            // One action, not a second visually duplicate thumb pair.
+                            // Opening the rating screen makes no server mutation.
+                            MessageMenuAction("评价回答", enabled = feedbackEnabled, onClick = onOpenFeedback)
                         }
                     }
                     if (!supported) Text("此消息暂不支持引用回复和表情回应，请刷新会话或更新服务端。",
@@ -359,14 +364,36 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
     }
 }
 
+/** A separate, explicit rating action; never synthesize feedback from an emoji. */
+@Composable
+private fun AnswerFeedbackDialog(rating: Int?, enabled: Boolean,
+                                 onDismiss: () -> Unit, onFeedback: (Int) -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Dialog(onDismissRequest = onDismiss) {
+        Surface(shape = RoundedCornerShape(20.dp), color = scheme.surface,
+            border = BorderStroke(1.dp, scheme.outline)) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                Text("评价回答", style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                MessageMenuAction("有帮助", enabled = enabled, chosen = rating == 1) { onFeedback(1) }
+                MessageMenuAction("没有帮助", enabled = enabled, chosen = rating == -1) { onFeedback(-1) }
+                MessageMenuAction("取消", onClick = onDismiss)
+            }
+        }
+    }
+}
+
 /** Individual actions use a full-width, independent 48dp touch target. */
 @Composable
 private fun MessageMenuAction(label: String, enabled: Boolean = true,
-                              icon: FenverIcon? = null, onClick: () -> Unit) {
+                              icon: FenverIcon? = null, chosen: Boolean? = null, onClick: () -> Unit) {
     val scheme = MaterialTheme.colorScheme
-    val ink = scheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f)
+    val ink = (if (chosen == true) scheme.primary else scheme.onSurface)
+        .copy(alpha = if (enabled) 1f else 0.38f)
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)
+        .background(if (chosen == true) scheme.primaryContainer else Color.Transparent)
         .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .then(if (chosen != null) Modifier.semantics { selected = chosen } else Modifier)
         .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(label, modifier = Modifier.weight(1f), color = ink,

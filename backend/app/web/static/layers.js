@@ -18,13 +18,13 @@
  * 而不是只能读源码。
  */
 function makeLayerStack(history) {
-  /* 让位层：抽屉（侧栏）、气泡（附件菜单）与移动推荐预览——共同点是"开着就不能垫在别的层底下"。
+  /* 让位层：抽屉（侧栏）、气泡（附件菜单、模型菜单）与移动推荐预览——共同点是"开着就不能垫在别的层底下"。
      内容层（设置/二级页/相机）压上来时它们必须先收掉。而收掉不能算一步历史：从侧栏
      点进设置是"换页"，不是"叠一层"，压上去的话回聊天要按两次返回，第一次退掉的还是
      那个已经看不见的侧栏。所以这一档走 replaceState，历史深度不变。
      （底部那张更新卡片不在这里，也不在任何层里：它一旦被"顶掉"就等于替用户表了态，
      而它的一天一次额度只该由他自己按掉。见 app.js offerUpdate 那段。） */
-  const YIELDS = ["sidebar", "attachMenu", "homePreview"];
+  const YIELDS = ["sidebar", "attachMenu", "homePreview", "modelMenu"];
   const yields = (id) => YIELDS.indexOf(id) >= 0;
 
   let stack = [];                                  // [{ id, hide }]

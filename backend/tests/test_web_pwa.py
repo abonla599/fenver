@@ -982,7 +982,7 @@ def test_the_sidebar_foot_is_one_row_that_opens_settings():
     原先"设置"是导航里单独一条（#navSettings），身份只在弹层里看得见；而
     "这台机器上是谁在用"恰恰是最常被问的事。合成一行之后要钉住四件事：
 
-    1. 齿轮是内联 SVG。`⚙` 在部分字体里渲染成彩色 emoji、在部分里是方块。
+    1. 用户反馈要求不再重复显示设置文字与齿轮；身份与设置用途仍组成无障碍名称。
     2. 整行是个 button 且真的开设置、收侧栏（手机上侧栏是抽屉，不收就是一片遮罩）。
     3. 头像取用户名首字母，未登录时不能留空格子。
     4. 深浅主题切换已移除：设置里不该再出现「外观」入口。
@@ -991,7 +991,9 @@ def test_the_sidebar_foot_is_one_row_that_opens_settings():
     js = _js()
     row = re.search(r'<button class="who-row" id="whoRow"[\s\S]*?</button>', html)
     assert row, "侧栏底部没有 #whoRow 这一行"
-    assert "<svg" in row.group(0), "齿轮没有自己的图标"
+    assert "<svg" not in row.group(0) and "who-gear" not in row.group(0) and "who-cta" not in row.group(0)
+    assert 'aria-labelledby="userName whoActionHint"' in row.group(0)
+    assert 'id="whoActionHint" hidden>打开设置</span>' in row.group(0)
     assert "⚙" not in html and "⚙" not in js, "用了 ⚙ 字形：它会渲染成 emoji 或方块"
     assert html.find('id="sessionGroups"') < row.start(), "用户行没钉在会话列表之后"
     assert re.search(r'\$\("whoRow"\)\.onclick\s*=\s*\(\)\s*=>\s*\{\s*openSettings\(\);\s*closeSidebar\(\);', js), \
@@ -1009,13 +1011,14 @@ def test_the_sidebar_foot_is_one_row_that_opens_settings():
     assert 'id="themeBtn"' not in html and 'id="themeVal"' not in html, \
         "「外观」切换又回来了：应用现在与官网一样只有一套墨绿配色"
     assert 'id="rowFeedback"' in about, "关于组被截断了：连意见反馈那一行都不在"
-    # 手机上"设置不好点"与"齿轮旁边那个点是什么鬼"两件事的判据：整行要有 44px 的
-    # 可点高度，并且要**写出"设置"两个字**——一个没有文字的齿轮在手机上读起来像装饰。
+    # 保持整行的 44px 点击高度和键盘焦点。可见身份即入口，
+    # 设置用途通过 title 与被 aria-labelledby 引用的隐藏文字提供。
     css = _css()
     foot = re.search(r"\.who-row\s*\{[^}]*\}", css)
     assert foot and re.search(r"min-height:\s*(4[4-9]|[5-9][0-9])px", foot.group(0)), \
         ".who-row 的点击高度不到 44px"
-    assert "设置" in row.group(0), "齿轮旁边没有「设置」二字：整行可点这件事没人看得出来"
+    assert 'title="打开设置"' in row.group(0)
+    assert re.search(r"\.who-row:focus-visible\s*\{[^}]*outline:", css)
 
 
 
@@ -3704,7 +3707,7 @@ def test_the_update_card_stays_out_of_the_stack():
     """
     js = _js()
     assert 'Layers.open("update"' not in js, "卡片进栈了：被顶掉也会写下「今天问过了」"
-    assert 'const YIELDS = ["sidebar", "attachMenu", "homePreview"]' in _js("layers.js"), \
+    assert 'const YIELDS = ["sidebar", "attachMenu", "homePreview", "modelMenu"]' in _js("layers.js"), \
         "让位层名单改了：这条锁与 app.js 里那段理由必须同时改，否则注释与代码各说一遍"
     assert "hideUpdateSheet" in _handler_of(js, "updateLaterBtn"), "「稍后」不再走那份收尾：日期戳没人写"
 

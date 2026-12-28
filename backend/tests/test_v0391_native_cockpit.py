@@ -320,8 +320,13 @@ def test_picker_rows_and_card_render_thinking_tri_state_and_disable_branch():
     reason = _block(chat, "private fun thinkingStateReason(")
     assert "参数配方还未核实" in reason and "这个模型没有思考能力" in reason
     page = _block(chat, "private fun ModelPickerScreen(")
-    assert "thinking_status" in page and "thinkingStatusLabel(" in page
+    assert "compactModelCapabilityLabel(m.thinking_status, m.supports_vision)" in page
+    compact = _block(_c("ui/ModelPickerPresentation.kt"), "fun compactModelCapabilityLabel(")
+    assert '"verified" -> " · 思考可调"' in compact
+    assert '"unverified" -> " · 思考待核实"' in compact
+    assert 'else -> ""' in compact
     card = _block(chat, "private fun ModelCard(")
+    assert "thinkingStatusLabel(item.thinking_status)" in card
     assert 'val ctlEnabled = item.thinking_status == "verified"' in card, \
         "三态门换了判据（unverified 也给了点就是界面在说谎）"
     assert "enabled = ctlEnabled" in card, "禁用分支只剩文案没有门"
@@ -347,8 +352,10 @@ def test_card_budget_slider_shares_the_panel_map_and_can_edit_gates_cap_only():
         "预算写口排到了 can_edit 分支之后：共享模型的用户被自己改不了的那一栏连坐了"
     gate = card[card.index("if (canEdit)"):]
     assert "onSaveCaps(" in gate, "上限/能力的写口排到了 canEdit 分支之前：只读成了摆设"
-    assert "模型上限" in gate and "本机预算与思考偏好" in gate, "只读状态必须保留本机偏好"
-    assert "共享模型配置只读" in gate
+    assert "模型上限" in gate and "共享模型配置只读" in gate
+    # Read-only capability copy is short; verify actual independent device controls.
+    assert card.index("Prefs.setThinkingEnabled(") < card.index("if (canEdit)")
+    assert card.index("Prefs.setThinkingLevel(") < card.index("if (canEdit)")
     panel = _block(chat, "private fun ContextPanel(")
     assert "Prefs.setContextBudget(" in panel
 
@@ -515,8 +522,11 @@ def test_i1_modelinfo_nullable_cells_declare_null():
         "不许用 coerceInputValues 一把糊：那会改全站所有 DTO 的 null 语义（另票）"
     chat = _c("ui/ChatUi.kt")
     assert "multiplier.ifEmpty" not in chat, "对可空格用 ifEmpty：null 那一路没兜住"
-    assert '(m.multiplier ?: "?x")' in chat and '(item.multiplier ?: "?x")' in chat, \
-        "两处读数（模型行 / 卡内副标题）没各自兜底"
+    page = _block(chat, "private fun ModelPickerScreen(")
+    card = _block(chat, "private fun ModelCard(")
+    assert "m.multiplier" not in page and "m.priced" not in page, "默认清单不显示技术计价读数"
+    assert 'item.multiplier?.takeIf { it.isNotBlank() } ?: "倍率未知"' in card
+    assert 'else "价格未定"' in card, "高级选项不能把未知价格显示为免费"
     credits = CREDITS_PY.read_text(encoding="utf-8")
     at = credits.index("def multiplier_label(")
     assert "return None" in credits[at:credits.index("\ndef ", at)], \
@@ -546,7 +556,9 @@ def test_i3_shared_capabilities_are_read_only_in_the_consumer():
     assert "val canEdit = consumerCanEditModel(item.shared, item.can_edit)" in card
     assert "if (canEdit) {" in card
     assert "共享模型配置只读" in card
-    assert "本机预算与思考偏好" in card
+    assert card.index("Prefs.setContextBudget(") < card.index("if (canEdit) {")
+    assert card.index("Prefs.setThinkingEnabled(") < card.index("if (canEdit) {")
+    assert card.index("Prefs.setThinkingLevel(") < card.index("if (canEdit) {")
     assert card.index("if (canEdit) {") < card.index('ModelMiniPill(if (card.saving) "保存中…" else "保存能力"')
     save = _block(chat, "fun saveModelCapabilities(")
     guard = save.index("consumerCanEditModel(item.shared, item.can_edit)")

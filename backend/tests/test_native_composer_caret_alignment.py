@@ -21,7 +21,9 @@ def assert_alignment_wiring(source: str) -> None:
     assert "textStyle = composerTextStyle," in before
     assert before.count(".padding(horizontal = 6.dp, vertical = 7.dp)") == 1
     assert ".focusRequester(focusRequester)" in before
-    assert ".onFocusChanged { onComposerFocus(it.isFocused) }" in before
+    focus_callback = before.split(".onFocusChanged {", 1)[1].split("}", 1)[0]
+    assert "predictionFocused = it.isFocused" in focus_callback
+    assert "onComposerFocus(it.isFocused)" in focus_callback
     assert ".onGloballyPositioned { fieldRect[0] = it.boundsInRoot() }" in before
     assert "keyboardActions = KeyboardActions(onSend = { onSendKey() })" in before
     assert "Box(contentAlignment = Alignment.TopStart," in hint
