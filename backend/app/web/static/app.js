@@ -3305,6 +3305,11 @@ function renderSuggestions(show) {
     prompts.forEach(text=>{
       const b=document.createElement("button");
       b.type="button"; b.textContent=text;
+      // Blurring an empty editor collapses the composer and moves the button
+      // before mouseup. Keep focus until click, which alone applies the draft.
+      b.onmousedown=e=>{
+        if (e.button===0 && document.activeElement===$("input")) e.preventDefault();
+      };
       b.onclick=()=>{
         if (b.isConnected === false || !suggestionsAllowed(scope) || (show ? state.messages.length!==0 :
             currentSuggestionTurn(scope)!==turn)) return;

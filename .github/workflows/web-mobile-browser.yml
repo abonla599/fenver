@@ -6,6 +6,7 @@ on:
       - 'backend/tests/test_web_mobile_visual_parity.py'
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
+      - 'backend/tests/test_web_task_suggestion_browser.py'
       - '.github/workflows/web-mobile-browser.yml'
       # Candidate-signing workflow changes also need ordinary, exact-head CI.
       - '.github/workflows/release-apk.yml'
@@ -15,6 +16,7 @@ on:
       - 'backend/tests/test_web_mobile_visual_parity.py'
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
+      - 'backend/tests/test_web_task_suggestion_browser.py'
       - '.github/workflows/web-mobile-browser.yml'
   workflow_dispatch:
 
@@ -47,7 +49,7 @@ jobs:
         # Browser requests are fulfilled by the synthetic fixture, no backend,
         # no real credentials or model, and no production access. Linux WebKit
         # is engine evidence only, not a physical iPhone or Safari acceptance.
-        run: python -m pytest --noconftest backend/tests/test_web_mobile_visual_parity.py backend/tests/test_web_compact_model_switch.py backend/tests/test_web_stream_paint_latency.py -q --tb=short --basetemp "$RUNNER_TEMP/fenver-web-layout"
+        run: python -m pytest --noconftest backend/tests/test_web_mobile_visual_parity.py backend/tests/test_web_compact_model_switch.py backend/tests/test_web_stream_paint_latency.py backend/tests/test_web_task_suggestion_browser.py -q --tb=short --basetemp "$RUNNER_TEMP/fenver-web-layout"
       - name: Retain synthetic layout screenshots
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

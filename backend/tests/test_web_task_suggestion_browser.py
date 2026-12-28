@@ -1,0 +1,263 @@
+"""FEI-31. Real product DOM, isolated synthetic HTTP and SSE, no live backend."""
+import json
+import mimetypes
+import os
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+
+STATIC = Path(__file__).resolve().parents[1] / "app/web/static"
+ORIGIN = "https://fei31.invalid"
+SID = "11111111-1111-4111-8111-111111111111"
+OTHER = "22222222-2222-4222-8222-222222222222"
+PID = "33333333-3333-4333-8333-333333333333"
+AID = "44444444-4444-5444-8444-444444444444"
+MID = "55555555-5555-4555-8555-555555555555"
+REF = "66666666-6666-4666-8666-666666666666"
+CONFIRM = f"/v1/automations/proposals/{PID}/confirm"
+NOW = "2026-12-28T00:00:00Z"
+PROMPT = "怎么安排合成练习？"
+ANSWER = "先整理测试计划。"
+FOLLOW = "分成哪几个练习阶段？"
+
+
+class Fixture:
+    def __init__(self):
+        self.writes = []
+        self.errors = []
+        self.sessions = {
+            sid: dict(session_id=sid, title=title, model="fake", created_at=NOW, messages=[])
+            for sid, title in [(SID, "练习甲"), (OTHER, "练习乙")]
+        }
+        self.proposal = None
+        self.tasks = {}
+
+    def history(self):
+        self.sessions[SID]["messages"] = [
+            dict(role="user", content=PROMPT, message_ref=REF, created_at=NOW),
+            dict(role="assistant", content=ANSWER, message_ref=MID, message_id=MID, created_at=NOW),
+        ]
+
+    def route(self, route):
+        req = route.request
+        url = urlsplit(req.url)
+        path = url.path
+        if f"{url.scheme}://{url.netloc}" != ORIGIN:
+            self.errors.append(req.url)
+            return route.abort()
+        if req.method == "GET" and path.startswith("/app/"):
+            file = (STATIC / (path[5:] or "index.html")).resolve()
+            if file.is_relative_to(STATIC) and file.is_file():
+                body = file.read_bytes()
+                if file.name in ("index.html", "sw.js"):
+                    body = body.replace(b"__ASSET_TOKEN__", b"fixture")
+                return route.fulfill(body=body, content_type=mimetypes.guess_type(file)[0])
+        if req.method != "GET":
+            self.writes.append((req.method, path, req.post_data_json))
+            if req.method != "POST":
+                return route.abort()
+            if path == "/v1/chat/stream":
+                self.history()
+                frames = [dict(type="start", message_id=MID, user_message_ref=REF),
+                          dict(type="content", text=ANSWER),
+                          dict(type="done", status="completed", full_text=ANSWER, message_id=MID)]
+                return route.fulfill(content_type="text/event-stream",
+                                     body="".join(f"data: {json.dumps(f)}\n\n" for f in frames))
+            if path == "/v1/chat/suggestions":
+                return route.fulfill(json={"source": "model", "suggestions": [FOLLOW]})
+            if path == CONFIRM and self.proposal:
+                allow = req.post_data_json["decision"] == "allow"
+                result = dict(proposal_id=PID, status="confirmed" if allow else "rejected",
+                              automation_id=AID if allow else None)
+                self.proposal.update(result)
+                return route.fulfill(status=202, json=dict(result, replayed=False))
+            if path == "/v1/tasks/sample/resume":
+                allow = req.post_data_json["approval_decision"] == "allow"
+                task = self.tasks["sample"]
+                task.update(status="completed" if allow else "cancelled", approval=None)
+                return route.fulfill(json=task)
+            return route.fulfill(status=404, json={})
+        if path == "/v1/auth/me":
+            return route.fulfill(json=dict(username="合成", user_id="fixture", role="user"))
+        if path == "/v1/models":
+            return route.fulfill(json={"default": "fake", "models": [
+                dict(id="fake", name="模拟", shared=True, usable=True, max_context_k=64)]})
+        if path == "/v1/sessions":
+            return route.fulfill(json={"sessions": list(self.sessions.values())})
+        for sid, session in self.sessions.items():
+            if path == f"/v1/sessions/{sid}":
+                return route.fulfill(json=session, headers={
+                    "X-Fenver-History-Revision": ("b" if session["messages"] else "a") * 64})
+        if path == "/v1/automations/proposals":
+            show = self.proposal and parse_qs(url.query).get("session_id") == [SID]
+            return route.fulfill(headers={"Cache-Control": "no-store"}, json={"proposals": [self.proposal] if show else []})
+        if path == "/v1/automations":
+            return route.fulfill(headers={"Cache-Control": "no-store"}, json={"automations": []})
+        if path == "/v1/tasks":
+            return route.fulfill(json={"tasks": list(self.tasks.values())})
+        for key, task in self.tasks.items():
+            if path == f"/v1/tasks/{key}":
+                return route.fulfill(json=task)
+        return route.fulfill(status=404, json={})
+
+
+@pytest.fixture(scope="module")
+def product_browser():
+    required = os.getenv("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as pw
+    except ImportError:
+        if required:
+            raise
+        pytest.skip("Playwright missing")
+    with pw.sync_playwright() as p:
+        exe = os.getenv("FENVER_QA_CHROMIUM_EXECUTABLE") or p.chromium.executable_path
+        if not Path(exe).is_file() and not required:
+            pytest.skip("Chromium missing")
+        browser = p.chromium.launch(executable_path=exe)
+        try:
+            yield browser, pw.expect
+        finally:
+            browser.close()
+
+
+@pytest.fixture
+def ui(product_browser):
+    browser, expect = product_browser
+    app = Fixture()
+    identity = dict(userId="fixture", lastSessionId=OTHER, provider="fake")
+    storage = {"cookies": [], "origins": [{"origin": ORIGIN, "localStorage": [
+        {"name": "identities", "value": json.dumps([identity])},
+        {"name": "currentId", "value": "fixture"},
+    ]}]}
+    ctx = browser.new_context(service_workers="block", storage_state=storage,
+                              viewport=dict(width=1440, height=900))
+    ctx.route("**/*", app.route)
+    page = ctx.new_page()
+    page.set_default_timeout(15000)
+    page.on("pageerror", lambda error: app.errors.append(str(error)))
+    try:
+        yield app, page, expect
+    finally:
+        ctx.close()
+    assert not app.errors
+
+
+def open_chat(page):
+    page.goto(ORIGIN + "/app/", wait_until="domcontentloaded")
+    change_chat(page, "练习甲")
+
+
+def change_chat(page, name):
+    page.locator("#sessionGroups .sb-item", has_text=name).click()
+    page.locator("#sessionGroups .sb-item.active", has_text=name).wait_for()
+
+
+@pytest.mark.parametrize("choice", ["allow", "reject", "expired", "stale"])
+def test_reminder_card_reopen(ui, choice):
+    app, page, expect = ui
+    app.history()
+    app.proposal = dict(kind="reminder", title="练习提醒", text="整理笔记",
+                        due_at="2035-01-01T00:05:00Z", recurrence="once", timezone="UTC",
+                        notification_enabled=True, max_runs=1, session_id=SID, proposal_id=PID,
+                        assistant_message_id=MID, status="expired" if choice == "expired" else "pending",
+                        automation_id=None, expires_at="2035-01-01T00:04:00Z")
+    open_chat(page)
+    messages = page.locator("#messages")
+    accept = messages.get_by_role("button", name="确认创建")
+    reject = messages.get_by_role("button", name="拒绝", exact=True)
+    expected = []
+    terminal = "已过期"
+    if choice != "expired":
+        expect(accept).to_be_visible()
+        if choice == "stale":
+            app.proposal["status"] = "expired"
+            accept.click()
+            expect(messages).to_contain_text("确认结果未核对")
+        else:
+            (accept if choice == "allow" else reject).click()
+            terminal = "已确认创建" if choice == "allow" else "已拒绝"
+            expected.append(("POST", CONFIRM, dict(expected_user_id="fixture", session_id=SID, decision=choice)))
+            expect(messages).to_contain_text(terminal)
+    else:
+        expect(messages).to_contain_text(terminal)
+    expect(accept).to_be_hidden()
+    expect(reject).to_be_hidden()
+    change_chat(page, "练习乙")
+    expect(messages).not_to_contain_text("练习提醒")
+    change_chat(page, "练习甲")
+    expect(messages).to_contain_text(terminal)
+    expect(accept).to_be_hidden()
+    expect(reject).to_be_hidden()
+    page.reload()
+    expect(messages).to_contain_text(terminal)
+    expect(accept).to_be_hidden()
+    expect(reject).to_be_hidden()
+    assert app.writes == expected
+
+
+def test_model_followup_fills_only_and_restores_draft(ui):
+    app, page, expect = ui
+    open_chat(page)
+    page.locator("#whoRow").click()
+    page.locator("#followUpModelEnabled").check()
+    page.locator("#closeSettings").click()
+    composer = page.locator("#input")
+    composer.fill(PROMPT)
+    page.locator("#sendBtn").click()
+    suggestion = page.locator("#suggestions").get_by_text(FOLLOW, exact=True)
+    expect(suggestion).to_be_visible()
+    expect(composer).to_be_focused()
+    suggestion.click()
+    expect(composer).to_have_value(FOLLOW)
+    expect(composer).to_be_focused()
+    change_chat(page, "练习乙")
+    expect(composer).to_have_value("")
+    change_chat(page, "练习甲")
+    expect(page.locator("#messages")).to_contain_text(ANSWER)
+    expect(composer).to_have_value(FOLLOW)
+    expect(page.locator("#messages")).not_to_contain_text(FOLLOW)
+    assert [(m, path) for m, path, _ in app.writes] == [
+        ("POST", "/v1/chat/stream"), ("POST", "/v1/chat/suggestions")]
+    assert app.writes[0][2]["session_id"] == SID
+    assert app.writes[1][2]["message_ref"] == MID
+
+
+@pytest.mark.parametrize("choice", ["allow", "reject"])
+def test_task_center_decision_expired_and_timeout(ui, choice):
+    app, page, expect = ui
+    task = dict(task_id="sample", user_id="fixture", goal="练习任务", background=True,
+                status="waiting_user", waiting_since=NOW,
+                approval=dict(pending=True, plan_summary="整理合成笔记", expires_at=2051222400))
+    app.tasks = {
+        "sample": task,
+        "closed": dict(task, task_id="closed", goal="失效练习", approval=dict(pending=False)),
+        "timeout": dict(task, task_id="timeout", goal="超时练习", status="cancelled",
+                        approval=None, end_reason="cancelled_by_timeout"),
+    }
+    open_chat(page)
+    page.locator("#navTask").click()
+    summary = page.locator("#taskSummary")
+    expect(summary).to_have_text("等待授权")
+    allow, reject = page.locator("#taskAllow"), page.locator("#taskReject")
+    if choice == "allow":
+        with page.expect_event("dialog") as dialog:
+            page.once("dialog", lambda d: d.accept())
+            allow.click()
+        assert "整理合成笔记" in dialog.value.message
+    else:
+        reject.click()
+    terminal = "办完了" if choice == "allow" else "已停止"
+    expect(summary).to_have_text(terminal)
+    page.locator("#taskList").get_by_text("失效练习").click()
+    expect(summary).to_have_text("授权已失效")
+    expect(allow).to_be_disabled()
+    expect(reject).to_be_disabled()
+    page.locator("#taskList").get_by_text("超时练习").click()
+    expect(summary).to_have_text("已停止 · 等回复等得太久")
+    page.locator("#taskList").get_by_text("练习任务").click()
+    expect(summary).to_have_text(terminal)
+    expect(page.locator("#taskApproval")).to_be_hidden()
+    assert app.writes == [("POST", "/v1/tasks/sample/resume",
+                           dict(expected_waiting_since=NOW, approval_decision=choice))]
