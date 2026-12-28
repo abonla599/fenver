@@ -1,0 +1,24 @@
+appId: xyz.fenever.assistant.native.staging.p8afeba6a2bcfaf73dd9c388a
+---
+- launchApp:
+    clearState: false
+    permissions:
+      all: deny
+- extendedWaitUntil:
+    visible: "Fenver 独立测试版"
+    timeout: 15000
+- assertVisible: 'https://127\.0\.0\.1:18443'
+- assertVisible: "只使用测试账号与测试数据，不要输入正式服密码、密钥或个人资料。"
+- assertNotVisible: "无法验证测试环境，请检查私有网络、证书及测试服务状态。"
+- repeat:
+    times: 2
+    commands:
+      - tapOn: "连接测试环境"
+      - assertVisible: "正在验证…"
+      - extendedWaitUntil:
+          visible: "无法验证测试环境，请检查私有网络、证书及测试服务状态。"
+          timeout: 15000
+      - assertVisible: "连接测试环境"
+      - assertVisible: "Fenver 独立测试版"
+      - assertNotVisible: "忘记密码"
+      - assertNotVisible: "立即注册"
