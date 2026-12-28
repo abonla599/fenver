@@ -156,6 +156,9 @@ class ChatPipeline:
         # 环境锚点紧跟日期：它和记忆/偏好一样是"附加说明"，不许挤掉日期那句的
         # 首位（test_today_context 锁的就是首段必须是"今天是 …"）。
         self._append_system(messages, _env_line())
+        memory_note = signals.memory_control_context(query)
+        if memory_note:
+            self._append_system(messages, memory_note)
 
         # 此轮用户明确拒绝持久个性化检索：在任何存储/嵌入调用之前截断，
         # 保留会话历史、显式 persona 与环境锚点；不代表删除已有记录。

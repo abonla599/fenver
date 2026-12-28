@@ -410,7 +410,14 @@ class MemoryManager:
         if not wanted:
             return []
         got = self.collection.get(ids=list(wanted), where={"user_id": user_id})
-        return list(got.get("ids") or [])
+        # An unreadable or malformed result is not an empty owner selection.
+        # In particular, deletion readback must not turn missing ids into a
+        # positive verification receipt.
+        selected = got.get("ids") if isinstance(got, dict) else None
+        if (not isinstance(selected, list) or any(type(i) is not str for i in selected)
+                or len(selected) != len(set(selected)) or not set(selected).issubset(wanted)):
+            raise ValueError("memory ownership lookup returned invalid ids")
+        return selected
 
     def delete_memories_batch(self, memory_ids: list, owner: str) -> dict:
         """批量删除，且只删确实属于 owner 的那些。
@@ -420,19 +427,18 @@ class MemoryManager:
         记忆，而类型检查一声不响。非属主与不存在的 id 同样被静默丢弃——本方法
         不区分两者，调用方也就无法被用来探测某个 id 是否存在。
         """
-        mine = self.owned_ids(owner, memory_ids)
-        if not mine:
-            return {"status": "deleted", "count": 0}
-
         try:
-            # 直接删除，ChromaDB 会忽略不存在的 ID
-            # 注意：ChromaDB delete 不返回实际删除的数量，所以我们假设传入的有效 ID 都被删除
-            # 为了避免 ChromaDB 内部 get 的 bug，我们不预先检查 ID 是否存在
-            self.collection.delete(ids=mine)
+            mine = self.owned_ids(owner, memory_ids)
+            if not mine:
+                return {"status": "deleted", "count": 0}
 
-            # 由于无法从 delete 获取确切计数，我们返回传入的 ID 数量
-            # 如果业务逻辑强依赖确切删除数，可能需要后续通过查询验证，但这会慢
-            print(f"🗑️ 已执行批量删除操作，涉及 {len(mine)} 个 ID")
+            # Chroma delete has no count. Only acknowledge after an owner-
+            # scoped reread proves each selected record is no longer present.
+            # Never guess the count after a partial/no-op write or read error.
+            self.collection.delete(ids=mine)
+            if self.owned_ids(owner, mine):
+                return {"error": "所选记忆未全部确认删除，请刷新后检查", "count": 0}
+            print(f"🗑️ 已核对 {len(mine)} 条所选记忆不再存在")
             return {"status": "deleted", "count": len(mine)}
 
         except Exception as e:

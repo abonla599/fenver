@@ -136,3 +136,67 @@ UI 节点、协议负面条件、会话回读失败都阻塞，不降低原烟�
 运行：`python3 -B android-native/tests/staging-smoke/test_trusted.py -v`。这是双账号
 协议/隔离夹具的主机验收，不是 Android 界面账号切换通过。受控 Android 可信 CA/
 真实账号及权限验收仍需独立验证。
+
+## FEI-40 · Android 14 AOSP 源码阶段短期 CA 预备
+
+Android 14 的 Conscrypt 可信根随 APEX 打包。不能把普通 SDK 镜像中的
+`/system/etc/security/cacerts` 当作本场景的已验证信任来源；也不允许
+root/remount/APEX 在线替换、解除 SELinux/AVB、用户设备安装 CA 或修改
+Fenver 的 TLS/HostnameVerifier/Network Security Config。默认隔离烟测不变。
+
+已使用官方 Conscrypt **android-14.0.0_r1** 源码（独立核验 commit
+`7695851d1ae0c100e50f382d3235c4c38255874b`）验证以下源码层候选：
+[AOSP Conscrypt APEX 定义](https://android.googlesource.com/platform/external/conscrypt/+/7695851d1ae0c100e50f382d3235c4c38255874b/apex/Android.bp)
+明确枚举其证书模块；[证书模块定义](https://android.googlesource.com/platform/external/conscrypt/+/7695851d1ae0c100e50f382d3235c4c38255874b/apex/ca-certificates/Android.bp)
+从 `apex/ca-certificates/files` 生成这些模块。按该版本
+[证书命名说明](https://android.googlesource.com/platform/external/conscrypt/+/7695851d1ae0c100e50f382d3235c4c38255874b/apex/ca-certificates/README.cacerts)
+生成旧 subject hash 名称，并在源码构建前增加一个公开根证书文件和一个
+APEX prebuilt 项。该历史源码只用于本次隔离原型证据，不是推荐的联网设备
+系统版本；若后续采用其他安全更新 tag，需另行核验其源码结构、精确提交与校验值，
+不能绕过当前 pin。
+
+`prepare_avd_trust_source.py` 只接受上述干净 Conscrypt 源码 checkout、
+原有 `trusted_fixture.py prepare` 生成的单一自签名一日公开 `ca.pem`、
+新建且位于源码树之外的输出目录及明确的可销毁源码声明。
+固定源码 SHA 与两个构建文件 SHA-256；要求根自签名校验、严格短期 CA
+profile、至少一小时剩余有效期，拒绝符号链接、私钥、叶证书、附加 PEM、
+同 subject hash 冲突和意外源码变化。仅生成两文件 patch 与本轮来源摘要，
+对实际源码执行 `git apply --check`，不修改源码、不联网、不构建、
+不启动模拟器、不安装证书、不触碰真实设备，也不生成任何可安装的 APK。
+
+仅在获授权的独占一次性 Linux 构建环境中，使用现有一次性 CA bundle 的
+**公开** `ca.pem` 和对应的官方 Conscrypt 源码目录执行：
+
+```sh
+python3 android-native/tests/staging-smoke/prepare_avd_trust_source.py \
+  --conscrypt-source "$DISPOSABLE_AOSP/external/conscrypt" \
+  --public-ca "$PRIVATE_TEST_BUNDLE/ca.pem" \
+  --output "$PRIVATE_EPHEMERAL_DIR/public-ca-source" \
+  --attest-disposable-source fenver_api34_disposable_source_only
+```
+
+返回 `SOURCE_PATCH_CHECKED_ONLY` 只证明源码 patch 可应用。不得保存/上传本轮
+CA bundle、叶私钥、patch、镜像或含合成凭据的日志；测试结束销毁它们。
+既有 `trusted_fixture.py` 运行时仍须看到实际 APEX 路径与公开 PEM 文件摘要精确匹配，
+并通过原 APK HTTPS 门禁、实际模拟器登录、普通聊天与权威回读，才可宣称
+该**单合成账号** AVD 场景通过。0.53 双账号主机测试不是 Android 双账号 UI 验收。
+
+后续真正构建与运行需具备以下边界条件（本次未执行）：
+
+- 按官方 [自定义 AVD 镜像构建](https://source.android.com/docs/setup/test/avd)
+  与 [AOSP 构建环境需求](https://source.android.com/docs/setup/start/requirements)
+  在另行确认资源、安全及许可的专用机器准备完整的匹配源码，确认选用 API 34
+  AOSP x86_64 模拟器目标。现有常规托管 CI 只安装编译好的标准 SDK 镜像，
+  无完整 AOSP 构建环境。不要默认申请付费算力或改变现有 CI 发布门禁。
+- 只将检查通过的 patch 应用于本轮**可销毁的** Conscrypt 源码树副本，
+  确认构建确实使用修改后的源码 APEX 而非覆盖它的预编译 APEX。来源 pin、
+  构建日志、输出镜像摘要与本轮 CA 摘要必须一一对应；实际镜像构建、AVB 与
+  SELinux 状态及运行时文件是否保留原 PEM 字节目前未验证。任意不一致继续阻塞。
+- 在已有合法 KVM/AVD、唯一默认 ADB、可信本轮 APK build 的宿主环境内，遵循
+  前述无网络、仅 lo、空环境白名单与专用新模拟器。必须使用同一轮未过期 CA；
+  启动与 `trusted_fixture.py run` 也须实际运行在隔离命名空间中。不得安装
+  正式应用包或真实账号数据，不得部署到生产或个人手机。
+
+正常 backend CI 的主机包装器新增此源码预备的合成 Git/真实 OpenSSL 回归
+`python3 -B android-native/tests/staging-smoke/test_avd_trust_source.py -v`。
+它只验证源码和证书边界，不替代任何真机或模拟器门禁。

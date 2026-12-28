@@ -6,7 +6,7 @@ import sys
 
 def test_staging_smoke_host_guards():
     suite = Path(__file__).resolve().parents[2] / "android-native/tests/staging-smoke"
-    for name in ("test_run.py", "test_hosted.py", "test_trusted.py"):
+    for name in ("test_run.py", "test_hosted.py", "test_trusted.py", "test_avd_trust_source.py"):
         subprocess.run(
             [sys.executable, "-E", "-B", name, "-v"],
             cwd=suite, check=True, timeout=30,

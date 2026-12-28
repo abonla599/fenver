@@ -179,6 +179,7 @@ async def lifespan(app: FastAPI):
 
 # 记忆模块路由（包含完整的 /v1/memory/* 端点）
 from app.memory.memory_router import router as memory_router
+from app.memory import signals as memory_signals
 
 # 身份端点：邀请码注册 + 管理面。哪个端点免凭据由 authz.PUBLIC_PATHS 说了算，
 # 这里只负责挂载，不在此处再判一遍凭据。
@@ -899,13 +900,17 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         raise HTTPException(status_code=400, detail=hide_paths(str(e)))
 
     ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, quote)
+    local_receipt = memory_signals.memory_control_receipt(user_text) if ordinary_plain_input else None
+    ordinary_plain_input = ordinary_plain_input and local_receipt is None
     message_id = str(uuid.uuid4())
     try:
         used_memory_ids = []
         trace = []
         with bind_provider(principal.user_id, provider["id"], admitted=provider), \
                 scheduled_action_tools.proposal_scope(principal.user_id, request.session_id, message_id):
-            if USE_PIPELINE:
+            if local_receipt is not None:
+                reply = local_receipt
+            elif USE_PIPELINE:
                 # Preserve original user input for memory signals, not the referenced excerpt.
                 kwargs = {"user_input_override": ChatPipeline.text_of(messages[-1]["content"])} if quote else {}
                 result = ChatPipeline(user_id=principal.user_id).process(
@@ -1219,7 +1224,9 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
     usage_out: dict = {}
     user_message_ref = None
     reply_to = getattr(run, "reply_to", None) if run.session_id else None
-    ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, reply_to)
+    local_receipt = getattr(run, "_memory_control_receipt", None)
+    ordinary_plain_input = (_ordinary_plain_user_input(messages, user_text, reply_to)
+                            and local_receipt is None)
 
     # Every ordinary run has no private regeneration binding. Only the
     # explicit durable launch path writes it before starting the thread.
@@ -1259,7 +1266,10 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 思考/工具/搜索在发生的那一刻就进 run 缓冲。
         with bind_provider(principal.user_id, provider["id"], admitted=provider), \
                 scheduled_action_tools.proposal_scope(principal.user_id, run.session_id, run.message_id):
-            for frame in stream_chat_events(provider["model"], messages,
+            if local_receipt is not None and run.cancel_event.is_set():
+                raise StreamCancelled()
+            model_frames = ((se.content_frame(local_receipt),) if local_receipt is not None
+                            else stream_chat_events(provider["model"], messages,
                                             provider_id=provider["id"],
                                             tools=scheduled_action_tools.augment_schema(pipe.tools_schema) if pipe else None,
                                             user_id=principal.user_id,        # 账本要落在人头上
@@ -1271,7 +1281,8 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                                             **({"plain_turn_observation": observation} if observation is not None else {}),
                                             **({"plain_replay_guard": run._replacement_plain_guard}
                                                if getattr(run, "_replacement_plain_guard", None) is not None
-                                               else {})):   # 档位序号（12B）
+                                               else {})))   # 档位序号（12B）
+            for frame in model_frames:
                 if frame.get("type") == se.FRAME_CONTENT:
                     full_text += frame.get("text") or ""
                 elif (ordinary_replay_admission is not None
@@ -1306,7 +1317,7 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                 ordinary_replay_admission=ordinary_replay_admission)
 
         # 按信号写长期记忆，判据与非流式路径同一处（pipeline.save_interaction）
-        if pipe is not None and regeneration is None:
+        if pipe is not None and regeneration is None and local_receipt is None:
             try:
                 pipe.save_interaction(user_text)
             except Exception as e:
@@ -1438,7 +1449,9 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     # 流式此前直接调 stream_chat、绕过 pipeline，因此既没注入记忆与偏好，
     # 也不会把本轮对话写回记忆。这里复用同一个 pipeline 实例补齐两者。
     used_memory_ids = []
-    pipe = ChatPipeline(user_id=principal.user_id) if USE_PIPELINE else None
+    local_receipt = (memory_signals.memory_control_receipt(user_text)
+                     if _ordinary_plain_user_input(messages, user_text, quote) else None)
+    pipe = ChatPipeline(user_id=principal.user_id) if USE_PIPELINE and local_receipt is None else None
     if pipe is not None and messages:
         try:
             query_text = ChatPipeline.text_of(messages[-1].get("content"))
@@ -1450,6 +1463,8 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     run = stream_runs.create_run(user_id=principal.user_id,
                                  session_id=request.session_id)
     run.reply_to = quote
+    if local_receipt is not None:
+        run._memory_control_receipt = local_receipt
     launch_stream_run(run, provider, _with_reply_context(messages, quote), user_text, principal, pipe,
                       used_memory_ids, thinking_index=thinking_index)
     return StreamingResponse(stream_runs.sse_frames(run, 0),
