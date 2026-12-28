@@ -137,6 +137,32 @@ def test_model_switch_real_browser(tmp_path, engine):
                 unavailable_row=menu.get_by_role("button",name=re.compile("停用模型"))
                 pw.expect(unavailable_row).to_be_disabled()
                 page.screenshot(path=str(tmp_path/f"fenver-model-compact-{engine}-{width}-{len(models) + (len(extras) if long_list else 0)}.png"))
+                if width == 1440:
+                    rows = menu.locator(".mm-row-main:enabled")
+                    for key, index in (("ArrowDown", 1), ("ArrowUp", 0), ("ArrowUp", 0),
+                                       ("End", -1), ("ArrowDown", -1), ("Home", 0)):
+                        page.keyboard.press(key)
+                        pw.expect(rows.nth(index)).to_be_focused()
+                    if long_list:
+                        page.evaluate("state.providers.reverse(); renderModelChip()")
+                        pw.expect(menu.locator(".mm-row-main.current")).to_be_focused()
+                        page.keyboard.press("ArrowUp")
+                        pw.expect(rows.nth(-2)).to_be_focused()
+                        page.evaluate("state.providers.reverse(); renderModelChip()")
+                        pw.expect(rows.nth(1)).to_be_focused()
+                        page.keyboard.press("Home")
+                    page.keyboard.press("Tab")
+                    page.keyboard.press("ArrowDown")
+                    pw.expect(menu.locator(".mm-more").first).to_be_focused()
+                    page.keyboard.press("Shift+Tab")
+                    page.keyboard.press("ArrowDown")
+                    pw.expect(rows.nth(1)).to_have_attribute("aria-pressed", "false")
+                    page.keyboard.press("Escape")
+                    pw.expect(menu).to_be_hidden()
+                    pw.expect(chip).to_be_focused()
+                    assert writes == baseline
+                    page.keyboard.press("Enter")
+                    pw.expect(rows.first).to_be_focused()
                 # Shared user's advanced controls are discoverable, but ability edit isn't.
                 menu.get_by_role("button",name="高级选项：deepseek-flash").click()
                 pw.expect(page.locator("#modelDetail")).to_be_visible()
@@ -144,12 +170,22 @@ def test_model_switch_real_browser(tmp_path, engine):
                 assert page.locator("#modelDetail").get_by_text("模型上限", exact=False).count() >= 1
                 assert page.locator("#modelDetail").get_by_text("编辑模型能力", exact=True).count()==0
                 pw.expect(page.locator("#modelDetail .mm-switch")).to_be_disabled()
+                if width == 1440:
+                    slider = page.locator("#modelDetail .mm-range")
+                    slider.press("Home")
+                    slider.press("ArrowUp")
+                    pw.expect(slider).to_have_value("2")
                 page.get_by_role("button",name="返回模型选择").click()
                 pw.expect(page.locator("#modelDetail")).to_be_hidden()
                 pw.expect(menu.get_by_role("button",name="高级选项：deepseek-flash")).to_be_focused()
                 # The other row is one action, never hover-to-inspect + second click.
                 choose=menu.locator(".mm-row-main").filter(has_text="qwen3.8-flash")
-                choose.focus(); page.keyboard.press("Enter")
+                if width == 1440:
+                    page.keyboard.press("Tab")
+                    pw.expect(choose).to_be_focused()
+                    page.keyboard.press("Space" if long_list else "Enter")
+                else:
+                    choose.focus(); page.keyboard.press("Enter")
                 pw.expect(menu).to_be_hidden()
                 pw.expect(page.locator("#modelChipName")).to_have_text("qwen3.8-flash (MaaS)")
                 pw.expect(chip).to_have_attribute("aria-expanded","false")

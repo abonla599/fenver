@@ -2221,6 +2221,20 @@ function focusModelRow(id, action) {
   button?.focus();
 }
 
+function navigateModelRows(e) {
+  if (e.defaultPrevented || e.isComposing || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+      !["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) ||
+      e.target !== document.activeElement || state.modelCardOpen ||
+      Layers.top() !== "modelMenu" || $("modelMenu").classList.contains("hidden")) return;
+  const rows = Array.from(e.currentTarget.querySelectorAll(".mm-row-main:enabled"));
+  const index = rows.indexOf(e.target);
+  if (index < 0) return;
+  e.preventDefault();
+  const last = rows.length - 1;
+  const next = { ArrowDown: Math.min(index + 1, last), ArrowUp: Math.max(index - 1, 0), Home: 0, End: last };
+  rows[next[e.key]].focus();
+}
+
 function toggleModelDetail(id) {
   if (!state.providers.some(p => p.id === id && p.usable)) return;
   if (state.modelDetailId !== id) state.modelManage = false;
@@ -7016,6 +7030,7 @@ function bind() {
     e.stopPropagation();
     setModelMenu($("modelMenu").classList.contains("hidden"));
   };
+  $("modelList").addEventListener("keydown", navigateModelRows);
   document.addEventListener("click", closeModelMenuOnOutsideClick);
   // v0.40：上下文环与账本整块退场（用户点名「上下文长度不要了」）。
   // 原来这里挂的是环的开合、面板外的收起、预算滑杆的 oninput 三组监听。
