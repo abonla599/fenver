@@ -18,6 +18,7 @@ import time
 import zlib
 from collections import defaultdict
 from datetime import timezone
+from functools import lru_cache
 from email.utils import formatdate, parsedate_to_datetime
 
 from fastapi import FastAPI, HTTPException, Request
@@ -572,6 +573,8 @@ def apk_bytes_response(request: Request, data: bytes, *, name: str, version: str
         return Response(status_code=304, headers=headers)
     size = len(data)
     raw_range = (request.headers.get("range") or "").strip()
+    if request.headers.get("if-range", etag) != etag or len(raw_range) > 128:
+        raw_range = ""
     m = _APK_RANGE_RE.match(raw_range) if raw_range else None
     if m and (m.group(1) or m.group(2)):
         if not m.group(1):                            # bytes=-512：末尾那一段
@@ -620,11 +623,25 @@ def _relay_put(version: str, name: str, data: bytes) -> None:
         _APK_RELAY[version] = (time.monotonic(), name, data)
 
 
+_PINNED_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _pinned_bytes(path: str, size: int, digest: str) -> bytes:
+    """Keep one verified snapshot. A delayed FileResponse could reopen a replaced path."""
+    with open(path, "rb") as stream:
+        data = stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError("APK changed during admission")
+    return data
+
+
 def reset_apk_gates_for_tests() -> None:
     """把三样闸门的进程级状态一次清空（测试用它等价于"换一台刚起来的机器"）。"""
     with _APK_RELAY_LOCK:
         _APK_RELAY.clear()
     _APK_DOWNLOADS.clear()
+    _pinned_bytes.cache_clear()
 
 
 def install_site(app: FastAPI) -> None:
@@ -652,8 +669,18 @@ def install_site(app: FastAPI) -> None:
 
     # 这条必须注册在 /site 那个 Mount **之前**：Mount 是按前缀匹配的，排在后面的
     # 精确路由永远轮不到——症状不是报错，是"点了安卓版 404"。
+    @app.get("/site/apk/{version}/{digest}.apk", include_in_schema=False)
+    def versioned_android_apk(request: Request, version: str, digest: str):
+        # Never use a request component as a filesystem path or fall back to latest.
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
+        return serve_apk(request, (version, digest))
+
     @app.get("/site/android.apk", include_in_schema=False)
     def site_android_apk(request: Request):
+        return serve_apk(request, None)
+
+    def serve_apk(request: Request, pinned):
         """官网那颗「安卓版」：服务端替访问者把这一版的 APK 取回来，一次点击直接落盘。
 
         为什么不 302 到 GitHub：那正是这颗按钮原本把人丢去的地方。取不到就退回发布页
@@ -679,6 +706,8 @@ def install_site(app: FastAPI) -> None:
         再传一遍，而这个端点过去从不回 304，边缘无从省掉那趟传输。
         """
         plan, why = releases.download_plan()
+        if pinned and (not plan or pinned != (plan["version"], plan.get("sha256"))):
+            return Response(status_code=404, headers={"Cache-Control": "no-store"})
         if not plan:
             print(f"[site] 代取 APK 失败，退回发布页：{why}", flush=True)
             return RedirectResponse(releases.releases_page(), status_code=302)
@@ -698,7 +727,10 @@ def install_site(app: FastAPI) -> None:
             计进去的话，一次缓存复核（304）或一次断点续传的定位就会占掉真人额度——
             而它们连一个包都没下。字节照出（200/206）的每一趟仍然照扣，红线条寸不动。
             """
-            if response.status_code != 304:
+            if not pinned and plan.get("sha256") and response.status_code in (200, 206, 304):
+                response.headers["Link"] = (
+                    f'</site/apk/{plan["version"]}/{plan["sha256"]}.apk>; rel="alternate"')
+            if response.status_code in (200, 206):
                 _APK_DOWNLOADS[ip].append(time.monotonic())
             return response
 
@@ -712,6 +744,20 @@ def install_site(app: FastAPI) -> None:
         # 格子照扣：它量的是出口字节，不是 GitHub 往返。读文件失败（被手删/磁盘问题）
         # 不 500，退回下面的接力档：缓存是加速器，不是单点。
         cached = apk_cache.cached_file(plan["version"], plan.get("sha256") or "")
+        if pinned:
+            if not cached:
+                return Response(status_code=503, headers={"Cache-Control": "no-store"})
+            try:
+                # Serialize concurrent misses so they share one bounded allocation.
+                with _PINNED_LOCK:
+                    data = _pinned_bytes(cached, plan["size"], pinned[1])
+            except (OSError, ValueError):
+                return Response(status_code=503, headers={"Cache-Control": "no-store"})
+            response = served_bytes(plan["name"], data)
+            response.headers["Cache-Control"] = (
+                "public, max-age=31536000, immutable" if response.status_code in (200, 206, 304)
+                else "no-store")
+            return charge(response)
         if cached:
             # 整份读进内存改成由 FileResponse 流出去：7.9MB 不再每个下载者各占一份堆，
             # 断点续传与 304 也由同一份实现提供（见 ApkFileResponse）。
@@ -727,7 +773,7 @@ def install_site(app: FastAPI) -> None:
         # 接力那一档：60 秒内第二个人（同屋第二台设备、老壳失败后的重试）不再占槽、
         # 不再朝 GitHub 跑，字节直接从这里出去；格子照扣——它量的是出口字节。
         relay = _relay_get(plan["version"])
-        if relay:
+        if relay and (not plan.get("sha256") or hashlib.sha256(relay[1]).hexdigest() == plan["sha256"]):
             return charge(served_bytes(relay[0], relay[1]))
 
         got = False

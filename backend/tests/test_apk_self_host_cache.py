@@ -631,3 +631,92 @@ def test_the_version_pinning_lock_would_catch_a_constant_validator(monkeypatch):
     # 同一枚常量被用在两个版本上 —— 正是上面那条"缓存键随版本变化"的锁判红的形状。
     assert web_router.apk_etag("0.28.0", _SHA) == web_router.apk_etag("0.34.0", "f" * 64)
 
+
+
+def test_pinned_download_and_old_client_share_bytes_and_budget(hosted):
+    assert apk_cache.store(_VERSION, _PKG, _SHA)[0]
+    _write_manifest(hosted, _manifest())
+    c = peer_client(("127.0.0.1", 2345), base_url="https://ai.fenever.xyz")
+    info = c.get("/v1/update/info").json()
+    assert [a["name"] for a in info["assets"]] == list(releases.asset_names(_VERSION))
+    assert {a["browser_download_url"] for a in info["assets"]} == {_manifest()["url"]}
+    old = c.get(info["assets"][1]["browser_download_url"])
+    assert old.content == _PKG and "must-revalidate" in old.headers["cache-control"]
+    path = f"/site/apk/{_VERSION}/{_SHA}.apk"
+    assert old.headers["link"] == f'<{path}>; rel="alternate"'
+    first = c.get(path)
+    assert first.content == old.content
+    tag = first.headers["etag"]
+    assert tag == old.headers["etag"]
+    assert "immutable" in first.headers["cache-control"]
+    same = c.get(path, headers={"If-None-Match": "W/" + tag, "Range": "bytes=1-"})
+    assert same.status_code == 304 and not same.content and same.headers["etag"] == tag
+    resume = c.get(path, headers={"Range": "bytes=6-", "If-Range": tag})
+    assert resume.status_code == 206 and resume.content == _PKG[6:]
+    assert resume.headers["content-range"] == f"bytes 6-{len(_PKG)-1}/{len(_PKG)}"
+    retry = c.get(path, headers={"Range": "bytes=6-", "If-Range": '"old"'})
+    assert retry.status_code == 200 and retry.content == _PKG
+    bad = c.get(path, headers={"Range": "bytes=90000-"})
+    assert bad.status_code == 416 and bad.headers["cache-control"] == "no-store"
+    assert c.get(path, headers={"Range": "bytes=-5"}).content == _PKG[-5:]
+    assert c.get(path).status_code == 200
+    assert c.get("/site/android.apk").status_code == 429
+    assert web_router._pinned_bytes.cache_info().misses == 1
+
+
+def test_pinned_does_not_follow_replacement_or_stale_snapshot(hosted, monkeypatch):
+    assert apk_cache.store(_VERSION, _PKG, _SHA)[0]
+    _write_manifest(hosted, _manifest())
+    c = peer_client(("203.0.113.11", 1234))
+    path = f"/site/apk/{_VERSION}/{_SHA}.apk"
+    tag = c.get(path).headers["etag"]
+    new = _PKG[::-1]
+    sha = hashlib.sha256(new).hexdigest()
+    assert apk_cache.store(_VERSION, new, sha)[0]
+    _write_manifest(hosted, _manifest(sha=sha))
+    releases.reset_for_tests()
+    for wrong in (path, path.replace(_VERSION, "1.0.0").replace(_SHA, sha)):
+        miss = c.get(wrong, headers={"If-None-Match": tag})
+        assert miss.status_code == 404 and miss.headers["cache-control"] == "no-store"
+    assert c.get(path.replace(_SHA, sha)).content == new
+    assert c.get("/site/android.apk", headers={"If-None-Match": tag}).content == new
+    snapshot = releases._snapshot()[0]
+    monkeypatch.setattr(releases, "_snapshot", lambda: (snapshot, "expired", True))
+    assert c.get(path.replace(_SHA, sha)).status_code == 404
+    assert c.get("/site/android.apk", follow_redirects=False).status_code == 302
+
+
+def test_pinned_never_caches_swapped_bytes(monkeypatch, tmp_path):
+    monkeypatch.setattr(releases, "download_plan", _plan)
+    path = tmp_path / _NAME
+    path.write_bytes(_PKG[::-1])
+    monkeypatch.setattr(apk_cache, "cached_file", lambda *_: str(path))
+    result = peer_client(("203.0.113.23", 456)).get(f"/site/apk/{_VERSION}/{_SHA}.apk")
+    assert result.status_code == 503 and result.headers["cache-control"] == "no-store"
+
+
+def test_rollback_and_retry_after_failed_pinned_read(hosted, monkeypatch):
+    # Model the release runbook. Keep both packages available across the switch.
+    client = peer_client(("127.0.0.1", 4321), base_url="https://ai.fenever.xyz")
+    manifests = [_manifest(), _manifest(version="0.46.0", sha=hashlib.sha256(_PKG[::-1]).hexdigest())]
+    for manifest, blob in zip(manifests, (_PKG, _PKG[::-1])):
+        path = Path(apk_cache.path_for(manifest["version"]))
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(blob)
+    old_link = f"/site/apk/{_VERSION}/{_SHA}.apk"
+    for index in (0, 1, 0):
+        current = manifests[index]
+        staged = _write_manifest(hosted.with_suffix(".next"), current)
+        os.replace(staged, hosted)
+        releases.reset_for_tests()
+        info = client.get("/v1/update/info").json()
+        assert info["apk_sha256"] == current["sha256"]
+        assert client.get("/site/android.apk").content == (_PKG[::-1] if index else _PKG)
+        if index:
+            assert client.get(old_link).status_code == 404
+    with monkeypatch.context() as patch:
+        def interrupted(*args):
+            raise OSError("interrupted")
+        patch.setattr(web_router, "_pinned_bytes", interrupted)
+        assert client.get(old_link).status_code == 503
+    assert client.get(old_link).content == _PKG

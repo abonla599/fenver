@@ -123,6 +123,7 @@ docs-internal/
 # 在打 tag 之前跑）。而 `/tools/*` 默认全排除，历史上 _diag_shell_bench.py 就是撞在这条上
 # 永远进不去（见上面 shell_jvm_tests.py 那段）。脚本纯标准库、不含凭据、只读不写盘。
 !/tools/pre_tag_gate.py
+!/tools/public_apk.py
 # 官网「更新日志」页的数据源生成器。与 pre_tag_gate 同一个理由：它必须进 CI 那次
 # checkout —— backend/tests/test_changelog_page.py 会用它重新渲染一遍，比对产物是否
 # 与 docs/releases/*.md 同步；脚本进不了仓库，那把锁就变成一句注释。纯标准库、只读

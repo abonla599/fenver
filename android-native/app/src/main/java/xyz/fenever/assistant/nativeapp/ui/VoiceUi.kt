@@ -160,6 +160,8 @@ class VoiceRecorder(context: Context) {
     @Suppress("DEPRECATION")
     private fun startAttempt(ticket: VoiceAttemptGate.Ticket) {
         if (!attempts.accepts(ticket)) return
+        // Permission may disappear between the gesture and a service retry.
+        if (!requireMicForPress()) return
         val r = try {
             (engine?.let { e ->
                 runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx, e) }.getOrNull()
@@ -230,6 +232,13 @@ class VoiceRecorder(context: Context) {
         releaseRecognizer()
     }
 
+    private fun requireMicForPress(): Boolean {
+        if (micGranted()) return true
+        closePress()
+        onError?.invoke(errText(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS))
+        return false
+    }
+
     /** Immediate send for already-known text; an empty live attempt can recover
      * a final-only transcript without delaying UI exit or automatically sending it. */
     fun finish(send: Boolean) {
@@ -243,6 +252,7 @@ class VoiceRecorder(context: Context) {
         holding = false
         clearWatchdog()
         if (send) {
+            if (!requireMicForPress()) return
             keepSend = true
             val t = (pending?.takeIf { it.isNotBlank() } ?: heard).orEmpty()
             if (t.isNotBlank()) {
@@ -303,6 +313,7 @@ class VoiceRecorder(context: Context) {
 
     private fun completeFinalWait(ticket: VoiceAttemptGate.Ticket, error: String? = null) {
         if (!attempts.isFinalWait(ticket)) return
+        if (!requireMicForPress()) return
         val t = heard.takeIf { it.isNotBlank() }.orEmpty()
         closePress() // Invalidates before any recognizer/binder cancellation callback.
         if (!keepSend) return

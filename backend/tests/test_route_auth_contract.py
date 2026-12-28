@@ -88,7 +88,7 @@ EXEMPT_PATHS = {"/", "/health"}
 # /changelog：官网「更新日志」页。和 `GET /` 一模一样的公开壳（一页不含任何用户数据的
 # 静态页 + 同目录那份随包发布的 changelog.json），判据见 tests/test_changelog_page.py。
 SYSTEM_PATHS = EXEMPT_PATHS | {"/app", "/admin", "/site", "/site/android.apk",
-                               "/changelog"}
+                               "/site/apk/{version}/{digest}.apk", "/changelog"}
 
 
 def _is_v1(path: str) -> bool:
