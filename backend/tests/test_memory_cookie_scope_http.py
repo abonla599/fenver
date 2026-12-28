@@ -19,6 +19,13 @@ def test_memory_requests_refuse_mismatched_cookie_and_preserve_both_owners(clien
     payload={'memory_ids':[brow,arow]} if method=='DELETE' else payload
     # B's authenticated cookie/bearer is wrongly used for the old A UI intent.
     assert client.post('/v1/auth/adopt',headers=b).status_code==200
+    # An already-open/cached older Web app has no captured-owner header.
+    for legacy_headers in ({'X-CSRF':'1'},{'X-CSRF':'1','Authorization':'Basic opaque-fixture'}):
+        old_web=client.request(method,path,headers=legacy_headers,json=payload)
+        assert old_web.status_code==409,old_web.text
+        assert old_web.headers['cache-control']=='no-store'
+        assert client.get('/v1/memory/list',headers=a).json()==before_a
+        assert client.get('/v1/memory/list',headers=b).json()==before_b
     wrong=client.request(method,path,headers={'X-CSRF':'1','X-Fenver-Expected-Owner':aid},json=payload)
     assert wrong.status_code==409,wrong.text
     assert wrong.headers['cache-control']=='no-store'
@@ -41,3 +48,25 @@ def test_memory_requests_refuse_mismatched_cookie_and_preserve_both_owners(clien
     assert good_b.headers['x-fenver-memory-scope']=='owner-bound-v1'
     assert good_b.headers['cache-control']=='no-store'
     assert client.get('/v1/memory/list',headers=a).json()==before_a
+
+
+def test_actual_credential_precedence_keeps_legacy_bearer_and_cookie_guard_separate(client,enforced):
+    a,b=enforced('mixed source a'),enforced('mixed source b')
+    aid=client.get('/v1/auth/me',headers=a).json()['user_id']
+    bid=client.get('/v1/auth/me',headers=b).json()['user_id']
+    am=client.post('/v1/memory/add',headers=a,json={'content':'synthetic mixed a'}).json()['memory_id']
+    bm=client.post('/v1/memory/add',headers=b,json={'content':'synthetic mixed b'}).json()['memory_id']
+    assert client.post('/v1/auth/adopt',headers=b).status_code==200
+    assert client.get('/v1/memory/list').status_code==409
+    b_read=client.get('/v1/memory/list',headers={'X-Fenver-Expected-Owner':bid})
+    assert b_read.status_code==200 and [m['id'] for m in b_read.json()['memories']]==[bm]
+    # Header authentication takes precedence even while the B Cookie remains.
+    for legacy in (a, {'X-Access-Token':a['Authorization'].split(' ',1)[1]}):
+        r=client.get('/v1/memory/list',headers=legacy)
+        assert r.status_code==200 and [m['id'] for m in r.json()['memories']]==[am]
+        assert 'x-fenver-memory-scope' not in r.headers
+        assert client.get('/v1/memory/list',headers={**legacy,'X-Fenver-Expected-Owner':bid}).status_code==409
+        good=client.get('/v1/memory/list',headers={**legacy,'X-Fenver-Expected-Owner':aid})
+        assert good.status_code==200 and good.headers['x-fenver-memory-scope']=='owner-bound-v1'
+    assert client.get('/v1/memory/list',headers={'Authorization':'Bearer invalid-fixture'}).status_code==401
+    assert client.get('/v1/memory/list',headers={'Authorization':'Basic opaque-fixture'}).status_code==409

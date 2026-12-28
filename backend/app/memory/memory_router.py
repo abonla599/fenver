@@ -3,7 +3,8 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from typing import Optional, List
 import uuid
-from app.core.authz import CurrentPrincipal, Principal, RequireAdmin, RequireAdminReauth
+from app.core.authz import (CurrentPrincipal, Principal, RequireAdmin, RequireAdminReauth,
+                            _header_credential, _cookie_credential)
 from app.core.auth_router import throttle_paid_upstream
 from app.core.providers import scrub_secrets
 from app.memory.memory_manager import MemoryManager
@@ -284,13 +285,16 @@ def _reject_identity_in_metadata(metadata: Optional[dict]) -> None:
 # 装错地方换来的假安全感。
 
 def _check_memory_scope(http: Request, response: Response, principal: Principal) -> None:
-    """Cookie may be replaced by another tab. The optional guard only checks
-    the authenticated owner; it never chooses a user. Legacy bearer clients
-    remain supported. Scope acknowledgement distinguishes older servers.
+    """Require a captured owner for the shared browser Cookie channel.
+
+    Reuse authentication's exact header-first credential selection, including
+    fallback from unsupported auth schemes and the legacy X-Access-Token.
+    Older bearer clients may omit the guard; it never selects an identity.
     """
     expected = http.headers.getlist("x-fenver-expected-owner")
-    if expected and expected != [principal.user_id]:
-        raise HTTPException(status_code=409, detail="登录身份已变更，请刷新后重试。",
+    cookie_selected = not _header_credential(http) and bool(_cookie_credential(http))
+    if (cookie_selected or expected) and expected != [principal.user_id]:
+        raise HTTPException(status_code=409, detail="无法确认当前记忆账号，请刷新页面后重试。",
                             headers={"Cache-Control": "no-store"})
     response.headers["Cache-Control"] = "no-store"
     if expected:
@@ -331,7 +335,6 @@ def search_memory(req: SearchMemoryRequest, http: Request, response: Response, p
             # （distance 为 0，最相关）判成 0 分，排序语义颠倒。
             relevance = max(0.0, min(1.0, 1 - distance))
             formatted.append({
-                "id": meta.get("memory_id"),
                 "content": doc,
                 "relevance_score": round(relevance, 4),
                 "distance": round(distance, 4),
