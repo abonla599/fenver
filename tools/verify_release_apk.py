@@ -80,6 +80,91 @@ def verify_release_apk(tag, apk, manifest):
     return size, digest.hexdigest()
 
 
+_VERSION = r"(?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)[.](?:0|[1-9][0-9]*)"
+_MANUAL = "docs/用户手册.md"
+_NATIVE_GUIDE = "android-native/README.md"
+_GRADLE = "android-native/app/build.gradle"
+
+
+def _one_fact(text, pattern, source, fact):
+    matches = re.findall(pattern, text, flags=re.M)
+    if len(matches) != 1:
+        raise ValueError(f"{source}: missing or ambiguous {fact}")
+    return matches[0]
+
+
+def require_public_guide_versions(repo_root, version):
+    """Check explicit formal-guide claims, not incidental historical mentions.
+
+    A development checkout may legitimately have a newer Gradle version than
+    its published seed. This function checks the guides against the caller's
+    public version and returns the guide's documented installer versionCode.
+    Actual tag publication additionally calls require_public_release_docs.
+    """
+    if not isinstance(version, str) or not re.fullmatch(_VERSION, version):
+        raise ValueError("invalid public guide version")
+    root = Path(repo_root)
+    manual = (root / _MANUAL).read_text(encoding="utf-8")
+    native = (root / _NATIVE_GUIDE).read_text(encoding="utf-8")
+    manual_version = _one_fact(
+        manual, r"^本手册面向[ \t]+\*\*(" + _VERSION + r")[ \t]+正式版\*\*",
+        _MANUAL, "formal version",
+    )
+    if manual_version != version:
+        raise ValueError(f"{_MANUAL}: formal version {manual_version} != {version}")
+    examples = re.findall(r"`fenver-(" + _VERSION + r")[.]apk`", manual)
+    if set(examples) != {version}:
+        raise ValueError(f"{_MANUAL}: installed APK example must be fenver-{version}.apk")
+    intro_version = _one_fact(
+        native, r"(" + _VERSION + r")[ \t]+正式版安装包", _NATIVE_GUIDE,
+        "formal installation version",
+    )
+    declared_version, version_name, version_code = _one_fact(
+        native,
+        r"^[ \t]*-[ \t]+正式[ \t]+(" + _VERSION + r")[：:][ \t]*"
+        r"`versionName`[ \t]+为[ \t]+`(" + _VERSION + r")`[、，,][ \t]*"
+        r"`versionCode`[ \t]+为[ \t]+([1-9][0-9]*)(?![0-9])(?=[ \t。，、,;；]|$)",
+        _NATIVE_GUIDE, "formal Android versionName/versionCode declaration",
+    )
+    if any(claim != version for claim in (intro_version, declared_version, version_name)):
+        raise ValueError(f"{_NATIVE_GUIDE}: formal version declarations must equal {version}")
+    return int(version_code)
+
+
+def _gradle_release_identity(repo_root):
+    text = (Path(repo_root) / _GRADLE).read_text(encoding="utf-8")
+    active = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+    active = re.sub(r"(?m)//[^\r\n]*", "", active)
+    values = {}
+    for field, pattern in (
+        ("versionName", r'"(' + _VERSION + r')"'),
+        ("versionCode", r"([1-9][0-9]*)"),
+    ):
+        if len(re.findall(r"\b" + field + r"\b", active)) != 1:
+            raise ValueError(f"{_GRADLE}: missing or ambiguous {field}")
+        values[field] = _one_fact(
+            active, r"^[ \t]*" + field + r"[ \t]+" + pattern + r"[ \t]*$",
+            _GRADLE, field,
+        )
+    return values["versionName"], int(values["versionCode"])
+
+
+def require_public_release_docs(repo_root, version):
+    """Installer publication must agree with both formal guides and Gradle.
+
+    The tag flow has already verified the signed seed and exact APK bytes.
+    This extra read-only gate catches stale public declarations even when the
+    signed seed and generated changelog agree. It cannot prove that every
+    prose feature claim is implemented or replace physical-device acceptance.
+    """
+    guide_code = require_public_guide_versions(repo_root, version)
+    gradle_version, gradle_code = _gradle_release_identity(repo_root)
+    if gradle_version != version:
+        raise ValueError(f"{_GRADLE}: versionName {gradle_version} != {version}")
+    if guide_code != gradle_code:
+        raise ValueError(f"{_NATIVE_GUIDE}: formal versionCode {guide_code} != {gradle_code} from {_GRADLE}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
@@ -96,6 +181,7 @@ def main():
         if reason is not None:
             raise ValueError(reason)
         require_public_installable(REPO, manifest["version"])
+        require_public_release_docs(REPO, manifest["version"])
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
         print(f"RELEASE-APK-PROVENANCE=fail: {exc}", file=sys.stderr)
         return 1

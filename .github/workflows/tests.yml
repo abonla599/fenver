@@ -63,7 +63,9 @@ jobs:
           # backend/tests/test_apk_release_discipline.py 的 test_the_ci_test_step_names_the_lock_that_went_red；
           # 2026-10-08 从前那条住在 test_android_shell.py，那个文件随 WebView 壳一起退役，锁搬到了这里）。
           set +e
-          python -m pytest backend/tests/ -q --tb=short 2>&1 | tee "$RUNNER_TEMP/pytest.log"
+          # Report the 25 slowest test phases in this same unfiltered run.
+          # The 0.5s threshold hides short rows in the report, not test cases.
+          python -m pytest backend/tests/ -q --tb=short --durations=25 --durations-min=0.5 2>&1 | tee "$RUNNER_TEMP/pytest.log"
           rc=${PIPESTATUS[0]}
           # 未鉴权读不到日志正文，但读得到 annotations（2026-09-21 实测：/check-runs/{id}/annotations
           # 匿名可取，而 jobs 的 output 是空的）。所以"哪一条锁红了"的载体是 ::error::，

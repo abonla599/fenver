@@ -64,3 +64,60 @@ Maestro 2.14.0 下载后须按上方摘要校验。准备工具与依赖需要�
   不覆盖真机、可信 TLS 成功、登录聊天或签名升级。结果只适用于日志中的提交。
 - 在仓库根执行 `python -m pytest -q backend/tests/test_android_staging_smoke_host.py`
   检查工作流约束和主机守卫。该命令使用模拟设备命令，不能替代托管模拟器验收。
+
+## 可信 TLS / 合成普通聊天：独立预检与夹具（尚未完成 AVD 端验证）
+
+保持上面的默认 GitHub 烟测与两次失败重试不变。此独立主机夹具需要 Linux、Python 3.10+ 与 OpenSSL 3。Android 14 的默认根信任来源
+包括 Conscrypt APEX；目标 staging APK 没有用户 CA 信任配置。见
+[AOSP Conscrypt 文档](https://source.android.com/docs/core/ota/modular-system/conscrypt)。
+不为通过测试而放宽包内 TLS 检查、替换 HostnameVerifier、改网络安全配置、
+安装私有 CA 到真实设备、关闭 SELinux/验证启动或覆盖正式 APK。
+
+`trusted_fixture.py` 可生成独立的一日有效根 CA 和仅含 IP 127.0.0.1 的服务证书，
+签发后立即删除根私钥，运行时只保留叶私钥（0600）；不依赖任何真实服务器、
+账号、模型、外部 API 或媒体。HTTP 只绑定随机的主机回环端口。每轮生成一次性
+合成用户名、密码和令牌；只有合成指定数据、一个会话、一次普通 SSE 文本流、
+该轮精确会话回读才能通过。拒绝重复 POST、错凭据、未认证与非白名单请求，
+不允许客户端全量 PUT 历史。测试中的读取成功指**夹具观察到请求**，
+不能单独证明客户端已完成真实后端历史同步。
+
+**当前可信 CA 安装路径未获验证，默认工作流不启用这项待验收场景。** 只有新的、
+独占、可销毁 AOSP API 34 AVD 已通过受控测试镜像配置预置本轮 CA，
+才允许运行。脚本不执行 root、remount、nsenter、系统 CA 安装或设备清空；
+仅核对镜像名称、API、唯一序列号、已安装 staging 包摘要及
+`/apex/com.android.conscrypt/cacerts/<subject_hash_old>.0` 内容摘要。
+Android 进程实际信任仍必须通过原 APK 的 HTTPS 门禁验证，根证书文件存在不算通过。
+若缺少合适的安全镜像构造路径则保持 BLOCKED；不得改用跳过验证的证书、
+改用生产域名，或在个人设备上试验信任库。
+
+在可信干净 **一次性** 测试宿主环境预生成 CA（仅公钥文件 ca.pem 可送入测试镜像）：
+
+```sh
+python3 android-native/tests/staging-smoke/trusted_fixture.py prepare --bundle /tmp/fenver-trust-once
+```
+
+生成命令输出公钥 PEM 的 SHA-256 与 Android 信任库要求的旧 subject hash 文件名。
+私有目录必须新建且模式 0700；不要把任何私钥或此目录上传、复制到 Android、
+保存到仓库或作为构建产物。不要重复使用本轮目录，测试结束删除整轮 bundle
+和销毁 AVD。完成受控镜像预置后，按现有 run-hosted.sh 的守卫创建仅 lo 的
+Linux 网络 namespace，空环境白名单下使用同一独立 staging APK 与测试工具。
+安装包必须是本轮可信构建；APK SHA 不能反读设备当期望值。
+
+```sh
+CI=true python3 android-native/tests/staging-smoke/trusted_fixture.py run \
+  --bundle /tmp/fenver-trust-once --serial emulator-5554 \
+  --sha256 "$digest" --attest-disposable-avd fenver_ci_api34
+```
+
+上例必须在上述**已隔离**环境内运行，而不是在任何连接个人手机的主机上。
+预检后才以 no-rebind 创建唯一反向映射；无论流程成功/失败均只清理本轮映射。
+实际 Maestro UI 流程要从启动门禁进入登录、输入合成消息并看到合成回答，
+同时夹具须收到成功健康探测、一次登录、模型清单、会话创建、一次流请求以及
+发送后的权威回读。只认零退出和最终 PASS。临时流程和工具 HOME 在本地销毁；
+不输出凭据及 Maestro 原始日志。任何外部网络、证书/包摘要、设备范围、
+UI 节点、协议负面条件、会话回读失败都阻塞，不降低原烟测。
+
+主机测试已覆盖真实 TLS 证书链、IP SAN 失配、未信任 CA、正向一次性
+登录/聊天/回读、错误凭据和重复提交、私钥保留策略、隔离与 ADB 模拟守卫：
+`python3 -B android-native/tests/staging-smoke/test_trusted.py -v`。
+这不是托管 AVD 的成功登录聊天、真实后端验收或物理真机证明。
