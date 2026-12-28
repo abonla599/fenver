@@ -40,6 +40,9 @@ import xyz.fenever.assistant.nativeapp.RenewalIdentity
 private val taskFilters = listOf("" to "全部", "waiting_user" to "待回复", "running" to "执行中",
     "interrupted" to "已中断", "completed" to "已完成", "failed" to "未完成", "cancelled" to "已停止")
 
+internal data class TaskReceiptScope(val identity: RenewalIdentity, val sent: List<TaskCenter.Followup>)
+internal val LocalTaskReceipts = compositionLocalOf<TaskReceiptScope?> { null }
+
 /** 只保存界面的读取位置。页面离开后取消刷新，已经提交的任务由服务端继续执行。 */
 @Composable
 internal fun TaskCenterPage(onRequireAuth: (String) -> Unit, onScrollTop: () -> Unit = {},
@@ -278,7 +281,13 @@ private fun TaskCenterContent(identity: RenewalIdentity, onRequireAuth: (String)
             val task = detail
             if (task == null && error.isBlank()) TaskLoadingRows()
             if (task != null) key(task.row.id) {
-                TaskDetailCard(task, task.row.id in pending || readStale,
+                val taskReceipts = LocalTaskReceipts.current?.takeIf { it.identity == identity }?.sent.orEmpty()
+                var receiptLine by remember(task, taskReceipts) { mutableStateOf("") }
+                LaunchedEffect(task, taskReceipts) {
+                    if (current() && detail === task && taskSessionId == task.steeringSessionId)
+                        receiptLine = task.followupLine(taskReceipts)
+                }
+                TaskDetailCard(task, task.row.id in pending || readStale, receiptLine,
                     onStop = { submit(task) { tasks.stopTask(task.row.id) } },
                     onResume = { submit(task) { tasks.resumeTask(task.row.id, task.checkpoint) } },
                     onDecision = { allow ->
@@ -465,7 +474,7 @@ private fun TaskActivityRow(row: TaskCenter.Row, showTime: Boolean, onClick: () 
 }
 
 @Composable
-private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () -> Unit,
+private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, receiptLine: String, onStop: () -> Unit,
                            onResume: () -> Unit, onDecision: (Boolean) -> Unit,
                            onAnswer: (String) -> Unit, onSupplement: (() -> Unit)? = null) {
     val scheme = MaterialTheme.colorScheme
@@ -521,6 +530,8 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, onStop: () ->
             }
         }
         if (task.publicationLine.isNotBlank()) Text(task.publicationLine,
+            style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
+        if (receiptLine.isNotBlank()) Text(receiptLine,
             style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
         if (task.issue.isNotBlank()) Text(task.issue, color = scheme.error)
         if (task.usage.isNotBlank()) Text(task.usage, style = MaterialTheme.typography.bodySmall,

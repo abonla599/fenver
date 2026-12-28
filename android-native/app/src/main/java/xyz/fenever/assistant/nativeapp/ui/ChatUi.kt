@@ -95,6 +95,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -217,6 +218,7 @@ import xyz.fenever.assistant.nativeapp.TaskFollowupStartLatch
 import xyz.fenever.assistant.nativeapp.TaskFollowupOutcome
 import xyz.fenever.assistant.nativeapp.TaskFollowupStatus
 import xyz.fenever.assistant.core.TaskCard
+import xyz.fenever.assistant.core.TaskCenter
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
 import xyz.fenever.assistant.nativeapp.theme.FenverTokens
 import xyz.fenever.assistant.nativeapp.theme.text3Color
@@ -416,6 +418,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     }
     var selectedTaskFollowup by remember(navigationStore, sessionId, sessionEpoch) {
         mutableStateOf<SelectedTaskFollowup?>(null)
+    }
+    val taskReceipts = remember(navigationStore, sessionId, sessionEpoch) {
+        mutableStateListOf<TaskCenter.Followup?>()
     }
     var taskFollowupNotice by remember(navigationStore, sessionId, sessionEpoch) {
         mutableStateOf<TaskFollowupNotice?>(null)
@@ -1755,9 +1760,25 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     val notice = if (explicitSupplement)
                                         TaskFollowupNotice("正在补充任务…") else null
                                     if (notice != null) taskFollowupNotice = notice
+                                    // Reserve send order before asynchronous acknowledgements can race.
+                                    val slot = taskReceipts.size
+                                    if (notice != null) taskReceipts.add(null)
                                     scope.launch {
                                         val outcome = taskFollowupRepository.deliver(supplement) {
                                             mine() && Prefs.requestIdentity() == supplement.target.identity
+                                        }
+                                        if (notice != null && mine() && Prefs.requestIdentity() == supplement.target.identity) {
+                                            val status = when (outcome) {
+                                                is TaskFollowupOutcome.Confirmed ->
+                                                    if (outcome.receipt.status == TaskFollowupStatus.INCLUDED) "included" else "recorded"
+                                                TaskFollowupOutcome.Unconfirmed -> "unknown"
+                                                else -> null
+                                            }
+                                            if (status != null) {
+                                                val target = supplement.target
+                                                taskReceipts[slot] = TaskCenter.Followup(target.taskId, target.sessionId,
+                                                    target.providerId, target.attemptId, supplement.messageRef, supplement.requestId, status)
+                                            }
                                         }
                                         if (notice != null && mine() && taskFollowupNotice === notice) {
                                             taskFollowupNotice = when (outcome) {
@@ -4542,6 +4563,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     taskSessionId = sessionId.takeIf {
                         it.isNotBlank() && !sessionLoading && !historyWritesBlocked()
                     },
+                    taskReceiptScope = TaskReceiptScope(catalogIdentity, taskReceipts.filterNotNull()),
                     onSupplementTask = { taskId ->
                         val ticket = navigation.capture()
                         val providerId = currentProvider()?.id.orEmpty()

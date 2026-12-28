@@ -128,7 +128,62 @@ public final class TaskCenter {
         }
     }
 
+    /** In-memory only, scoped by the chat host to one identity and conversation.
+     * No message body, credentials or write capability. */
+    public static final class Followup {
+        private final String task, session, provider, attempt, ref, request;
+        private String status;
+
+        public Followup(String task, String session, String provider, String attempt,
+                        String ref, String request, String status) {
+            this.task = task;
+            this.session = session;
+            this.provider = provider;
+            this.attempt = attempt;
+            this.ref = ref;
+            this.request = request;
+            this.status = status;
+        }
+
+        // Same strict receipt fields as TaskFollowupWire.recoveredReceipt.
+        private void reconcile(Object rows) {
+            if (!(rows instanceof List) || "included".equals(status)) return;
+            String found = null;
+            for (Object item : (List<?>) rows) {
+                if (!(item instanceof Map)) continue;
+                Map<?, ?> row = (Map<?, ?>) item;
+                Object value = row.get("status");
+                if (!ref.equals(row.get("message_ref")) || !request.equals(row.get("request_id"))
+                        || !(row.get("replayed") instanceof Boolean)
+                        || !("included".equals(value) || "recorded".equals(value))) continue;
+                if (found != null) return;
+                found = (String) value;
+            }
+            if (found != null) status = found;
+        }
+    }
+
     public static final class Detail {
+        private final Map<?, ?> steering;
+
+        /** Reconcile every local submission in send order, even behind a pending one. */
+        public String followupLine(List<Followup> sent) {
+            if (!row.background) return "";
+            String latest = "";
+            boolean pending = false;
+            for (Followup entry : sent) {
+                if (!entry.task.equals(row.id) || !entry.session.equals(steering.get("session_id"))
+                        || !entry.provider.equals(steering.get("provider_id"))
+                        || !entry.attempt.equals(steering.get("attempt_id"))) continue;
+                entry.reconcile(steering.get("followups"));
+                pending |= "unknown".equals(entry.status);
+                latest = entry.status;
+            }
+            if (pending) return "有一次补充结果未确认，请刷新任务状态核对，不要重复发送。";
+            if ("included".equals(latest)) return "补充已纳入一次模型输入，不代表已执行或批准操作。";
+            return "recorded".equals(latest) ? "补充已记录，尚未确认任务读取。" : "";
+        }
+
         public final Row row;
         public final TaskCard.View card;
         public final List<String> steps, results;
@@ -154,7 +209,7 @@ public final class TaskCenter {
             approvalPlan = text(approval, "plan_summary");
             Object expires = approval.get("expires_at");
             approvalDeadline = expires instanceof Number ? (long) (((Number) expires).doubleValue() * 1000) : 0L;
-            Map<?, ?> steering = record.get("steering") instanceof Map
+            steering = record.get("steering") instanceof Map
                     ? (Map<?, ?>) record.get("steering") : Collections.emptyMap();
             steeringSessionId = text(steering, "session_id");
             // This is only a display capability. The actual followup operation

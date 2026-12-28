@@ -44,6 +44,7 @@ import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -204,6 +205,7 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                   accountIdentity: RenewalIdentity, accountHostCurrent: () -> Boolean,
                   variantRouteToken: Any, variantRouteCurrent: () -> Boolean,
                   accountAvatar: AvatarController, onEditAccountAvatar: () -> Unit,
+                  taskReceiptScope: TaskReceiptScope? = null,
                   taskSessionId: String? = null, onSupplementTask: ((String) -> Unit)? = null,
                   scheduledTarget: xyz.fenever.assistant.nativeapp.ScheduledAutomationTarget? = null,
                   onOpenRelatedAutomationChat: ((String) -> Unit)? = null,
@@ -355,9 +357,11 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                             if (currentMemoryScope() == memoryScope) memoryCount = it
                         }, onNote = { setStatus(it, true) })
                     }
-                    "tasks" -> TaskCenterPage(onRequireAuth, onScrollTop = {
-                        scope.launch { pageScroll.scrollTo(0) }
-                    }, taskSessionId = taskSessionId, onSupplement = onSupplementTask)
+                    "tasks" -> CompositionLocalProvider(LocalTaskReceipts provides taskReceiptScope) {
+                        TaskCenterPage(onRequireAuth, onScrollTop = {
+                            scope.launch { pageScroll.scrollTo(0) }
+                        }, taskSessionId = taskSessionId, onSupplement = onSupplementTask)
+                    }
                     "automations" -> ScheduledActionsPage(accountIdentity, scheduledTarget,
                         onScrollTop = { scope.launch { pageScroll.scrollTo(0) } },
                         hostCurrent = { variantRouteCurrent() && accountHostCurrent() },

@@ -9,6 +9,44 @@ public class TaskCenterTest {
             + "\"waiting_since\":\"when\",\"can_resume\":true,\"resume_cursor\":{\"question\":\"哪一天？\"}}";
 
 
+    private static TaskCenter.Detail reopen(String rows) {
+        return TaskCenter.detail(OWNER + "\"background\":true,\"status\":\"completed\","
+                + "\"steering\":{\"session_id\":\"s\",\"provider_id\":\"p\",\"attempt_id\":\"a\","
+                + "\"followups\":[" + rows + "]}}", "u", "task-1");
+    }
+
+    private static final String SECOND = "{\"message_ref\":\"m2\",\"request_id\":\"r2\","
+            + "\"status\":\"included\",\"replayed\":false}";
+
+    @Test public void reopeningPrioritizesUnconfirmedThenLatestSubmissionEvenWhenRowsReversed() {
+        String first = SECOND.replace("m2", "m1").replace("r2", "r1").replace("included", "recorded");
+        java.util.List<TaskCenter.Followup> sent = java.util.Arrays.asList(
+                new TaskCenter.Followup("task-1", "s", "p", "a", "m1", "r1", "recorded"),
+                new TaskCenter.Followup("task-1", "s", "p", "a", "m2", "r2", "unknown"));
+        assertTrue(reopen(first).followupLine(sent).contains("结果未确认"));
+        for (String invalid : new String[]{SECOND + "," + SECOND, SECOND.replace("r2", "other"),
+                SECOND.replace("m2", "other"), SECOND.replace("false", "\"false\""),
+                SECOND.replace("included", "completed")}) {
+            assertTrue(reopen(invalid).followupLine(sent).contains("结果未确认"));
+        }
+        assertTrue(reopen(SECOND + "," + first).followupLine(sent).contains("已纳入"));
+        assertTrue(reopen(first).followupLine(sent).contains("已纳入"));
+        assertEquals("", reopen(SECOND).followupLine(java.util.Collections.emptyList()));
+    }
+
+    @Test public void olderPendingStillWinsAndUnrelatedTargetsStayHidden() {
+        java.util.List<TaskCenter.Followup> sent = java.util.Arrays.asList(
+                new TaskCenter.Followup("task-1", "s", "p", "a", "m2", "r2", "unknown"),
+                new TaskCenter.Followup("task-1", "s", "p", "a", "m3", "r3", "recorded"));
+        assertTrue(reopen("").followupLine(sent).contains("结果未确认"));
+        assertTrue(reopen(SECOND).followupLine(sent).contains("补充已记录"));
+        assertEquals("", reopen(SECOND).followupLine(java.util.Arrays.asList(
+                new TaskCenter.Followup("other", "s", "p", "a", "m2", "r2", "unknown"),
+                new TaskCenter.Followup("task-1", "other", "p", "a", "m2", "r2", "unknown"),
+                new TaskCenter.Followup("task-1", "s", "other", "a", "m2", "r2", "unknown"),
+                new TaskCenter.Followup("task-1", "s", "p", "other", "m2", "r2", "unknown"))));
+    }
+
     @Test public void linkedTaskDeliveryUsesOnlyExplicitReceiptAndKeepsTaskOutcome() {
         String linked = OWNER + "\"status\":\"completed\",\"background\":true,"
                 + "\"final_answer\":\"synthetic result\",\"steering\":{\"session_id\":\"s\"}";
