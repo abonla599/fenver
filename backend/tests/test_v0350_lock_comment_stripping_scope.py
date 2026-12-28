@@ -94,6 +94,7 @@ _CONTROLS = (
 
 # 手抄的两份账，与判据各算各的，才分得出"面变窄了"与"命中变了"两种病。
 _WORKFLOWS_SCANNED_BY_THE_BAN = ("android-cloud-smoke.yml",
+                                 "android-ime-benchmark-hosted.yml",
                                  "build-native-apk.yml", "gitleaks.yml",
                                  "release-apk.yml", "tests.yml",
                                  "web-mobile-browser.yml", "windows-guardian-rehearsal.yml")

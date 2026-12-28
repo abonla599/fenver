@@ -1,6 +1,6 @@
 # FEI-9 键盘往返 · 离线准备与收件
 
-主机工具只运行 Python 3.10+ 标准库。默认不执行，默认不注册基准模块，不调用 adb、网络、模型或服务。仅适用于专用无账号、断网、无个人数据、已明确授权的实体测试机（API 31+）或标为 synthetic 的主机测试。严禁将主机样本当作实测。无 APK 安装、设备认证或发布授权功能。
+下述 prepare、pack 和 timing 主机工具只运行 Python 3.10+ 标准库。默认不执行，默认不注册基准模块，不调用 adb、网络、模型或服务。仅适用于专用无账号、断网、无个人数据、已明确授权的实体测试机（API 31+）或标为 synthetic 的主机测试。严禁将主机样本当作实测。无 APK 安装、设备认证或发布授权功能。
 
 ## 现在可运行
 
@@ -64,6 +64,37 @@ gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
    不生成完整 receipt 或逐帧 timing.json。未在设备上验证运行链路。
 3. 独占固定设备和 IME，无硬件键盘、无通知和后台任务，固定亮度、实际刷新率、方向、分辨率、动画比例、IME 语言、电源和热条件。禁用其他测试，分别采集基线、候选。
 4. 保留模块 build/outputs/connected_android_test_additional_output 下本轮单测原始 JSON 和全部 Perfetto 轨迹，另存运行日志、仪器 APK 与签名核验记录。核对设备、安装摘要、编译模式及温控日志。1.3.4 Macrobenchmark.kt 将 thermalThrottleSleepSeconds 写为 0，不能据此证明没有降频。帧指标含义见 [FrameTimingMetric](https://developer.android.com/reference/androidx/benchmark/macro/FrameTimingMetric)，不能推出端到端键盘延迟。
+
+## 0.52 · GitHub hosted 合成 UI 冒烟
+
+仅公开仓库推送到 `dev/v052-hosted-ime-smoke-20261228` 触发
+`.github/workflows/android-ime-benchmark-hosted.yml`。只读、无发布、无生产签名、
+无上传步骤。依赖、SDK 与 AOSP 镜像在启动设备前下载。以下两步都从仓库根目录运行。
+
+1. `bash android-native/tests/ime-capture/run-hosted.sh build` 仅构建核验。
+   要求可信 HEAD、全新私有 `RUNNER_TEMP`、上述工具链及 ANDROID_HOME。
+   脚本把 HEAD 的 android-native 导出至临时目录，用独立 ANDROID_USER_HOME
+   生成一次性 debug 测试钥匙，保留原始 target、driver。原始输入框固定为空且丢弃输入，
+   因此脚本仅在导出副本中精确替换这一段，再离线构建一个同包名的 draft 目标，
+   只在 Compose 内存中接受最多六位数字。匹配不到唯一原段即失败。三包分别核对包名、
+   权限、唯一签名证书指纹，两个目标还必须非 debuggable 且唯一夹具与固定摘要和
+   prepare 字节相同。记录 `FEI9_BUILD`，不连接设备。
+2. `run-hosted.sh run` 仅供该工作流调用。全新 GitHub hosted KVM、Android 14
+   AOSP x86_64，冷启动、不用快照。独立网络命名空间只开 loopback，以普通用户和
+   清空后的环境运行。拒绝已有设备、额外连接、错误 AVD、账号、产品包、缺少清单、
+   证书或 APK 变化、默认路由及查询失败。只安装目标，复核设备上 base.apk 摘要；
+   每种目标三轮，每轮重启 Activity，六个会话标识必须唯一。按输入框边界点击，
+   读取目标三帧稳定探针的 hidden → visible → hidden，同轮保持会话和焦点。
+   draft 还要在展开后输入固定合成数字，核对展开和返回收起后的原文。每次观察限
+   15 秒，含 UIAutomator 抓取开销，只做功能判断。ADB 或 XML 失败、缺样、状态
+   不符、草稿丢失均不生成成功结果。用完卸载，结束模拟器，随 runner 丢弃临时文件。
+
+成功时日志 `FEI9_SYNTHETIC_UI` 含 commit、tree、三包及测试证书摘要、夹具摘要、
+AVD、IME、会话、状态和文本长度。核对同一 Actions run 的 SHA 和构建记录，单独
+复制的 JSON 不能证明来源。只做合成 UI 检查，driver 不安装、不执行 AndroidX
+Macrobenchmark，不压制模拟器限制。**实体基准 BLOCKED**。不产出 FPS、帧指标、
+延迟、receipt 或 timing sidecar，不进入以下比较流程。草稿覆盖临时目标内同一会话
+收起键盘的行为，不代表产品聊天页、进程重建或持久化验收。
 
 ## 收件与交接
 
