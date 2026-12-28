@@ -125,7 +125,13 @@ def test_avatar_save_returns_to_details_with_unconfirmed_preview_and_private_wri
     # current renewal scope after admission. Never bypass transport auth.
     assert "private val writes = AvatarWriteLane()" in WIRE
     wire_save = WIRE.split("suspend fun save(", 1)[1]
-    assert wire_save.index("writes.run") < wire_save.index("val captured = scope(identity)")
+    assert wire_save.index("writes.run(identity.owner)") < wire_save.index("val captured = scope(identity)")
+    # Group by stable server-issued owner, not generation or base URL aliases.
+    # Admission releases idle entries without retaining secrets or picker data.
+    lane = (NATIVE / "AvatarWriteLane.kt").read_text()
+    assert "getOrPut(owner)" in lane and "entry.mutex.withLock" in lane
+    assert "it.users++" in lane and "entry.users--" in lane
+    assert "if (entry.users == 0) entries.remove(owner)" in lane
     assert "loadImage(saved, captured)" in wire_save
     assert ".callTimeout(30, TimeUnit.SECONDS)" in WIRE
 

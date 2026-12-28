@@ -172,16 +172,16 @@ def test_native_topbar_title_uses_theme_ink_not_default_black():
 # ---------- 网页权威出处仍在（对照失效就喊人，不许安卓自创语义） ----------
 
 def test_web_reference_semantics_are_still_there():
-    """两条对照都还在网页源码里：paint 的 stick 闸与 renderMessages 的无条件滚底。"""
+    """两条对照都还在网页源码里：paint 的 stick 闸与默认 renderMessages 滚底。"""
     js = _read(STATIC / "app.js")
     assert "stick = host.scrollHeight - host.scrollTop - host.clientHeight" in js, \
         "网页流式贴底闸读不到了：安卓这条锁的对照失效"
     # Limit the search to the renderer itself instead of a character budget
     # that breaks when unrelated rendering/accessibility code grows.
     renderer = js.split("function renderMessages(", 1)[1].split("\nfunction emptyState(", 1)[0]
-    assert re.search(r"(?m)^  host\.scrollTop\s*=\s*host\.scrollHeight;\s*$", renderer), \
-        "网页 renderMessages 结尾的无条件滚底读不到了：落定语义的对照失效"
-    assert renderer.index("renderPendingChatRows(inner)") < renderer.index("host.scrollTop"), \
+    assert re.search(r"(?m)^  \} else host\.scrollTop\s*=\s*host\.scrollHeight;\s*$", renderer), \
+        "网页 renderMessages 的默认滚底读不到了：落定语义的对照失效"
+    assert renderer.index("renderPendingChatRows(inner)") < renderer.index("host.scrollTop = host.scrollHeight"), \
         "落定滚底必须计入最后挂载的待处理行高度"
 
 

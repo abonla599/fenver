@@ -36,7 +36,7 @@ internal sealed interface AvatarChoice {
 internal object AvatarRepository {
     private val json = Json { ignoreUnknownKeys = true }
     // Unlike the editor's mount-local authority, this lane survives account
-    // remounts. A second edit cannot overtake a previous in-flight PUT just
+    // remounts. A second edit by the same owner cannot overtake an in-flight PUT just
     // because the old dialog has already closed. Revalidate the scope only
     // after admission; cancellation while waiting cannot send a stale write.
     private val writes = AvatarWriteLane()
@@ -100,7 +100,7 @@ internal object AvatarRepository {
             loadImage(value, captured, verifiedImage)
         }
 
-    suspend fun save(identity: RenewalIdentity, choice: AvatarChoice): LoadedAvatar = writes.run {
+    suspend fun save(identity: RenewalIdentity, choice: AvatarChoice): LoadedAvatar = writes.run(identity.owner) {
         withContext(Dispatchers.IO) {
             val captured = scope(identity)
             val response = when (choice) {

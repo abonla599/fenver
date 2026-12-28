@@ -3034,10 +3034,26 @@ function syncTopTitle() {
   $("openSidebar")?.setAttribute?.("aria-label", "打开会话列表，当前会话：" + $("topTitle").textContent);
 }
 
-function renderMessages(historyRecovery = false) {
+function renderMessages(historyRecovery = false, previousRows = null) {
   closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
+  // Ordinary stream settlement rebuilds the DOM after authoritative history
+  // arrives. Decide from the *current* viewport, not the one at send time.
+  // A stable old row also survives height changes or inserts above it.
+  const reading = previousRows && host.scrollHeight - host.scrollTop - host.clientHeight >= 120;
+  const previousTop = reading ? host.scrollTop : 0;
+  let anchor = null;
+  if (reading) {
+    const viewport = host.getBoundingClientRect();
+    for (const row of host.querySelectorAll(".msg[data-index]")) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) continue;
+      const old = previousRows[Number(row.dataset.index)];
+      if (old?.message_ref) anchor = {ref:old.message_ref, role:old.role, offset:rect.top-viewport.top};
+      break;
+    }
+  }
   host.parentElement?.classList?.remove("native-home-active", "native-home-expanded");
   host.innerHTML = "";
   const inner = document.createElement("div");
@@ -3056,7 +3072,13 @@ function renderMessages(historyRecovery = false) {
     void scheduledChatCards.refresh(inner,composerScope(),state.messages);
   mountOrphanedAnsweredEditDrafts(inner);
   renderPendingChatRows(inner);
-  host.scrollTop = host.scrollHeight;
+  if (reading) {
+    const index = anchor ? state.messages.findIndex(m=>m.message_ref===anchor.ref && m.role===anchor.role) : -1;
+    const row = index >= 0 ? inner.querySelector(`.msg[data-index="${index}"]`) : null;
+    if (row) {
+      host.scrollTop += row.getBoundingClientRect().top - host.getBoundingClientRect().top - anchor.offset;
+    } else host.scrollTop = previousTop;
+  } else host.scrollTop = host.scrollHeight;
   if (!historyRecovery) renderContextRing();   // Explicit history reload must not auto-compact or invoke a model.
 }
 
@@ -4972,7 +4994,7 @@ async function runStream(holder) {
   $("stopBtn").classList.add("hidden");
   $("sendBtn").classList.remove("hidden");
   if (!sameMessageScope(scopeAtSend)) return { normal: false };
-  renderMessages();
+  renderMessages(false, snapshotAtSend);
   await loadSessions().catch(() => {});
   if (!sameMessageScope(scopeAtSend)) return { normal: false };
   if (hasUnsafeHistory()) requireConfirmedHistory();

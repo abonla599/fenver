@@ -1723,3 +1723,84 @@ bindMessageMenu(node,m,0,tools);
         finally:
             context.close()
             browser.close()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_stream_terminal_reading_anchor_real_browser(engine):
+    """Shipping settled renderer, real DOM reflow with synthetic rows/no network.
+
+    The stream callback and deferred history GET are exercised by the Node
+    test_web_stream_reading_anchor contract. This isolates actual browser geometry.
+    """
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+
+    def unavailable(reason):
+        if required:
+            pytest.fail(f"Required {engine} scroll anchor validation unavailable: {reason}")
+        pytest.skip(f"{engine} scroll anchor validation remains unverified: {reason}")
+
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        unavailable("Playwright not installed")
+
+    renderer = JS[JS.index("function renderMessages("):JS.index("function emptyState(")]
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+                          or browser_type.executable_path)
+        if not executable.is_file():
+            unavailable(f"{engine} binary not installed")
+        browser = browser_type.launch(executable_path=str(executable), headless=True)
+        context = browser.new_context(viewport={"width": 390, "height": 844},
+                                      service_workers="block", reduced_motion="reduce")
+        denied, errors = [], []
+        try:
+            def deny(route):
+                denied.append(route.request.url)
+                route.abort()
+
+            context.route("**/*", deny)
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.set_content("<style>#messages{height:300px;overflow-y:auto;} .msg{height:100px;}</style>"
+                             "<main id='messages'></main>")
+            page.add_script_tag(content="""
+const $=id=>document.getElementById(id);
+const previous=Array.from({length:7},(_,i)=>({role:i%2?'assistant':'user',
+ message_ref:'old-'+i,content:'message '+i}));
+const state={messages:previous};
+const closeMessageMenu=()=>{},syncTopTitle=()=>{},composerScope=()=>({}),
+ pendingChatRows=()=>[],mountOrphanedAnsweredEditDrafts=()=>{},
+ renderSuggestions=()=>{},renderPendingChatRows=()=>{},renderContextRing=()=>{};
+function messageNode(m,i){
+ const node=document.createElement('article');node.className='msg';node.dataset.index=String(i);
+ node.textContent=m.content;node.style.height=m.content==='expanded'? '170px':'100px';return node;
+}
+""" + renderer)
+            result = page.evaluate("""async () => {
+                const host=$('messages');
+                const repaint = () => new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+                const y=i=>host.querySelector('.msg[data-index="'+i+'"]').getBoundingClientRect().top;
+                const bottom=()=>host.scrollHeight-host.clientHeight-host.scrollTop;
+                renderMessages();await repaint();const defaultBottom=bottom();
+                host.scrollTop=260;await repaint();const oldY=y(2);
+                state.messages=[{...previous[0],content:'expanded'},previous[1],
+                  {role:'assistant',message_ref:'event',content:'background result'},...previous.slice(2)];
+                renderMessages(false,previous);await repaint();
+                const reading={oldY,newY:y(3),top:host.scrollTop};
+                host.scrollTop=host.scrollHeight;await repaint();
+                const before=state.messages;
+                state.messages=[...before,{role:'assistant',message_ref:'result',content:'final'}];
+                renderMessages(false,before);await repaint();
+                return {defaultBottom,reading,finalBottom:bottom()};
+            }""")
+            assert result["defaultBottom"] <= 1
+            assert abs(result["reading"]["oldY"] - result["reading"]["newY"]) <= 1, result
+            assert abs(result["reading"]["top"] - 430) <= 1, result
+            assert result["finalBottom"] <= 1
+            assert not errors, errors
+            assert not denied, denied
+        finally:
+            context.close()
+            browser.close()

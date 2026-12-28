@@ -242,7 +242,7 @@ def test_clean_history_policy_drives_real_session_routes(tmp_path, monkeypatch, 
         snapshot = client.get(path)
         policy = "X-Fenver-History-Write-Policy"
         revision = "X-Fenver-History-Revision"
-        assert snapshot.headers.get(policy) == ("revision-required" if strict else None)
+        assert snapshot.headers.get(policy) == "revision-required"
         modern = client.put(path + "/messages", json={
             "messages": [{"role": "user", "content": "synthetic history canary"}],
             "base_revision": snapshot.headers[revision],
@@ -252,14 +252,10 @@ def test_clean_history_policy_drives_real_session_routes(tmp_path, monkeypatch, 
         disk = Path(store.path).read_bytes()
         old = client.put(path + "/messages", json={"messages": []})
         after = client.get(path)
-        if strict:
-            assert old.status_code == 409
-            assert "请升级客户端" in old.json()["detail"]
-            assert after.headers[revision] == fresh.headers[revision]
-            assert after.json() == fresh.json() and Path(store.path).read_bytes() == disk
-        else:
-            assert old.status_code == 200
-            assert after.json()["messages"] == []
+        assert old.status_code == 409
+        assert "请升级客户端" in old.json()["detail"]
+        assert after.headers[revision] == fresh.headers[revision]
+        assert after.json() == fresh.json() and Path(store.path).read_bytes() == disk
 
 
 def test_cli_prepare_isolated_and_no_token_start_refused(tmp_path):
@@ -370,7 +366,7 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
                 # write works; an old unversioned replacement cannot erase it.
                 policy = "X-Fenver-History-Write-Policy"
                 revision = "X-Fenver-History-Revision"
-                assert snapshot.headers.get(policy) == ("revision-required" if strict else None)
+                assert snapshot.headers.get(policy) == "revision-required"
                 assert policy not in client.get(path).headers
                 rows = [{"role": "user", "content": "synthetic history canary"}]
                 modern = client.put(path + "/messages", headers=headers,
@@ -378,13 +374,10 @@ def test_real_manual_runner_health_and_auth_on_reserved_port(tmp_path, tls_enabl
                 assert modern.status_code == 200
                 fresh = client.get(path, headers=headers)
                 old = client.put(path + "/messages", headers=headers, json={"messages": []})
-                assert old.status_code == (409 if strict else 200)
+                assert old.status_code == 409
                 after = client.get(path, headers=headers)
-                if strict:
-                    assert after.headers[revision] == fresh.headers[revision]
-                    assert after.json() == fresh.json()
-                else:
-                    assert after.json()["messages"] == []
+                assert after.headers[revision] == fresh.headers[revision]
+                assert after.json() == fresh.json()
                 # Runtime sentinel prevents repository production manifest fallback.
                 assert client.get(origin + "/v1/update/info").status_code != 200
         finally:

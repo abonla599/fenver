@@ -114,9 +114,14 @@ def test_android_stream_save_and_reaction_invalidate_web_snapshot(
     assert client.get(path, headers=android).json()["messages"] == rows[:1]
     assert calls == [(uid, question["content"])]
 
-    # Legacy deletion must also invalidate a previously current Web revision.
+    # A legacy clear cannot invalidate a current Web edit or resurrect old rows.
     current = web.get(path, headers=expected)
-    assert client.put(save, headers=android, json={"messages": []}).status_code == 200
-    edit["base_revision"] = current.headers[REVISION]
-    assert web.put(save, json=edit).status_code == 409
+    assert client.put(save, headers=android, json={"messages": []}).status_code == 409
+    assert client.put(save, headers=android, json=payload).status_code == 409
+    unchanged = web.get(path, headers=expected)
+    assert unchanged.headers[REVISION] == current.headers[REVISION]
+    assert unchanged.json() == current.json()
+    clear = {"base_revision": current.headers[REVISION], "messages": []}
+    assert web.put(save, headers=expected, json=clear).status_code == 200
+    assert web.put(save, headers=expected, json=clear).status_code == 409
     assert client.get(path, headers=android).json()["messages"] == []

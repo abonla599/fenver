@@ -165,7 +165,7 @@ from app.session.export_store import (EXPORT_PATH_PREFIX, ExportTicketStore,
 def _make_session(c, messages, headers=None):
     sid = c.post("/v1/sessions?model=deepseek-chat", headers=headers or {}).json()["session_id"]
     put = c.put(f"/v1/sessions/{sid}/messages", headers=headers or {},
-                json={"messages": messages})
+                json={"messages": messages, "base_revision": c.get(f"/v1/sessions/{sid}", headers=headers or {}).headers["X-Fenver-History-Revision"]})
     assert put.status_code == 200, put.text
     return sid
 

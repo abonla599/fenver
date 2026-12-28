@@ -99,7 +99,7 @@ def test_actual_completed_stream_legacy_ack_preserves_provenance_and_history(
 
     owner, other = enforced("synthetic43-ack"), enforced("synthetic-other-ack")
     own_id = client.get("/v1/auth/me", headers=owner).json()["user_id"]
-    monkeypatch.setattr(main._session_routes, "_revision_required", True)
+    assert main._session_routes._revision_required is True
     monkeypatch.setattr(main, "USE_PIPELINE", False)
     monkeypatch.setattr(
         "app.core.streaming.stream_chat_events",
@@ -306,25 +306,117 @@ def test_strict_identical_content_never_retargets_message_refs(tmp_path, monkeyp
                        409, monkeypatch)
 
 
-def test_default_legacy_writer_contract_and_extra_field_tolerance_unchanged(tmp_path, monkeypatch):
+def test_default_route_protects_durable_history_and_has_no_unsafe_switch(tmp_path, monkeypatch):
     monkeypatch.delenv(HISTORY_POLICY_ENV, raising=False)
     store = SessionStore(str(tmp_path / "sessions.json"))
     sid = store.create("fake", OWNER)["session_id"]
+    ref = store.add_chat_user_message(sid, OWNER, "first", source_provider_id="fake")
+    assert store.add_chat_assistant_message(sid, OWNER, "answer", "id-a", user_message_ref=ref)
     with build_client(store) as old:
         path = f"/v1/sessions/{sid}"
-        result = old.put(path + "/messages?legacy=1", json={
-            "messages": [{"role": "user", "content": "synthetic legitimate first write"}],
-            "unused_legacy_field": "not stored",
-        })
-        assert result.status_code == 200
-        assert POLICY not in old.get(path).headers
-        assert store.get(sid, OWNER)["messages"][0]["content"] == "synthetic legitimate first write"
-        assert "unused_legacy_field" not in store.get(sid, OWNER)
-    # A strict empty-session acknowledgement must still be an explicit
-    # messages array; missing or unknown request fields cannot become ACKs.
-    monkeypatch.setenv(HISTORY_POLICY_ENV, "1")
+        snapshot = old.get(path)
+        assert snapshot.headers.get(POLICY) == "revision-required"
+        stale = android43_messages(snapshot.json()["messages"])
+        assert store.add_chat_user_message(sid, OWNER, "newer", source_provider_id="fake")
+        check_no_write(store, sid, old, {"messages": stale}, 409, monkeypatch)
+        current = old.get(path)
+        check_no_write(store, sid, old, {"messages": current.json()["messages"]}, 200, monkeypatch)
+        # Missing the array is not an intentional clear, even with a valid CAS token.
+        check_no_write(store, sid, old, {"base_revision": current.headers[REVISION]}, 409, monkeypatch)
+    # Existing deployments with stale explicit opt-out must not silently restore unsafe writes.
+    from app.session.session_router import SessionRoutes
+    monkeypatch.setenv(HISTORY_POLICY_ENV, "0")
+    with pytest.raises(ValueError, match=HISTORY_POLICY_ENV):
+        SessionRoutes(lambda: store)
+    monkeypatch.setenv(HISTORY_POLICY_ENV, "")
+    with build_client(store) as client:
+        assert client.get(path).headers[POLICY] == "revision-required"
+
+
+def test_strict_empty_ack_requires_explicit_known_fields(tmp_path, monkeypatch):
+    monkeypatch.delenv(HISTORY_POLICY_ENV, raising=False)
+    store = SessionStore(str(tmp_path / "sessions.json"))
     empty_sid = store.create("fake", OWNER)["session_id"]
     with build_client(store) as strict:
         for body in ({}, {"unexpected": True}, {"messages": [], "unexpected": True}):
             check_no_write(store, empty_sid, strict, body, 409, monkeypatch)
         check_no_write(store, empty_sid, strict, {"messages": []}, 200, monkeypatch)
+
+
+def test_two_consecutive_actual_legacy_sends_then_modern_append_never_overwrite(
+    client, enforced, sessions, monkeypatch,
+):
+    """Real 0.43 projection: metadata refresh adds refs but keeps DONE model."""
+    from copy import deepcopy
+    from pathlib import Path
+    from app import main
+    from app.core import stream_events as se, stream_runs
+
+    auth = enforced("synthetic-old-sequential")
+    owner = client.get("/v1/auth/me", headers=auth).json()["user_id"]
+    monkeypatch.setattr(main, "USE_PIPELINE", False)
+    answers = iter(["legacy answer A", "legacy answer B", "other client answer C"])
+    monkeypatch.setattr("app.core.streaming.stream_chat_events",
+                        lambda *a, **k: iter([se.content_frame(next(answers))]))
+    sid = client.post("/v1/sessions", headers=auth).json()["session_id"]
+    path = f"/v1/sessions/{sid}"
+    assert client.get(path, headers=auth).headers[POLICY] == "revision-required"
+
+    def send(history, question):
+        user = {"role": "user", "content": question}
+        res = client.post("/v1/chat/stream", headers=auth, json={
+            "session_id": sid, "model": "fake-model",
+            "messages": [{"role": m["role"], "content": m["content"]}
+                         for m in history] + [user],
+        })
+        assert res.status_code == 200
+        done = [json.loads(line[6:]) for line in res.text.splitlines()
+                if line.startswith("data: ")][-1]
+        assert done["status"] == "completed"
+        return history + [user, {"role": "assistant", "content": done["full_text"],
+                                "message_id": done["message_id"], "model": done["model"]}], done
+
+    def attempt(rows, code):
+        old = sessions.get(sid, owner)
+        old_bytes = Path(sessions.path).read_bytes()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(sessions, "_flush", lambda: pytest.fail("ACK/conflict wrote"))
+            assert client.put(path + "/messages", headers=auth,
+                              json={"messages": rows}).status_code == code
+        assert sessions.get(sid, owner) == old == SessionStore(sessions.path).get(sid, owner)
+        assert Path(sessions.path).read_bytes() == old_bytes
+
+    first, done_a = send([], "legacy user A")
+    attempt(first, 200)
+    canonical = client.get(path, headers=auth).json()["messages"]
+    # The 0.43 metadata reconciler only overlays stable refs/reaction/reply,
+    # it keeps the in-memory model from DONE rather than replacing the row.
+    for local, saved in zip(first, canonical):
+        local["message_ref"] = saved["message_ref"]
+    second, _ = send(first, "legacy user B")
+    attempt(second, 200)
+    attempt(deepcopy(second), 200)
+    # A prior DONE model can be unprovable after retention/restart. No write
+    # may happen; exact reopened projections still work without model claims.
+    with monkeypatch.context() as scoped:
+        scoped.delitem(stream_runs._runs, done_a["run_id"])
+        attempt(second, 409)
+        attempt(android43_messages(client.get(path, headers=auth).json()["messages"]), 200)
+    before_third = client.get(path, headers=auth)
+    # A different same-owner caller appends through the server-authoritative
+    # stream endpoint while the older mobile page still has two turns.
+    _, _ = send(android43_messages(before_third.json()["messages"]), "newer client user C")
+    attempt(second, 409)
+    after = client.get(path, headers=auth)
+    assert [row["content"] for row in after.json()["messages"]] == [
+        "legacy user A", "legacy answer A", "legacy user B", "legacy answer B",
+        "newer client user C", "other client answer C",
+    ]
+    assert client.put(path + "/messages", headers=auth, json={
+        "messages": before_third.json()["messages"], "base_revision": before_third.headers[REVISION]
+    }).status_code == 409
+    # A fresh versioned mutation is still authorized; it cannot be replayed.
+    assert client.put(path + "/messages", headers=auth, json={
+        "messages": after.json()["messages"][:-1], "base_revision": after.headers[REVISION]
+    }).status_code == 200
+    assert len(SessionStore(sessions.path).get(sid, owner)["messages"]) == 5

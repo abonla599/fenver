@@ -52,6 +52,7 @@ def test_live_store_binding_is_shared_by_session_routes_and_export(
     sid = create.json()["session_id"]
     path = f"/v1/sessions/{sid}"
     body = {"messages": [{"role": "assistant", "content": "第一份会话资料"}]}
+    body["base_revision"] = client.get(path, headers=owner).headers["X-Fenver-History-Revision"]
     assert client.put(path + "/messages", headers=owner, json=body).status_code == 200
     detail = client.get(path, headers=owner).json()
     ref = detail["messages"][0]["message_ref"]

@@ -209,7 +209,7 @@ def test_model_proposal_cannot_follow_client_rewritten_assistant_message(client,
             messages[-1] = {**original, "content": "不同的内容，保留旧 id 及伪造时间。"}
         elif mode == "recreated":
             assert client.put(history_path + "/messages", headers=owner,
-                              json={"messages": messages[:-1]}).status_code == 200
+                              json={"messages": messages[:-1], "base_revision": client.get(history_path, headers=owner).headers["X-Fenver-History-Revision"]}).status_code == 200
         elif mode == "duplicate":
             messages.append({"role": "assistant", "content": "重复 id",
                              "message_id": original["message_id"]})
@@ -218,7 +218,7 @@ def test_model_proposal_cannot_follow_client_rewritten_assistant_message(client,
             # row. This should not disable valid, real pending cards.
             messages[-1] = {k: v for k, v in original.items() if k != "message_ref"}
         assert client.put(history_path + "/messages", headers=owner,
-                          json={"messages": messages}).status_code == 200
+                          json={"messages": messages, "base_revision": client.get(history_path, headers=owner).headers["X-Fenver-History-Revision"]}).status_code == 200
         stored = client.get(history_path, headers=owner).json()["messages"]
         if mode in ("edited", "recreated"):
             assert stored[-1].get("created_at") is None
@@ -235,7 +235,7 @@ def test_model_proposal_cannot_follow_client_rewritten_assistant_message(client,
             # Existing confirmation remains available by exact idempotent receipt
             # after the original assistant text is removed from history.
             assert client.put(history_path + "/messages", headers=owner,
-                              json={"messages": []}).status_code == 200
+                              json={"messages": [], "base_revision": client.get(history_path, headers=owner).headers["X-Fenver-History-Revision"]}).status_code == 200
             assert client.post(confirm_path, headers=owner, json=decision).json()["replayed"]
             assert client.get(f"/v1/automations/{accepted.json()['automation_id']}",
                               headers=owner).status_code == 200

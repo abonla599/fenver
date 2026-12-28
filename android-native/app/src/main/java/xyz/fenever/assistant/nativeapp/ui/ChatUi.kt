@@ -531,6 +531,13 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun identityCurrent() = identityId.isNotBlank() && Prefs.currentId == identityId &&
         Prefs.baseUrl == navigationServer
     fun hostCurrent() = navigation.isMountedCurrent(::identityCurrent)
+    // A silent stream may not emit another frame after navigation. Retire its
+    // bubble before changing selection, leaving the job and terminal owner intact.
+    fun retireStreamPresentation() {
+        val owner = actions.active ?: return
+        streamUi.hideOrphan()
+        actions.clearApproval(owner)
+    }
     fun turnScope() = TurnScope(outgoingIdentity, sessionId, sessionEpoch)
     fun historyWritesBlocked() = !hostCurrent() ||
         outgoingPreflight.historyLocked(turnScope()) ||
@@ -782,6 +789,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (intent.shouldResetSelection(navigation, Prefs.requestIdentity())) {
                 composer.freshLocal()
                 swappedOnce = true
+                retireStreamPresentation()
                 retireFileMetadataRoute()
                 sessionEpoch++
                 sessionId = ""; Prefs.lastSessionId = ""; messages = emptyList()
@@ -929,6 +937,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         if (!drawerCurrent()) return
         val mayResolveMutationLock = !busy && !preparingSend
         val priorSameSessionRows = messages.takeIf { id == sessionId && !sessionLoading }
+        retireStreamPresentation()
         attachOpen = false
         retireFileMetadataRoute()
         composer.select(id)
@@ -1040,7 +1049,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         var lastTraceChars = streamTrace.sumOf { it.text.length }
         while (streamActive && streamText != null) {
             delay(STREAM_FOLLOW_MS)
-            val text = streamText.orEmpty()
+            val text = streamText ?: break
             val traceSize = streamTrace.size
             val traceChars = streamTrace.sumOf { it.text.length }
             if (text.length == lastTextLen && traceSize == lastTraceSize &&
@@ -1251,6 +1260,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 e is ApiException && e.status == 404 -> {
                     setStatus("这个会话已在其他端被删除，已为你刷新", true)
                     attachOpen = false
+                    retireStreamPresentation()
                     retireFileMetadataRoute()
                     sessionEpoch++   // In-flight reads and writes are invalid after deletion.
                     composer.drop(sessionId)
@@ -1484,6 +1494,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             if (onCreatedForSend != null && !onCreatedForSend(created.session_id)) return false
             val summary = SessionSummary(created.session_id, created.title, created.created_at, created.model)
             if (!sessionCatalog.recordCreated(creation, sessions, summary, Prefs.requestIdentity()) { it.session_id }) return false
+            retireStreamPresentation()
             retireFileMetadataRoute()
             composer.adoptLocal(created.session_id)
             sessionId = created.session_id
@@ -3241,6 +3252,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         if (!drawerCurrent() || sessionCatalog.creationBusy()) return@launch
                         attachOpen = false
+                        retireStreamPresentation()
                         retireFileMetadataRoute()
                         composer.freshLocal()
                         sessionId = ""; Prefs.lastSessionId = ""

@@ -213,7 +213,8 @@ def test_replace_session_messages_endpoint():
         "session_id": sid,
     })
     res = client.put(f"/v1/sessions/{sid}/messages", json={
-        "messages": [{"role": "user", "content": "改过的内容"}]
+        "messages": [{"role": "user", "content": "改过的内容"}],
+        "base_revision": client.get(f"/v1/sessions/{sid}").headers["X-Fenver-History-Revision"]
     })
     assert res.status_code == 200
 
@@ -230,7 +231,9 @@ def test_replace_session_messages_rejects_unknown_session():
 
 def test_replace_session_messages_drops_malformed_entries():
     sid = client.post("/v1/sessions").json()["session_id"]
-    res = client.put(f"/v1/sessions/{sid}/messages", json={"messages": [
+    res = client.put(f"/v1/sessions/{sid}/messages", json={
+        "base_revision": client.get(f"/v1/sessions/{sid}").headers["X-Fenver-History-Revision"],
+        "messages": [
         {"role": "user", "content": "合法"},
         {"role": "user"},                 # 缺 content
         {"role": 1, "content": 2},        # 类型不对

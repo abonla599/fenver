@@ -59,13 +59,15 @@ def test_two_same_owner_clients_reject_stale_revision_without_losing_new_history
         b.close()
 
 
-def test_revision_is_owner_scoped_and_old_put_contract_still_works(tmp_path):
+def test_revision_is_owner_scoped_and_legacy_put_cannot_mutate(tmp_path):
     store, a, b = _clients(tmp_path)
     try:
         sid = store.create("", OWNER)["session_id"]
         other_sid = store.create("", OTHER)["session_id"]
         path = f"/v1/sessions/{sid}"
-        assert a.put(path + "/messages", json={"messages": [_msg("synthetic legacy")]}).json() == {
+        assert a.put(path + "/messages", json={"messages": [_msg("synthetic legacy")]}).status_code == 409
+        assert a.put(path + "/messages", json={"messages": [_msg("synthetic legacy")],
+            "base_revision": a.get(path).headers[HEADER]}).json() == {
             "status": "updated", "count": 1}
         own = a.get(path)
         assert sorted(own.json()) == ["created_at", "messages", "model", "session_id", "title"]

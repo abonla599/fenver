@@ -100,6 +100,7 @@ def test_put_fake_timestamp_is_rejected_as_history_metadata_by_real_router(clien
     sid = client.post("/v1/sessions", headers=owner).json()["session_id"]
     path = f"/v1/sessions/{sid}"
     body = {"messages": [{"role": "user", "content": "client authored", "created_at": "1999-01-01T00:00:00+00:00"}]}
+    body["base_revision"] = client.get(path, headers=owner).headers["X-Fenver-History-Revision"]
     assert client.put(path + "/messages", headers=owner, json=body).status_code == 200
     assert "created_at" not in client.get(path, headers=owner).json()["messages"][0]
     assert client.get(path, headers=other).status_code == 404
