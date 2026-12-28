@@ -92,3 +92,22 @@ def test_round45_gates_do_not_regress():
     hint = CHAT.split("if (voiceHintOn) {", 1)[1].split("//", 1)[0]
     assert hint.count("ActionPill(") == 1 and 'text = "语音帮助"' in hint
     assert 'EngineRow("用系统语音输入")' in CHAT and 'EngineRow("语音与麦克风检测")' in CHAT
+
+
+def test_picker_marks_current_component_not_just_service_package():
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split('EngineRow("用系统语音输入")', 1)[0]
+    assert 'EngineRow("跟随系统默认", selectedVoiceEngine == null)' in picker
+    assert "voiceEngineCandidateSelected(" in picker
+    assert "selectedVoiceEngine?.packageName, selectedVoiceEngine?.className" in picker
+    assert "info.pkg, info.cls" in picker
+    assert "EngineRow(info.label, isSelectedEngine(info))" in picker
+    assert "manualOn && info.pkg == manualPkg" not in picker
+
+
+def test_picker_describes_missing_candidate_without_changing_engine():
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split('EngineRow("用系统语音输入")', 1)[0]
+    assert "当前引擎未出现在候选中" in picker
+    assert "未找到可列出的语音引擎" in picker
+    assert "engineCands != null && selectedVoiceEngine != null" in picker
+    assert "cands.none { isSelectedEngine(it) }" in picker
+    assert picker.count("applyEngine(") == 2  # Only the existing two explicit selection callbacks.

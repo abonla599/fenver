@@ -4181,8 +4181,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     if (enginePickerOpen) {
                         // 候选由 IO effect 查询，组合只读结果并提示加载状态。
                         val cands = engineCands ?: emptyList()
-                        val manualPkg = Prefs.voiceEnginePkg
-                        val manualOn = Prefs.voiceEngineCls.isNotEmpty()
+                        fun isSelectedEngine(info: SpeechServiceInfo) =
+                            voiceEngineCandidateSelected(
+                                selectedVoiceEngine?.packageName, selectedVoiceEngine?.className,
+                                info.pkg, info.cls)
                         Dialog(onDismissRequest = { enginePickerOpen = false }) {
                             Surface(shape = RoundedCornerShape(20.dp),
                                 color = MaterialTheme.colorScheme.surface,
@@ -4199,7 +4201,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                         Text("换个语音引擎", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-                                        EngineRow("跟随系统默认", !manualOn) {
+                                        EngineRow("跟随系统默认", selectedVoiceEngine == null) {
                                             applyEngine(null); enginePickerOpen = false
                                             setStatus("已切回系统默认引擎，按住说一句试试")
                                         }
@@ -4208,14 +4210,18 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 fontSize = 12.sp, color = text3Color(),
                                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
                                         if (cands.isNotEmpty()) cands.forEach { info ->
-                                            EngineRow(info.label,
-                                                manualOn && info.pkg == manualPkg) {
+                                            EngineRow(info.label, isSelectedEngine(info)) {
                                                 applyEngine(info); enginePickerOpen = false
                                                 setStatus("已切到「${info.label}」，按住说一句试试")
                                             }
                                         }
                                         if (engineCands != null && cands.isEmpty())
-                                            Text("这台手机没枚举到第二个引擎：去「设置 → 应用管理」确认语音服务有没有被停用",
+                                            Text("未找到可列出的语音引擎，可在系统应用管理中检查语音服务是否启用。",
+                                                fontSize = 12.sp, color = text3Color(),
+                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                        else if (engineCands != null && selectedVoiceEngine != null &&
+                                            cands.none { isSelectedEngine(it) })
+                                            Text("当前引擎未出现在候选中，可重新选择或切回系统默认。",
                                                 fontSize = 12.sp, color = text3Color(),
                                                 modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
                                         EngineRow("用系统语音输入") {
