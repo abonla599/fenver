@@ -1,6 +1,6 @@
 # FEI-9 键盘往返 · 离线准备与收件
 
-只运行 Python 3.10+ 标准库。默认不执行，未注册 Android 模块，不调用 adb、网络、模型或服务。仅适用于专用无账号、断网、无个人数据、已明确授权的实体测试机（API 31+）或标为 synthetic 的主机测试。严禁将主机样本当作实测。无 APK 安装、设备认证或发布授权功能。
+主机工具只运行 Python 3.10+ 标准库。默认不执行，默认不注册基准模块，不调用 adb、网络、模型或服务。仅适用于专用无账号、断网、无个人数据、已明确授权的实体测试机（API 31+）或标为 synthetic 的主机测试。严禁将主机样本当作实测。无 APK 安装、设备认证或发布授权功能。
 
 ## 现在可运行
 
@@ -12,13 +12,57 @@ python3 -B android-native/tests/ime-capture/capture.py prepare ../ime-private/fi
 python3 -m pytest -q backend/tests/test_android_ime_capture.py
 ```
 
-fixture.json 是将来测试 APK 的固定输入，含 60 轮合成问答、动作、超时与目标标识。摘要取完整文件（UTF-8、LF）。消息只在内存中展示，禁止导入线上会话。目标包名从 staging 回环地址 https://127.0.0.1:18443 的 SHA-256 前 24 位再加 .imebench 得出，地址只用于命名，不发请求。当前 staging 继承 debug，不能直接用于 Macrobenchmark。
+fixture.json 与目标 APK 内置资产由同一函数生成，是固定输入，含 60 轮合成问答、动作、超时与目标标识。摘要取完整文件（UTF-8、LF）。消息只在内存中展示，禁止导入线上会话。目标包名从 staging 回环地址 https://127.0.0.1:18443 的 SHA-256 前 24 位再加 .imebench 得出，地址只用于命名，不发请求。当前 staging 继承 debug，不能直接用于 Macrobenchmark。
 
-## 待实现的仪器化步骤
+## 隔离仪器化（阶段一）
 
-1. 在已获许可的 JDK 17、Gradle 8.7、Android SDK 34 环境中，沿用 AGP 8.5.2、Kotlin 1.9.24。独立显式启用 imeBenchmark 变体与 com.android.test 模块，只使用测试签名，目标不可调试、允许 shell profiling。测试入口仅在隔离变体中加载上述 fixture 和实际聊天输入组件。不能跳过 staging 登录进入任何真实服务。先审计最终 manifest、签名、唯一目标包及两份 APK 的构建来源和摘要，再向授权设备部署。
-2. 候选依赖 [benchmark-macro-junit4 1.3.4](https://dl.google.com/dl/android/maven2/androidx/benchmark/benchmark-macro-junit4/1.3.4/benchmark-macro-junit4-1.3.4.pom) 及同版 macro、common 的 AAR 元数据均要求 compileSdk 至少 34。尚未验证完整依赖图或编译，本提交不引入它们。按 [Macrobenchmark](https://developer.android.com/topic/performance/benchmarking/macrobenchmark-overview) 使用 fixture 指定的 JUnit 类和无参测试方法，MacrobenchmarkRule.measureRepeated 配合 FrameTimingMetric()，CompilationMode.Partial(baselineProfileMode = BaselineProfileMode.Disable, warmupIterations = 5)，iterations = 5，不设置 suppressErrors。
-3. setupBlock 每次重置离线对话、定位末条、确认输入框可见且 IME 隐藏。measureBlock 点击输入框，等待 WindowInsets.Type.ime() 可见并稳定，再按一次返回，等待 IME 隐藏并确认仍在同一对话、输入框可见。由应用测试标识暴露真实 insets 状态，每步最多 5 秒。无状态切换、失焦离页、超时或缺轮均中止。通过测试驱动逐轮记录观察值，避免把日志写盘放在测量区。独占固定设备和 IME，无硬件键盘、无通知和后台任务，固定亮度、实际刷新率、方向、分辨率、动画比例、IME 语言、电源和热条件。禁用其他测试，分别采集基线、候选。
+从 android-native 目录执行。使用 Python 3.10+、JDK 17、Gradle 8.7、SDK 34、Build Tools 34.0.0，
+沿用 [AGP 8.5.2](https://developer.android.com/build/releases/past-releases/agp-8-5-0-release-notes)、
+Kotlin 1.9.24 和 [AndroidX Benchmark 1.3.4](https://developer.android.com/jetpack/androidx/releases/benchmark#1.3.4)。
+默认仅有 :app。只有显式启用才注册两个独立模块，均只启用 imeBenchmark 构建类型。
+构建与安装分开，构建不需要账号或正式签名。
+
+```sh
+gradle projects :app:tasks --all
+gradle -PimeBenchmark=true projects :ime-target:tasks :ime-benchmark:tasks --all
+gradle -PimeBenchmark=true :ime-target:assembleImeBenchmark :ime-benchmark:assembleImeBenchmark
+for apk in ime-benchmark/{target/,}build/outputs/apk/imeBenchmark/*.apk; do
+  sha256sum "$apk"
+  apksigner verify --verbose --print-certs "$apk"
+  aapt dump xmltree "$apk" AndroidManifest.xml
+done
+```
+
+核对两包皆为测试签名。目标为上文固定包名，禁止调试，允许 shell profile，
+不含 INTERNET、登录、网络客户端或真实应用入口。驱动 com.android.test 自仪器化，
+只向固定目标启动显式 Activity。驱动移除 QUERY_ALL_PACKAGES，单独查询目标。
+AndroidX 测试依赖声明 INTERNET、外部存储读写和 REORDER_TASKS，Perfetto 在本机使用
+localhost HTTP，库内网络配置仅对 localhost 允许明文。INTERNET 本身不限制外连，
+必须在断网环境运行。此配置和权限均不并入目标或 :app。核对目标 assets/fixture.json 与 prepare 字节相同。
+两个模块均不依赖 :app。构建仅复制四个离线 UI 源文件，复用 IME 进度、插值、
+控件尺寸策略和消息时间手势，使用同类 BasicTextField、ImeAction.Send 及 LazyColumn。
+ChatUi.kt 内 InputCard 与语音、发送、会话和粘贴状态耦合，未直接编入。
+此单元只覆盖离线列表和空编辑器，不能代表完整聊天页性能。没有输入落盘、发送或后端连接。
+
+仅在已授权且唯一连接的隔离设备上，审计通过后运行以下入口。先核对安装来源、
+证书及环境。不要对个人设备运行。模拟器只可用于隔离冒烟，不能作为实体结果，
+不得压制 AndroidX 的设备错误。
+
+```sh
+gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=xyz.fenever.assistant.imebench.KeyboardBenchmark#openClose
+```
+
+1. 每轮清空测试任务，重建 60 轮合成问答，反序列表锚定末条。输入框语义携带经核验的
+   夹具摘要、本次 Activity 随机标识及实际状态。只在窗口有焦点、末条可见、
+   IME 动画未活动且连续三个不同帧的可见性与底部像素一致时报告稳定状态。
+2. [Macrobenchmark](https://developer.android.com/topic/performance/benchmarking/macrobenchmark-overview)
+   使用 Partial(Disable,5) 预热五次，FrameTimingMetric 测量五次。
+   仪器按包名及输入框可见边界点击，等展开，按一次返回，等同一会话收起。
+   每步上限 5 秒，超时、会话变更或缺轮则失败。完整返回后才将观察字段写至 FEI9 日志，
+   保存本次独立日志并核对原始 JSON 和轨迹。日志只提供 receipt 的四个观察字段，
+   不生成完整 receipt 或逐帧 timing.json。未在设备上验证运行链路。
+3. 独占固定设备和 IME，无硬件键盘、无通知和后台任务，固定亮度、实际刷新率、方向、分辨率、动画比例、IME 语言、电源和热条件。禁用其他测试，分别采集基线、候选。
 4. 保留模块 build/outputs/connected_android_test_additional_output 下本轮单测原始 JSON 和全部 Perfetto 轨迹，另存运行日志、仪器 APK 与签名核验记录。核对设备、安装摘要、编译模式及温控日志。1.3.4 Macrobenchmark.kt 将 thermalThrottleSleepSeconds 写为 0，不能据此证明没有降频。帧指标含义见 [FrameTimingMetric](https://developer.android.com/reference/androidx/benchmark/macro/FrameTimingMetric)，不能推出端到端键盘延迟。
 
 ## 收件与交接
@@ -46,7 +90,7 @@ python3 tools/compare_android_frame_evidence.py ../ime-private/baseline/report.j
 ## 补充键盘动作延迟（主机验收工具，尚无设备采集器）
 
 CPU 帧耗时与 overrun 不能直接回答「从点击输入框到键盘出现/动画结束等了多久」。
-保留原 fixture、pack 及 FrameTimingMetric 比较门禁不变；完成上述未来仪器化
+保留原 fixture、pack 及 FrameTimingMetric 比较门禁不变；后续扩展上述仪器化
 流程时，为每个原始 pack 独立保存一份观察 sidecar `timing.json`（不是 AndroidX
 原生字段）。**不从帧指标推算延迟、不补填样本。** 用
 [SystemClock.elapsedRealtimeNanos](https://developer.android.com/reference/android/os/SystemClock)

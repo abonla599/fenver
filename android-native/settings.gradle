@@ -16,3 +16,9 @@ dependencyResolutionManagement {
 
 rootProject.name = "AIAssistantNative"
 include ":app"
+
+// Separate APK graphs. The regular app never consumes the benchmark sources.
+if (providers.gradleProperty("imeBenchmark").orNull == "true") {
+    include ":ime-target", ":ime-benchmark"
+    project(":ime-target").projectDir = file("ime-benchmark/target")
+}
