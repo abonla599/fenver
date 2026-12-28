@@ -55,8 +55,12 @@ globalThis.profileAvatar = (() => {
       scope.owner === state.me?.user_id && scope.owner === pref.userId &&
       scope.generation === state.composerAuthGeneration;
   }
-  async function request(scope, path = "", preset) {
-    if (!current(scope)) throw Error();
+  function currentImage(scope, profile) {
+    return current(scope) && scope.profile === profile && scope.imageProfile === profile;
+  }
+  async function request(scope, path = "", preset, imageProfile) {
+    const allowed = () => imageProfile ? currentImage(scope, imageProfile) : current(scope);
+    if (!allowed()) throw Error();
     const headers = {"X-Fenver-Expected-Owner": scope.owner};
     if (preset) Object.assign(headers, {"Content-Type": "application/json", "X-CSRF": "1"});
     const res = await fetch("/v1/auth/avatar" + path, {
@@ -64,7 +68,7 @@ globalThis.profileAvatar = (() => {
       body: preset ? JSON.stringify({preset_id: preset}) : undefined,
       credentials: "same-origin", mode: "same-origin", cache: "no-store", redirect: "error",
     });
-    if (!current(scope)) throw Error();
+    if (!allowed()) throw Error();
     if ([401, 403, 409].includes(res.status)) reset();
     if (!res.ok || res.headers.get("X-Fenver-Avatar-Owner") !== scope.owner) throw Error();
     return res;
@@ -88,23 +92,33 @@ globalThis.profileAvatar = (() => {
       topButton.setAttribute("aria-label", "打开账户：" + (state.me?.username || fallback));
     }
     const scope = active = {origin: location.origin, owner, generation, controller: new AbortController()};
+    let pendingUrl = null;
     try {
       const profile = await (await request(scope)).json();
       if (!current(scope) || !presets.has(profile.preset_id)) return;
       if (profile.custom === false) return display(scope, profile);
       if (profile.custom !== true || !/^r-[a-f0-9]{32}$/.test(profile.revision)) return;
-      const res = await request(scope, "/image?revision=" + profile.revision);
+      // The verified descriptor determines editability independently of the
+      // photo download. Keep the neutral text avatar until bytes are decoded.
+      scope.profile = scope.imageProfile = profile;
+      trigger.disabled = profile.editable !== true;
+      const res = await request(scope, "/image?revision=" + profile.revision, undefined, profile);
       if (res.headers.get("X-Fenver-Avatar-Revision") !== profile.revision) return;
       const blob = await res.blob();
-      if (!current(scope) || blob.type !== "image/png" || blob.size > 1100 * 1024) return;
+      if (!currentImage(scope, profile) || blob.type !== "image/png" || blob.size > 1100 * 1024) return;
       const image = new Image();
       image.alt = "";
-      image.src = scope.url = URL.createObjectURL(blob);
+      image.src = pendingUrl = URL.createObjectURL(blob);
       await image.decode();
+      if (!currentImage(scope, profile)) return;
       display(scope, profile, image);
+      scope.url = pendingUrl;
+      pendingUrl = null;
     } catch {
       // No automatic writes or substitution of a preset for an unavailable photo.
-      if (current(scope) && scope.url) URL.revokeObjectURL(scope.url);
+    } finally {
+      // Only a currently published photo belongs to the account mount.
+      if (pendingUrl) URL.revokeObjectURL(pendingUrl);
     }
   }
 
@@ -140,6 +154,9 @@ globalThis.profileAvatar = (() => {
     const scope = active, id = choice;
     if (!current(scope) || scope.busy || save.disabled || !presets.has(id)) return;
     scope.busy = save.disabled = true;
+    // Once a user explicitly replaces the photo, its pending old image read
+    // cannot paint stale pixels or reset the newer editor on a late reply.
+    scope.imageProfile = null;
     lockControls(true);
     note.textContent = "正在保存…";
     try {

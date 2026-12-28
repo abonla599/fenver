@@ -194,6 +194,143 @@ assert.equal(suggestionSyncs,2);assert.equal(suggestionRefreshes,1);
     assert HTML.count("data-profile-section") == 4
 
 
+def test_avatar_editor_ready_from_verified_descriptor_without_waiting_for_photo():
+    """Actual profile-avatar script; fake DOM, deferred fake PNG/PUT only.
+
+    No browser or backend is needed for this deterministic negative control.
+    The existing real-browser matrix retains its independent owner-switch
+    coverage and exercises the same delayed-image scenario.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node not installed")
+    fixture = r"""
+const assert = require("node:assert/strict");
+const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve}};
+const tick=()=>new Promise(done=>setImmediate(done));
+function element() {
+  const classes=new Set(["hidden"]);
+  return {children:[],attrs:{},_text:"·",dataset:{},disabled:false,
+    get textContent(){return this._text},set textContent(v){this._text=v;this.children=[]},
+    classList:{add:k=>classes.add(k),remove:k=>classes.delete(k),contains:k=>classes.has(k)},
+    setAttribute(k,v){this.attrs[k]=v;},append(node){this.children.push(node)},
+    replaceChildren(...nodes){this.children=nodes;this._text="";},
+    querySelector(){return this.children.find(x=>x.attrs["aria-pressed"]==="true")},
+    get firstChild(){return this.children[0]},focus(){},contains(){return false},
+    cloneNode(){return {...this,dataset:{...this.dataset}}}};
+}
+const ids=Object.fromEntries(["setAvatar","userAvatar","topAvatar","topAvatarBtn","avatarPicker",
+ "avatarSave","avatarCancel","avatarNote","avatarOptions"].map(k=>[k,element()]));
+globalThis.document={getElementById:k=>ids[k],querySelector:()=>({namespaceURI:"svg"}),
+ createElement:element,createElementNS:element,activeElement:null};
+globalThis.location={origin:"https://avatar-fixture.invalid"};
+globalThis.state={me:{user_id:"fixture",username:"fixture"},composerAuthGeneration:1};
+globalThis.pref={userId:"fixture"};
+let created=[],revoked=[],calls=[],scenario,decode;
+globalThis.URL={createObjectURL(){const url="blob:fixture-"+(created.length+1);created.push(url);return url},
+ revokeObjectURL(url){revoked.push(url)}};
+globalThis.Image=function(){Object.assign(this,element());this.decode=()=>decode?decode.promise:Promise.resolve()};
+const revision="r-"+"a".repeat(32),nextRevision="r-"+"b".repeat(32);
+function response(profile,status=200,blob={type:"image/png",size:123},
+    {owner="fixture",rev=revision}={}){
+  return {status,ok:status===200,headers:{get:k=>k==="X-Fenver-Avatar-Owner"?owner:rev},
+    async json(){return profile;},async blob(){return blob;}};
+}
+globalThis.fetch=async (path,opts)=>{
+  calls.push([path,opts.method]);
+  assert.equal(opts.headers["X-Fenver-Expected-Owner"],"fixture");
+  assert.equal(opts.credentials,"same-origin");
+  if(opts.method==="PUT"){
+    assert.equal(opts.headers["X-CSRF"],"1");assert.deepEqual(JSON.parse(opts.body),{preset_id:"rabbit"});
+    if(scenario.put)await scenario.put.promise;
+    return response({preset_id:"rabbit",custom:false,editable:true,revision:nextRevision});
+  }
+  if(path.endsWith("/image?revision="+revision)){
+    if(scenario.image)await scenario.image.promise;
+    return response(null,scenario.imageStatus||200,undefined,{rev:scenario.imageRevision||revision});
+  }
+  assert.equal(path,"/v1/auth/avatar");
+  return response({preset_id:"moon",custom:true,editable:scenario.editable!==false,
+    revision:scenario.profileRevision||revision},200,undefined,{owner:scenario.ownerHeader||"fixture"});
+};
+"""
+    implementation = (STATIC / "profile-avatar.js").read_text(encoding="utf-8")
+    driver = r"""
+function displayedPreset(){
+  return ["setAvatar","userAvatar","topAvatar"].map(k=>ids[k].children[0]?.dataset?.preset);
+}
+function start(options={}){
+  profileAvatar.reset();calls=[];decode=null;scenario=options;
+  return profileAvatar.load("fixture",1);
+}
+function selectRabbit(){
+  ids.setAvatar.onclick();
+  assert(!ids.avatarPicker.classList.contains("hidden"));
+  ids.avatarOptions.children.find(x=>x.value==="rabbit").onclick();
+  assert(!ids.avatarSave.disabled);
+  return ids.avatarSave.onclick();
+}
+(async ()=>{
+  // Claim only metadata-backed availability; no photo or preset is faked.
+  const image=deferred(),put=deferred();
+  let loading=start({image,put,imageStatus:409});await tick();
+  assert.equal(ids.setAvatar.disabled,false,"image GET must not block the existing editor");
+  assert.deepEqual(displayedPreset(),[undefined,undefined,undefined]);
+  assert.equal(calls.length,2); // Same metadata/image request count and no write.
+  const saving=selectRabbit();await tick();
+  assert.equal(calls.length,3);
+  // A 409 from the now-obsolete photo must not clear the current editor
+  // while its one explicit preset write is in flight.
+  image.resolve();await loading;
+  assert(!ids.avatarPicker.classList.contains("hidden"));
+  put.resolve();await saving;
+  assert.deepEqual(displayedPreset(),["rabbit","rabbit","rabbit"]);
+  assert.equal(calls.filter(x=>x[1]==="PUT").length,1);
+
+  // The body has already been validated and a local URL created, but
+  // decode may finish after a confirmed replacement. It must be discarded.
+  loading=start();decode=deferred();await tick();
+  assert.equal(ids.setAvatar.disabled,false);
+  const oldURL=created.at(-1);assert(oldURL);
+  await selectRabbit();decode.resolve();await loading;
+  assert.deepEqual(displayedPreset(),["rabbit","rabbit","rabbit"]);
+  assert.equal(revoked.filter(x=>x===oldURL).length,1);
+
+  // A genuinely unavailable photo still permits an already-editable
+  // owner to choose a preset; descriptor-denied accounts stay disabled.
+  await start({imageStatus:503});
+  assert.equal(ids.setAvatar.disabled,false);
+  assert.deepEqual(displayedPreset(),[undefined,undefined,undefined]);
+  await selectRabbit();assert.deepEqual(displayedPreset(),["rabbit","rabbit","rabbit"]);
+  await start({editable:false});
+  assert.equal(ids.setAvatar.disabled,true);
+  assert.equal(calls.filter(x=>x[1]==="PUT").length,0);
+
+  // Preserve descriptor authority and image revision checks. An invalid
+  // descriptor cannot unlock editing; a mismatched photo stays absent.
+  await start({profileRevision:"invalid"});assert.equal(ids.setAvatar.disabled,true);
+  assert.equal(calls.length,1);
+  await start({ownerHeader:"different"});assert.equal(ids.setAvatar.disabled,true);
+  assert.equal(calls.length,1);
+  const priorURLs=created.length;
+  await start({imageRevision:nextRevision});assert.equal(ids.setAvatar.disabled,false);
+  assert.equal(created.length,priorURLs);
+  assert.deepEqual(displayedPreset(),[undefined,undefined,undefined]);
+  // Current, non-obsolete auth errors keep their existing reset rule.
+  await start({imageStatus:403});assert.equal(ids.setAvatar.disabled,true);
+  assert.deepEqual(displayedPreset(),[undefined,undefined,undefined]);
+  await start();assert.equal(ids.setAvatar.disabled,false);
+  const confirmedURL=ids.setAvatar.children[0].src;assert(confirmedURL.startsWith("blob:"));
+  profileAvatar.reset();assert(revoked.includes(confirmedURL));
+  console.log("avatar metadata, delayed image, and explicit replacement checks complete");
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    result = subprocess.run([node, "-e", fixture + implementation + driver],
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stderr
+    assert "checks complete" in result.stdout
+
+
 # Firefox has no Playwright mobile emulation. Opt in to desktop coverage
 # separately so the pinned Chromium/WebKit job keeps both engines mandatory.
 ENGINES = ("chromium", "webkit") + (("firefox",) if os.getenv("FENVER_QA_FIREFOX") == "1" else ())
@@ -858,13 +995,17 @@ def check_avatar_transitions(page, expect):
     # Delay parsed responses even after abort to exercise the final scope check.
     page.evaluate("""() => {
       const original = window.fetch;
+      const loadAvatar = profileAvatar.load;
+      profileAvatar.load = (...args) => window.avatarLoadPromise = loadAvatar(...args);
       window.fetch = async (path, opts) => {
         if (!String(path).startsWith('/v1/auth/avatar')) return original(path, opts);
-        const {owner, preset, status, hold, custom} = window.fixtureAvatar;
+        const {owner, preset, status, hold, custom, holdImage, imageStatus} = window.fixtureAvatar;
         if (opts.headers['X-Fenver-Expected-Owner'] !== owner) throw Error('wrong owner');
         const revision = 'r-' + '1'.repeat(32);
         const headers = {'X-Fenver-Avatar-Owner':owner, 'X-Fenver-Avatar-Revision':revision};
         if (path.endsWith('/image?revision=' + revision)) {
+          if (holdImage) await new Promise(done => window.releaseAvatarImage = done);
+          if (imageStatus) return new Response(null, {status:imageStatus, headers});
           const png = await new Promise(done => document.createElement('canvas').toBlob(done));
           return new Response(await png.arrayBuffer(), {headers: {...headers, "Content-Type":"image/png"}});
         }
@@ -875,10 +1016,10 @@ def check_avatar_transitions(page, expect):
         };
         return response;
       };
-      window.changeOwner = async (owner, preset, status=200, hold=false, custom=false) => {
+      window.changeOwner = async (owner, preset, status=200, hold=false, custom=false, imageOptions={}) => {
         invalidateComposerAuth();
         if (document.querySelector('#setAvatar > *, #userAvatar > *, #topAvatar > *')) throw Error('old avatar');
-        window.fixtureAvatar = {owner, preset, status, hold, custom};
+        window.fixtureAvatar = {owner, preset, status, hold, custom, ...imageOptions};
         addIdentity({user_id:owner, username:owner, role:'user'});
         API.me = async () => ({user_id:owner, username:owner, role:'user'});
         await loadWho();
@@ -933,6 +1074,24 @@ def check_avatar_transitions(page, expect):
     assert not page.locator("#setAvatar svg, #userAvatar svg, #topAvatar svg, #setAvatar img, #userAvatar img, #topAvatar img").count()
     page.evaluate("changeOwner('B', 'mountain')")
     page.locator('#setAvatar [data-preset="mountain"]').wait_for()
+
+    # A valid descriptor makes preset editing available before the image.
+    # A late revision conflict for the superseded photo cannot reset the
+    # editor while an explicitly requested replacement is still pending.
+    page.evaluate("delete window.releaseAvatarImage; changeOwner('A','moon',200,false,true,{holdImage:true,imageStatus:409})")
+    page.wait_for_function("!!window.releaseAvatarImage")
+    expect(avatar).to_be_enabled()
+    assert not page.locator("#setAvatar img, #setAvatar svg").count()
+    avatar.tap()
+    page.get_by_role("button", name="兔子").tap()
+    page.evaluate("delete window.releaseAvatar; Object.assign(fixtureAvatar, {hold:true, preset:'rabbit', custom:false})")
+    page.locator("#avatarSave").tap()
+    page.wait_for_function("!!window.releaseAvatar")
+    page.evaluate("async () => { releaseAvatarImage(); await avatarLoadPromise; }")
+    expect(page.locator("#avatarPicker")).to_be_visible()
+    page.evaluate("releaseAvatar()")
+    page.locator('#setAvatar [data-preset="rabbit"]').wait_for()
+    assert not page.locator("#setAvatar img, #userAvatar img, #topAvatar img").count()
 
 def check_deck_motion(page):
     page.emulate_media(reduced_motion="no-preference")
