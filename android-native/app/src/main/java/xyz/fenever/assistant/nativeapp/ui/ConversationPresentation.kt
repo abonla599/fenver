@@ -375,6 +375,9 @@ private fun AnswerFeedbackDialog(rating: Int?, enabled: Boolean,
             Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
                 Text("评价回答", style = MaterialTheme.typography.titleMedium,
                     color = scheme.onSurface, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+                Text("用于改进后续回答", style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp))
                 MessageMenuAction("有帮助", enabled = enabled, chosen = rating == 1) { onFeedback(1) }
                 MessageMenuAction("没有帮助", enabled = enabled, chosen = rating == -1) { onFeedback(-1) }
                 MessageMenuAction("取消", onClick = onDismiss)

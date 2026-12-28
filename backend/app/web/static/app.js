@@ -4248,20 +4248,26 @@ function paintReaction(node, m) {
 async function reactToMessage(m, index, node, emoji, renderedScope) {
   if ((typeof activeIdleHistoryConflict === "function" && activeIdleHistoryConflict()) ||
       !sameMessageScope(renderedScope) || !node.isConnected || state.messages[index] !== m || state.streaming || !m.message_ref || !MESSAGE_REACTIONS.includes(emoji)) return;
-  const scope = messageScope(), ref = m.message_ref;
+  const scope = messageScope(), ref = m.message_ref, content = m.content;
+  const current = () => sameMessageScope(scope) && state.messages[index] === m &&
+    m.message_ref === ref && m.content === content;
   const key = JSON.stringify([scope.epoch,scope.sid,scope.owner,ref]);
   if (pendingReactions.has(key)) return;
   pendingReactions.add(key);
   try {
     const desired = m.reaction === emoji ? null : emoji;
     const result = await API.setMessageReaction(scope.sid, ref, desired);
-    if (!sameMessageScope(scope) || state.messages[index] !== m || !node.isConnected) return;
+    if (!current()) return;
     if (!result || result.message_ref !== ref || !(result.reaction === null || MESSAGE_REACTIONS.includes(result.reaction))) throw Error("表情回执无效");
     m.reaction = result.reaction;
-    paintReaction(node,m);
+    // An independent answer rating may rebuild the DOM while this reaction
+    // is pending. Keep the confirmed canonical row and repaint only its view;
+    // never close a newly opened menu or move focus to an older node.
+    const liveNode = node.isConnected ? node : $("messages")?.querySelector(`.msg[data-index="${index}"]`);
+    if (liveNode?.isConnected) paintReaction(liveNode,m);
     if (openMessageMenu?.node === node) closeMessageMenu(true);
   } catch (e) {
-    if (!sameMessageScope(scope) || state.messages[index] !== m || !node.isConnected) return;
+    if (!current() || !node.isConnected) return;
     if (e.status === 404 || e.status === 409) { m.message_ref = null; m.ref_unverified = true; closeMessageMenu(); renderMessages(); }
     setStatus("表情未确认，刷新会话后再试", true);
   } finally { pendingReactions.delete(key); }

@@ -14,6 +14,7 @@ def test_long_press_menu_has_one_feedback_entry_not_second_thumb_pair():
     assert 'MessageMenuAction("评价回答", enabled = feedbackEnabled, onClick = onOpenFeedback)' in menu
     assert 'FenverIcon.ThumbUp' not in menu and 'FenverIcon.ThumbDown' not in menu
     assert 'onFeedback(' not in menu
+    assert '用于改进后续回答' not in menu
     assert 'MessageMenuAction("选择文本", onClick = onSelect)' in menu
 
 
@@ -31,6 +32,7 @@ def test_feedback_disclosure_only_opens_on_explicit_action_and_is_scope_bound():
 def test_explicit_feedback_dialog_preserves_selected_rating_and_availability():
     dialog = SOURCE.split('private fun AnswerFeedbackDialog(', 1)[1].split('private fun MessageMenuAction(', 1)[0]
     assert 'Dialog(onDismissRequest = onDismiss)' in dialog
+    assert 'Text("用于改进后续回答", style = MaterialTheme.typography.bodySmall' in dialog
     assert 'MessageMenuAction("有帮助", enabled = enabled, chosen = rating == 1)' in dialog
     assert 'MessageMenuAction("没有帮助", enabled = enabled, chosen = rating == -1)' in dialog
     assert '{ onFeedback(1) }' in dialog and '{ onFeedback(-1) }' in dialog

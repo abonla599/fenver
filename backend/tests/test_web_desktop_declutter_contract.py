@@ -131,3 +131,94 @@ actions=[select,rating,summary];keyboardOpen();assert.equal(focus,summary);
     path.write_text(script, encoding="utf-8")
     result = subprocess.run([node, str(path)], timeout=10, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+def test_late_reaction_receipt_survives_rating_dom_rebuild_without_stealing_focus(tmp_path):
+    """Two distinct pending writes preserve both results in either receipt order."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node not available")
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    reaction = app[app.index("async function reactToMessage("):app.index("async function refreshMessageMeta(")]
+    feedback = app[app.index("async function sendFeedback("):app.index("/* ---------------- 搜索源")]
+    script = r"""
+const assert = require("node:assert/strict");
+const MESSAGE_REACTIONS = ["👍", "👎"];
+const pendingReactions = new Set(), pendingModelFeedback = new Set();
+const calls = [], statuses = [], paints = [];
+let scope = {epoch:1,sid:"session",owner:"owner"};
+const messageScope = () => scope, sameMessageScope = s => s === scope;
+const m = {role:"assistant",content:"synthetic",message_ref:"ref",message_id:"id"};
+const state = {messages:[m],streaming:false};
+let currentNode = {isConnected:true}, openMessageMenu = null, renderCount=0, closes=0;
+const host = {querySelector:selector => {
+ assert.equal(selector,'.msg[data-index="0"]');
+ return currentNode;
+}};
+const $ = name => { assert.equal(name,"messages"); return host; };
+const paintReaction = (row,message) => {
+ assert.equal(row,currentNode,"only the current DOM row may be painted");
+ paints.push(message.reaction);
+};
+const setStatus=(...args)=>statuses.push(args);
+const isServerEvent = () => false;
+const closeMessageMenu = () => { closes++; openMessageMenu=null; };
+const renderMessages = () => {
+ currentNode.isConnected=false; currentNode={isConnected:true};openMessageMenu=null;
+ renderCount++;
+};
+let resolveReaction, resolveFeedback;
+const API = {
+ setMessageReaction:(sid,ref,emoji)=>{
+  calls.push(["reaction",sid,ref,emoji]);
+  return new Promise(resolve=>resolveReaction=resolve);
+ },
+ feedbackScoped:(sid,ref,id,rating)=>{
+  calls.push(["feedback",sid,ref,id,rating]);
+  return new Promise(resolve=>resolveFeedback=resolve);
+ }
+};
+""" + reaction + feedback + r"""
+(async()=>{
+ const original = currentNode;
+ const react = reactToMessage(m,0,original,"👍",scope);
+ const rating = sendFeedback(0,1,{});
+ await reactToMessage(m,0,original,"👍",scope);
+ await sendFeedback(0,1,{});
+ assert.deepEqual(calls,[["reaction","session","ref","👍"],["feedback","session","ref","id",1]]);
+ resolveFeedback({status:"success",session_id:"session",message_ref:"ref",message_id:"id",rating:1,replayed:false});
+ await rating;
+ assert.equal(m.feedback,1); assert.equal(original.isConnected,false);
+ const newMenu={node:currentNode};openMessageMenu=newMenu; // User deliberately reopened the new row.
+ resolveReaction({message_ref:"ref",reaction:"👍"});
+ await react;
+ assert.equal(m.reaction,"👍","confirmed reaction must survive a rating-driven DOM replacement");
+ assert.deepEqual(paints,["👍"]);assert.equal(openMessageMenu,newMenu);
+ assert.equal(renderCount,1);assert.equal(closes,0);
+ // Reversed receipt order: selected reaction clears without changing model rating.
+ const clear=reactToMessage(m,0,currentNode,"👍",scope);
+ const dislike=sendFeedback(0,-1,{});
+ resolveReaction({message_ref:"ref",reaction:null});await clear;
+ assert.equal(m.reaction,null);assert.equal(m.feedback,1);
+ resolveFeedback({status:"success",session_id:"session",message_ref:"ref",message_id:"id",rating:-1,replayed:false});
+ await dislike;
+ assert.equal(m.feedback,-1);assert.equal(m.reaction,null);assert.equal(calls.length,4);
+ assert.equal(renderCount,2);
+ // Same object is deliberately reused here to exercise the scope guard in isolation.
+ const stale=reactToMessage(m,0,currentNode,"👎",scope);
+ scope={epoch:2,sid:"session-other",owner:"owner-other"};
+ currentNode.isConnected=false;currentNode={isConnected:true};
+ resolveReaction({message_ref:"ref",reaction:"👎"});await stale;
+ assert.equal(m.reaction,null);
+ const refRace=reactToMessage(m,0,currentNode,"👎",scope);
+ m.message_ref="new-ref";
+ resolveReaction({message_ref:"ref",reaction:"👎"});await refRace;
+ assert.equal(m.reaction,null);
+ assert.deepEqual(paints,["👍",null]);assert.equal(renderCount,2);
+ assert.equal(calls.length,6);assert.deepEqual(statuses,[]);
+})().catch(e=>{console.error(e);process.exit(1)});
+"""
+    path = tmp_path / "late-reaction.cjs"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run([node, str(path)], timeout=10, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
