@@ -2,10 +2,10 @@
 import re
 from tests.test_v041_voice_home_preserve import assert_brand_input_placeholder
 from pathlib import Path
+from tests._installer_release_contract import assert_declared_installer_release
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 UI = REPO_ROOT / "android-native" / "app" / "src" / "main" / "java" / "xyz" / "fenever" / "assistant" / "nativeapp"
-BUILD = REPO_ROOT / "android-native" / "app" / "build.gradle"
 RELEASE_DOC = REPO_ROOT / "docs" / "releases" / "v0.23.15.md"
 
 
@@ -80,10 +80,7 @@ def test_keyboard_up_still_gates_voice_and_placeholder():
 
 
 def test_version_bumped_and_release_notes_brief():
-    gradle = _read(BUILD)
-    # Verify the current installer version.
-    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
+    assert_declared_installer_release(REPO_ROOT)
     doc = _read(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)

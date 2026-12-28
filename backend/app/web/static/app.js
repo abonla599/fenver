@@ -1,4 +1,6 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.46.0 */
+/* release-marker-v0.45.0 */
 /* release-marker-v0.44.0 */
 /* release-marker-v0.43.0：用户主动授权的单文件元数据找回，严格确认、撤销及发布验收。 */
 /* release-marker-v0.42.0：安卓核心与服务端模块化候选，正式签名物料及真机、服务端验收后发布。 */

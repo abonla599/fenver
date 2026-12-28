@@ -214,3 +214,20 @@ def test_development_gradle_ahead_of_seed_keeps_guides_on_published_version(synt
     assert gate._gradle_release_identity(synthetic_publication) == ("0.42.0", 81)
     with pytest.raises(ValueError, match="docs/用户手册.md"):
         gate.require_public_release_docs(synthetic_publication, "0.42.0")
+
+
+@requires_openssl
+def test_publication_cli_refuses_live_mismatch_after_local_checks(synthetic_publication, monkeypatch, capsys):
+    import public_apk
+
+    assert not public_apk.required("v0.45.0")
+    assert public_apk.required("v0.46.0") and public_apk.required("v1.0.0")
+    # Use the existing historical fixture to exercise the future publication branch.
+    monkeypatch.setattr(public_apk, "required", lambda tag: True)
+
+    def mismatch(tag, manifest):
+        raise ValueError("/v1/update/info differs from signed seed")
+
+    monkeypatch.setattr(public_apk, "verify_public_distribution", mismatch)
+    assert gate.main() == 1
+    assert "/v1/update/info" in capsys.readouterr().err

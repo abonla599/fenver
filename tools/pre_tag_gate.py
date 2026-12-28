@@ -173,6 +173,7 @@ from release_marker import (  # noqa: E402
     MarkerSourceError,
     NOTE_MISSING,
     SCOPE_ANDROID_ONLY,
+    SCOPE_SERVER_ONLY,
     SCOPE_SERVER_ONLY_LINE,
     note_scope,
     note_scope_value,
@@ -1106,6 +1107,18 @@ def main(argv=None) -> int:
                      "本版确实不发新 APK 就显式带 --backend-only" % token, code)
     else:
         print("PRETAG apk-materials=ok %s" % detail)
+
+    from public_apk import required, verify_public_distribution
+    if required(tag) and (scope_value != SCOPE_SERVER_ONLY or token == "ok"):
+        try:
+            seed, _ = _read_json_object(seed_manifest_path(root))
+            announcement, _, _ = load_announcement(root)
+            if seed is None or announcement != seed:
+                return _fail("public-apk: local runtime differs from signed seed")
+            verify_public_distribution(tag, seed, args.timeout)
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as exc:
+            return _fail("public-apk: %s" % exc)
+        print("PRETAG public-apk=ok static runtime fixed versioned")
 
     # The retired code77/code78/code79/code80 builds are NOT the verified code81 candidate.
     # This guard is mandatory even if the operator uses --backend-only or

@@ -22,6 +22,12 @@ Kotlin 1.9.24 和 [AndroidX Benchmark 1.3.4](https://developer.android.com/jetpa
 默认仅有 :app。只有显式启用才注册两个独立模块，均只启用 imeBenchmark 构建类型。
 构建与安装分开，构建不需要账号或正式签名。
 
+0.51 的普通 Android CI 末尾新增仅本仓库精确 `dev/v051-ime-benchmark-20261228`
+push 的编译门禁，复用该 job 已锁定的工具链，单独组装两个 IME 测试 APK，
+核验包名、目标无 INTERNET、驱动无 QUERY_ALL_PACKAGES、共同独立测试证书及 APK 摘要。
+不会上传这两个隔离 APK、启动设备或给出帧数据。只有该步骤实际执行成功才记为
+编译验证；0.52 的独立 hosted 合成 smoke 自己构建并运行，不重复触发 0.51 步骤。
+
 ```sh
 gradle projects :app:tasks --all
 gradle -PimeBenchmark=true projects :ime-target:tasks :ime-benchmark:tasks --all
@@ -87,7 +93,7 @@ python3 tools/compare_android_frame_evidence.py ../ime-private/baseline/report.j
 
 包内 report.json 原字节保留，另含元数据、规范化记录及夹具。原始证据仅留本地。拒绝不兼容报告，不补齐样本。比较器仅判定可比性。回滚用 git revert 本次提交。
 
-## 补充键盘动作延迟（主机验收工具，尚无设备采集器）
+## 补充键盘动作延迟（主机校验与显式启用的隔离采集器，实体待验）
 
 CPU 帧耗时与 overrun 不能直接回答「从点击输入框到键盘出现/动画结束等了多久」。
 保留原 fixture、pack 及 FrameTimingMetric 比较门禁不变；后续扩展上述仪器化
@@ -137,4 +143,48 @@ median/max 和候选-基线差；预热不计入结果。退出码 2 表示证�
 没有延迟差值。五轮不用于估计高分位或统计显著性；首次观察/稳定延迟不是
 触控到屏幕物理呈现的时延，不是 FPS 或真实输入/音视频验收。所有报告
 `physical_acceptance_verified:false`，真实来源还须核对原设备、仪器及轨迹。
-目前仅合成主机数据回归验证；已有 pack 不需要迁移，该新 sidecar 缺失时不补零。
+目前实体采集链路尚未验证；已有 pack 不需要迁移，该新 sidecar 缺失时不补零。
+
+### 同一次离线 benchmark 的显式采集与导入
+
+仅在前述已授权、独占、断网的实体测试机执行。默认没有采集器启用，也不改变
+0.52 hosted 合成 smoke 的接口及其焦点探针源码门禁。仅在独立 benchmark runner
+增加参数，其他构建、签名、夹具、安装摘要与环境核验保持不变：
+
+```sh
+gradle -PimeBenchmark=true :ime-benchmark:connectedImeBenchmarkAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=xyz.fenever.assistant.imebench.KeyboardBenchmark#openClose \
+  -Pandroid.testInstrumentationRunnerArguments.fenverImeTiming=true
+```
+
+- 保留本轮完整、独立的原始 FEI9 tagged 日志、原始 Benchmark JSON、轨迹、两包
+  摘要和前述 receipt/pack。只取隔离无账号测试设备日志，勿采集个人机日志。
+  设备侧 driver 生成一次 run UUID，在实际点击和按返回前记录单调时刻；
+  target 的每轮随机 Activity UUID 与司机真实语义观察一致。目标读取自身
+  已安装的单 APK 字节摘要，拒绝 split、不同摘要或不同夹具。
+- 目标仅在有窗口焦点、实际可见非空且锚定末条的编辑器、固定夹具同一 Activity、
+  IME 稳定收起时开始记录；采集时逐帧保留 elapsedRealtimeNanos、
+  Choreographer frameTime、真实 InsetsAnimation 活动、下内边距和可见状态。
+  失焦、错误场景、重复/倒序帧或过量记录将导致该轮不输出成功数据。
+  同轮首次稳定收起后才在独立线程分块写入 FEI9_TIMING_FRAMES，
+  driver 完整10轮后追加 FEI9_TIMING_DRIVER。日志若截断、重复、缺片或混合轮次，
+  不允许人工补齐。
+- 独立线程写日志仍可能有额外开销，采集路径本身的真实设备开销尚待验证。
+  配对比较必须使用同样的启用方式；不得把启用采集器的 candidate 对照未启用
+  的 baseline。原始帧耗时不等于实际屏幕触控呈现时延。
+- 取得同次真实原始报告与日志后，在私有目录执行：
+
+```sh
+python3 -B android-native/tests/ime-capture/export_timing.py \
+  ../ime-private/run.zip ../ime-private/FEI9-original.log ../ime-private/timing.json
+```
+
+导入程序核验10个 driver 轮次、每轮唯一 session、run UUID、实际安装 APK/fixture
+及完整原始帧序列。每个动作前选取真实最后一帧、连续保留动作后至首次三稳定帧的
+全部观测。driver 等待 UI 导致的间隔只有在原始帧连续、全程稳定且相同像素高度时
+才可从**未测量**区间省略；导入后的 seq 是保留观测全局顺序，实际原始 seq 和双时钟
+保存在原始日志，任何动作区间不跳帧、不补样、不插值。仍按原 timing.py 规则验证
+最终 sidecar，绑定已验证 pack 的原始 report.json SHA-256；文件已存在时拒绝覆盖。
+本工具不能独立证明日志与原始报告的同次 run 来源、commit 来源或实体机身份；
+必须人工核对原始设备、测试运行与轨迹，它不会创建 receipt、生成或认证实体结果。
+无法完整导入时保持待验证，不将合成样本、截图或其他 benchmark 的报告充当实测。

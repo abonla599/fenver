@@ -1,0 +1,285 @@
+package xyz.fenever.assistant.nativeapp.ui
+
+import xyz.fenever.assistant.nativeapp.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.*
+import kotlin.properties.Delegates
+import org.junit.Test
+import org.junit.Assert.*
+
+annotation class Stable
+fun <T> mutableStateOf(value: T) = Delegates.observable(value) { _, _, _ -> }
+fun mutableFloatStateOf(value: Float) = mutableStateOf(value)
+object android {
+    object Manifest { object permission { const val RECORD_AUDIO = "mic" } }
+    object content { object pm { object PackageManager { const val PERMISSION_GRANTED = 0 } } }
+    object os {
+        object Looper { fun getMainLooper() = Unit }
+        class Handler(looper: Unit) {
+            fun postDelayed(task: Runnable, delay: Long) = true
+            fun removeCallbacks(task: Runnable) {}
+        }
+    }
+}
+object SystemClock { fun uptimeMillis() = 0L }
+class Context {
+    var granted = true
+    val applicationContext get() = this
+    val packageName = "fixture"
+    fun checkSelfPermission(name: String) = if (granted) 0 else -1
+}
+data class ComponentName(val packageName: String, val cls: String)
+data class SpeechServiceInfo(val pkg: String, val label: String, val cls: String)
+fun speechServiceCandidates(ctx: Context) = emptyList<SpeechServiceInfo>()
+fun speechServicePackage(ctx: Context): String? = null
+object RecognizerIntent {
+    const val ACTION_RECOGNIZE_SPEECH = 0
+    const val EXTRA_LANGUAGE_MODEL = 1
+    const val LANGUAGE_MODEL_FREE_FORM = 2
+    const val EXTRA_LANGUAGE = 3
+    const val EXTRA_PARTIAL_RESULTS = 4
+    const val EXTRA_MAX_RESULTS = 5
+    const val EXTRA_CALLING_PACKAGE = 6
+}
+class Intent(action: Int) { fun putExtra(key: Int, value: Any) = this }
+class Bundle(val text: String) { fun getStringArrayList(key: String) = listOf(text) }
+interface RecognitionListener {
+    fun onReadyForSpeech(params: Bundle?)
+    fun onBeginningOfSpeech()
+    fun onEndOfSpeech()
+    fun onRmsChanged(rmsdB: Float)
+    fun onBufferReceived(buffer: ByteArray?)
+    fun onEvent(eventType: Int, params: Bundle?)
+    fun onPartialResults(partialResults: Bundle?)
+    fun onResults(results: Bundle?)
+    fun onError(error: Int)
+}
+class SpeechRecognizer(val engine: ComponentName?) {
+    lateinit var listener: RecognitionListener
+    var destroyed = false
+    fun setRecognitionListener(value: RecognitionListener) { listener = value }
+    fun startListening(intent: Intent) { starts.add(this) }
+    fun stopListening() {}
+    fun cancel() { listener.onResults(Bundle("reentrant")) }
+    fun destroy() { destroyed = true }
+    companion object {
+        val starts = mutableListOf<SpeechRecognizer>()
+        fun isRecognitionAvailable(ctx: Context) = true
+        fun createSpeechRecognizer(ctx: Context, engine: ComponentName? = null) = SpeechRecognizer(engine)
+        const val RESULTS_RECOGNITION = "result"
+        const val ERROR_NETWORK_TIMEOUT = 1
+        const val ERROR_NETWORK = 2
+        const val ERROR_AUDIO = 3
+        const val ERROR_SERVER = 4
+        const val ERROR_CLIENT = 5
+        const val ERROR_SPEECH_TIMEOUT = 6
+        const val ERROR_NO_MATCH = 7
+        const val ERROR_RECOGNIZER_BUSY = 8
+        const val ERROR_INSUFFICIENT_PERMISSIONS = 9
+    }
+}
+// recorder
+
+object Prefs { var voiceEnginePkg = ""; var voiceEngineCls = "" }
+class Lifecycle {
+    enum class Event { ON_STOP, ON_START }
+    var observer: LifecycleEventObserver? = null
+    fun addObserver(obs: LifecycleEventObserver) { observer = obs }
+    fun removeObserver(obs: LifecycleEventObserver) { observer = null }
+}
+fun interface LifecycleEventObserver { fun emit(owner: Host, event: Lifecycle.Event) }
+fun DisposableEffect(vararg keys: Any?, block: () -> Unit) = block()
+fun onDispose(block: () -> Unit) {}
+fun setStatus(message: String, error: Boolean) {}
+class Host {
+    val ctx = Context()
+    val lifecycleOwner = this
+    val lifecycle = Lifecycle()
+    var voice = VoiceRecorder(ctx)
+    val voiceOrigin = Any()
+    private val pressSlot = ExternalInputSlot<Any>()
+    var voiceCancel = false
+    var voiceGestureTick = 0
+    var engineDeadStreak = 0
+    private var state: kotlin.properties.ReadWriteProperty<Any?, ComponentName?>? = null
+    private fun remember(key: Context, build: () -> kotlin.properties.ReadWriteProperty<Any?, ComponentName?>) =
+        state ?: build().also { state = it }
+    lateinit var switch: (SpeechServiceInfo?) -> Unit
+    val drafts = mutableListOf<String>()
+    var current = true
+    val busy = false
+    val preparingSend = false
+    val settingsPage: String? = null
+    var requests = 0
+    var sent = mutableListOf<String>()
+    fun voiceCurrent(origin: Any) = current
+    fun requestMicPermission() { requests++ }
+    fun stashIme() {}
+    fun captureVoiceComposer() = Any()
+    lateinit var down: () -> Unit
+    lateinit var up: (Boolean) -> Unit
+    fun hold(onStart: () -> Unit, onZone: (Boolean) -> Unit, onFinish: (Boolean) -> Unit) {
+        down = onStart
+        up = onFinish
+    }
+    init {
+        SpeechRecognizer.starts.clear()
+        Prefs.voiceEnginePkg = ""
+        Prefs.voiceEngineCls = ""
+        voice.onFinal = { if (pressSlot.consume() != null) sent.add(it) }
+        voice.onError = { pressSlot.consume() }
+        voice.onDeferredFinal = { text, _ -> if (pressSlot.consume() != null) drafts.add(text) }
+        recompose()
+// lifecycle
+        hold(
+// start
+// finish
+        )
+    }
+    fun recompose() {
+// engine
+        switch = ::applyEngine
+    }
+    fun stop() { lifecycle.observer?.emit(this, Lifecycle.Event.ON_STOP) }
+}
+data class AttItem(val id: String, val name: String, val kind: String, val size: Long)
+
+class InputTest {
+    private val starts get() = SpeechRecognizer.starts
+    @Test fun denialThenGrantAndCancel() {
+        val h = Host()
+        h.ctx.granted = false
+        h.down()
+        h.up(false)
+        assertEquals(1, h.requests)
+        assertTrue(starts.isEmpty())
+        h.ctx.granted = true
+        h.down()
+        starts.single().listener.onPartialResults(Bundle("discard"))
+        h.up(true)
+        assertTrue(starts.single().destroyed)
+        h.down()
+        starts.last().listener.onResults(Bundle("ok"))
+        assertTrue(h.sent.isEmpty())
+        h.up(false)
+        assertEquals(listOf("ok"), h.sent)
+    }
+    @Test fun revokeBeforeRelease() {
+        val h = Host()
+        h.down()
+        starts.single().listener.onResults(Bundle("discard"))
+        h.ctx.granted = false
+        h.up(false)
+        assertTrue(h.sent.isEmpty())
+        h.ctx.granted = true
+        h.down()
+        assertEquals(2, starts.size)
+    }
+    @Test fun revokedPermissionMustNotRestartBinder() {
+        val h = Host()
+        h.down()
+        h.ctx.granted = false
+        starts.single().listener.onError(9)
+        assertEquals(1, starts.size)
+        assertFalse(h.voice.listening)
+    }
+    @Test fun backgroundCancelsHeldAndDrainingPress() {
+        val h = Host()
+        h.down()
+        val first = starts.single()
+        first.listener.onPartialResults(Bundle("discard"))
+        h.stop()
+        h.up(false)
+        assertTrue(h.sent.isEmpty())
+        assertTrue(first.destroyed)
+        h.down()
+        h.up(false)
+        assertTrue(h.voice.finalizing)
+        h.stop()
+        assertFalse(h.voice.finalizing)
+        assertTrue(starts.last().destroyed)
+    }
+    @Test fun engineSwitchDiscardsOldCallbacks() {
+        val h = Host()
+        h.down()
+        val old = starts.single()
+        h.switch(SpeechServiceInfo("fixture", "test", "B"))
+        assertTrue(old.destroyed)
+        h.recompose()
+        h.down()
+        assertEquals(ComponentName("fixture", "B"), starts.last().engine)
+        old.listener.onResults(Bundle("old"))
+        h.up(false)
+        assertTrue(h.sent.isEmpty())
+    }
+    @Test fun selectionSurvivesRecorderReplacementAndReset() {
+        val h = Host()
+        h.switch(SpeechServiceInfo("fixture", "test", "C"))
+        h.voice = VoiceRecorder(h.ctx)
+        h.recompose()
+        assertEquals(ComponentName("fixture", "C"), h.voice.engine)
+        h.switch(null)
+        h.recompose()
+        assertNull(h.voice.engine)
+    }
+    @Test fun revokedLateResultDoesNotRestoreDraft() {
+        val h = Host()
+        h.down()
+        h.up(false)
+        h.ctx.granted = false
+        starts.single().listener.onResults(Bundle("discard"))
+        assertTrue(h.drafts.isEmpty())
+        assertTrue(h.sent.isEmpty())
+        assertFalse(h.voice.finalizing)
+    }
+    @Test fun staleSessionReleaseCannotSend() {
+        val h = Host()
+        h.down()
+        starts.single().listener.onPartialResults(Bundle("discard"))
+        h.current = false
+        h.up(false)
+        assertTrue(h.sent.isEmpty())
+        assertTrue(starts.single().destroyed)
+    }
+    private fun gallery(switchAccount: Boolean) = runBlocking {
+        val scope = this
+        val attachmentIdentity = "A"
+        val auth = MessageScope("A", "fixture", Renewal("A"))
+        var active: ConversationDraftBucket<String, AttItem>? = null
+        fun bucket(): ConversationDraftBucket<String, AttItem> {
+            var rows = emptyList<DraftAttachmentRow<AttItem>>()
+            return ConversationDraftBucket({ "" }, {}, { rows }, { rows = it },
+                { "" }, { it }, AttItem::id, AttItem::name, { true }, { true })
+        }
+        val composer = ConversationDraftBook("a", ::bucket, { active }, { active = it }, { auth.valid })
+        val attachmentSerial = Mutex()
+        val ticket = AttachmentLaunch(SessionReadTicket("a", 0, "A", "fixture", Any()), auth, true,
+            composer.active.state.editorLease)
+        fun attachmentCurrent(t: AttachmentLaunch) = t === ticket && auth.valid
+// upload
+        val revoked = mutableSetOf("denied")
+        val reads = mutableListOf<String>()
+        val uploads = mutableListOf<String>()
+        val original = composer.active
+        Api.afterResponse = { name ->
+            uploads.add(name)
+            if (name == "late") {
+                revoked.add(name)
+                if (switchAccount) auth.valid = false
+            }
+        }
+        uploadPicked(ticket, listOf("denied", "late", "ok").map { name ->
+            AttachmentPick(name, true, { name !in revoked }) {
+                reads.add(name)
+                AttachmentPayload(byteArrayOf(0), name, "image/png")
+            }
+        })
+        coroutineContext.job.children.toList().joinAll()
+        assertEquals(if (switchAccount) listOf("late") else listOf("late", "ok"), reads)
+        assertEquals(reads, uploads)
+        assertEquals(if (switchAccount) emptyList<String>() else listOf("ok"), original.ready.map { it.name })
+        if (!switchAccount) assertEquals(DraftAttachmentFailure.PERMISSION, original.rows[1].failure)
+    }
+    @Test fun grantRevokedAfterTransport() = gallery(false)
+    @Test fun accountChangedDuringBatch() = gallery(true)
+}

@@ -1,6 +1,7 @@
 package xyz.fenever.assistant.offline
 
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Choreographer
 import android.view.WindowInsets
 import android.view.WindowInsetsAnimation
@@ -17,6 +18,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
@@ -29,6 +33,7 @@ import androidx.compose.ui.unit.offset
 import org.json.JSONObject
 import xyz.fenever.assistant.nativeapp.ui.*
 import java.security.MessageDigest
+import java.io.File
 import java.util.UUID
 import androidx.compose.foundation.layout.WindowInsets as ComposeInsets
 
@@ -38,6 +43,23 @@ class OfflineActivity : ComponentActivity() {
     private val session = UUID.randomUUID().toString()
     private val probe = ImeProbe()
     private var armed = false
+    private var timing: TimingFrames? = null
+    private var composerCoordinates: LayoutCoordinates? = null
+    private var timingAtEnd = false
+
+    private fun apkDigest(): String {
+        check(applicationInfo.splitSourceDirs.isNullOrEmpty())
+        val md = MessageDigest.getInstance("SHA-256")
+        File(applicationInfo.sourceDir).inputStream().use { stream ->
+            val buffer = ByteArray(65536)
+            while (true) {
+                val n = stream.read(buffer)
+                if (n < 0) break
+                md.update(buffer, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,6 +71,10 @@ class OfflineActivity : ComponentActivity() {
         val entries = plan.getJSONArray("messages")
         val messages = List(entries.length()) { entries.getJSONObject(it).getString("text") }
         check(messages.size == 120)
+        intent.getStringExtra("fenverImeTimingRun")?.let { run ->
+            check(UUID.fromString(run).toString() == run)
+            timing = TimingFrames(run, session, apkDigest())
+        }
 
         window.setDecorFitsSystemWindows(false)
         // Observe on a parent without replacing Compose's insets callback.
@@ -64,12 +90,14 @@ class OfflineActivity : ComponentActivity() {
             armed = true
             probe.start()
         } else if (armed) {
+            timing?.abort()
             probe.stop()
             finish()
         }
     }
 
     override fun onDestroy() {
+        timing?.abort()
         probe.stop()
         super.onDestroy()
     }
@@ -125,7 +153,22 @@ class OfflineActivity : ComponentActivity() {
                 state = if (stable >= 3) {
                     if (visible) "visible" else "hidden"
                 } else "pending"
+                timing?.let { recorder ->
+                    // Actual window-clipped editor bounds plus the visible last
+                    // message, not the expected click state, drive this flag.
+                    val coords = composerCoordinates
+                    val boundsVisible = coords?.let {
+                        it.isAttached && it.boundsInWindow().let { r -> r.width > 0 && r.height > 0 }
+                    } == true
+                    recorder.observe(SystemClock.elapsedRealtimeNanos(), frameTimeNanos, visible, bottom,
+                        active.isNotEmpty(), boundsVisible && timingAtEnd,
+                        !isFinishing && hasWindowFocus(), state == "hidden")
+                    // In timing runs, never advertise readiness if recording
+                    // has not started or was invalidated.
+                    if (!recorder.ready) state = "pending"
+                }
             } else {
+                timing?.lostFrame()
                 stable = 0
                 state = "pending"
             }
@@ -151,6 +194,10 @@ class OfflineActivity : ComponentActivity() {
         val atEnd by remember {
             derivedStateOf { list.layoutInfo.visibleItemsInfo.firstOrNull()?.index == 0 }
         }
+        if (timing != null) {
+            val end = atEnd
+            SideEffect { timingAtEnd = end }
+        }
         Column(Modifier.fillMaxSize().safeDrawingPadding()) {
             LazyColumn(Modifier.weight(1f).fillMaxWidth().messageTimeReveal(true, session) {}, state = list, reverseLayout = true) {
                 items(history) { Text(it, Modifier.padding(12.dp)) }
@@ -169,6 +216,9 @@ class OfflineActivity : ComponentActivity() {
                         layout(field.width + 2 * inset, field.height) { field.placeRelative(inset, 0) }
                     }
                     .heightIn(min = 48.dp, max = 200.dp)
+                    .then(if (timing != null) Modifier.onGloballyPositioned {
+                        composerCoordinates = it
+                    } else Modifier)
                     .onFocusChanged {
                         focused = it.isFocused
                         if (focused) started = true
