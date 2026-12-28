@@ -11,17 +11,20 @@ def test_windows_rehearsal_is_hosted_read_only_and_scoped():
     text = WORKFLOW.read_text(encoding="utf-8")
     doc = yaml.load(text, Loader=yaml.BaseLoader)
     assert doc["permissions"] == {"contents": "read"}
-    assert set(doc["on"]) == {"push", "pull_request"}
+    assert set(doc["on"]) == {"push", "pull_request", "workflow_dispatch"}
+    assert doc["on"]["workflow_dispatch"] == ""
     expected_paths = {
-        ".github/workflows/windows-guardian-rehearsal.yml",
+        ".github/workflows/windows-guardian-rehearsal.yml", ".github/workflows/release-apk.yml",
         ".gitattributes", "backend/requirements.lock",
         "backend/tests/test_v041_guardian_*.py",
         "deploy/swap-package.ps1", "deploy/watchdog-guardian.ps1",
         "deploy/register-guardian.ps1", "deploy/guardian-hidden.vbs",
     }
-    for trigger in doc["on"].values():
-        assert set(trigger["paths"]) == expected_paths
+    for trigger in ("push", "pull_request"):
+        assert set(doc["on"][trigger]["paths"]) == expected_paths
     job = doc["jobs"]["windows-mock-rehearsal"]
+    assert job["if"] == ("github.event_name != 'workflow_dispatch' || (github.repository == 'abonla599/fenver' "
+                         "&& github.ref == 'refs/heads/release-prep/v0460-final-code86-candidate')")
     assert job["runs-on"] == "windows-2022"
     assert 0 < int(job["timeout-minutes"]) <= 15
     assert job["defaults"]["run"]["shell"] == "powershell"

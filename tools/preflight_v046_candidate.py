@@ -28,14 +28,24 @@ def check_draft(root, env):
     ref = env.get("GITHUB_REF") or previous.git(root, "symbolic-ref", "HEAD")
     require(ref.startswith("refs/heads/dev/") and not env.get("GITHUB_BASE_REF")
             and env.get("GITHUB_EVENT_NAME", "push") == "push", "development branch only")
-    previous.git(root, "merge-base", "--is-ancestor", PUBLISHED, BASE)
-    previous.git(root, "merge-base", "--is-ancestor", BASE, "HEAD")
-    require(previous.git(root, "rev-parse", BASE + "^{tree}") == BASE_TREE, "wrong dev baseline")
     source = dict(commit=previous.git(root, "rev-parse", "HEAD"),
                   tree=previous.git(root, "rev-parse", "HEAD^{tree}"),
                   android_tree=previous.git(root, "rev-parse", "HEAD:android-native"))
     require(env.get("GITHUB_SHA", source["commit"]) == source["commit"], "wrong checkout")
+    return check_materials(root, source)
+
+
+def check_materials(root, source):
+    """Shared read-only source/material verification; no signing authorization.
+
+    The dev entry point and dedicated exact-branch dispatch gate independently
+    enforce their own context before accepting these material checks.
+    """
+    root = Path(root)
     previous.verify_checkout(root, source)
+    previous.git(root, "merge-base", "--is-ancestor", PUBLISHED, BASE)
+    previous.git(root, "merge-base", "--is-ancestor", BASE, "HEAD")
+    require(previous.git(root, "rev-parse", BASE + "^{tree}") == BASE_TREE, "wrong dev baseline")
     previous.verify_public_inputs(root)
     previous.verify_tracked_regular(root, NOTE)
     previous.verify_tracked_regular(root, previous.PIN)

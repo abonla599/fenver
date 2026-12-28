@@ -5,39 +5,47 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
-    # Optional for the existing historical lanes. The dedicated code85
-    # candidate job rejects missing/incorrect inputs before exposing keys.
+    # Optional for historical lanes. Dedicated code85/code86 jobs reject
+    # missing or incorrect inputs before exposing signing material.
     inputs:
       expected_commit:
-        description: "Code85 candidate exact commit"
+        description: "Candidate exact commit"
         type: string
         required: false
       expected_tree:
-        description: "Code85 candidate exact source tree"
+        description: "Candidate exact source tree"
         type: string
         required: false
       expected_android_tree:
-        description: "Code85 candidate exact Android tree"
+        description: "Candidate exact Android tree"
         type: string
         required: false
       ci_backend:
-        description: "Code85 exact Backend Tests run ID"
+        description: "Candidate exact Backend Tests run ID"
         type: string
         required: false
       ci_android:
-        description: "Code85 exact Android build run ID"
+        description: "Candidate exact Android build run ID"
         type: string
         required: false
       ci_web:
-        description: "Code85 exact Web browser QA run ID"
+        description: "Candidate exact Web browser QA run ID"
         type: string
         required: false
       ci_secret:
-        description: "Code85 exact Secret Scan run ID"
+        description: "Candidate exact Secret Scan run ID"
+        type: string
+        required: false
+      ci_cloud:
+        description: "Code86 exact isolated emulator smoke run ID"
+        type: string
+        required: false
+      ci_guardian:
+        description: "Code86 exact Windows mock guardian run ID"
         type: string
         required: false
       candidate_sign:
-        description: "Code85 sign candidate (false only verifies official evidence)"
+        description: "Sign candidate (false only verifies official evidence)"
         type: boolean
         required: false
         default: false
@@ -48,8 +56,8 @@ permissions:
 
 jobs:
   scope:
-    # The isolated code85 branch never enters the privileged legacy jobs.
-    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate' && github.ref != 'refs/tags/v0.45.0'
+    # Dedicated candidates and blocked 0.46 tag never enter privileged legacy jobs.
+    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate' && github.ref != 'refs/tags/v0.45.0' && github.ref != 'refs/heads/release-prep/v0460-final-code86-candidate' && github.ref != 'refs/tags/v0.46.0'
     runs-on: ubuntu-24.04
     outputs:
       server_only: ${{ steps.read.outputs.server_only }}
@@ -802,3 +810,119 @@ jobs:
           V045_APPROVAL: ${{ vars.V045_APPROVAL }}
           V045_ACCEPTED_COMMIT: ${{ vars.V045_ACCEPTED_COMMIT }}
         run: python3 tools/promote_v045_candidate.py publish
+
+
+  # Code86 artifact-only candidate; no tag, Release or deployment rights.
+  code86_candidate:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'abonla599/fenver' && github.ref == 'refs/heads/release-prep/v0460-final-code86-candidate'
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      group: fenver-code86-candidate-signing
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      V046_EXPECTED_COMMIT: ${{ inputs.expected_commit }}
+      V046_EXPECTED_TREE: ${{ inputs.expected_tree }}
+      V046_EXPECTED_ANDROID_TREE: ${{ inputs.expected_android_tree }}
+      V046_CI_BACKEND: ${{ inputs.ci_backend }}
+      V046_CI_ANDROID: ${{ inputs.ci_android }}
+      V046_CI_WEB: ${{ inputs.ci_web }}
+      V046_CI_SECRET: ${{ inputs.ci_secret }}
+      V046_CI_CLOUD: ${{ inputs.ci_cloud }}
+      V046_CI_GUARDIAN: ${{ inputs.ci_guardian }}
+      V046_CANDIDATE_SIGN: ${{ inputs.candidate_sign }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        if: inputs.candidate_sign == true
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # No Gradle cache export from the candidate signing job.
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+        if: inputs.candidate_sign == true
+        with:
+          gradle-version: "8.7"
+          cache-disabled: true
+
+      - name: Verify code86 dispatch and authoritative CI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/verify_v046_candidate_dispatch.py verify
+
+      - name: Build exact code86 candidate with existing signing key
+        if: inputs.candidate_sign == true
+        shell: bash
+        env:
+          KEY_B64: ${{ secrets.APK_KEYSTORE_BASE64 }}
+          APK_KEYSTORE_PASSWORD: ${{ secrets.APK_KEYSTORE_PASSWORD }}
+          APK_KEY_ALIAS: ${{ secrets.APK_KEY_ALIAS }}
+          APK_KEY_PASSWORD: ${{ secrets.APK_KEY_PASSWORD }}
+          EXPECTED_SHA: 7b62bf68a3427963c6f8d8ecbe5fa6164458eb0020f3dc608216e14e1952c5a5
+        run: |
+          set -euo pipefail
+          if [ "${V046_CANDIDATE_SIGN:-}" != true ]; then
+            echo "::error::Code86 signing intent is not explicit."
+            exit 1
+          fi
+          if [ -z "${KEY_B64:-}" ] || [ -z "${APK_KEYSTORE_PASSWORD:-}" ] || [ -z "${APK_KEY_ALIAS:-}" ] || [ -z "${APK_KEY_PASSWORD:-}" ]; then
+            echo "::error::Existing code86 signing material unavailable."
+            exit 1
+          fi
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/fenver-code86-key-XXXXXX")"
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEY_B64" | base64 -d > "$key"
+          unset KEY_B64
+          if [ "$(sha256sum "$key" | cut -d' ' -f1)" != "$EXPECTED_SHA" ]; then
+            echo "::error::Code86 signing key does not match the existing pinned fingerprint."
+            exit 1
+          fi
+          export APK_KEYSTORE="$key"
+          # Do not transfer signing variables or diagnostics to later steps;
+          # SDK verification of the copied APK is an independent non-secret step.
+          if ! gradle -p android-native --no-daemon assembleRelease >/dev/null 2>&1; then
+            echo "::error::Code86 candidate build failed; do not print signing diagnostics."
+            exit 1
+          fi
+
+      - name: Recheck and stage official code86 candidate
+        if: inputs.candidate_sign == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 tools/verify_v046_candidate_dispatch.py stage
+
+      - name: Upload code86 candidate only
+        if: inputs.candidate_sign == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fenver-0.46.0-code86-signed-candidate
+          path: |
+            candidate-output/fenver-0.46.0.apk
+            candidate-output/fenver-0.46.0.apk.sha256
+          retention-days: 3
+          if-no-files-found: error
+
+  code86_tag_closed:
+    # A tag must not accidentally invoke legacy signing or look like release
+    # approval. Formal publication requires a separately reviewed lane.
+    if: github.event_name == 'push' && github.repository == 'abonla599/fenver' && github.ref == 'refs/tags/v0.46.0'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Refuse code86 publication until separately approved gate exists
+        run: |
+          echo "::error::Code86 formal publication path is intentionally closed."
+          exit 1

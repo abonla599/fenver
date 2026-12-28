@@ -1,18 +1,19 @@
 name: Android isolated cloud emulator smoke
 
 # Candidate QA only; never sign, publish, register, or access production.
-# Restrict the automatic run to the independently reviewed smoke branch.
+# Restrict runs to the reviewed smoke branch and exact code86 candidate.
 on:
   push:
     branches:
       - dev/v046-hosted-smoke
+      - release-prep/v0460-final-code86-candidate
 
 permissions:
   contents: read
 
 jobs:
   staging-gate-emulator:
-    if: github.event_name == 'push' && github.event.repository.private == false && github.ref == 'refs/heads/dev/v046-hosted-smoke'
+    if: github.event_name == 'push' && github.event.repository.private == false && (github.ref == 'refs/heads/dev/v046-hosted-smoke' || github.ref == 'refs/heads/release-prep/v0460-final-code86-candidate')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
