@@ -49,6 +49,7 @@ const nodes = {}, revoked = [], status = [], calls = [];
 function el(name = "") {
   const classes = new Set();
   return { name, parentNode:null, children:[], value:"", files:[], disabled:false, srcObject:null,
+    set className(value){classes.clear();value.split(" ").forEach(k=>classes.add(k))},
     classList:{add(...x){x.forEach(k=>classes.add(k))},remove(...x){x.forEach(k=>classes.delete(k))},
       contains(k){return classes.has(k)}},
     setAttribute(){}, click(){}, append(...x){x.forEach(n=>this.appendChild(n))},
@@ -299,3 +300,35 @@ assert.equal($("attachMenu").classList.contains("hidden"),true);
     script.write_text(source, encoding="utf-8")
     result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=10)
     assert result.returncode == 0, result.stderr
+
+
+def test_picker_preview_feedback_failure_and_detached_thumbnail(tmp_path):
+    run_node(tmp_path, r"""
+const input=$("imageInput"), row=$("attRow"), result=deferred();
+uploadResults.push(result);
+beginAttachmentPick(input);
+input.files=[{name:"pixel.png",type:"image/png",size:1}];
+const pending=pickFiles(input);
+const chip=row.children[0];
+assert.equal(chip.children[0].textContent,"🖼");
+assert.equal(chip.children[2].textContent,"上传中");
+await turn();
+result.reject(Error("synthetic failure"));await pending;
+assert(chip.classList.contains("failed"));
+assert(!chip.classList.contains("busy"));
+chip.children[2].onclick();
+assert.equal(row.children.length,0);
+const rec={...item("pixel"),kind:"image"};
+assert(adoptAttachmentDraft(composerScope(),[rec]));
+const img=row.children[0].children[0];
+img.onerror();
+assert.equal(row.children[0].children[0].textContent,"🖼");
+assert.deepEqual(state.pending,[rec]);
+switchToRoute("session-B");
+img.onerror();
+assert.equal(row.children.length,0);
+switchToRoute("session-A");
+assert.equal(row.children[0].children[0].src,rec.url);
+row.children[0].children[3].onclick();
+assert.deepEqual(revoked,[rec.url]);
+""")

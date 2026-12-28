@@ -29,6 +29,7 @@ class BlankTapPolicyTest {
         assertEquals(BlankTapStep.Dismiss, step(movement = 7f))
         assertEquals(BlankTapStep.Cancel, step(consumed = true))
         assertEquals(BlankTapStep.Cancel, step(samePointer = false))
+        assertEquals(BlankTapStep.Cancel, step(movement = 8f))
         assertEquals(BlankTapStep.Cancel, step(movement = 8.1f))
         assertEquals(BlankTapStep.Cancel, step(movement = Float.NaN))
         assertEquals(BlankTapStep.Cancel, step(elapsedMs = 500L))

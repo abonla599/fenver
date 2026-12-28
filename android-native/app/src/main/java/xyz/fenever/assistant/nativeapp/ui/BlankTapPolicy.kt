@@ -1,7 +1,9 @@
 package xyz.fenever.assistant.nativeapp.ui
 
+internal sealed interface BlankTapTarget
+
 /** Only one layer is dismissed per otherwise unclaimed tap. */
-internal enum class BlankDismissTarget { Attachments, Keyboard }
+internal enum class BlankDismissTarget : BlankTapTarget { Attachments, Keyboard }
 
 internal fun blankDismissTarget(attachmentsOpen: Boolean, typing: Boolean): BlankDismissTarget? =
     when {
@@ -24,7 +26,16 @@ internal fun blankTapStep(
     pressed: Boolean,
 ): BlankTapStep = when {
     !samePointer || consumed || !movement.isFinite() || movement < 0f ||
-        movement > slop || elapsedMs < 0L || elapsedMs >= holdMs -> BlankTapStep.Cancel
+        !slop.isFinite() || movement >= slop || elapsedMs < 0L || elapsedMs >= holdMs -> BlankTapStep.Cancel
     pressed -> BlankTapStep.Wait
     else -> BlankTapStep.Dismiss
+}
+
+/** Bind the whole gesture to the displayed reply, even after a same-row reselect. */
+internal data class ReplyBlankTap(val lease: Any, val layer: BlankDismissTarget?) : BlankTapTarget {
+    fun dismiss(currentLease: Any?, currentLayer: BlankDismissTarget?, editing: Boolean,
+                dismissLayer: (BlankDismissTarget) -> Unit, exitReply: () -> Unit) {
+        if (lease !== currentLease || layer != currentLayer || editing) return
+        if (layer != null) dismissLayer(layer) else exitReply()
+    }
 }

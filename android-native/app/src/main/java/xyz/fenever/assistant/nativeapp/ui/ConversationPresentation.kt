@@ -68,6 +68,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -440,7 +441,7 @@ internal fun ReplyFocusOverlay(message: UiMsg, replies: List<UiMsg>, liveText: S
         threadState.scrollToItem(replies.size + if (liveText != null) 1 else 0)
     }
     Box(Modifier.fillMaxSize().background(scheme.background.copy(alpha = 0.92f))
-        .clickable(onClickLabel = "退出引用回复", onClick = onDismiss)) {
+        .semantics { onClick(label = "退出引用回复") { onDismiss(); true } }) {
         Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("回复", modifier = Modifier.weight(1f), color = scheme.onSurfaceVariant,
@@ -460,8 +461,10 @@ internal fun ReplyFocusOverlay(message: UiMsg, replies: List<UiMsg>, liveText: S
                 }
                 if (liveText != null) item(key = "live-reply") {
                     // The host supplies only the current quote's real stream text.
-                    if (liveText.isEmpty()) TraceThinkingNow()
-                    else WorkspaceResponse { RichText(liveText, scheme.onSurface, streaming = true); BlinkCursor() }
+                    Box(Modifier.pointerInput(message.localId) { detectTapGestures(onTap = { }) }) {
+                        if (liveText.isEmpty()) TraceThinkingNow()
+                        else WorkspaceResponse { RichText(liveText, scheme.onSurface, streaming = true); BlinkCursor() }
+                    }
                 }
             }
         }

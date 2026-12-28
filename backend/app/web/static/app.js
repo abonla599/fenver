@@ -2563,6 +2563,7 @@ async function testProviderDraft() {
 
 /* ---------------- 附件 ---------------- */
 function markChipFailed(chip, name, message) {
+  chip.classList.remove("busy");
   chip.classList.add("failed");
   chip.innerHTML = "";
   const ico = document.createElement("span");
@@ -2738,7 +2739,9 @@ async function uploadAttachmentBatch(items, scope, failurePrefix, prepare = asyn
   // and sequential without making the next selected filename disappear.
   const entries = items.map(item => {
     const name = item.name || "shared";
-    const chip = attachmentChip({ name, size: Number(item.size) || 0, kind: "?" }, true);
+    // Presentation only. The confirmed kind still comes from the upload response.
+    const kind = typeof item.type === "string" && item.type.startsWith("image/") ? "image" : "?";
+    const chip = attachmentChip({ name, size: Number(item.size) || 0, kind }, true);
     op.chips.add(chip);
     $("attRow").appendChild(chip);
     return {item, name, chip};
@@ -2779,15 +2782,21 @@ function attachmentChip(rec, busy) {
   const el = document.createElement("div");
   el.className = "att-chip" + (busy ? " busy" : "");
 
-  if (rec.kind === "image" && rec.url) {
-    const img = document.createElement("img");
-    img.src = rec.url; img.alt = "";
-    el.appendChild(img);
-  } else {
+  function icon() {
     const ico = document.createElement("span");
     ico.className = "att-ico";
     ico.textContent = rec.kind === "image" ? "🖼" : "📄";
-    el.appendChild(ico);
+    return ico;
+  }
+  if (rec.kind === "image" && rec.url) {
+    const img = document.createElement("img");
+    img.onerror = () => {
+      if (el.parentNode === $("attRow") && img.parentNode === el) img.replaceWith(icon());
+    };
+    img.src = rec.url; img.alt = "";
+    el.appendChild(img);
+  } else {
+    el.appendChild(icon());
   }
 
   const nm = document.createElement("span");

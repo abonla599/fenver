@@ -26,6 +26,58 @@ class ConversationDraftBookTest {
         fun reserve(vararg names: String) = book.reserve(book.active, names.map { it to false })!!
     }
 
+    @Test fun blankTapPeelsOneLayerThenRestoresBothDrafts() {
+        val h = Host()
+        val ordinary = Draft("ordinary", 2)
+        val quoted = Draft("输入abc", 3, 2..4)
+        h.input = ordinary
+        val reply = ComposerReplyState<String, String, String> { if (it == null) h.book.closeReply() }
+        fun select() {
+            assertTrue(h.book.selectReply("a", "ref"))
+            reply.select("ref", "scope", "a")
+        }
+        select()
+        h.input = quoted
+        val file = h.reserve("pending").single()
+        var attachments = true
+        var keyboard = true
+        fun layer() = blankDismissTarget(attachments, keyboard)
+        fun down() = ReplyBlankTap(reply.current("a")!!.lease, layer())
+        fun up(tap: ReplyBlankTap, editing: Boolean = false) {
+            tap.dismiss(reply.current("a")?.lease, layer(), editing, {
+                when (it) {
+                    BlankDismissTarget.Attachments -> attachments = false
+                    BlankDismissTarget.Keyboard -> keyboard = false
+                }
+            }, { reply.clearCurrent("a") })
+        }
+        up(down())
+        assertFalse(attachments)
+        assertTrue(keyboard)
+        assertEquals(quoted, h.input)
+        up(down())
+        assertFalse(keyboard)
+        assertEquals(quoted, h.input)
+        val stale = down()
+        select()
+        up(stale)
+        up(down(), editing = true)
+        val interrupted = down()
+        keyboard = true
+        up(interrupted)
+        assertTrue(keyboard)
+        assertTrue(h.book.isReplyActive("a", "ref"))
+        assertEquals(quoted, h.input)
+        keyboard = false
+        up(down())
+        assertEquals(ordinary, h.input)
+        assertTrue(h.book.rows.isEmpty())
+        select()
+        assertEquals(quoted, h.input)
+        assertSame(file, h.book.rows.single().token)
+        assertTrue(file.alive())
+    }
+
     @Test fun perSessionTextSelectionAndReadyRowsRestoreWithoutLeaking() {
         val h = Host()
         h.input = Draft("alpha", 3, 1..2)

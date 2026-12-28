@@ -3355,25 +3355,6 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) { card ->
                     val dismissTicket = navigation.capture()
-                    val dismissTarget = currentBlankDismissTarget
-                    fun dismissBlankFromCard(ticket: SessionReadTicket, target: BlankDismissTarget) {
-                        // Respect the current layer and both the owner and session captured
-                        // before the tap. Never dismiss a new route after a delayed up.
-                        if (drawerCurrent() && navigation.current(ticket, ::identityCurrent) &&
-                            card.sid == sessionId && !voice.listening &&
-                            !modelMenuOpen && settingsRoute == null && fileMetadataRoute == null &&
-                            !contextPanelOpen &&
-                            drawerState.currentValue == DrawerValue.Closed &&
-                            drawerState.targetValue == DrawerValue.Closed) {
-                            // The layer must still be the one captured at down.
-                            if (target == currentBlankDismissTarget) {
-                                when (target) {
-                                    BlankDismissTarget.Attachments -> attachOpen = false
-                                    BlankDismissTarget.Keyboard -> stashIme()
-                                }
-                            }
-                        }
-                    }
                     // live = sessionId 当前指着的那张卡；旧卡一进入退场就不再 live。
                     val live = card.sid == sessionId
                     // LazyListState 只能挂一枚 LazyColumn：转场那一帧新旧两张共用
@@ -3385,6 +3366,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     val focusMessage = focusReply?.let { selected ->
                         card.msgs.singleOrNull { !it.transient && it.messageRef == selected.target.message_ref }
                     }
+                    // The foreground thread owns its own observer, including the empty margins.
+                    val dismissTarget = currentBlankDismissTarget.takeIf { focusMessage == null }
                     // Display only owner/session-scoped canonical instants. The
                     // passive left-swipe and screen reader action are local view state.
                     val feedbackIds = remember(card.msgs) { uniqueFeedbackMessageIds(card.msgs) }
@@ -3411,6 +3394,33 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                             composerVm.reply.matches(selected, currentQuoteOrigin())) {
                             composerVm.reply.clearRendered(selected, currentQuoteOrigin())
                             stashIme()
+                        }
+                    }
+                    fun canDismissFromCard(ticket: SessionReadTicket): Boolean {
+                        // Respect the current layer and both the owner and session captured
+                        // before the tap. Never dismiss a new route after a delayed up.
+                        return drawerCurrent() && navigation.current(ticket, ::identityCurrent) &&
+                            card.sid == sessionId && !voice.listening &&
+                            !modelMenuOpen && settingsRoute == null && fileMetadataRoute == null &&
+                            !contextPanelOpen &&
+                            drawerState.currentValue == DrawerValue.Closed &&
+                            drawerState.targetValue == DrawerValue.Closed
+                    }
+                    fun dismissBlankFromCard(ticket: SessionReadTicket, target: BlankTapTarget) {
+                        if (!canDismissFromCard(ticket)) return
+                        fun dismissLayer(layer: BlankDismissTarget) {
+                            when (layer) {
+                                BlankDismissTarget.Attachments -> attachOpen = false
+                                BlankDismissTarget.Keyboard -> stashIme()
+                            }
+                        }
+                        when (target) {
+                            is BlankDismissTarget -> if (target == currentBlankDismissTarget) dismissLayer(target)
+                            is ReplyBlankTap -> if (foreground && !preparingSend) {
+                                target.dismiss(currentReply()?.lease, currentBlankDismissTarget,
+                                    editing = editingLocalId != null || editingDraft != null,
+                                    dismissLayer = ::dismissLayer, exitReply = ::dismissFocusedReply)
+                            }
                         }
                     }
                     val pendingKey = queueKeyOf(card.sid)
@@ -3823,8 +3833,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     Modifier.size(20.dp))
                             }
                         }
-                        if (focusMessage != null) {
-                            Box(Modifier.fillMaxSize().zIndex(3f)) {
+                        if (focusMessage != null && focusReply != null) {
+                            val tap = ReplyBlankTap(focusReply.lease, currentBlankDismissTarget)
+                            Box(Modifier.fillMaxSize().zIndex(3f)
+                                .dismissOnBlankTap(dismissTicket, tap, ::dismissBlankFromCard)) {
                                 val relatedReplies = remember(card.msgs, focusMessage.messageRef) {
                                     relatedReplyRows(card.msgs, focusMessage)
                                 }
@@ -4628,8 +4640,8 @@ private fun Modifier.blockRecordingHistoryTouches(recording: Boolean): Modifier 
 @Composable
 private fun Modifier.dismissOnBlankTap(
     ticket: SessionReadTicket,
-    target: BlankDismissTarget?,
-    onBlankTap: (SessionReadTicket, BlankDismissTarget) -> Unit,
+    target: BlankTapTarget?,
+    onBlankTap: (SessionReadTicket, BlankTapTarget) -> Unit,
 ): Modifier {
     val dismissRef = rememberUpdatedState(onBlankTap)
     return if (target == null) this else pointerInput(ticket, target) {
