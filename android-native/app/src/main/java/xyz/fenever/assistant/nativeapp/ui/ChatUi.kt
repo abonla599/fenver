@@ -1133,6 +1133,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         fun ioCurrent() = token.alive() && ticket.scope.current()
                         fun transportCurrent() = ioCurrent() && picked.grantCurrent()
                         try {
+                            bucket.beginRead(token)
                             completeAttachmentUpload(ticket, ::rowCurrent,
                                 read = {
                                     if (!picked.grantCurrent()) throw SecurityException("attachment grant retired")
@@ -4712,7 +4713,8 @@ private fun AttRow(items: List<DraftAttachmentRow<AttItem>>, onRemove: (DraftAtt
     Row(Modifier.fillMaxWidth().padding(bottom = 8.dp)
         .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items.forEach { a ->
+        items.forEachIndexed { index, a ->
+            val feedback = a.feedback(index, items.size)
             Row(Modifier.background(MaterialTheme.colorScheme.surfaceVariant,
                 RoundedCornerShape(10.dp))
                 .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
@@ -4729,11 +4731,14 @@ private fun AttRow(items: List<DraftAttachmentRow<AttItem>>, onRemove: (DraftAtt
                 Text(a.label, color = MaterialTheme.colorScheme.onSurface,
                     fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 110.dp))
-                Text(a.ready?.let { fmtSize(it.size) } ?: a.failure?.display ?: "上传中",
+                Text(a.ready?.let { a.feedback(index, items.size, fmtSize(it.size)) } ?: feedback,
                     fontSize = 11.sp, color = if (a.failed) MaterialTheme.colorScheme.error else text3Color())
                 Box(Modifier.size(48.dp)
                     .clickable(role = Role.Button, onClickLabel = "移除附件") { onRemove(a) }
-                    .semantics { contentDescription = "移除附件：${a.label}" },
+                    .semantics {
+                        contentDescription = "移除附件：${a.label}"
+                        stateDescription = feedback
+                    },
                     contentAlignment = Alignment.Center) {
                     FenverIcon(FenverIcon.Close, text3Color(), Modifier.size(14.dp))
                 }

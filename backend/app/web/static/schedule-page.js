@@ -620,8 +620,22 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
     b.type = "button"; b.onclick = fn;
     return b;
   }
+  function planTime(value, timeZone) {
+    // Use the server instant, including its offset during repeated local hours.
+    try {
+      const format = new Intl.DateTimeFormat("en-GB", {
+        timeZone, year:"numeric", month:"2-digit", day:"2-digit", hourCycle:"h23",
+        hour:"2-digit", minute:"2-digit", second:"2-digit", timeZoneName:"longOffset"
+      });
+      const parts = Object.fromEntries(format.formatToParts(new Date(value)).map(p => [p.type,p.value]));
+      const fraction = value.match(/\.\d+/)?.[0] || "";
+      return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}:${parts.second}${fraction} ${parts.timeZoneName}（${timeZone}）`;
+    } catch {
+      return value + "（原始时间，计划时区：" + timeZone + "）";
+    }
+  }
   function specSummary(p) {
-    let out = [p.text, "首轮：" + p.due_at + "（" + p.timezone + "）",
+    let out = [p.text, "首轮：" + planTime(p.due_at,p.timezone),
       "重复：" + recurrences[p.recurrence] + (p.interval_minutes ? " · " + p.interval_minutes + " 分钟" : ""),
       "最多运行 " + p.max_runs + " 次", p.notification_enabled ? "结果通知：开启" : "结果通知：关闭"];
     if (p.kind === "search_monitor") out = out.concat(["搜索来源：" + p.source, "搜索内容：" + p.query,
@@ -647,7 +661,7 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
       clear(card);
       card.appendChild(el("div","approval-head",a.title + " · " + states[a.status]));
       addSummary(card,a);
-      card.appendChild(el("div","approval-summary",a.next_run_at ? "下次运行：" + a.next_run_at : "无下次运行时间"));
+      card.appendChild(el("div","approval-summary",a.next_run_at ? "下次运行：" + planTime(a.next_run_at,a.timezone) : "无下次运行时间"));
       const delivery = a.confirmation_delivery?.status;
       card.appendChild(el("div","approval-summary",delivery === "published" ? "确认消息已写入相关聊天"
         : "确认消息尚未核对为已送达"));

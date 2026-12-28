@@ -25,14 +25,24 @@ internal enum class DraftAttachmentFailure(val display: String) {
     RESELECT("请重新选择"),
 }
 
+internal enum class DraftAttachmentProgress(val display: String) {
+    QUEUED("排队中"), READING("读取中"), UPLOADING("上传中"),
+}
+
 internal data class DraftAttachmentRow<A>(
     val token: DraftAttachmentToken,
     val label: String,
     val image: Boolean,
     val ready: A? = null,
     val failure: DraftAttachmentFailure? = null,
+    val progress: DraftAttachmentProgress = DraftAttachmentProgress.QUEUED,
 ) {
     val failed get() = failure != null
+
+    fun feedback(index: Int, total: Int, readyText: String = "已就绪"): String {
+        val status = if (ready != null) readyText else failure?.display ?: progress.display
+        return if (total > 1) "${index + 1}/$total $status" else status
+    }
 }
 
 /** A bucket survives navigation, not logout or process death. A completed
@@ -89,9 +99,15 @@ internal class ConversationDraftBucket<D, A>(
     fun owns(token: DraftAttachmentToken): Boolean =
         current() && token.alive() && rows.any { it.token === token && it.ready == null && !it.failed }
 
+    fun beginRead(token: DraftAttachmentToken) {
+        if (!owns(token)) return
+        writeRows(rows.map { if (it.token === token) it.copy(progress = DraftAttachmentProgress.READING) else it })
+    }
+
     fun identify(token: DraftAttachmentToken, label: String, image: Boolean) {
         if (!owns(token)) return
-        writeRows(rows.map { if (it.token === token) it.copy(label = label, image = image) else it })
+        writeRows(rows.map { if (it.token === token) it.copy(label = label, image = image,
+            progress = DraftAttachmentProgress.UPLOADING) else it })
     }
 
     fun complete(token: DraftAttachmentToken, attachment: A) {

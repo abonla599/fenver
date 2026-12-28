@@ -73,6 +73,31 @@ const cards=createScheduledChatCards({API,scopeCurrent:(s,r)=>current&&s===scope
 """
 
 
+def test_reminder_card_uses_plan_zone_for_server_occurrence(tmp_path, monkeypatch):
+    from app.core.scheduled_recurrence import next_due
+
+    monkeypatch.setenv("TZ", "America/Los_Angeles")
+    anchor = datetime.fromisoformat("2032-01-31T00:05:00+08:00")
+    following = next_due(anchor, "monthly", "Asia/Shanghai", None, anchor)
+    test_real_scheduled_card_source(tmp_path, f"""
+    Object.assign(a, {{timezone:"Asia/Shanghai",recurrence:"monthly",max_runs:4,
+      due_at:"{sa._iso(anchor)}",next_run_at:"{sa._iso(following)}"}});
+    const rows=[notice],root=mount(rows);
+    async function openDetail() {{
+      await cards.refresh(root,scope,rows);
+      btn(root,"查看定时任务").onclick();await tick();
+      return root.textContent;
+    }}
+    const shown=await openDetail();
+    assert.ok(shown.includes("首轮：2032-01-31 00:05:00 GMT+08:00（Asia/Shanghai）"),shown);
+    assert.ok(shown.includes("下次运行：2032-02-29 00:05:00 GMT+08:00（Asia/Shanghai）"),shown);
+    Object.assign(a,{{status:"cancelled",next_run_at:null}});
+    const cancelled=await openDetail();
+    assert.ok(cancelled.includes("无下次运行时间") && !cancelled.includes("2032-02-29"));
+    assert.deepEqual(writes,[]);
+    """)
+
+
 @pytest.mark.parametrize("scenario", [
     # Read-only and no inference from model text; exact manual click creates once.
     r"""

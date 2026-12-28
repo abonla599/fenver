@@ -186,6 +186,38 @@ class ConversationDraftBookTest {
         assertTrue(h.book.rows.isEmpty())
     }
 
+    @Test fun identicalSelectionsExposePositionAndWaitingStateImmediately() {
+        val h = Host()
+        h.reserve("图片", "图片", "图片")
+        assertEquals(listOf("1/3 排队中", "2/3 排队中", "3/3 排队中"),
+            h.book.rows.mapIndexed { index, row -> row.feedback(index, h.book.rows.size) })
+    }
+
+    @Test fun progressAndRemovalStayWithTheirOwnReservation() {
+        val h = Host()
+        h.input = Draft("保留草稿")
+        val bucket = h.book.active
+        val (one, two, three) = h.reserve("附件", "附件", "附件")
+        fun feedback() = bucket.rows.mapIndexed { i, row -> row.feedback(i, bucket.rows.size) }
+        bucket.beginRead(one)
+        assertEquals(listOf("1/3 读取中", "2/3 排队中", "3/3 排队中"), feedback())
+        bucket.remove(two)
+        bucket.beginRead(two)
+        bucket.identify(two, "late", false)
+        bucket.complete(two, File("late"))
+        bucket.fail(one, DraftAttachmentFailure.PERMISSION)
+        bucket.beginRead(three)
+        bucket.identify(three, "ok.jpg", true)
+        assertEquals(listOf("1/2 读取授权已失效", "2/2 上传中"), feedback())
+        assertTrue(h.ready.isEmpty())
+        bucket.complete(three, File("3", "ok.jpg", true))
+        assertTrue(bucket.hasUnready)
+        bucket.remove(one)
+        assertEquals(listOf("已就绪"), feedback())
+        assertEquals(listOf("3"), h.ready.map { it.id })
+        assertEquals(Draft("保留草稿"), h.input)
+    }
+
     @Test fun orderedReservationsFailureRemovalAndReadyOnlyAcceptedSend() {
         val h = Host()
         h.input = Draft("send")
