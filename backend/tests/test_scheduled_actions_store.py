@@ -566,3 +566,118 @@ def test_stale_or_mismatched_claim_cannot_dispatch_or_settle_current_run(setup, 
     store.run_due(sessions, active, check=check)
     assert not calls
     assert store.detail("owner", aid)["last_run"]["reason"] == "interrupted"
+
+
+@pytest.mark.parametrize("blocked_notice", ["confirmation", "result"])
+def test_retryable_notice_failure_does_not_starve_other_scheduled_actions(
+        setup, monkeypatch, blocked_notice):
+    """A session-specific write failure cannot stop unrelated due reminders."""
+    store, sessions, sid, clock = setup
+    blocked = confirm(store, sessions, sid, propose(store, sid, clock))["automation_id"]
+    other_sid = sessions.create("model", "other-owner")["session_id"]
+
+    def other_active(owner):
+        return owner in ("owner", "other-owner")
+
+    other_proposal = store.propose("other-owner", other_sid, uid(), spec(
+        clock, title="healthy other", due_at=sa._iso(clock() + timedelta(minutes=10))))
+    healthy = store.confirmation("other-owner", other_proposal["proposal_id"], other_sid,
+                                 "allow", sessions)["automation_id"]
+
+    # In the result scenario, persist the original confirmation before the
+    # first reminder becomes due. Fail only the chosen session/event append.
+    if blocked_notice == "result":
+        store.deliver(sessions, other_active)
+    original_flush = SessionStore._flush
+
+    def fail_blocked_append(instance):
+        messages = instance._sessions[sid]["messages"]
+        if any(row.get("automation_id") == blocked
+               and row["content"].startswith("已创建计划：" if blocked_notice == "confirmation"
+                                             else "提醒：") for row in messages):
+            raise OSError("synthetic session-specific write failure")
+        original_flush(instance)
+
+    monkeypatch.setattr(SessionStore, "_flush", fail_blocked_append)
+    clock.advance(5)
+    store.run_due(sessions, other_active, check=lambda *_: pytest.fail("no egress"))
+    # Reopen both real stores while the same recipient-specific failure
+    # persists: the outbox must survive, not replay a claimed execution.
+    store = sa.ScheduledActions(store.file, clock=clock)
+    sessions = SessionStore(sessions.path)
+    clock.advance(5)
+    store.run_due(sessions, other_active, check=lambda *_: pytest.fail("no egress"))
+    store.run_due(sessions, other_active, check=lambda *_: pytest.fail("no egress"))
+    healthy_row = store.detail("other-owner", healthy)
+    assert healthy_row["status"] == "completed"
+    assert healthy_row["runs_started"] == 1 and healthy_row["last_run"]["notified"]
+    healthy_messages = sessions.get(other_sid, "other-owner")["messages"]
+    assert len(healthy_messages) == 2
+    blocked_row = store.detail("owner", blocked)
+    assert blocked_row["runs_started"] == (0 if blocked_notice == "confirmation" else 1)
+    assert len(sessions.get(sid, "owner")["messages"]) == (0 if blocked_notice == "confirmation" else 1)
+
+    # Recovery retries only the durable pending events and executes a
+    # previously unclaimed reminder once. A second restart must be inert.
+    monkeypatch.setattr(SessionStore, "_flush", original_flush)
+    store.run_due(sessions, other_active, check=lambda *_: pytest.fail("no egress"))
+    store = sa.ScheduledActions(store.file, clock=clock)
+    sessions = SessionStore(sessions.path)
+    store.run_due(sessions, other_active, check=lambda *_: pytest.fail("no egress"))
+    row = store.detail("owner", blocked)
+    assert row["status"] == "completed" and row["runs_started"] == 1
+    assert row["last_run"]["notified"]
+    assert len(sessions.get(sid, "owner")["messages"]) == 2
+    assert sessions.get(other_sid, "other-owner")["messages"] == healthy_messages
+
+
+def test_background_delivery_failure_defers_search_without_budget_or_egress(setup, monkeypatch):
+    store, sessions, sid, clock = setup
+    monitor = confirm(store, sessions, sid, propose(store, sid, clock, True))["automation_id"]
+    original_publish = SessionStore.publish_automation_notice
+    calls = []
+
+    def fail_confirmation(instance, *args):
+        assert args[0] == sid and args[1] == "owner" and args[2] == monitor
+        raise OSError("synthetic failure")
+
+    def check(row, owner):
+        calls.append((row["automation_id"], owner))
+        return [{"title": "target", "url": "https://example.invalid/result"}], "ok"
+
+    monkeypatch.setattr(SessionStore, "publish_automation_notice", fail_confirmation)
+    clock.advance(5)
+    # Explicit/manual delivery has not become best effort.
+    with pytest.raises(OSError):
+        store.deliver(sessions, active, only=monitor)
+    for _ in range(2):
+        store.run_due(sessions, active, check=check)
+    assert not calls and store.data["budget"] == {}
+    assert store.detail("owner", monitor)["runs_started"] == 0
+
+    monkeypatch.setattr(SessionStore, "publish_automation_notice", original_publish)
+    store.run_due(sessions, active, check=check)
+    store.run_due(sessions, active, check=check)
+    assert calls == [(monitor, "owner")]
+    assert store.data["budget"][clock().date().isoformat()]["total"] == 1
+
+
+def test_background_delivery_scheduler_commit_failure_stays_fail_closed(setup, monkeypatch):
+    store, sessions, sid, clock = setup
+    aid = confirm(store, sessions, sid, propose(store, sid, clock, True))["automation_id"]
+    clock.advance(5)
+    original_commit = store._commit
+    with monkeypatch.context() as m:
+        m.setattr(store, "_commit", lambda *_: (_ for _ in ()).throw(sa.ActionError("disk", 503)))
+        with pytest.raises(sa.ActionError) as failed:
+            store.run_due(sessions, active, check=lambda *_: pytest.fail("no egress"))
+        assert failed.value.status == 503
+    assert store._commit == original_commit
+    initial = sessions.get(sid, "owner")["messages"]
+    assert len(initial) == 1
+    assert store.detail("owner", aid)["confirmation_delivery"]["status"] == "pending"
+    assert store.data["budget"] == {} and store.detail("owner", aid)["runs_started"] == 0
+    reopened = sa.ScheduledActions(store.file, clock=clock)
+    reopened.deliver(SessionStore(sessions.path), active)
+    assert reopened.detail("owner", aid)["confirmation_delivery"]["status"] == "published"
+    assert SessionStore(sessions.path).get(sid, "owner")["messages"] == initial

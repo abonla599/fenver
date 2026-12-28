@@ -4,6 +4,9 @@ import java.io.ByteArrayInputStream
 import java.util.concurrent.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
+import xyz.fenever.assistant.nativeapp.AccountDraftHandoff
+import xyz.fenever.assistant.nativeapp.DraftAccountKey
+import xyz.fenever.assistant.nativeapp.PlainAccountDraft
 
 class ConversationDraftBookTest {
     data class Draft(val text: String, val selection: Int = 0, val composition: IntRange? = null)
@@ -66,6 +69,34 @@ class ConversationDraftBookTest {
         fresh.input = Draft("new live text")
         fresh.book.restoreOrdinaryDraftValues(snapshot)
         assertEquals("new live text", fresh.input.text)
+    }
+
+    @Test fun emptySelectionAndAttachmentOnlySessionsCannotCrowdOutTextOnAccountReturn() {
+        val old = Host("files")
+        old.ready = listOf(File("photo"))
+        repeat(32) { index ->
+            old.book.select("s$index")
+            old.input = Draft("draft $index", 2)
+        }
+        old.book.select("empty")
+        val key = DraftAccountKey("a", "https://example.invalid", "1")
+        val archive = AccountDraftHandoff()
+        archive.register(key) {
+            old.book.ordinaryDraftValues().mapValues { (_, d) ->
+                PlainAccountDraft(d.text, d.selection, d.selection)
+            }
+        }
+        archive.capture(key)
+        old.book.dispose()
+        val fresh = Host("empty")
+        fresh.book.restoreOrdinaryDraftValues(archive.take(key).mapValues { (_, d) -> Draft(d.text, d.start) })
+        assertEquals(Draft(""), fresh.input)
+        fresh.book.select("files")
+        assertTrue(fresh.book.rows.isEmpty())
+        for (index in 31 downTo 0) {
+            fresh.book.select("s$index")
+            assertEquals(Draft("draft $index", 2), fresh.input)
+        }
     }
 
     @Test fun newLocalAndAdoptionPreserveTheSameDraftCapture() {

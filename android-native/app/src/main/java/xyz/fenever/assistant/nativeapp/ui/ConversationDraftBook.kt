@@ -3,6 +3,7 @@ package xyz.fenever.assistant.nativeapp.ui
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
+import xyz.fenever.assistant.nativeapp.canHandOffDraft
 
 internal const val MAX_DRAFT_ATTACHMENTS = 5
 internal const val MAX_HOST_STAGED_ATTACHMENTS = 20
@@ -55,6 +56,8 @@ internal class ConversationDraftBucket<D, A>(
     val unfinishedCount: Int get() = rows.count { it.ready == null && !it.failed }
     val hasUnready: Boolean get() = rows.any { it.ready == null }
     fun hasDraft() = current() && (text(readDraft()).isNotEmpty() || rows.isNotEmpty())
+    fun handoffValue(sessionId: String): D? =
+        if (current()) readDraft().takeIf { canHandOffDraft(sessionId, text(it)) } else null
     val state = ComposerDraftState(
         { if (current()) readDraft() else empty() },
         { if (current()) writeDraft(it) },
@@ -246,10 +249,14 @@ internal class ConversationDraftBook<D, A>(
     fun ordinaryDraftValues(): Map<String, D> {
         if (!mounted || !hostCurrent()) return emptyMap()
         val ordinary = ordinaryBucket()
-        val result = linkedMapOf(selected to ordinary.state.capture().value)
-        if (selected.isNotEmpty()) result[""] = local.state.capture().value
-        named.entries.asSequence().filter { it.key != selected && it.value.hasDraft() }.take(31).forEach { (id, bucket) ->
-            result[id] = bucket.state.capture().value
+        // Count only transferable text against the archive limit. Empty editors
+        // and attachment-only buckets must not displace later conversations.
+        val result = linkedMapOf<String, D>()
+        ordinary.handoffValue(selected)?.let { result[selected] = it }
+        if (selected.isNotEmpty()) local.handoffValue("")?.let { result[""] = it }
+        for ((id, bucket) in named.entries) {
+            if (result.size >= 32) break
+            if (id != selected) bucket.handoffValue(id)?.let { result[id] = it }
         }
         return result
     }

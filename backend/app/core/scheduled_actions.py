@@ -753,20 +753,31 @@ class ScheduledActions:
             self._sync_manual(row)
             self._commit(data)
 
-    def deliver(self, sessions, owner_active, *, only=None):
+    def deliver(self, sessions, owner_active, *, only=None, tolerate_session_io=False, skip=()):
         # Local durable append + session receipt. No model calls, no push.
+        # Background ticks may isolate retryable session append failures.
+        # Explicit API delivery remains strict, as does scheduler-store I/O.
+        blocked = set()
         with self.lock:
             for aid in list(self.data["automations"]):
-                if only and aid != only:
+                if (only and aid != only) or aid in skip:
                     continue
                 row = self.data["automations"][aid]
                 if row["confirmation_delivery"]["status"] == "pending":
-                    self._deliver_one(sessions, owner_active, row, confirmation=True)
+                    if not self._deliver_one(sessions, owner_active, row, confirmation=True,
+                                             tolerate_session_io=tolerate_session_io):
+                        blocked.add(aid)
+                        continue
                 row = self.data["automations"][aid]
                 if row["notice"] is not None:
-                    self._deliver_one(sessions, owner_active, row, confirmation=False)
+                    if not self._deliver_one(sessions, owner_active, row, confirmation=False,
+                                             tolerate_session_io=tolerate_session_io):
+                        blocked.add(aid)
+        if blocked:
+            print("[计划] 部分会话通知暂不可保存，保留待重试记录")
+        return blocked
 
-    def _deliver_one(self, sessions, owner_active, row, *, confirmation):
+    def _deliver_one(self, sessions, owner_active, row, *, confirmation, tolerate_session_io=False):
         aid = row["automation_id"]
         if confirmation:
             event = _uuid("automation-confirmed", aid)
@@ -780,8 +791,15 @@ class ScheduledActions:
         if not owner_active(row["owner"]):
             status, ref = "owner_unavailable", None
         else:
-            status, ref = sessions.publish_automation_notice(
-                row["session_id"], row["owner"], aid, event, text)
+            try:
+                status, ref = sessions.publish_automation_notice(
+                    row["session_id"], row["owner"], aid, event, text)
+            except OSError:
+                if not tolerate_session_io:
+                    raise
+                # SessionStore rolls back a failed append. Keep the durable
+                # scheduler outbox pending, and retry the same event next tick.
+                return False
         data = deepcopy(self.data)
         updated = data["automations"][aid]
         if confirmation:
@@ -792,6 +810,7 @@ class ScheduledActions:
             updated["notice"] = None
             self._sync_manual(updated)
         self._commit(data)
+        return True
 
     def _run(self, claimed, sessions, owner_active, check):
         if claimed["last_run"]["status"] != "running":
@@ -843,18 +862,23 @@ class ScheduledActions:
                 self._expire(self.clock())
                 self._recover(sessions, owner_active)
                 ids = list(self.data["automations"])
-            self.deliver(sessions, owner_active)
+            blocked = self.deliver(sessions, owner_active, tolerate_session_io=True)
             count = 0
             for aid in ids:
                 if count >= limit:
                     break
+                # Preserve the original delivery-before-dispatch gate for
+                # that action, not for unrelated recipients. No egress for
+                # a plan whose existing notice could not be persisted.
+                if aid in blocked:
+                    continue
                 with self.lock:
                     claimed = self._claim(aid, recipient_available=lambda row:
                                           self._recipient_available(row, sessions, owner_active))
                 if claimed:
                     count += 1
                     self._run(claimed, sessions, owner_active, check)
-            self.deliver(sessions, owner_active)
+            self.deliver(sessions, owner_active, tolerate_session_io=True, skip=blocked)
         finally:
             self.tick.release()
 

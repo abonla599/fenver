@@ -7,6 +7,9 @@ internal data class DraftAccountKey(val owner: String, val server: String, val a
     val valid: Boolean get() = owner.isNotBlank() && server.isNotBlank() && addedAt.isNotBlank()
 }
 internal data class PlainAccountDraft(val text: String, val start: Int, val end: Int)
+internal fun canHandOffDraft(sessionId: String, text: String): Boolean =
+    sessionId.length <= 128 && text.length in 1..65536
+
 internal class AccountDraftHandoff {
     private data class Registration(val key: DraftAccountKey, val lease: Any,
                                     val snapshot: () -> Map<String, PlainAccountDraft>)
@@ -27,7 +30,7 @@ internal class AccountDraftHandoff {
         // Never call a composer (which checks Prefs authority) under the archive lock.
         val values = try { registration.snapshot() } catch (_: Exception) { return }
         val captured = values.entries.asSequence()
-            .filter { (sid, draft) -> sid.length <= 128 && draft.text.isNotEmpty() && draft.text.length <= 65536 }
+            .filter { (sid, draft) -> canHandOffDraft(sid, draft.text) }
             .take(32).associate { (sid, d) -> sid to d.copy(start = d.start.coerceIn(0, d.text.length),
                 end = d.end.coerceIn(0, d.text.length)) }
         synchronized(this) {
