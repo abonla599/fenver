@@ -6940,7 +6940,8 @@ function bind() {
   const input = $("input");
   input.addEventListener("keydown", (e) => {
     if (handleComposerPredictionKey(e)) return;
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 860) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing &&
+        e.keyCode !== 229 && !composerPredictionComposing && window.innerWidth > 860) {
       e.preventDefault();
       $("chatForm").requestSubmit();
     }
