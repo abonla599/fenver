@@ -126,6 +126,83 @@ def skip_stored_context(text: str) -> bool:
     return bool(text and (_NO_READ_ZH.search(text) or _NO_READ_EN.search(text)))
 
 
+# A storage opt-out and deletion of an existing record are different actions.
+# These narrow, standalone requests receive a local acknowledgement; complex
+# requests remain ordinary conversation. Never infer a record id or perform
+# a destructive action from text (including "all memories").
+_NO_STORE_RECEIPT = (
+    "本轮不自动新增长期记忆。没有删除任何已有长期记忆，也没有删除聊天记录。"
+)
+_FORGET_RECEIPT = (
+    "本轮不自动新增长期记忆，没有删除任何已有长期记忆。"
+    "聊天文字无法确认具体记忆记录；请在「设置 → 长期记忆」逐条选中确认删除。"
+    "也没有删除聊天记录。"
+)
+_STANDALONE_FORGET = re.compile(
+    r"^(?:请(?:你)?|帮我|请帮我)?\s*(?:"
+    r"从(?:长期)?记忆(?:里|中)?\s*(?:删除|删掉|清除|移除).+|"
+    r"(?:删除|删掉|清除|清空|擦除|移除).{0,80}记忆(?:记录|条目)?|"
+    r"(?:忘掉|忘记)(?:我.{1,80}|这.{0,30}|那.{0,30}|全部记忆|所有记忆)"
+    r")$|^(?:please\s+)?(?:forget (?:that|this|everything|my .{1,80})|"
+    r"(?:delete|remove|clear) .{0,80}\bmemor(?:y|ies))$", re.I)
+_STANDALONE_NO_STORE = re.compile(
+    r"^(?:请(?:你)?)?\s*(?:不要|别|不用|不必|无需|不需要|请勿|不准|不许|禁止)"
+    r"\s*(?:你\s*)?(?:再\s*)?(?:自动\s*)?(?:"
+    r"记住|记下来|记下|记录|记(?:这(?:些|条|段|句|个)|它|我叫|$))"
+    r".{0,80}$|^(?:please\s+)?(?:do\s+not|don['’]t|never)\s+"
+    r"(?:remember|memori[sz]e)(?: .{1,80})?$", re.I)
+
+
+def memory_control_kind(text: str) -> str | None:
+    """Only describes the existing automatic-write gate; never mutates memory."""
+    if not isinstance(text, str):
+        return None
+    if _FORGET.search(text):
+        return "forget"
+    if _NO_STORE.search(text):
+        return "no_store"
+    return None
+
+
+def memory_control_receipt(text: str) -> str | None:
+    """Deterministic local receipt for an unambiguous standalone memory request.
+
+    Keep the destructive path in the authenticated explicit-id memory API.
+    Questions, quoted instructions and mixed requests do not enter this path.
+    """
+    kind = memory_control_kind(text)
+    if not kind or skip_stored_context(text):
+        # A compound retrieval opt-out must use the normal pipeline fence;
+        # do not intercept it as a write-only or deletion-only receipt.
+        return None
+    value = text.strip().rstrip("。！!.")
+    if (not value or len(value) > 140 or
+            re.search(r"[。！？!?；;，,：:\n\r「」『』“”\"《》]", value) or
+            re.search(r"怎么办|怎么|如何|吗$|然后|接着|并且|顺便|同时|\band\b|\bthen\b", value, re.I)):
+        return None
+    if kind == "forget" and _STANDALONE_FORGET.fullmatch(value):
+        return _FORGET_RECEIPT
+    if kind == "no_store" and _STANDALONE_NO_STORE.fullmatch(value):
+        return _NO_STORE_RECEIPT
+    return None
+
+
+# Keep a truthful instruction for compound turns, where the user still needs
+# the ordinary model answer. That is not a deterministic execution receipt.
+def memory_control_context(text: str) -> str | None:
+    kind = memory_control_kind(text)
+    if (kind == "no_store" or memory_control_receipt(text) or
+            (kind == "forget" and re.search(
+                r"忘(?:掉|记)我|(?:删除|删掉|清空|清除|擦除|移除).{0,48}记忆|从(?:长期)?记忆|"
+                r"\bforget (?:that|this|my )|\b(?:delete|remove|clear) .{0,48}\bmemor(?:y|ies)\b",
+                text, re.I))):
+        return ("本轮的记忆写入控制仅关闭自动新增长期记忆；聊天不能执行或确认"
+                "已有记忆删除，不得声称已经删除、清空或永久忘记。若用户要求删除，"
+                "请说明仍未删除并指引设置中的长期记忆逐条确认；普通问答继续回答。"
+                "这也不是删除会话历史的操作。")
+    return None
+
+
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n\r]+")
 _NOTHING_BUT_NOISE = re.compile(
     r"[\s。．.，,、：:；;！!？?…·—~_\-「」『』“”\"‘’'()（）【】\[\]《》<>]+"
@@ -136,7 +213,7 @@ def classify(text: str) -> Signal | None:
     """这句话值不值得记。值得就返回 (kind, scope, 原文里的那一句)，否则 None。"""
     if not text or not text.strip():
         return None
-    if _NO_STORE.search(text) or _FORGET.search(text):
+    if memory_control_kind(text):
         return None
     for sentence in _SENTENCE_SPLIT.split(text):
         sentence = sentence.strip()

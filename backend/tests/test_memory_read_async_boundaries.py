@@ -21,6 +21,7 @@ from fastapi import HTTPException
 
 from app.core import stream_events as se, stream_runs
 from app.session.session_store import SessionStore
+from app.memory import signals
 from tests.test_memory_intent_truthfulness import _pipeline
 
 
@@ -46,7 +47,11 @@ def _http(owner, cursor=None):
 
 
 @pytest.mark.parametrize("terminal", ["completed", "cancelled"])
-def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, monkeypatch, terminal):
+@pytest.mark.parametrize("privacy_turn", [
+    OPT_OUT,
+    OPT_OUT + "。请删除全部记忆。解释一下光合作用",
+])
+def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, monkeypatch, terminal, privacy_turn):
     store = SessionStore(str(tmp_path / "sessions.json"))
     alice = SimpleNamespace(user_id="owner-a", role="user")
     bob = SimpleNamespace(user_id="owner-b", role="user")
@@ -90,7 +95,7 @@ def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, 
     def fake_events(model, messages, *, user_id, provider_id, cancel_event, **kwargs):
         seen.append((user_id, provider_id, deepcopy(messages)))
         yield se.content_frame("首段")
-        if messages[-1]["content"] == OPT_OUT:
+        if messages[-1]["content"] == privacy_turn:
             # Hold the admitted upstream while the HTTP reader disappears,
             # an independent owner sends a turn, and the original reader
             # resumes (or cancels). No wall-clock sleep or external request.
@@ -122,6 +127,7 @@ def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, 
     for node in functions:
         node.decorator_list = []
     scope = dict(threading=threading, sys=sys, json_module=json, stream_runs=stream_runs,
+                 memory_signals=signals,
                  stream_events=se, sessions_store=store, ChatPipeline=FakePipeline,
                  USE_PIPELINE=True, _current_chat_stream_version=None,
                  ChatRequest=object, Request=object, Principal=object, CurrentPrincipal=None,
@@ -152,7 +158,7 @@ def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, 
     endpoint = scope["stream_chat_endpoint"]
     stream_runs.clear_all_for_tests()
     try:
-        first = endpoint(_request(aid, OPT_OUT, "model-first"), _http(alice.user_id), alice)
+        first = endpoint(_request(aid, privacy_turn, "model-first"), _http(alice.user_id), alice)
         assert _payload(next(first.frames))["type"] == "start"
         first_content = _payload(next(first.frames))
         assert first_content["text"] == "首段"
@@ -186,6 +192,9 @@ def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, 
         assert len(admitted) == len(launched) == len(seen) == 2
         assert seen[0][:2] == ("owner-a", "model-first")
         assert "MEM:" not in seen[0][2][0]["content"] and "PREF:" not in seen[0][2][0]["content"]
+        if privacy_turn != OPT_OUT:
+            assert "不得声称已经删除" in seen[0][2][0]["content"]
+            assert "未自动检索或注入长期记忆和历史偏好" in seen[0][2][0]["content"]
         assert lookups == [("memory", "owner-b"), ("preference", "owner-b")]
         arows = store.get(aid, alice.user_id)["messages"]
         brows = store.get(bid, bob.user_id)["messages"]

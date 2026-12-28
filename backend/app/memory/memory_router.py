@@ -356,7 +356,8 @@ def delete_memories(req: DeleteMemoryRequest, principal: Principal = CurrentPrin
     deleted = safe_call(real_delete, fake_delete)
     return {
         "status": "success",
-        "message": f"已删除 {deleted} 条记忆",
+        "message": (f"已确认 {deleted} 条所选记忆不再存在" if deleted
+                    else "没有找到可删除的所选记忆；本次未确认删除任何记录"),
         "deleted_count": deleted
     }
 
