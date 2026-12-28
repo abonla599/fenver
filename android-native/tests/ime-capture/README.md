@@ -42,3 +42,55 @@ python3 tools/compare_android_frame_evidence.py ../ime-private/baseline/report.j
 ```
 
 包内 report.json 原字节保留，另含元数据、规范化记录及夹具。原始证据仅留本地。拒绝不兼容报告，不补齐样本。比较器仅判定可比性。回滚用 git revert 本次提交。
+
+## 补充键盘动作延迟（主机验收工具，尚无设备采集器）
+
+CPU 帧耗时与 overrun 不能直接回答「从点击输入框到键盘出现/动画结束等了多久」。
+保留原 fixture、pack 及 FrameTimingMetric 比较门禁不变；完成上述未来仪器化
+流程时，为每个原始 pack 独立保存一份观察 sidecar `timing.json`（不是 AndroidX
+原生字段）。**不从帧指标推算延迟、不补填样本。** 用
+[SystemClock.elapsedRealtimeNanos](https://developer.android.com/reference/android/os/SystemClock)
+记录设备内动作发出前和观测的单调时刻；不要用电脑墙钟、ADB 往返或截图时间。
+用 [Choreographer.FrameCallback](https://developer.android.com/reference/android/view/Choreographer.FrameCallback)
+的 `frameTimeNanos` 单独判断是否为连续的不同帧，不能把其时间基与动作时钟相减。
+观察 [WindowInsetsAnimation.Callback](https://developer.android.com/reference/android/view/WindowInsetsAnimation.Callback)
+中 IME 动画的真实起止及变化，不能仅按可见布尔值判定动画结束。
+
+Sidecar 顶层严格包含以下字段：
+- `schema_version:1`、`clock:"android.elapsedRealtimeNanos"`、`stable_frame_count:3`。
+- `capture_kind`、`target_package`、`fixture_sha256`、`app_commit`、`apk_sha256`
+  与该 pack 的 receipt 对齐；`benchmark_json_sha256` 是该 pack 原始 report.json 的摘要。
+- `rounds` 十轮，依次 warmup 1–5、measure 1–5。每轮仅 `phase`、`index`、
+  `ready_hidden`、`open_dispatch_ns`、`open_frames`、`ready_visible`、
+  `close_dispatch_ns`、`close_frames`。ready 是动作前最后实际观察帧；
+  dispatch 是仪器在设备内立即发起对应点击或返回动作前的 elapsedRealtimeNanos；
+  frames 是从该动作后的第一个帧开始、不跳过或复用的连续观测数组。
+- 每帧仅 `seq`（同一轮采集器递增帧序号，测量区内连续）、`at_ns`
+  （实际读取状态的 elapsedRealtimeNanos）、`frame_time_ns`（Choreographer 帧标识）、
+  `ime_visible`（实际可见）、`ime_bottom_px`（实际下内边距）、
+  `ime_animating`（IME 动画活动状态）、`composer_visible`、`same_dialog`
+  （固定合成会话仍是本轮目标）。应在真实 UI 帧观察中填充，不接受模拟截图数据
+  或预填成功。上述布尔值不是猜测。不要记录会话内容、账号或任何个人标识。
+
+ready_hidden 必须是未动画且下内边距为零的收起状态；ready_visible 必须是
+未动画且正下内边距的稳定展开状态（最后一个 open frame 或其后相同状态）。
+对展开和收起分别计算两项延迟：从对应动作发出至首次观测到目标可见状态
+（展开且正下内边距 / 收起且下内边距为零），以及至动画已结束、目标状态和相同
+内边距首次保持三个连续观测。
+两个动作各最多 5 秒；时钟倒退、帧序号跳跃/重复、错目标、缺轮、失焦离页、
+未稳定、超过第一组三稳定帧后仍追加数据均无比较结果。采集器应在测量区仅
+保留内存中的数值，轮次结束后落盘；时间戳观察本身可能有开销，尚须在专用测试 APK 中验证。
+
+```sh
+python3 -B android-native/tests/ime-capture/timing.py \
+  ../ime-private/baseline.zip ../ime-private/baseline-timing.json \
+  ../ime-private/candidate.zip ../ime-private/candidate-timing.json
+```
+
+命令不会修改输入、联网、连接设备、提取用户内容或生成观测数据。
+只在原帧证据合法且可比、sidecar 完整且绑定匹配时输出五个实测声明样本及其
+median/max 和候选-基线差；预热不计入结果。退出码 2 表示证据无效或不可比，
+没有延迟差值。五轮不用于估计高分位或统计显著性；首次观察/稳定延迟不是
+触控到屏幕物理呈现的时延，不是 FPS 或真实输入/音视频验收。所有报告
+`physical_acceptance_verified:false`，真实来源还须核对原设备、仪器及轨迹。
+目前仅合成主机数据回归验证；已有 pack 不需要迁移，该新 sidecar 缺失时不补零。

@@ -3067,6 +3067,7 @@ function renderMessages(historyRecovery = false, previousRows = null) {
     }
   }
   host.parentElement?.classList?.remove("native-home-active", "native-home-expanded");
+  if (typeof scheduledChatCards !== "undefined") scheduledChatCards?.reset?.();
   host.innerHTML = "";
   const inner = document.createElement("div");
   inner.className = "messages-inner";
@@ -4137,6 +4138,7 @@ function clearReplyDraft() {
   $("replyDraftText").textContent = "";
 }
 function resetMessageScope() {
+  if (typeof scheduledChatCards !== "undefined") scheduledChatCards?.reset?.();
   if (typeof resetComposerPrediction === "function") resetComposerPrediction();
   if (state.regeneration) releaseRegeneration(state.regeneration);
   messageViewEpoch += 1;

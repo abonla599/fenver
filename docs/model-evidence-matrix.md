@@ -59,3 +59,17 @@
 `pricing_comparable_groups` 给出相同声明地区、同一天、同证据种类、同币种的标准 token 价记录行索引组；不跨汇率或推算订阅费用。性能比较组还要求相同 metric、fixture/conditions 摘要。组内才可以比较原始数值，函数不做选择或自动排序。即使是操作者审阅记录，`real_model_verified` 和 `runtime_admission_authorized` 始终为 false。
 
 未来若要接入自动模型策略，服务端仍须独立校验当前用户、provider 授权、计费方、精确配置版本与模型身份；真实测评、能力完整性、采样验证、价格时效及实际调用费用须另外评审。这里不会选择 provider 或修改账本。移除本模块、文档和对应测试即可回滚。
+
+## 离线路由比较接口（不接入正式调用）
+
+`app.core.evidence_routing_adapter.simulate_evidence_routing` 将本矩阵与
+`auto_model_routing_policy.choose_automatic_route` 组合为一个纯函数验收入口。
+它不是服务端 API，也不读取 ProviderStore、凭据、账本、会话或调用记录。
+
+- 调用方显式提供 `AutoRouteRequest`（含独立审批的精确路线、实际归属、计费方及单次请求预算上限）和 `EvidenceComparison`（证据种类、地区、观测日、TTFT 场景及条件摘要）。仅比较这组身份、同一币种且未过期的快照。不可把不同日期、地区、测试场景或证据种类的数值混入同一次排序。
+- 每项 `RouteEvidenceBinding` 必须为已审核的当前配置，关联精确 provider ID、model ID、不含凭据的配置版本标识、owner、paid_by、地区、端点，以及独立审批的证据摘要。端点与 model ID 逐字匹配，不做别名、默认模型或其他端点回退。仅输入声称绑定有效并不证明该绑定可信。
+- 当前配置的有效上下文上限（已换算为 token）与证据上限取较小值；视觉/工具能力必须同时满足所需的当前配置或授权约束和测量证据。当前价格和已审核证据均须为明确、同币种、数值相等的两档标准 token 价格。未定价、价格不一致或受限计价不能参与比较；不推算缓存折扣、订阅价、免费期与实际账单。
+- 手动选择（包括显式 provider 或旧 model 字段）返回 `manual`，正在执行、重试或回放的请求不能重新排序。无符合项时返回 `blocked`，不自动选择默认服务。离线结果中的 `runtime_admission_authorized` 和 `real_model_verified` 始终为 false；被选中的路线仅是隔离的模拟排序结果。
+- 正式调用仍由现行服务端入口解析授权、`ProviderStore` 和 `provider_continuity` 校验执行身份，流式及非流式调用的真实 usage/receipt 记录真实计费信息。这里不消费凭据、创建调用或写账；估值不是 receipt，也不能用来续接已绑定任务。
+
+合成测试不需要任何真实模型、API key、请求额度或付费。删除本桥接模块及对应测试即可回退；现有矩阵和手动/自动策略原型未被改动。

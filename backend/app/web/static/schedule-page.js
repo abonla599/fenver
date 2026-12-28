@@ -574,7 +574,40 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
   const receiptMatches = (a,m) => notice(m) && a.automation_id === m.automation_id &&
     a.confirmation_delivery?.status === "published" && a.confirmation_delivery.message_ref === m.message_ref;
   const attempts = new Set();
-  let generation = 0, activeRead = null;
+  let generation = 0, activeRead = null, activeView = null;
+
+  const sameRoute = (a,b) => !!a && !!b &&
+    ["origin","owner","sid","epoch","authGen"].every(k=>a[k]===b[k]);
+  const rowStamp = m => JSON.stringify([m.role,m.message_ref,m.message_id,m.created_at,
+    m.task_result_id,m.automation_id,m.automation_event_id]);
+  const proposalStamp = p => JSON.stringify([signature(p),p.assistant_message_id,p.expires_at,
+    p.status,p.automation_id ?? null]);
+  const detailStamp = a => JSON.stringify([signature(a),a.status,a.next_run_at ?? null,
+    a.confirmation_delivery?.status,a.confirmation_delivery?.message_ref]);
+  const viewCurrent = v => activeView === v && v.inner.isConnected && scopeCurrent(v.scope,v.rows);
+  function retireEntry(entry) {
+    entry.live = false;
+    entry.card?.remove();
+  }
+  function clearCards(view) {
+    for (const entry of view.cards.values()) retireEntry(entry);
+    view.cards.clear();
+  }
+  function reset() {
+    generation++;
+    activeRead?.abort(); activeRead = null;
+    if (activeView) clearCards(activeView);
+    activeView = null;
+  }
+  function cardCurrent(view,entry) {
+    const m = entry.message;
+    return entry.live && viewCurrent(view) && entry.row.isConnected &&
+      view.rows[entry.index] === m &&
+      view.inner.querySelector('.msg[data-index="'+entry.index+'"]') === entry.row &&
+      rowStamp(m) === entry.anchor &&
+      (ordinary(m) || notice(m)) && unique(view.rows,"message_ref",m.message_ref) &&
+      unique(view.rows,"message_id",m.message_id);
+  }
 
   function el(tag, css, value) {
     const node = make(tag);
@@ -636,7 +669,7 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
       if (current() && content.isConnected) content.textContent = "计划详情未能核对，请重新打开会话。";
     }
   }
-  function proposalCard(row, p, scope, current) {
+  function proposalCard(row, p, scope, current, verifiedReceipt) {
     const card = appendCard(row,(p.kind === "reminder" ? "提醒" : "搜索监控") + " · " + p.title);
     addSummary(card,p);
     const status = el("div","approval-summary",{
@@ -648,11 +681,12 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
       if (!current() || !card.isConnected) return;
       actions.textContent = ""; void detail(card,scope,id,row,current);
     }));
-    if (p.status === "confirmed") {detailButton(p.automation_id);return;}
-    if (p.status !== "pending") return;
+    if (p.status === "confirmed") {detailButton(p.automation_id);return card;}
+    if (p.status !== "pending") return card;
     const key = JSON.stringify([scope.origin,scope.owner,scope.sid,p.proposal_id]);
+    let decided = false;
     const choose = async decision => {
-      if (!current() || !card.isConnected || attempts.has(key)) return;
+      if (decided || !current() || !card.isConnected || attempts.has(key)) return;
       attempts.add(key); allow.disabled = reject.disabled = true;
       status.textContent = "正在核对…";
       try {
@@ -673,11 +707,14 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
         if (!receipt || receipt.proposal_id !== p.proposal_id || typeof receipt.replayed !== "boolean" ||
             receipt.status !== (allowed ? "confirmed" : "rejected") ||
             (allowed ? !uuid5(receipt.automation_id) : receipt.automation_id != null)) throw Error("unknown receipt");
+        decided = true;
+        verifiedReceipt(receipt);
         status.textContent = allowed ? "已确认创建，送达状态见任务详情" : "已拒绝";
         actions.textContent = "";
         if (allowed) detailButton(receipt.automation_id);
       } catch (_) {
         if (current() && card.isConnected) {
+          decided = true;
           status.textContent = "确认结果未核对，请重新打开会话查看；没有自动重试。";
           actions.textContent = "";
         }
@@ -687,16 +724,38 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
     const allow = button("确认创建",() => {void choose("allow");},true);
     allow.disabled = reject.disabled = attempts.has(key);
     actions.appendChild(reject); actions.appendChild(allow);
+    return card;
+  }
+
+  function noticeCard(row,m,scope,current) {
+    const card = appendCard(row,"定时计划");
+    const actions = el("div","approval-actions");card.appendChild(actions);
+    actions.appendChild(button("查看定时任务",() => {
+      if (!current() || !card.isConnected) return;
+      actions.textContent = "";void detail(card,scope,m.automation_id,row,current,m);
+    }));
+    return card;
   }
 
   async function refresh(inner, scope, rows) {
-    const read = ++generation;
     activeRead?.abort(); activeRead = null;
-    const current = () => read === generation && inner.isConnected && scopeCurrent(scope,rows);
-    if (!scope?.owner || !ref(scope.sid) || !current()) return;
+    if (!scope?.owner || !ref(scope.sid) || !inner.isConnected || !scopeCurrent(scope,rows)) {
+      reset(); return;
+    }
+    // Idle reconciliation appends canonical rows to the same inner and
+    // keeps old message objects/DOM. Retain their scoped live card instead
+    // of leaving a dead button and adding another copy on every poll.
+    const retained = activeView && activeView.inner === inner && sameRoute(activeView.scope,scope) &&
+      activeView.rows.length <= rows.length && activeView.rows.every((m,i)=>rows[i]===m);
+    if (!retained) {
+      reset();
+      activeView = { inner,scope,rows,cards:new Map() };
+    } else { activeView.scope=scope; activeView.rows=rows; }
+    const read = ++generation, view = activeView;
+    const current = () => read === generation && viewCurrent(view);
     const candidates = rows.map((m,i)=>({m,i})).filter(({m}) => (ordinary(m)||notice(m)) &&
       unique(rows,"message_ref",m.message_ref) && unique(rows,"message_id",m.message_id));
-    if (!candidates.length) return;
+    if (!candidates.length) { clearCards(view); return; }
     const ctrl = new AbortController(); activeRead = ctrl;
     try {
       const [props, automations] = await Promise.all([
@@ -706,27 +765,56 @@ function createScheduledChatCards({ API, scopeCurrent, make = tag => document.cr
       if (!current()) return;
       const found = Array.isArray(props?.proposals) ? props.proposals : [];
       const list = Array.isArray(automations?.automations) ? automations.automations : [];
+      const seen = new Set();
+      function upsert(key,stamp,row,m,i,render,pending=false) {
+        seen.add(key);
+        const old = view.cards.get(key), anchor = rowStamp(m);
+        const reusable = old && old.anchor === anchor && old.row === row &&
+          old.card.isConnected && cardCurrent(view,old);
+        // A list read may have begun before an exact durable confirmation
+        // arrived. Never reopen that same authorization from its old pending
+        // snapshot; a contradictory changed pending spec is not actionable.
+        if (pending && old?.verifiedFrom) {
+          if (reusable && old.verifiedFrom === stamp) return;
+          retireEntry(old); return;
+        }
+        if (reusable && old.stamp === stamp) return;
+        if (old) retireEntry(old);
+        const entry = {live:true,stamp,anchor,row,message:m,index:i,card:null};
+        const cardLease = () => cardCurrent(view,entry);
+        view.cards.set(key,entry);
+        entry.card = render(cardLease,entry);
+      }
       for (const {m,i} of candidates) {
         const row = inner.querySelector('.msg[data-index="'+i+'"]');
         if (!row || !row.isConnected || !current()) continue;
         if (ordinary(m)) {
           for (const p of found) {
-            if (validProposal(p,scope.sid) && p.assistant_message_id === m.message_id
-                && unique(found,"proposal_id",p.proposal_id)) proposalCard(row,p,scope,current);
+            if (validProposal(p,scope.sid) && p.assistant_message_id === m.message_id &&
+                unique(found,"proposal_id",p.proposal_id)) {
+              const key = JSON.stringify(["proposal",m.message_ref,p.proposal_id]);
+              upsert(key,proposalStamp(p),row,m,i,(lease,entry)=>proposalCard(row,p,scope,lease,receipt=>{
+                // The exact receipt was validated by choose. Preserve its
+                // live card/detail when the success notice arrives later.
+                entry.verifiedFrom=entry.stamp;
+                entry.stamp=proposalStamp({...p,status:receipt.status,automation_id:receipt.automation_id});
+              }),p.status==="pending");
+            }
           }
         } else if (notice(m) && unique(list,"automation_id",m.automation_id)) {
           const a = list.find(a=>a?.automation_id === m.automation_id);
           if (!validDetail(a,scope.sid,m.automation_id) || !receiptMatches(a,m)) continue;
-          const card = appendCard(row,"定时计划");
-          const actions = el("div","approval-actions");card.appendChild(actions);
-          actions.appendChild(button("查看定时任务",() => {
-            if (!current() || !card.isConnected) return;
-            actions.textContent = "";void detail(card,scope,m.automation_id,row,current,m);
-          }));
+          const key = JSON.stringify(["notice",m.message_ref,a.automation_id]);
+          upsert(key,detailStamp(a),row,m,i,lease=>noticeCard(row,m,scope,lease));
         }
       }
-    } catch (_) { /* Absent/stale endpoint: do not invent a card or expose another account. */ }
-    finally { if (activeRead === ctrl) activeRead = null; }
+      for (const [key,entry] of view.cards) {
+        if (!seen.has(key)) { retireEntry(entry); view.cards.delete(key); }
+      }
+    } catch (_) {
+      // No apparently usable authorization remains after a failed read.
+      if (current()) clearCards(view);
+    } finally { if (activeRead === ctrl) activeRead = null; }
   }
-  return Object.freeze({ refresh });
+  return Object.freeze({ refresh, reset });
 }
