@@ -44,8 +44,8 @@ def test_pill_shell_invariants_not_regressed():
 def test_version_bumped_and_release_notes_brief():
     gradle = _read(BUILD)
     # Verify the current installer version.
-    assert "versionCode 84" in gradle and 'versionName "0.44.0"' in gradle, \
-        "gradle 那一格漂了：这一版应是 84 / 0.44.0，且必须与 docs/releases/v0.44.0.md 同时存在"
+    assert "versionCode 85" in gradle and 'versionName "0.45.0"' in gradle, \
+        "gradle 那一格漂了：这一版应是 85 / 0.45.0，且必须与 docs/releases/v0.45.0.md 同时存在"
     doc = _read(RELEASE_DOC)
     allowed = {"修复了什么", "优化了什么", "新增了什么"}
     heads = re.findall(r"^##\s*(.+?)\s*$", doc, flags=re.M)
