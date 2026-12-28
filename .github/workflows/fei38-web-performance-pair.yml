@@ -1,0 +1,76 @@
+name: FEI-38 synthetic Web performance pair
+
+# One independently reviewed QA branch only. This is not release CI or
+# physical-device evidence; normal push / PR jobs are unmodified.
+'on':
+  push:
+    branches:
+      - qa/fei38-web-perf-29cb2d7-20261229
+    paths:
+      - '.github/workflows/fei38-web-performance-pair.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-pair:
+    if: github.event_name == 'push' && github.repository == 'abonla599/fenver' && github.event.repository.private == false && github.ref == 'refs/heads/qa/fei38-web-perf-29cb2d7-20261229'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: control
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: baseline
+          ref: 85ebf45889bf0c5063fa99b1e50e8c2e60f1b73b
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          ref: 29cb2d7db76ceda70dc40b0a824a18383f43c51a
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Prepare standard hosted Chromium (test-only)
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/fei38-browser
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C control rev-parse HEAD)" = "$GITHUB_SHA"
+          python -m pip install --only-binary=:all: --no-deps \
+            playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5 typing-extensions==4.15.0
+          python -m playwright install --with-deps --no-shell chromium
+          mkdir "$RUNNER_TEMP/fei38-bin" "$RUNNER_TEMP/fei38-home" "$RUNNER_TEMP/fei38-tmp" "$RUNNER_TEMP/fei38-evidence"
+          chrome="$(python -c 'from playwright.sync_api import sync_playwright; p=sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          test -x "$chrome"
+          ln -s "$chrome" "$RUNNER_TEMP/fei38-bin/chromium"
+      - name: Verify fixture tool and capture five alternating pairs (loopback only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Keep install/network setup outside the capture. The disposable
+          # hosted runner already supports this isolation in the IME QA job.
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            cd "$9/control"
+            exec runuser -u "$1" -- env -i \
+              HOME="$2/fei38-home" TMPDIR="$2/fei38-tmp" RUNNER_TEMP="$2" PATH="$3" \
+              PLAYWRIGHT_BROWSERS_PATH="$2/fei38-browser" CI=true RUNNER_ENVIRONMENT=github-hosted \
+              GITHUB_REF="$4" HOST_NETNS="$5" CONTROL_SHA="$6" \
+              HOST_IMAGE_OS="$7" HOST_IMAGE_VERSION="$8" \
+              python -I tools/chat_perf/run_hosted_pair.py "$9/baseline" "$9/candidate" "$2/fei38-evidence"
+          ' _ "$(id -un)" "$RUNNER_TEMP" "$RUNNER_TEMP/fei38-bin:$(dirname "$(command -v python)"):/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$GITHUB_REF" "$(readlink /proc/self/ns/net)" "$GITHUB_SHA" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$GITHUB_WORKSPACE"
+      - name: Retain bounded synthetic evidence only
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fei38-synthetic-web-pair
+          path: ${{ runner.temp }}/fei38-evidence/
+          retention-days: 1
+          if-no-files-found: warn
