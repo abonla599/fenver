@@ -100,6 +100,34 @@ def test_ime_selection_escape_blur_and_route_fail_closed(tmp_path):
     """)
 
 
+def test_escape_from_focused_completion_restores_draft_focus_without_input(tmp_path):
+    run_node(tmp_path, r"""
+    // A browser removes focus from a hidden focused button. Model that DOM
+    // behavior so a disappearing completion cannot leave keyboard focus lost.
+    const body={};let hidden=hint.hidden,focusCalls=0;
+    Object.defineProperty(hint,"hidden",{get(){return hidden},set(value){
+      hidden=value;if(value&&document.activeElement===hint)document.activeElement=body;
+    }});
+    input.focus=()=>{focusCalls++;document.activeElement=input;};
+    setDraft("帮我制定");assert(!hint.hidden);document.activeElement=hint;
+    const esc=key("Escape");assert(handleComposerPredictionKey(esc));
+    assert(esc.prevented&&esc.stopped);expectHidden();
+    assert.equal(document.activeElement,input);assert.equal(focusCalls,1);
+    assert.equal(input.value,"帮我制定");assert.equal(input.selectionStart,4);
+    assert.equal(input.selectionEnd,4);assert.equal(input.events.length,0);
+    refreshComposerPrediction();expectHidden();
+    setDraft("帮我制");assert(!hint.hidden);
+    assert(handleComposerPredictionKey(key("Escape")));expectHidden();
+    assert.equal(focusCalls,1,"Escape in the editor must not move focus");
+    // A retired proposal must not pull focus back into a different route.
+    setDraft("帮我制定");assert(!hint.hidden);document.activeElement=hint;
+    scope={...scope,sid:"new-session",epoch:scope.epoch+1};
+    const stale=key("Escape");assert(!handleComposerPredictionKey(stale));
+    assert(!stale.prevented);expectHidden();assert.equal(document.activeElement,body);
+    assert.equal(focusCalls,1);assert.equal(input.events.length,0);
+    """)
+
+
 def test_context_only_from_verified_local_turn_and_busy_guards(tmp_path):
     run_node(tmp_path, r"""
     state.messages=[{role:"user",content:"PRIVATE_USER_MESSAGE"},
@@ -241,6 +269,21 @@ def check_real_composer_prediction(page, width, expect, writes):
     expect(input_box).to_have_value("帮我制定")
     input_box.fill("帮我制")
     expect(proposal).to_be_visible()
+    if width > 860:
+        # The button itself is keyboard/assistive-technology focusable. Escape
+        # dismisses without accepting and keeps typing in the same editor.
+        proposal.focus()
+        expect(proposal).to_be_focused()
+        proposal.press("Escape")
+        expect(proposal).to_be_hidden()
+        expect(input_box).to_be_focused()
+        expect(input_box).to_have_value("帮我制")
+        assert input_box.evaluate("el=>el.selectionStart===el.value.length&&el.selectionEnd===el.value.length")
+        assert writes == before
+        input_box.fill("帮我制定")
+        expect(proposal).to_be_visible()
+        input_box.fill("帮我制")
+        expect(proposal).to_be_visible()
     # Competing model menu must take focus/Escape; it cannot accept the draft.
     page.locator("#modelChip").click()
     expect(page.locator("#modelMenu")).to_be_visible()

@@ -3462,6 +3462,8 @@ function handleComposerPredictionKey(e) {
     if (!next || next.key !== composerPrediction.key || next.prefix !== composerPrediction.prefix ||
         next.suffix !== composerPrediction.suffix || next.turn !== composerPrediction.turn) { hideComposerPrediction(); return false; }
     composerPredictionDismissed = {key:next.key,prefix:next.prefix};
+    // Restore the editor before hiding a keyboard-focused completion.
+    if (document.activeElement === $("composerCompletion")) $("input").focus({preventScroll:true});
     hideComposerPrediction();
   } else return false;
   e.preventDefault();
