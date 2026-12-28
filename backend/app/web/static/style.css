@@ -1773,7 +1773,9 @@ a.set-mini { text-decoration: none; }
     color: var(--fv-text-2); font-size: 14px; line-height: 20px;
   }
   .app .model-chip .chip-caret { width: 18px; height: 18px; flex: none; opacity: 1; }
-  .app .model-chip:hover, .app .model-chip.open { background: var(--fv-surface-2); color: var(--fv-text); }
+  /* A touch browser can retain :hover after a tap; keep the closed header flat. */
+  .app .model-chip:hover { background: transparent; color: var(--fv-text); }
+  .app .model-chip.open { background: var(--fv-surface-2); color: var(--fv-text); }
   .app #openSidebar, .app #closeSidebar, .app #topAvatarBtn {
     width: 48px; height: 48px; min-width: 48px; min-height: 48px;
     flex: none; padding: 0; display: inline-flex; align-items: center; justify-content: center;

@@ -31,7 +31,7 @@ const input={value:"",selectionStart:0,selectionEnd:0,disabled:false,readOnly:fa
   setRangeText(s,start,end){assert.equal(start,this.value.length);assert.equal(end,start);
     this.value+=s;this.selectionStart=this.selectionEnd=this.value.length;},
   dispatchEvent(e){this.events.push(e);refreshComposerPrediction();}};
-const hint={hidden:true,isConnected:true,getClientRects(){return this.hidden?[]:[{}]},
+const hint={hidden:true,isConnected:true,listeners:{},addEventListener(name,listener,options){this.listeners[name]={listener,options}},getClientRects(){return this.hidden?[]:[{}]},
  getBoundingClientRect(){return {width:100,height:32,left:0,right:100,top:50,bottom:82}},
  setAttribute(k,v){this[k]=v},removeAttribute(k){delete this[k]}};
 const tail={textContent:""};
@@ -39,7 +39,8 @@ let menuHidden=true, layerDepth=0, openMessageMenu=null;
 const menu={classList:{contains:()=>menuHidden}};
 const Layers={depth:()=>layerDepth};
 const $=n=>({input,composerCompletion:hint,composerCompletionTail:tail,settings:menu,attachMenu:menu,modelMenu:menu}[n]||null);
-const document={activeElement:input,visibilityState:"visible"};
+const document={activeElement:input,visibilityState:"visible",elementFromPoint:()=>hint};
+hint.contains=x=>x===hint||x===tail;
 const window={innerWidth:1024,innerHeight:768};
 const getComputedStyle=()=>({visibility:"visible"});
 const setDraft=(value,start=value.length,end=start)=>{input.value=value;input.selectionStart=start;input.selectionEnd=end;refreshComposerPrediction()};
@@ -135,6 +136,7 @@ def test_source_wires_exact_composer_and_safe_dom():
     assert 'composerCompletion" class="composer-completion" hidden' in HTML
     assert 'id="input"' in HTML
     assert 'handleComposerPredictionKey(e)' in JS
+    assert 'bindComposerPredictionActivation(completion);' in JS
     assert 'input.addEventListener("compositionstart"' in JS
     assert 'input.addEventListener("compositionend"' in JS
     assert 'typeof refreshComposerPrediction === "function"' in JS
@@ -162,6 +164,53 @@ def test_stale_pointer_dismissal_and_unrelated_description(tmp_path):
     setDraft("帮我制定");assert(!hint.hidden);
     hint.getBoundingClientRect=()=>({width:100,height:32,left:0,right:100,top:1000,bottom:1032});
     const tab=key("Tab");assert(!handleComposerPredictionKey(tab));assert(!tab.prevented);
+    """)
+
+
+def test_touch_activation_uses_same_visible_lease_and_cancels_unsafe_gestures(tmp_path):
+    # Test the real bound event listeners, not a replacement implementation.
+    run_node(tmp_path, r"""
+    bindComposerPredictionActivation(hint);
+    const touch=(identifier=7,clientX=40,clientY=64)=>({identifier,clientX,clientY});
+    const event=(type,touches,changedTouches=touches)=>({
+        type,touches,changedTouches,cancelable:true,preventDefault(){this.prevented=true}
+    });
+    const emit=(name,e)=>{const bound=hint.listeners[name];assert(bound,name);
+      bound.listener(e); return e};
+    const start=(t=touch())=>emit("touchstart",event("touchstart",[t]));
+    const end=(t=touch())=>emit("touchend",event("touchend",[],[t]));
+    const check=()=>assert.equal(input.value,"帮我制定");
+    assert.equal(hint.listeners.touchstart.options.passive,false);
+    assert.equal(hint.listeners.touchend.options.passive,false);
+    setDraft("帮我制定");assert(!hint.hidden);
+    assert(start().prevented);
+    assert(end().prevented);
+    assert.equal(input.value,"帮我制定一个轻松的学习计划");
+    assert.equal(input.events.length,1);expectHidden();
+    // A synthesized click after touch acceptance is harmless.
+    emit("click",{detail:1});assert.equal(input.events.length,1);
+    // Move/cancel, changed touch identifier, outside release, multi-touch.
+    setDraft("帮我制定");start();emit("touchmove",event("touchmove",[touch(7,65,64)]));end();check();
+    start();emit("touchcancel",event("touchcancel",[]));end();check();
+    start();end(touch(8));check();
+    start();document.elementFromPoint=()=>({});end();check();document.elementFromPoint=()=>hint;
+    start();emit("touchstart",event("touchstart",[touch(),touch(8)]));end();check();
+    // Route, draft, IME, overlays, and loss of focus still invalidate the lease.
+    start();scope={...scope,sid:"s-b",epoch:2};end();check();refreshComposerPrediction();
+    start();setDraft("帮我制");end();assert.equal(input.value,"帮我制");
+    setDraft("帮我制定");start();input.selectionStart=0;end();check();
+    setDraft("帮我制定");start();composerPredictionComposing=true;end();check();
+    composerPredictionComposing=false;refreshComposerPrediction();
+    start();layerDepth=1;end();check();layerDepth=0;refreshComposerPrediction();
+    start();document.activeElement={};end();check();
+    document.activeElement=input;refreshComposerPrediction();
+    // Keyboard and explicit mouse click still use their own separate leases.
+    emit("pointerdown",{button:0,pointerType:"mouse",preventDefault(){}});
+    emit("click",{detail:1});assert.equal(input.value,"帮我制定一个轻松的学习计划");
+    assert.equal(input.events.length,2);
+    setDraft("帮我制定");document.activeElement=hint;
+    emit("click",{detail:0});assert.equal(input.value,"帮我制定一个轻松的学习计划");
+    assert.equal(document.activeElement,input);assert.equal(input.events.length,3);
     """)
 
 
@@ -206,11 +255,31 @@ def check_real_composer_prediction(page, width, expect, writes):
         expect(proposal.locator("kbd")).to_be_hidden()
         expect(proposal.locator(".composer-completion-tap")).to_be_visible()
         assert proposal.bounding_box()["height"] >= 44
+        # Capture only event types/focus state (no message text or user data).
+        # The hosted WebKit regression previously failed after a real tap,
+        # with the proposal still visible. This trace diagnoses any recurrence.
+        page.evaluate("""() => {
+          window.__completionEvents = [];
+          for (const name of ['touchstart','touchmove','touchend','touchcancel',
+             'pointerdown','pointerup','pointercancel','mousedown','mouseup','click','blur','focusin']) {
+            for (const capture of [true,false])
+              document.addEventListener(name,e=>{
+                if (e.target.closest?.('#composerCompletion,#input'))
+                  window.__completionEvents.push([name,capture ? 'capture' : 'bubble',
+                    e.target.id, document.activeElement?.id, e.defaultPrevented]);
+              },capture);
+          }
+        }""")
         proposal.tap()
     else:
         expect(proposal.locator("kbd")).to_be_visible()
         input_box.press("Tab")
-    expect(input_box).to_have_value("帮我制定一个轻松的学习计划")
+    try:
+        expect(input_box).to_have_value("帮我制定一个轻松的学习计划")
+    except AssertionError as exc:
+        if width <= 860:
+            raise AssertionError(f"{exc}\nCompletion event trace: {page.evaluate('window.__completionEvents')}") from exc
+        raise
     expect(input_box).to_be_focused()
     expect(proposal).to_be_hidden()
     expect(page.locator("#sendBtn")).to_be_enabled()
