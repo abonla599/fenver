@@ -228,3 +228,28 @@ def test_compose_view_probe_with_exact_marker_and_draft(host):
     row = host["journey"](set(), draft)
     assert row["states"] == ["composer:hidden", "composer:visible", "composer:visible", "composer:hidden"]
     assert row["text_lengths"] == [0, 0, 6, 6]
+
+
+@pytest.mark.parametrize("clazz,accept", [("android.view.View", True), ("android.widget.EditText", False)])
+def test_focus_from_compose_gated_marker_not_unfocused_editable(host, clazz, accept):
+    raw = xml(host, "visible").replace("android.widget.EditText", clazz).replace('focused="true"', 'focused="false"')
+    host["shell"] = Mock(return_value=raw)
+    session = "deadbeef-1234-4123-abcd-0123456789ab"
+    if accept:
+        assert host["observe"]("visible", "", session)[1] == "composer:visible"
+    else:
+        with pytest.raises(ValueError, match="lost focus"):
+            host["observe"]("visible", "", session)
+
+
+@pytest.mark.parametrize("mutation", [
+    ('focused = it.isFocused', 'focused = true'),
+    ('if (focused) started = true', 'if (focused) started = false'),
+    ('if (atEnd && (focused || (!started && probe.state == "hidden")))', 'if (true)'),
+])
+def test_probe_focus_contract_rejects_fixture_drift(host, mutation):
+    raw = host["PROBE_SOURCE"].read_text()
+    assert host["probe_focus_contract"](raw)
+    assert mutation[0] in raw
+    with pytest.raises(ValueError, match="focus probe source changed"):
+        host["probe_focus_contract"](raw.replace(*mutation))

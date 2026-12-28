@@ -106,7 +106,35 @@ def identity(expected, actual, signer, cert, data, permissions):
     check(permissions <= allowed, "unexpected permissions")
 
 
+def probe_focus_contract(source):
+    # In this isolated fixture the marker exists while Compose focus is
+    # active, or only before the first-ever focus while the IME is hidden.
+    # A visible marker in an observed session therefore attests actual
+    # onFocusChanged state, even if the generic accessibility View is not
+    # marked input-focused. Keep the source binding fail-closed.
+    gate = """.onFocusChanged {
+                        focused = it.isFocused
+                        if (focused) started = true
+                    }
+                    .semantics {
+                        if (atEnd && (focused || (!started && probe.state == "hidden"))) {
+                            contentDescription = "$HASH/$session/composer:${probe.state}"
+                        }
+                    }"""
+    check(source.count(gate) == 1 and source.count("focused =") == 1
+          and source.count("started =") == 1 and source.count("contentDescription =") == 1
+          and source.count("private val session = UUID.randomUUID().toString()") == 1,
+          "focus probe source changed")
+    return digest(gate.encode())
+
+
+PROBE_SOURCE = Path("android-native/ime-benchmark/target/src/main/java/OfflineActivity.kt")
+
+
 def audit(work):
+    focus_gate = probe_focus_contract(PROBE_SOURCE.read_text())
+    check(probe_focus_contract((work / PROBE_SOURCE).read_text()) == focus_gate,
+          "draft focus probe differs")
     cert = digest((work / "debug.der").read_bytes())
     hashes = {}
     for name, package in (("driver", DRIVER), ("target", TARGET), ("draft", TARGET)):
@@ -137,7 +165,7 @@ def audit(work):
         hashes[name] = digest(apk.read_bytes())
     check(len(set(hashes.values())) == 3, "duplicate APK")
     return dict(apk_sha256=hashes, debug_cert_sha256=cert, fixture_sha256=HASH,
-                target_package=TARGET, driver_package=DRIVER,
+                target_package=TARGET, driver_package=DRIVER, focus_probe_sha256=focus_gate,
                 commit=cmd("git", "rev-parse", "HEAD"), tree=cmd("git", "rev-parse", "HEAD^{tree}"))
 
 
@@ -225,7 +253,11 @@ def observe(expected, draft, session=None):
             r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", "")).groups())
         check(right > left and bottom > top, "empty composer")
         if state == "composer:" + expected and node.get("text") == draft:
-            check(session is None or node.get("focused") == "true", "lost focus")
+            if session is not None and node.get("focused") != "true":
+                check(clazz == "android.view.View", "lost focus")
+                probe_focus_contract(PROBE_SOURCE.read_text())
+                # same-session, visible then hidden marker can only be emitted
+                # by the source-bound actual Compose onFocusChanged gate.
             check(time.monotonic() <= deadline, "late observation")
             return current, state, str((left + right)//2), str((top + bottom)//2), node.get("text")
     raise ValueError("missing IME or draft observation")
