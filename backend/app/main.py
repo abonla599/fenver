@@ -179,7 +179,6 @@ async def lifespan(app: FastAPI):
 
 # 记忆模块路由（包含完整的 /v1/memory/* 端点）
 from app.memory.memory_router import router as memory_router
-from app.memory import signals as memory_signals
 
 # 身份端点：邀请码注册 + 管理面。哪个端点免凭据由 authz.PUBLIC_PATHS 说了算，
 # 这里只负责挂载，不在此处再判一遍凭据。
@@ -900,7 +899,12 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         raise HTTPException(status_code=400, detail=hide_paths(str(e)))
 
     ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, quote)
-    local_receipt = memory_signals.memory_control_receipt(user_text) if ordinary_plain_input else None
+    from app.memory import feedback
+    local_receipt, check_feedback = (None, False)
+    if ordinary_plain_input:
+        local_receipt, check_feedback = feedback.for_turn(
+            user_text, request.session_id, principal.user_id,
+            sessions_store if request.session_id else None)
     ordinary_plain_input = ordinary_plain_input and local_receipt is None
     message_id = str(uuid.uuid4())
     try:
@@ -932,6 +936,9 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         reason = _fail_reason(e)
         print(f"模型调用失败: {reason}", file=sys.stderr, flush=True)
         raise HTTPException(status_code=502, detail=f"模型调用失败：{reason}")
+
+    if check_feedback:
+        reply = feedback.correct(reply)
 
     # 落盘前先压一次：客户端把整份过程原样回写时不该绕过预算。
     # compact_trace 产出的就是纯 JSON 安全字典，不必再 json 兜一圈。
@@ -1285,6 +1292,9 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                                             **({"plain_replay_guard": run._replacement_plain_guard}
                                                if getattr(run, "_replacement_plain_guard", None) is not None
                                                else {})))   # 档位序号（12B）
+            if getattr(run, "_check_memory_feedback", False):
+                from app.memory.feedback import corrected_frames
+                model_frames = corrected_frames(model_frames)
             for frame in model_frames:
                 if frame.get("type") == se.FRAME_CONTENT:
                     full_text += frame.get("text") or ""
@@ -1452,8 +1462,13 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     # 流式此前直接调 stream_chat、绕过 pipeline，因此既没注入记忆与偏好，
     # 也不会把本轮对话写回记忆。这里复用同一个 pipeline 实例补齐两者。
     used_memory_ids = []
-    local_receipt = (memory_signals.memory_control_receipt(user_text)
-                     if _ordinary_plain_user_input(messages, user_text, quote) else None)
+    ordinary_plain_input = _ordinary_plain_user_input(messages, user_text, quote)
+    from app.memory import feedback
+    local_receipt, check_feedback = (None, False)
+    if ordinary_plain_input:
+        local_receipt, check_feedback = feedback.for_turn(
+            user_text, request.session_id, principal.user_id,
+            sessions_store if request.session_id else None)
     pipe = ChatPipeline(user_id=principal.user_id) if USE_PIPELINE and local_receipt is None else None
     if pipe is not None and messages:
         try:
@@ -1468,6 +1483,8 @@ def stream_chat_endpoint(request: ChatRequest, http: Request,
     run.reply_to = quote
     if local_receipt is not None:
         run._memory_control_receipt = local_receipt
+    elif check_feedback:
+        run._check_memory_feedback = True
     launch_stream_run(run, provider, _with_reply_context(messages, quote), user_text, principal, pipe,
                       used_memory_ids, thinking_index=thinking_index)
     return StreamingResponse(stream_runs.sse_frames(run, 0),

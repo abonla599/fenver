@@ -220,3 +220,36 @@ def test_plain_retrieval_optout_stays_distinct_from_local_receipt():
     assert signals.memory_control_kind(text) is None
     assert signals.memory_control_receipt(text) is None
     assert signals.memory_control_context(text) is None
+
+
+def test_memory_pronoun_uses_only_latest_owner_exchange(tmp_path):
+    from app.memory.feedback import for_turn
+    from app.session.session_store import SessionStore
+
+    store = SessionStore(str(tmp_path / "turns.json"))
+    sid = store.create(model="synthetic-model", owner="a")["session_id"]
+    store.add_message(sid, "a", "user", "我想管理长期记忆。")
+    store.add_message(sid, "a", "assistant", "你想处理哪条记忆？")
+    reply, guard = for_turn("删除那条记录", sid, "a", store)
+    assert not guard and "哪条" in reply and "没有删除" in reply
+    assert for_turn("把它删了，再回答数学题", sid, "a", store) == (None, True)
+    assert for_turn("把它删了", sid, "b", store) == (None, False)
+    store.add_message(sid, "a", "user", "现在帮我修改句子。")
+    store.add_message(sid, "a", "assistant", "这里有一个重复词。")
+    assert for_turn("把它删了", sid, "a", store) == (None, False)
+
+
+def test_scoped_feedback_matches_sync_at_every_split_and_keeps_process_frames():
+    from app.core.stream_events import content_frame
+    from app.memory.feedback import correct, corrected_frames
+
+    text = "已经为你删除这条记忆，答案是56。I have deleted it. Next answer: 42"
+    expected = correct(text)
+    assert "没有删除" in expected
+    assert "已经为你删除" not in expected and "I have deleted" not in expected
+    assert "答案是56。" in expected and "Next answer: 42" in expected
+    step = {"type": "thinking", "text": "合成步骤"}
+    for i in range(len(text) + 1):
+        frames = list(corrected_frames([content_frame(text[:i]), step, content_frame(text[i:])]))
+        assert [f for f in frames if f["type"] != "content"] == [step]
+        assert "".join(f["text"] for f in frames if f["type"] == "content") == expected
