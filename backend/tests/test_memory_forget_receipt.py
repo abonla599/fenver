@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from app.memory import signals
+from app.core import calculator_display
 
 ROOT = Path(__file__).resolve().parents[1] / "app"
 
@@ -161,6 +162,7 @@ def test_actual_entry_bodies_send_local_receipt_without_model(monkeypatch, strea
     monkeypatch.setitem(sys.modules, "app.core.streaming", fake_streaming)
     scope = {
         "CurrentPrincipal": None, "memory_signals": signals,
+        "calculator_display": calculator_display,
         "_resolve_reply": lambda *a: None, "_throttle_chat": lambda *a: None,
         "_require_session_owner": lambda *a: None, "_shadow_gate": lambda *a: None,
         "_prepare_chat": lambda *a: prepared, "_with_reply_context": lambda m, q: m,

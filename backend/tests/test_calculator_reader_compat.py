@@ -112,6 +112,3 @@ class CalculatorReaderCompatTest(unittest.TestCase):
         proof = store.get(sid, OWNER)["messages"][-1][ORDINARY_ANSWER_BINDING]
         self.assertEqual(set(proof), set(ORIGINAL))
 
-
-if __name__ == "__main__":
-    unittest.main()

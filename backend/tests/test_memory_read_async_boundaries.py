@@ -20,6 +20,7 @@ from starlette.datastructures import Headers
 from fastapi import HTTPException
 
 from app.core import stream_events as se, stream_runs
+from app.core import calculator_display
 from app.session.session_store import SessionStore
 from app.memory import signals
 from tests.test_memory_intent_truthfulness import _pipeline
@@ -127,7 +128,7 @@ def test_async_read_optout_is_owned_by_original_run_and_not_next_turn(tmp_path, 
     for node in functions:
         node.decorator_list = []
     scope = dict(threading=threading, sys=sys, json_module=json, stream_runs=stream_runs,
-                 memory_signals=signals,
+                 memory_signals=signals, calculator_display=calculator_display,
                  stream_events=se, sessions_store=store, ChatPipeline=FakePipeline,
                  USE_PIPELINE=True, _current_chat_stream_version=None,
                  ChatRequest=object, Request=object, Principal=object, CurrentPrincipal=None,

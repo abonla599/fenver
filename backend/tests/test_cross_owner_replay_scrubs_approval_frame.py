@@ -680,6 +680,9 @@ DECLARED_HAND_WRITTEN = {
     **{k: "思考配方的档位取值 extra_body.thinking.type，随请求体递给上游 provider，"
           "不在给客户端的流上，字段值本身也不带任何用户内容"
        for k in _THINKING_BODY_VALUES},
+    ("session/session_store.py", "Text"):
+        "普通回答计算器结果的只读展示 schema，只有会话属主的显式协商历史 GET 才投影；"
+        "不进入流缓冲、SSE、过程留痕或客户端历史回写，不是新增帧类型",
     ("core/mcp_stdio.py", "object"):
         "MCP 工具 inputSchema 与内部占位条目的 JSON Schema 类型字面量，"
         "只进工具注册表，不是流上的帧",
