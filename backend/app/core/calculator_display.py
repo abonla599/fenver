@@ -6,6 +6,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 
+def calculator_write_enabled():
+    """Gate new associations only. Existing records must remain readable on rollback."""
+    return os.getenv("FENVER_CALCULATOR_DISPLAY_WRITE") == "1"
+
+
 def valid_number(value):
     # Keep even arbitrary-precision integers lossless, with bounded conversion.
     return ((type(value) is int and value.bit_length() <= 4096)
@@ -22,7 +27,7 @@ class Calculation:
     def for_answer(self):
         # Writers remain disabled until a dual-format reader has been deployed,
         # verified and established as the oldest supported server rollback.
-        if os.getenv("FENVER_CALCULATOR_DISPLAY_WRITE") != "1":
+        if not calculator_write_enabled():
             return None
         return self.value if self.eligible and self.completed and self.attempts == 1 else None
 

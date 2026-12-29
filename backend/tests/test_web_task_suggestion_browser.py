@@ -284,6 +284,70 @@ def test_unconfirmed_task_followup_preserves_chat_through_completion(ui):
     assert app.writes == [write]
 
 
+def test_completed_task_pending_delivery_refreshes_readonly_and_stops(ui):
+    """FEI-43: actual product DOM, isolated HTTP fixture, no real account or model."""
+    app, page, expect = ui
+    app.history()
+    # Mirror SessionStore.task_result_ref without importing backend dependencies.
+    import uuid
+    publication_ref = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
+        ["fenver-task-result", "fixture", SID, AID], ensure_ascii=False)))
+    task = dict(task_id=AID, user_id="fixture", goal="合成送达测试", background=True,
+                status="completed", final_answer="合成任务结果",
+                steering=dict(session_id=SID, provider_id="fake", attempt_id=PID,
+                              accepts_input=False, followups=[]),
+                result_publication=dict(status="pending", message_ref=None))
+    app.tasks[AID] = task
+    reads = []
+    lists = []
+
+    def capture(req):
+        if req.method == "GET" and urlsplit(req.url).path == "/v1/tasks":
+            lists.append(req.url)
+        if req.method == "GET" and urlsplit(req.url).path == f"/v1/tasks/{AID}":
+            reads.append(req.url)
+
+    page.on("request", capture)
+    open_chat(page)
+    page.locator("#navTask").click()
+    expect(page.locator("#taskSummary")).to_have_text("办完了")
+    pending = "结果待写入相关聊天，可先在这里查看。"
+    expect(page.locator("#taskPublication")).to_have_text(pending)
+    expect(page.locator("#taskOutcome")).to_contain_text("合成任务结果")
+
+    # Only the synthetic service changes its result; the browser must discover
+    # it through its own 10-second read-only polling, not a manual refresh.
+    before = len(reads)
+    app.sessions[SID]["messages"].append(dict(role="assistant", content=task["final_answer"],
+        message_ref=publication_ref, message_id=publication_ref, task_result_id=AID, created_at=NOW))
+    task["result_publication"] = dict(status="published", message_ref=publication_ref)
+    expect(page.locator("#taskPublication")).to_have_text(
+        "结果已写入相关聊天。", timeout=16000)
+    assert len(reads) > before
+    stopped = len(reads)
+    stopped_lists = len(lists)
+    page.wait_for_timeout(11000)
+    assert len(lists) == stopped_lists, "task list polling must also stop"
+    assert len(reads) == stopped, "published receipt must stop detail polling"
+
+    # Start a different synthetic pending state via the normal manual refresh,
+    # then leave the task page. No background refresh may continue.
+    app.sessions[SID]["messages"].pop()
+    task["result_publication"] = dict(status="pending", message_ref=None)
+    page.locator("#taskRefresh").click()
+    expect(page.locator("#taskPublication")).to_have_text(pending)
+    page.locator("#setBack").click()
+    page.locator("#closeSettings").click()
+    expect(page.locator("#input")).to_be_visible()
+    stopped = len(reads)
+    stopped_lists = len(lists)
+    page.wait_for_timeout(11000)
+    assert len(lists) == stopped_lists, "task list polling must also stop"
+    assert len(reads) == stopped, "leaving the task page must stop detail polling"
+    assert app.writes == []
+    assert app.errors == []
+
+
 @pytest.mark.parametrize("choice", ["allow", "reject"])
 def test_task_center_decision_expired_and_timeout(ui, choice):
     app, page, expect = ui

@@ -8,6 +8,21 @@ on:
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'
+      - 'backend/app/web/web_router.py'
+      - 'backend/app/main.py'
+      - 'backend/app/task*.py'
+      - 'backend/app/agents/task*.py'
+      - 'backend/app/session/session_*.py'
+      - 'backend/app/core/auth*.py'
+      - 'backend/tests/conftest.py'
+      - 'backend/tests/_egress_gate.py'
+      - 'backend/tests/_prod_data_guard.py'
+      - 'backend/tests/test_task_result_publication.py'
+      - 'backend/tests/test_task_delivery_browser_backend_e2e.py'
+      - 'backend/tests/test_v0350_lock_comment_stripping_scope.py'
+      - 'backend/requirements.txt'
+      - 'backend/requirements.lock'
+      - 'tools/check_requirements_lock.py'
       - 'tools/readonly-display/preview.html'
       - 'tools/readonly-display/display.js'
       - 'tools/readonly-display/browser_check.py'
@@ -22,6 +37,21 @@ on:
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'
+      - 'backend/app/web/web_router.py'
+      - 'backend/app/main.py'
+      - 'backend/app/task*.py'
+      - 'backend/app/agents/task*.py'
+      - 'backend/app/session/session_*.py'
+      - 'backend/app/core/auth*.py'
+      - 'backend/tests/conftest.py'
+      - 'backend/tests/_egress_gate.py'
+      - 'backend/tests/_prod_data_guard.py'
+      - 'backend/tests/test_task_result_publication.py'
+      - 'backend/tests/test_task_delivery_browser_backend_e2e.py'
+      - 'backend/tests/test_v0350_lock_comment_stripping_scope.py'
+      - 'backend/requirements.txt'
+      - 'backend/requirements.lock'
+      - 'tools/check_requirements_lock.py'
       - 'tools/readonly-display/preview.html'
       - 'tools/readonly-display/display.js'
       - 'tools/readonly-display/browser_check.py'
@@ -70,3 +100,38 @@ jobs:
           path: ${{ runner.temp }}/fenver-web-layout/**/fenver-*.png
           retention-days: 3
           if-no-files-found: warn
+
+  task-delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install locked backend and Chromium test tools
+        run: |
+          python -m pip install --no-cache-dir --force-reinstall --require-hashes -r backend/requirements.lock
+          python tools/check_requirements_lock.py backend/requirements.txt backend/requirements.lock
+          # typing-extensions is already hash-locked by the backend.
+          python -m pip install --only-binary=:all: --no-deps playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5
+          python -m playwright install --with-deps chromium
+      - name: Verify task delivery through Chromium and the loopback backend
+        env:
+          FENVER_REQUIRE_WEB_BROWSER: '1'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/task-delivery.xml"
+          python -m pytest backend/tests/test_task_delivery_browser_backend_e2e.py::test_browser_reads_durable_task_receipt -q -rs --tb=short --junitxml="$report"
+          # Pytest can exit successfully when the only selected case skips.
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if (len(cases) != 1 or cases[0].get("name") != "test_browser_reads_durable_task_receipt"
+                  or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
+              raise SystemExit("Expected exactly one passing task delivery test")
+          PY

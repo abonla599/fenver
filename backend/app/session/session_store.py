@@ -15,7 +15,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import datetime
 
-from app.core.calculator_display import valid_number
+from app.core.calculator_display import calculator_write_enabled, valid_number
 from app.core.readonly_display import display_sidecar
 from app.core import stream_events as se
 from app.core import task_link_clock
@@ -322,7 +322,8 @@ class SessionStore:
                     and ordinary_status in ("completed", "cancelled")):
                 proof = self._make_ordinary_answer_binding(
                     session_id, owner, [*session["messages"], entry], entry,
-                    reply_user_ref, ordinary_status, calculator_value)
+                    reply_user_ref, ordinary_status,
+                    calculator_value if calculator_write_enabled() else None)
                 if proof is not None:
                     entry[ORDINARY_ANSWER_BINDING] = proof
                     if ordinary_replay_admission is not None:
@@ -437,6 +438,7 @@ class SessionStore:
         payload = ["ordinary-answer-association-v1", session_id, owner, status,
                    user_ref, provider, epoch, tick, source["content"], source["created_at"],
                    answer_ref, message_id, answer["content"], answer["created_at"]]
+        # Verification must reproduce either stored format even when new writes are off.
         extra = {}
         if status == "completed" and valid_number(calculator_value):
             extra["calculator_value"] = calculator_value

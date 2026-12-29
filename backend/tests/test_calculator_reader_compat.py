@@ -4,10 +4,12 @@ Fixtures are synthetic, taken from the standard and calculator-bearing
 server-authored association formats. Nothing is read from a live database.
 """
 import json
+import os
 import tempfile
 import unittest
 from copy import deepcopy
 from pathlib import Path
+from unittest.mock import patch
 
 from app.session.session_store import SessionStore, ORDINARY_ANSWER_BINDING
 
@@ -101,6 +103,24 @@ class CalculatorReaderCompatTest(unittest.TestCase):
                                       base_revision=store.history_revision(SID, record)))
         self.assertIsNone(self.provenance(store))
         self.assertNotIn("calculator_value", self.path.read_text(encoding="utf-8"))
+
+    @patch.dict(os.environ)
+    def test_default_off_direct_append_preserves_only_existing_calculation(self):
+        os.environ.pop("FENVER_CALCULATOR_DISPLAY_WRITE", None)
+        store = self.load(EXTENDED)
+        ref = store.add_chat_user_message(SID, OWNER, "新问题", source_provider_id="fixture-provider")
+        self.assertTrue(store.add_chat_assistant_message(
+            SID, OWNER, "新回答", "new-message", user_message_ref=ref,
+            ordinary_status="completed", calculator_value=408))
+        reopened = SessionStore(str(self.path))
+        record = reopened.get(SID, OWNER)
+        self.assertEqual(record["messages"][1][ORDINARY_ANSWER_BINDING], EXTENDED)
+        answer = record["messages"][-1]
+        self.assertEqual(set(answer[ORDINARY_ANSWER_BINDING]), set(ORIGINAL))
+        self.assertEqual(reopened.get_ordinary_answer_provenance(
+            SID, OWNER, answer["message_ref"], base_revision=reopened.history_revision(SID, record)),
+            {"user_message_ref": ref, "status": "completed", "source_provider_id": "fixture-provider"})
+        self.assertEqual(set(reopened.calculator_displays(SID, OWNER, record)), {ANSWER_REF})
 
     def test_ordinary_writer_still_uses_original_format(self):
         store = SessionStore(str(self.path))
