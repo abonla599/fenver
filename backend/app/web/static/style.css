@@ -1417,6 +1417,10 @@ a.set-mini { text-decoration: none; }
   white-space: nowrap; font-weight: 400; color: var(--fv-text-2);
   background: var(--fv-bg); pointer-events: none; user-select: none;
 }
+.app .msg.assistant .msg-role:has(time) {
+  display: flex; flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere;
+}
+.app .msg.assistant .msg-role time { position: static; margin-left: auto; white-space: normal; }
 .app .msg.user .msg-role time { right: 100%; }
 .app .msg:is(:focus-visible, .menu-open) .msg-role time { visibility: visible; }
 @media (hover: hover) and (pointer: fine) {
@@ -1802,6 +1806,7 @@ a.set-mini { text-decoration: none; }
   .app .messages-inner { gap: 20px; }
   .app .msg-role { font-size: 12px; line-height: 16px; }
   .app .msg.assistant .msg-role { padding-left: 12px; border-left: 0; position: relative; color: var(--fv-text); }
+  .app .msg.assistant .msg-role:has(time) { line-height: max(16px, 1.3333em); }
   .app .msg.assistant .msg-role::before {
     content: ""; position: absolute; inset-inline-start: 0; top: 6px;
     width: 8px; height: 3px; background: var(--fv-accent); border-radius: 3px;

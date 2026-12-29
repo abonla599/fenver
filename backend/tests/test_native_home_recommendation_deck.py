@@ -547,3 +547,20 @@ def test_starter_only_icon_and_label_respond_to_tap():
         prefix, quick = DECK.split("private fun HomeStarterRows(", 1)
         assert_starter_hit_area(prefix + "private fun HomeStarterRows(" + quick.replace(
             "Row(Modifier.heightIn(min = 48.dp)", "Row(Modifier.fillMaxWidth().heightIn(min = 48.dp)", 1))
+
+
+def test_compact_deck_reserves_wrapped_heading_and_rear_peeks_before_quick_rows():
+    hero = DECK.split("internal fun EmptyHero(", 1)[1].split("private fun CompactHomeRecommendation", 1)[0]
+    reserve = hero.split("val compactCardHeight =", 1)[1].split("val collapsedLift =", 1)[0]
+    # At 2x linear scaling with a two-line title, even the front card ends at
+    # 14 + 40 + 5 + 120 + 14 + 144 = 337dp, beyond the old 316dp budget.
+    assert "val headingWidth = Constraints(maxWidth = constraints.maxWidth)" in reserve
+    for label, style in (("weekdayGreeting", "bodyMedium"), ('"今天，想推进哪件事？"', "titleLarge")):
+        assert f"Text({label}, style = MaterialTheme.typography.{style}" in hero
+        assert f"measure({label}, MaterialTheme.typography.{style}," in reserve
+    assert reserve.count("constraints = headingWidth).size.height") == 2
+    assert "14.dp.roundToPx() * 2 + greetingPx + 5.dp.roundToPx() + titlePx" in reserve
+    assert "compactCardHeight.roundToPx() + peekPx * (recommendations.size - 1)" in reserve
+    assert "val compactSpace = maxOf(158f * fontScale, with(density) { requiredPx.toDp().value })" in reserve
+    assert "maxHeight.value - compactSpace" in reserve
+    assert "progress.floatValue" not in reserve

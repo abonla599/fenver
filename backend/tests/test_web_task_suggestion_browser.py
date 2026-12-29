@@ -315,3 +315,34 @@ def test_touch_message_time(ui):
     touch.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
     assert page.locator("#messages").evaluate("el => el.scrollWidth <= el.clientWidth")
     assert not app.writes
+
+
+@pytest.mark.parametrize("width,font", [(320, 12), (360, 20)])
+def test_assistant_time_long_model(ui, width, font):
+    app, page, expect = ui
+    app.history()
+    model = "SyntheticReasoningExtendedContextModel20261228"
+    app.sessions[SID]["messages"][1]["model"] = model
+    open_chat(page)
+    page.set_viewport_size(dict(width=width, height=740))
+    page.add_style_tag(content=f".app .msg.assistant .msg-role {{ font-size: {font}px }}")
+    answer = page.locator(".msg.assistant")
+    role = answer.locator(".msg-role")
+    stamp = role.locator("time")
+    expect(role).to_contain_text("助手 · " + model)
+    expect(stamp).to_be_hidden()
+    before = answer.bounding_box()
+    answer.hover()
+    expect(stamp).to_be_visible()
+    assert answer.bounding_box() == before
+    assert role.evaluate("""el => {
+        const range = document.createRange();
+        range.selectNodeContents(el.firstChild);
+        const box = el.getBoundingClientRect();
+        const time = el.querySelector('time').getBoundingClientRect();
+        return time.left >= box.left && time.right <= box.right &&
+            [...range.getClientRects()].every(r => r.left >= box.left && r.right <= box.right &&
+                (r.bottom <= time.top || r.right <= time.left || r.top >= time.bottom));
+    }""")
+    assert page.locator("#messages").evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert not app.writes

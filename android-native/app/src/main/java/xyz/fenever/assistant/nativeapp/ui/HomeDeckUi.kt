@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
@@ -283,9 +284,23 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
         .then(gesture).padding(horizontal = 12.dp)) {
         // Reserve room visually for independent quick questions, without measuring the
         // composer differently. The centre and all final card endpoints stay fixed.
-        val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
-        val compactSpace = 158f * fontScale
+        val density = LocalDensity.current
+        val fontScale = density.fontScale.coerceAtLeast(1f)
         val compactCardHeight = (72f * fontScale).dp
+        // The heading can wrap independently of fontScale. Budget the visible stack
+        // before placing the bottom overlay, without waiting for a second frame.
+        val headingWidth = Constraints(maxWidth = constraints.maxWidth)
+        val measurer = rememberTextMeasurer()
+        val greetingPx = measurer.measure(weekdayGreeting, MaterialTheme.typography.bodyMedium,
+            constraints = headingWidth).size.height
+        val titlePx = measurer.measure("今天，想推进哪件事？", MaterialTheme.typography.titleLarge,
+            constraints = headingWidth).size.height
+        val peekPx = with(density) { 8.dp.toPx() }
+        val requiredPx = with(density) {
+            14.dp.roundToPx() * 2 + greetingPx + 5.dp.roundToPx() + titlePx +
+                compactCardHeight.roundToPx() + peekPx * (recommendations.size - 1)
+        }
+        val compactSpace = maxOf(158f * fontScale, with(density) { requiredPx.toDp().value })
         val quickHeight = minOf(150f * fontScale, (maxHeight.value - compactSpace).coerceAtLeast(0f))
         val collapsedLift = ((maxHeight.value - quickHeight - compactSpace) * 0.5f)
             .coerceAtLeast(0f).dp
@@ -343,7 +358,6 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                     val count = measurables.size
                     val cardHeight = measurables.maxOf { it.minIntrinsicHeight(width) }.coerceAtLeast(1)
                     val gap = 8.dp.roundToPx()
-                    val peek = 8.dp.toPx()
                     val cards = measurables.map { it.measure(Constraints.fixed(width, cardHeight)) }
                     val expandedHeight = cardHeight * count + gap * (count - 1)
                     layout(width, expandedHeight.coerceIn(constraints.minHeight, constraints.maxHeight)) {
@@ -351,7 +365,7 @@ internal fun EmptyHero(expanded: Boolean, progress: FloatState, dragging: Boolea
                             val finalY = (cardHeight + gap) * index
                             card.placeRelativeWithLayer(0, finalY, zIndex = (count - index).toFloat()) {
                                 val p = progress.floatValue.coerceIn(0f, 1f)
-                                val collapsedY = liftPx + peek * index
+                                val collapsedY = liftPx + peekPx * index
                                 translationY = homeDeckLayerTranslation(collapsedY, finalY.toFloat(), p)
                                 // Shape reveal is draw-only inside the card. Never scale
                                 // glyphs or the CTA with the surface geometry.
