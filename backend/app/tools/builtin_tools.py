@@ -14,6 +14,7 @@ import operator
 import re
 import time
 from app.tools import availability
+from app.core import calculator_display
 from app.core import search_usage
 from app.tools.registry import register_tool, tools_registry, is_available
 from app.tools import search_chain
@@ -49,7 +50,9 @@ def calculator(expression: str) -> ToolResponse:
         return ToolResponse(False, error="语法错误", hint="请提供合法的数学表达式，如 2+3*4")
 
     try:
-        return ToolResponse(True, data=_value_of(tree.body))
+        result = ToolResponse(True, data=_value_of(tree.body))
+        calculator_display.observe(result)
+        return result
     except _Refusal as e:
         return ToolResponse(False, error=str(e),
                             hint="仅支持四则运算、乘方，以及白名单内的 math 函数")

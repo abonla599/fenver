@@ -12,9 +12,20 @@ internal enum class IdleFields { UNVERIFIED, EVENTS_ONLY, PLAIN }
 
 /** Check keys before ignoreUnknownKeys loses evidence of unsupported row types.
  * Keep ordinary decoding compatible for reopen and existing metadata overlays. */
-internal fun Json.decodeMessageMetadata(text: String): SessionDetail {
+internal fun Json.decodeMessageMetadata(text: String, expectedSession: String? = null): SessionDetail {
     val document = parseToJsonElement(text)
-    val detail = decodeFromJsonElement<SessionDetail>(document)
+    val decoded = decodeFromJsonElement<SessionDetail>(document)
+    // Project onto the decoded view only. The original rows below retain their
+    // exact keys for strict idle admission and legacy history writes.
+    val cards = document.jsonObject["readonly_displays"] as? JsonObject
+    val detail = if (cards == null || decoded.session_id != expectedSession) decoded else
+        decoded.copy(messages = decoded.messages.map { row ->
+            val card = row.message_ref?.let { cards[it] as? JsonObject }
+            if (card != null && row.role == "assistant" && !row.message_id.isNullOrBlank() &&
+                card["message_id"] == JsonPrimitive(row.message_id) && row.readonly_display == null)
+                row.copy(readonly_display = card["readonly_display"])
+            else row
+        })
     val rows = document.jsonObject["messages"]?.jsonArray ?: return detail
     var plain = true
     for (index in rows.indices) {

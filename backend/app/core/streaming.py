@@ -22,6 +22,7 @@ from app.core import stream_events as se
 from app.core.guardrails import RoundGuard
 from app.core.flow_diagnostics import flow_log
 from app.core import approval
+from app.core import calculator_display
 from app.tools.executor import execute_tool_detailed, ToolOutcome
 # 第三态在帧里的唯一记号（工单 #82）由 response.py 统一补齐：给模型的文本与给人的帧
 # 共用同一份前缀，两个出口才不会各说各话。
@@ -293,6 +294,7 @@ def stream_chat_events(
 
             text = ""
             plain_finished = False
+            terminal_reason = None
             observed_plain = rounds == 0
             # 工具调用在流式里是按 index 分片回来的：id/name 通常只在第一片，
             # arguments 一串 JSON 被切成任意多片，所以必须按 index 累积再解析。
@@ -340,6 +342,10 @@ def stream_chat_events(
                     if not getattr(chunk, "choices", None):
                         continue
                     choice = chunk.choices[0]
+                    if terminal_reason is not None or len(chunk.choices) != 1:
+                        terminal_reason = "ambiguous"
+                    else:
+                        terminal_reason = getattr(choice, "finish_reason", None)
                     delta = getattr(choice, "delta", None)
                     if strict_plain_replay or plain_turn_observation is not None:
                         reason = getattr(choice, "finish_reason", None)
@@ -423,6 +429,8 @@ def stream_chat_events(
                     raise ValueError("plain replacement completion unconfirmed")
                 return
             if not calls:
+                if terminal_reason == "stop":
+                    calculator_display.finish(text)
                 if plain_turn_observation is not None and observed_plain and plain_finished:
                     plain_turn_observation["confirmed"] = True
                 return
@@ -440,6 +448,7 @@ def stream_chat_events(
             for _, slot in sorted(calls.items()):
                 call_id = slot["id"]
                 name = slot["name"]
+                calculator_display.candidate(name, terminal_reason == "tool_calls")
                 raw_args = slot["arguments"]
                 # 记录候选调用这一阶段，但参数只进入当前模型/授权界面的既有协议。
                 # 真正开始执行则在护栏和审批都放行后单独记录。

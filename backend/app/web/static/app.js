@@ -3954,7 +3954,7 @@ async function pollIdleEvents() {
     snapshot.every((m,i)=>m===original[i]) && idleEventFingerprint(snapshot,true)===fingerprint && idleEventDraftCurrent(draft);
   const timeout = setTimeout(()=>controller.abort(),IDLE_EVENT_TIMEOUT_MS);
   try {
-    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,
+    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,includeDisplays:true,
       signal:controller.signal,scopeCurrent:()=>current()});
     if (!current() || full?.session_id!==scope.sid || !Array.isArray(full.messages) ||
         !/^[0-9a-f]{64}$/.test(full.historyRevision || "")) return;
@@ -3999,7 +3999,7 @@ async function refreshKnownHistoryConflict() {
     idleEventDraftCurrent(draft);
   const timeout = setTimeout(()=>controller.abort(),IDLE_EVENT_TIMEOUT_MS);
   try {
-    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,
+    const full = await API.getAnswerReplacementHistory({sessionId:scope.sid,expectedOwner:scope.owner,includeDisplays:true,
       signal:controller.signal,scopeCurrent:current});
     if (!current()) return false;
     if (full?.session_id !== scope.sid || !Array.isArray(full.messages) ||
@@ -4265,11 +4265,12 @@ function messageMeta(m) {
 }
 function projectCanonicalWebRow(m, local) {
   // Optional v1 presentation supplied explicitly on a canonical ordinary
-  // assistant row. No current server caller emits it; the original text
+  // assistant row or associated by the history transport. The original text
   // remains canonical and this view-only value is never a history write.
   const display = m.role === "assistant" && !isServerEvent(m) && !m.transient &&
     m.message_ref && m.message_id && typeof m.content === "string" && m.content.trim()
-    ? globalThis.FenverReadonlyDisplay?.canonicalSource(m.readonly_display) : null;
+    ? globalThis.FenverReadonlyDisplay?.canonicalSource(m.readonly_display ??
+        (typeof API !== "undefined" ? API.historyDisplay?.(m) : null)) : null;
   return { role: m.role, content: m.content, message_id: m.message_id,
     ...(display ? { _readonlyDisplay: display } : {}),
     memory_ids: m.memory_ids, trace: m.trace, model: m.model || local?.model,
@@ -4352,6 +4353,9 @@ async function refreshMessageMeta(scope, snapshot) {
         canonical.reply_to = m.reply_to; canonical.reply_pending = true;
       }
       Object.assign(m,canonical);
+      const display = projectCanonicalWebRow(remote[i])._readonlyDisplay;
+      if (display) m._readonlyDisplay = display;
+      else delete m._readonlyDisplay;
     });
     if (!hasUnsafeHistory() && local.length === snapshot.length && local.every(m => m.message_ref || m.message_id))
       rememberHistoryRevision(scope, snapshot, full);

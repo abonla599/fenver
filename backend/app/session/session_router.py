@@ -123,7 +123,13 @@ class SessionRoutes:
             response.headers["X-Fenver-User-Edit-Stream"] = self._user_edit_stream_version
         if self._current_chat_stream_version is not None:
             response.headers["X-Fenver-Current-Chat-Text-Stream"] = self._current_chat_stream_version
-        return store.public(session)
+        public = store.public(session)
+        if http.headers.getlist("x-fenver-readonly-display") == ["calculator-v1"]:
+            response.headers["Cache-Control"] = "private, no-store"
+            cards = store.calculator_displays(session_id, principal.user_id, session)
+            if cards:
+                public["readonly_displays"] = cards
+        return public
 
     def delete_session(self, session_id: str, principal: Principal = CurrentPrincipal):
         if self._get_store().delete(session_id, owner=principal.user_id):

@@ -15,6 +15,8 @@ from collections import Counter
 from copy import deepcopy
 from datetime import datetime
 
+from app.core.calculator_display import valid_number
+from app.core.readonly_display import display_sidecar
 from app.core import stream_events as se
 from app.core import task_link_clock
 from app.core.atomic_write import write_json_atomic
@@ -263,7 +265,8 @@ class SessionStore:
 
     def add_chat_assistant_message(self, session_id, owner, content, message_id,
                                    memory_ids=None, trace=None, *, user_message_ref=None,
-                                   reply_to=None, ordinary_status=None, ordinary_replay_admission=None):
+                                   reply_to=None, ordinary_status=None, ordinary_replay_admission=None,
+                                   calculator_value=None):
         """Persist actual output; only trusted producers may declare ordinary_status.
 
         A quote retains its existing public relation. For ordinary plain user
@@ -274,12 +277,13 @@ class SessionStore:
         return bool(self._append_message(
             session_id, owner, "assistant", content, message_id, memory_ids, trace,
             reply_to=reply_to, reply_user_ref=user_message_ref,
-            ordinary_status=ordinary_status, ordinary_replay_admission=ordinary_replay_admission))
+            ordinary_status=ordinary_status, ordinary_replay_admission=ordinary_replay_admission,
+            calculator_value=calculator_value))
 
     def _append_message(self, session_id, owner, role, content, message_id=None,
                         memory_ids=None, trace=None, *, reply_to=None,
                         source_provider_id=None, reply_user_ref=None, ordinary_status=None,
-                        ordinary_replay_admission=None):
+                        ordinary_replay_admission=None, calculator_value=None):
         entry = self._entry(role, content, message_id, memory_ids, trace)
         if entry is None:
             return False
@@ -318,7 +322,7 @@ class SessionStore:
                     and ordinary_status in ("completed", "cancelled")):
                 proof = self._make_ordinary_answer_binding(
                     session_id, owner, [*session["messages"], entry], entry,
-                    reply_user_ref, ordinary_status)
+                    reply_user_ref, ordinary_status, calculator_value)
                 if proof is not None:
                     entry[ORDINARY_ANSWER_BINDING] = proof
                     if ordinary_replay_admission is not None:
@@ -384,7 +388,8 @@ class SessionStore:
         return canonical if canonical == admitted_quote else None
 
     @staticmethod
-    def _make_ordinary_answer_binding(session_id, owner, messages, answer, user_ref, status):
+    def _make_ordinary_answer_binding(session_id, owner, messages, answer, user_ref, status,
+                                      calculator_value=None):
         """Called under the owner lock (append/read) or on a private PUT snapshot.
 
         The digest is a consistency check over private server-owned metadata,
@@ -432,10 +437,14 @@ class SessionStore:
         payload = ["ordinary-answer-association-v1", session_id, owner, status,
                    user_ref, provider, epoch, tick, source["content"], source["created_at"],
                    answer_ref, message_id, answer["content"], answer["created_at"]]
+        extra = {}
+        if status == "completed" and valid_number(calculator_value):
+            extra["calculator_value"] = calculator_value
+            payload.append(extra)
         digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True,
                                 separators=(",", ":")).encode("utf-8")).hexdigest()
         return {"version": 1, "user_message_ref": user_ref, "status": status,
-                "binding_digest": digest}
+                "binding_digest": digest, **extra}
 
     @classmethod
     def _verified_ordinary_answer_binding(cls, session_id, owner, messages, answer):
@@ -444,8 +453,27 @@ class SessionStore:
         if not isinstance(saved, dict) or type(saved.get("version")) is not int:
             return None
         expected = cls._make_ordinary_answer_binding(
-            session_id, owner, messages, answer, saved.get("user_message_ref"), saved.get("status"))
+            session_id, owner, messages, answer, saved.get("user_message_ref"), saved.get("status"),
+            saved.get("calculator_value"))
         return expected if expected is not None and saved == expected else None
+
+    @classmethod
+    def calculator_displays(cls, session_id, owner, session):
+        """Project only from the same authorized snapshot as the history revision."""
+        cards = {}
+        messages = session["messages"]
+        for row in messages:
+            saved = row.get(ORDINARY_ANSWER_BINDING) if isinstance(row, dict) else None
+            if not isinstance(saved, dict) or not valid_number(saved.get("calculator_value")):
+                continue
+            proof = cls._verified_ordinary_answer_binding(session_id, owner, messages, row)
+            if proof is None or proof["status"] != "completed":
+                continue
+            source = {"version": 1, "type": "Text", "text": f"计算器结果：{proof['calculator_value']}"}
+            display = display_sidecar(json.dumps(source, ensure_ascii=False), enabled=True)
+            if display is not None:
+                cards[row["message_ref"]] = {"message_id": row["message_id"], "readonly_display": display}
+        return cards
 
     def get_ordinary_answer_provenance(self, session_id, owner, assistant_ref, *, base_revision):
         """Internal owner/CAS read only. Complete re-generation admission is separate.

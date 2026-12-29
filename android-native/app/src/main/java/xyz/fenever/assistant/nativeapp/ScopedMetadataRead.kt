@@ -26,6 +26,7 @@ internal class ScopedMetadataRead(baseClient: OkHttpClient) {
         fun ensureCurrent() { if (token.isBlank() || !current()) throw TaskWriteScopeChanged() }
         ensureCurrent()
         val request = Request.Builder().url(server.trimEnd('/') + path)
+            .header("X-Fenver-Readonly-Display", "calculator-v1")
             .header("Authorization", "Bearer " + token).get().build()
         fun once(client: OkHttpClient): Result {
             ensureCurrent()

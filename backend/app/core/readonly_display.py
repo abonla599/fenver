@@ -1,4 +1,4 @@
-"""Version 1 static display validation; no message or execution integration."""
+"""Version 1 static display validation, independent of message execution."""
 
 import json
 
@@ -63,9 +63,8 @@ def readonly_display(source: str | None, plain_text: str) -> dict | str:
 
 
 def display_sidecar(source: str | None, *, enabled: bool = False) -> dict | None:
-    """Prepare a static display for an explicitly enabled future call site.
+    """Prepare a static display for an explicitly enabled caller.
 
-    No existing message or model path calls this function. The caller must
-    keep the original full text and use None as the no-display signal.
+    The caller must keep the original full text and use None as the no-display signal.
     """
     return parse_readonly_display(source) if enabled is True else None

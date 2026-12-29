@@ -18,6 +18,7 @@ from app.memory import signals
 from app.preference_analyzer import read_preference
 from app.tools.registry import get_available_tools_schema
 from app.tools.executor import execute_tool_detailed
+from app.core import calculator_display
 from app.core import stream_events as se
 from app.core.guardrails import RoundGuard
 from app.core.flow_diagnostics import flow_log
@@ -257,6 +258,8 @@ class ChatPipeline:
                     msgs.append(msg.model_dump())
                     for tool_call in msg.tool_calls:
                         name = tool_call.function.name
+                        calculator_display.candidate(name, len(response.choices) == 1 and
+                            getattr(response.choices[0], "finish_reason", None) == "tool_calls")
                         # 模型吐出残缺 JSON 参数很常见，这不该炸掉整轮对话：解析
                         # 错误按"工具结果"回填，让模型自己重试或换路——原来这行在
                         # 内层 try 之外，一次坏参数 = /v1/chat 502，本轮全丢。
@@ -338,6 +341,8 @@ class ChatPipeline:
                                                                 art.get("source")))
                 else:
                     # 无工具调用，返回文本
+                    if len(response.choices) == 1 and getattr(response.choices[0], "finish_reason", None) == "stop":
+                        calculator_display.finish(msg.content)
                     return msg.content or "（模型未返回内容）"
             return "已达到最大循环次数，任务可能未完成。"
         except BaseException:

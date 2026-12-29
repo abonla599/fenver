@@ -360,6 +360,8 @@ object Api {
         withContext(Dispatchers.IO) {
             if (!current(scope)) throw ApiException(409, "账号或服务器已变化，请刷新后重试。")
             val rb = Request.Builder().url(origin.trimEnd('/') + path).apply {
+                if (ScopedMetadataRead.admits(path, body, method))
+                    header("X-Fenver-Readonly-Display", "calculator-v1")
                 if (token.isNotEmpty()) header("Authorization", "Bearer " + token)
             }
             if (method == "GET") rb.get() else {
@@ -513,7 +515,7 @@ object Api {
     internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail {
         var revision: HistoryHeaders? = null
         val text = call("/v1/sessions/" + enc(id), expectedIdentity = identity, revision = { revision = it })
-        return json.decodeMessageMetadata(text).also {
+        return json.decodeMessageMetadata(text, id).also {
             it.historyRevision = revision?.revision
             it.retrySession = revision?.retrySession
             it.replacementSession = revision?.replacementSession
@@ -628,7 +630,7 @@ object Api {
     internal suspend fun getMessageMetadata(id: String, scope: MessageScope): SessionDetail {
         var revision: HistoryHeaders? = null
         val text = messageExchange("/v1/sessions/" + enc(id), null, "GET", scope) { revision = it }
-        return json.decodeMessageMetadata(text).also {
+        return json.decodeMessageMetadata(text, id).also {
             it.historyRevision = revision?.revision
             it.retrySession = revision?.retrySession
             it.replacementSession = revision?.replacementSession

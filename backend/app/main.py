@@ -622,6 +622,7 @@ def _self_origin(request: Request) -> str:
     return f"https://{host}" if proto == "https" else ""
 
 # ---------- 聊天接口 ----------
+from app.core import calculator_display
 from app.core import stream_events
 from app.core import credits
 from app.core.providers import (store as provider_store, ProviderError, PRESETS,
@@ -907,7 +908,8 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
         used_memory_ids = []
         trace = []
         with bind_provider(principal.user_id, provider["id"], admitted=provider), \
-                scheduled_action_tools.proposal_scope(principal.user_id, request.session_id, message_id):
+                scheduled_action_tools.proposal_scope(principal.user_id, request.session_id, message_id), \
+                calculator_display.capture() as calculation:
             if local_receipt is not None:
                 reply = local_receipt
             elif USE_PIPELINE:
@@ -946,7 +948,8 @@ def chat(request: ChatRequest, http: Request, principal: Principal = CurrentPrin
             request.session_id, principal.user_id, reply,
             message_id, used_memory_ids, trace=compacted,
             user_message_ref=user_message_ref, reply_to=quote,
-            ordinary_status="completed" if ordinary_plain_input else None)
+            ordinary_status="completed" if ordinary_plain_input else None,
+            calculator_value=calculation.for_answer())
     out = {"reply": reply, "message_id": message_id,
            "provider": provider["id"], "model": provider["model"]}
     # 只加字段，不动既有键：老客户端读 reply 照旧，新客户端据 trace 还原过程面板。
@@ -1268,7 +1271,8 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
         # 而在这段时间里他没有任何判断依据去按停止。改成逐帧即产即发之后，
         # 思考/工具/搜索在发生的那一刻就进 run 缓冲。
         with bind_provider(principal.user_id, provider["id"], admitted=provider), \
-                scheduled_action_tools.proposal_scope(principal.user_id, run.session_id, run.message_id):
+                scheduled_action_tools.proposal_scope(principal.user_id, run.session_id, run.message_id), \
+                calculator_display.capture() as calculation:
             if local_receipt is not None and run.cancel_event.is_set():
                 raise StreamCancelled()
             model_frames = ((se.content_frame(local_receipt),) if local_receipt is not None
@@ -1317,6 +1321,7 @@ def _produce_stream(run, provider, messages, user_text, principal, pipe, used_me
                 run.message_id, used_memory_ids, trace=trace,
                 user_message_ref=user_message_ref, reply_to=reply_to,
                 ordinary_status="completed" if ordinary_plain_input else None,
+                calculator_value=calculation.for_answer() if not run.cancel_event.is_set() else None,
                 ordinary_replay_admission=ordinary_replay_admission)
 
         # 按信号写长期记忆，判据与非流式路径同一处（pipeline.save_interaction）

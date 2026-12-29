@@ -39,6 +39,19 @@ const NetMinder = {
 };
 
 const API = (() => {
+  // Keep display metadata outside raw rows used for strict history checks and PUTs.
+  const historyDisplays = new WeakMap();
+  function indexHistoryDisplays(path, data) {
+    const cards = data.readonly_displays;
+    if (cards && typeof cards === "object" && !Array.isArray(cards) && Array.isArray(data.messages)
+        && path === "/v1/sessions/" + encodeURIComponent(data.session_id)) {
+      for (const row of data.messages) {
+        const card = cards[row?.message_ref];
+        if (row?.role === "assistant" && row.message_id && row.message_id === card?.message_id)
+          historyDisplays.set(row, card.readonly_display);
+      }
+    }
+  }
   const taskPageSize = 20;
   /* 方案 C：页面不再持有任何凭据明文。
    * 会话身份来自服务端签发的 httpOnly Cookie（authz.SESSION_COOKIE），浏览器对
@@ -383,6 +396,7 @@ const API = (() => {
           ...(body ? { "Content-Type": "application/json" } : {}),
           ...authHeaders(),
           ...csrfHeaders(method),
+          ...(historyRead ? { "X-Fenver-Readonly-Display": "calculator-v1" } : {}),
           ...(ownerBound ? { "X-Fenver-Expected-Owner": expectedOwner } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
@@ -471,6 +485,7 @@ const API = (() => {
       const currentChatStream = res.status === 200 && historyRevision &&
         res.headers?.get("X-Fenver-Current-Chat-Text-Stream") === "current-chat-text-sse-v1";
       const historyRevisionRequired = res.headers?.get("X-Fenver-History-Write-Policy") === "revision-required";
+      if (data.readonly_displays) indexHistoryDisplays(path, data);
       return { ...data, historyRevision, historyRevisionRequired, regenerationStream: !!regenerationStream,
         answerReplacementStream: !!answerReplacementStream, userEditStream: !!userEditStream,
         currentChatStream: !!currentChatStream };
@@ -935,7 +950,8 @@ const API = (() => {
     const path = "/v1/sessions/" + encodeURIComponent(sessionId) + (eligibility
       ? "/regeneration/" + version + "/eligibility?base_revision=" + encodeURIComponent(baseRevision) : "");
     const res = await fetch(path, {method:"GET", signal, credentials:"same-origin", redirect:"error",
-      cache:"no-store", headers:{"X-Fenver-Expected-Owner":expectedOwner, Accept:"application/json"}});
+      cache:"no-store", headers:{"X-Fenver-Expected-Owner":expectedOwner, Accept:"application/json",
+        ...(!eligibility && opts.includeDisplays === true ? {"X-Fenver-Readonly-Display":"calculator-v1"} : {})}});
     if (!current() || res.status !== 200) throw invalid();
     if (eligibility && !(res.headers.get("Cache-Control") || "").split(",")
           .some(v=>v.trim().toLowerCase()==="no-store")) throw invalid();
@@ -958,6 +974,7 @@ const API = (() => {
     const revision = res.headers.get("X-Fenver-History-Revision");
     if (data.session_id !== sessionId || !Array.isArray(data.messages) || !/^[0-9a-f]{64}$/.test(revision || ""))
       throw invalid();
+    if (opts.includeDisplays === true && data.readonly_displays) indexHistoryDisplays(path, data);
     return {...data, historyRevision:revision,
       regenerationStream:res.headers.get("X-Fenver-Regeneration-Stream")==="plain-text-v1",
       answerReplacementStream:res.headers.get("X-Fenver-Answer-Replacement-Stream")==="plain-text-sse-v2",
@@ -1093,6 +1110,7 @@ const API = (() => {
 
     createSession: (model, expectedOwner) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST", expectedOwner }),
     listSessions: expectedOwner => request("/v1/sessions", { expectedOwner }),
+    historyDisplay: row => historyDisplays.get(row),
     getSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { expectedOwner }),
     setMessageReaction: (sid, ref, emoji) => request(
       `/v1/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(ref)}/reaction`,
