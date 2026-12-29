@@ -69,6 +69,7 @@ docs-internal/
 /tools/readonly-display/*
 !/tools/readonly-display/display.js
 !/tools/readonly-display/display.test.js
+!/tools/readonly-display/contract.json
 !/tools/readonly-display/preview.html
 !/tools/compare_android_frame_evidence.py
 # Synthetic host-side source only; ignore generated evidence and scratch data.

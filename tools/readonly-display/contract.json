@@ -1,0 +1,23 @@
+{
+  "original": "原文\n<b>保留</b>",
+  "accepted": {
+    "text": { "version": 1, "type": "Text", "text": "春天 🌱" },
+    "list": { "version": 1, "type": "List", "items": ["薄荷", "罗勒"] },
+    "table": { "version": 1, "type": "Table", "columns": ["植物", "数量"], "rows": [["薄荷", "三片"]] },
+    "sixColumns": {
+      "version": 1, "type": "Table",
+      "columns": ["一", "二", "三", "四", "五", "六"],
+      "rows": [["甲", "乙", "丙", "丁", "戊", "己"]]
+    }
+  },
+  "fallback": {
+    "unknownVersion": { "version": 2, "type": "Text", "text": "叶" },
+    "unknownType": { "version": 1, "type": "Chart", "text": "叶" },
+    "nullText": { "version": 1, "type": "Text", "text": null },
+    "emptyText": { "version": 1, "type": "Text", "text": "" },
+    "emptyList": { "version": 1, "type": "List", "items": [] },
+    "nullItem": { "version": 1, "type": "List", "items": ["叶", null] },
+    "emptyRows": { "version": 1, "type": "Table", "columns": ["列"], "rows": [] },
+    "nullCell": { "version": 1, "type": "Table", "columns": ["列"], "rows": [["叶"], [null]] }
+  }
+}
