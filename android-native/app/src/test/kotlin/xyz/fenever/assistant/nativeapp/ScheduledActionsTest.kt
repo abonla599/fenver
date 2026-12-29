@@ -328,6 +328,37 @@ class ScheduledActionsTest {
         }
     }
 
+    @Test fun planTimesFollowSavedZoneAcrossMidnightAndRepeatedHours() {
+        val previous = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Los_Angeles"))
+            val raw = "2032-02-28T16:05:07.123456Z"
+            val row = ScheduledWire.automation(configuredRow().replace(due, raw), aid, sid)
+            val saved = ScheduledEditDraft.from(row.spec).copy(title = "Edited").config(row.spec, 0L)
+            val expected = "2032-02-29 00:05:07.123456 +08:00（Asia/Shanghai）"
+            assertEquals(expected, saved.planTime(saved.dueAt))
+            assertEquals(expected, row.spec.planTime(requireNotNull(row.nextRunAt)))
+            val changed = requireNotNull(ScheduleDates.change(raw, saved.timezone, hour = 1))
+            val edited = ScheduledEditDraft.from(saved).copy(dueAt = changed).config(saved, 0L)
+            val updated = configuredRow(revision = 2).replace(due, "2032-02-28T17:05:00Z")
+            val list = ScheduledWire.automations("""{"automations":[$updated]}""").single()
+            assertEquals("2032-02-29 01:05:00 +08:00（Asia/Shanghai）", edited.planTime(edited.dueAt))
+            assertEquals(edited.planTime(edited.dueAt), list.spec.planTime(requireNotNull(list.nextRunAt)))
+            val ny = saved.copy(timezone = "America/New_York")
+            assertEquals("2026-11-01 01:30:00 -04:00（America/New_York）", ny.planTime("2026-11-01T05:30:00Z"))
+            assertEquals("2026-11-01 01:30:00 -05:00（America/New_York）", ny.planTime("2026-11-01T06:30:00Z"))
+            assertEquals("$raw（原始时间，计划时区：Fake/Zone）", saved.copy(timezone = "Fake/Zone").planTime(raw))
+            val card = parsedProposal().copy(state = ProposalState.Confirmed, automationId = aid,
+                spec = saved, nextRunAt = raw, automationRevision = 0)
+            assertEquals(expected, card.nextTime())
+            assertEquals("$raw（原始时间）", card.copy(automationRevision = 1).nextTime())
+            assertEquals("$raw（原始时间）", card.copy(automationRevision = null).nextTime())
+            assertNull(card.copy(nextRunAt = null).nextTime())
+        } finally {
+            java.util.TimeZone.setDefault(previous)
+        }
+    }
+
     @Test fun calendarPickerRejectsNonexistentLocalDatesAndTimes() {
         assertNull(ScheduleDates.change("2026-03-07T12:00:00Z","America/New_York",
             year=2026,month=2,day=8,hour=2,minute=30))

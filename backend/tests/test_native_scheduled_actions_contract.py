@@ -114,3 +114,11 @@ def test_chat_proposal_buttons_fail_closed_while_read_is_unverified():
     assert "book.readCurrent(ticket, current())" in controller.split("catch (_: Exception)", 1)[1].split("} finally", 1)[0]
     assert card.count("enabled = cards.canConfirm(proposal)") == 2
     assert "确认结果待核对" in card
+
+
+def test_plan_times_use_the_matching_spec_and_leave_run_history_local():
+    ui = (NATIVE / "ui/ScheduledActionsUi.kt").read_text(encoding="utf-8")
+    assert '首次时间：${spec.planTime(spec.dueAt)}' in ui
+    assert 'proposal.nextTime()?.let { Text("下次：$it"' in ui
+    assert ui.count("row.spec.planTime(it)") == 2
+    assert "run.finishedAt?.let { Text(readableStamp(it)" in ui

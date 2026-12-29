@@ -615,6 +615,13 @@ internal class ScheduledManualRunTickets(private val nextId: () -> String = { UU
 }
 
 
+internal fun ScheduledSpec.planTime(value: String): String = ScheduleDates.display(value, timezone)
+
+// A confirmed card keeps the original spec, but next_run_at follows the live revision.
+internal fun ScheduledProposal.nextTime(): String? = nextRunAt?.let {
+    if (automationRevision == 0) spec.planTime(it) else "$it（原始时间）"
+}
+
 /** Calendar choices use the plan's actual IANA zone, not the device clock or
  * fabricated "daily" intervals. The server owns future recurrence. */
 internal object ScheduleDates {
@@ -629,6 +636,13 @@ internal object ScheduleDates {
                 it.timeInMillis = instant(value)
             }
         }.getOrNull()
+    }
+    fun display(value: String, zone: String): String {
+        val local = calendar(value, zone) ?: return "$value（原始时间，计划时区：$zone）"
+        val digits = fraction.find(value)?.value.orEmpty()
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss$digits XXX", Locale.US)
+        format.timeZone = local.timeZone
+        return "${format.format(local.time)}（$zone）"
     }
     fun aware(calendar: Calendar): String = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", Locale.US)
         .also { it.timeZone = calendar.timeZone }.format(calendar.time)

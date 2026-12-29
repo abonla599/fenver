@@ -35,6 +35,8 @@ import xyz.fenever.assistant.nativeapp.ProposalDecision
 import xyz.fenever.assistant.nativeapp.ProposalState
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ScheduledAction
+import xyz.fenever.assistant.nativeapp.nextTime
+import xyz.fenever.assistant.nativeapp.planTime
 import xyz.fenever.assistant.nativeapp.ScheduledActionRepository
 import xyz.fenever.assistant.nativeapp.ScheduledAutomation
 import xyz.fenever.assistant.nativeapp.ScheduledAutomationTarget
@@ -243,7 +245,7 @@ internal fun ScheduledSpecSummary(spec: ScheduledSpec, expanded: Boolean) {
     Text(spec.kind.label, style = MaterialTheme.typography.labelMedium, color = scheme.primary)
     Text(spec.title, style = MaterialTheme.typography.titleMedium, color = scheme.onSurface)
     if (expanded) Text(spec.text, style = MaterialTheme.typography.bodyMedium, color = scheme.onSurface)
-    Text("首次时间：${readableStamp(spec.dueAt)}", style = MaterialTheme.typography.bodySmall,
+    Text("首次时间：${spec.planTime(spec.dueAt)}", style = MaterialTheme.typography.bodySmall,
         color = scheme.onSurfaceVariant)
     Text("${scheduledRecurrenceLabel(spec)} · 最多 ${spec.maxRuns} 次",
         style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
@@ -302,7 +304,7 @@ internal fun ScheduledCardsForMessage(cards: ScheduledChatCards, sessionId: Stri
                             if (id != null) {
                                 Text("原确认方案，最新设置见任务详情。", style = MaterialTheme.typography.bodySmall,
                                     color = scheme.onSurfaceVariant)
-                                proposal.nextRunAt?.let { Text("下次：${readableStamp(it)}",
+                                proposal.nextTime()?.let { Text("下次：$it",
                                     style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant) }
                                 cards.manualNote[id]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -595,7 +597,7 @@ internal fun ScheduledActionsPage(identity: RenewalIdentity, initial: ScheduledA
                                 ScheduleDatesAvailable(row.spec))
                                 FenverButton("编辑计划", { editing = true }, FenverButtonKind.Secondary,
                                     enabled = !busy && !loading, modifier = Modifier.fillMaxWidth())
-                            row.nextRunAt?.let { Text("下次：${readableStamp(it)}", color = scheme.onSurfaceVariant) }
+                            row.nextRunAt?.let { Text("下次：${row.spec.planTime(it)}", color = scheme.onSurfaceVariant) }
                             Text(when (row.confirmationDelivery.status) {
                                 "published" -> "创建确认已回到相关聊天"
                                 "pending" -> "创建确认等待写入聊天"
@@ -697,7 +699,7 @@ internal fun ScheduledActionsPage(identity: RenewalIdentity, initial: ScheduledA
                         }
                         Column(Modifier.weight(1f)) {
                             Text(row.spec.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            val next = row.nextRunAt?.let { " · ${readableStamp(it)}" }.orEmpty()
+                            val next = row.nextRunAt?.let { " · ${row.spec.planTime(it)}" }.orEmpty()
                             Text(row.state.label + next, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 style = MaterialTheme.typography.bodySmall, color = scheme.onSurfaceVariant)
                         }
