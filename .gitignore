@@ -65,6 +65,11 @@ docs-internal/
 # config.yml 本来就落在 %USERPROFILE%\.cloudflared\ 不在这里，所以没有任何凭据被带进来。
 # （这里曾经有一条 !tools/make-invite.bat 例外，随邀请码机制一起删除了。）
 /tools/*
+!/tools/readonly-display/
+/tools/readonly-display/*
+!/tools/readonly-display/display.js
+!/tools/readonly-display/display.test.js
+!/tools/readonly-display/preview.html
 !/tools/compare_android_frame_evidence.py
 # Synthetic host-side source only; ignore generated evidence and scratch data.
 !/tools/v043-private-context-loopback/

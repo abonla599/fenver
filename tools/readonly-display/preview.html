@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>只读展示样例</title>
+<style>
+  body { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; font: 1rem/1.6 system-ui; color: #193531; }
+  h2 { font-size: 1rem; color: #286b60; margin-top: 1.5rem; }
+  div { white-space: pre-wrap; overflow-wrap: anywhere; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { padding: .4rem; border-bottom: 1px solid #bfdad6; }
+</style>
+<h1>只读展示样例</h1>
+<script src="display.js"></script>
+<script>
+  const samples = [
+    ["文本", { version: 1, type: "Text", text: "今天观察了两种植物。" }],
+    ["列表", { version: 1, type: "List", items: ["薄荷", "罗勒"] }],
+    ["表格", { version: 1, type: "Table", columns: ["植物", "新叶数量"], rows: [["薄荷", "三片"], ["罗勒", "两片"]] }],
+    ["未知组件", { version: 1, type: "Chart" }],
+    ["未知版本", { version: 2, type: "Text", text: "不应显示" }]
+  ];
+  for (const [label, sample] of samples) {
+    const heading = document.createElement("h2");
+    heading.textContent = label;
+    const container = document.createElement("div");
+    renderDisplay(container, JSON.stringify(sample), "原文保留，<b>标签</b> 也按普通文本显示。");
+    document.body.append(heading, container);
+  }
+</script>
+</html>
