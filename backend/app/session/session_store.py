@@ -15,6 +15,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import datetime
 
+from app.core.calculator_display import valid_number
 from app.core import stream_events as se
 from app.core import task_link_clock
 from app.core.atomic_write import write_json_atomic
@@ -384,7 +385,8 @@ class SessionStore:
         return canonical if canonical == admitted_quote else None
 
     @staticmethod
-    def _make_ordinary_answer_binding(session_id, owner, messages, answer, user_ref, status):
+    def _make_ordinary_answer_binding(session_id, owner, messages, answer, user_ref, status,
+                                      calculator_value=None):
         """Called under the owner lock (append/read) or on a private PUT snapshot.
 
         The digest is a consistency check over private server-owned metadata,
@@ -432,10 +434,16 @@ class SessionStore:
         payload = ["ordinary-answer-association-v1", session_id, owner, status,
                    user_ref, provider, epoch, tick, source["content"], source["created_at"],
                    answer_ref, message_id, answer["content"], answer["created_at"]]
+        # Compatibility reader for a later calculator-bearing association.
+        # The ordinary append path intentionally still writes the original format.
+        extra = {}
+        if status == "completed" and valid_number(calculator_value):
+            extra["calculator_value"] = calculator_value
+            payload.append(extra)
         digest = hashlib.sha256(json.dumps(payload, ensure_ascii=True,
                                 separators=(",", ":")).encode("utf-8")).hexdigest()
         return {"version": 1, "user_message_ref": user_ref, "status": status,
-                "binding_digest": digest}
+                "binding_digest": digest, **extra}
 
     @classmethod
     def _verified_ordinary_answer_binding(cls, session_id, owner, messages, answer):
@@ -444,7 +452,8 @@ class SessionStore:
         if not isinstance(saved, dict) or type(saved.get("version")) is not int:
             return None
         expected = cls._make_ordinary_answer_binding(
-            session_id, owner, messages, answer, saved.get("user_message_ref"), saved.get("status"))
+            session_id, owner, messages, answer, saved.get("user_message_ref"), saved.get("status"),
+            saved.get("calculator_value"))
         return expected if expected is not None and saved == expected else None
 
     def get_ordinary_answer_provenance(self, session_id, owner, assistant_ref, *, base_revision):
