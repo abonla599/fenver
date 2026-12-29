@@ -2401,6 +2401,7 @@ def test_readonly_display_service_worker_warm_upgrade_chromium():
     """
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
+    from time import monotonic
     required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
     try:
         import playwright.sync_api as playwright
@@ -2420,6 +2421,15 @@ def test_readonly_display_service_worker_warm_upgrade_chromium():
                  "message_id": "10000000-0000-4000-8000-000000000002"}
     typed_row = {**plain_row, "readonly_display": {"version": 1, "type": "List",
                                                    "items": ["升级后的视图", "第二项"]}}
+
+    def wait_for_shell(page, token, predicate):
+        # wait_for_function can accept the Promise itself as truthy even when
+        # it resolves to false. evaluate awaits it before we decide to proceed.
+        deadline = monotonic() + 30
+        while not page.evaluate(predicate):
+            if monotonic() >= deadline:
+                pytest.fail(f"Shell {token} not ready after 30s, caches={page.evaluate('caches.keys()')}")
+            page.wait_for_timeout(50)
 
     def payload(name, token):
         asset = (STATIC / name).resolve()
@@ -2513,11 +2523,11 @@ localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-w
             page.goto(origin + "/app/", wait_until="load")
             assert page.evaluate("window.__ASSETS__") == "101"
             assert page.evaluate("typeof window.FenverReadonlyDisplay") == "undefined"
-            page.wait_for_function("""async () => {
+            wait_for_shell(page, "101", """async () => {
                 const cache=await caches.open('ai-assistant-shell-101');
                 return !!navigator.serviceWorker.controller &&
                     !!(await cache.match('/app/app.js?v=101'));
-            }""", timeout=30000)
+            }""")
             assert page.evaluate("""async () => {
                 const cache=await caches.open('ai-assistant-shell-101');
                 return !(await cache.match('/app/readonly-display.js?v=101'));
@@ -2531,7 +2541,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-w
             live["token"] = "202"
             page.reload(wait_until="load")
             page.wait_for_function("window.__ASSETS__ === '202' && state.messages.length === 1")
-            page.wait_for_function("""async () => {
+            wait_for_shell(page, "202", """async () => {
                 const keys=await caches.keys();
                 if (!keys.includes('ai-assistant-shell-202') || keys.includes('ai-assistant-shell-101')) return false;
                 const cache=await caches.open('ai-assistant-shell-202');
@@ -2541,7 +2551,7 @@ localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-w
                     registration?.active === controller &&
                     !!(await cache.match('/app/readonly-display.js?v=202')) &&
                     !(await cache.match('/v1/sessions'));
-            }""", timeout=30000)
+            }""")
             assert page.evaluate("typeof window.FenverReadonlyDisplay") == "object"
             expect = playwright.expect
             expect(page.locator(".msg-body")).to_have_text("缓存升级后原文")
