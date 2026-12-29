@@ -346,7 +346,7 @@ def test_web_mobile_browser_ci_is_read_only_and_requires_both_engines():
     workflow = yaml.safe_load(rendered)
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
-    assert set(jobs) == {"responsive"}
+    assert set(jobs) == {"responsive", "task-delivery"}
     steps = jobs["responsive"]["steps"]
     assert steps[0]["with"]["persist-credentials"] is False
     assert "python -m playwright install --with-deps chromium webkit" in steps[2]["run"]
@@ -365,3 +365,50 @@ def test_web_mobile_browser_paths_cover_composer_helper():
     missing = [event for event in ("push", "pull_request")
                if f"backend/tests/{helper}" not in triggers[event]["paths"]]
     assert not missing, (helper, missing)
+
+
+def test_task_delivery_job_requires_real_backend_chromium_and_a_passing_case():
+    import yaml
+
+    workflow = yaml.safe_load((WORKFLOWS_DIR / "web-mobile-browser.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    required = {
+        ".github/workflows/web-mobile-browser.yml", "backend/app/web/static/**",
+        "backend/app/web/web_router.py", "backend/app/main.py", "backend/app/task*.py",
+        "backend/app/agents/task*.py", "backend/app/session/session_*.py",
+        "backend/app/core/auth*.py", "backend/tests/conftest.py", "backend/tests/_egress_gate.py",
+        "backend/tests/_prod_data_guard.py", "backend/tests/test_task_result_publication.py",
+        "backend/tests/test_web_task_suggestion_browser.py", "backend/tests/" + Path(__file__).name,
+        "backend/tests/test_task_delivery_browser_backend_e2e.py",
+        "backend/requirements.lock", "backend/requirements.txt", "tools/check_requirements_lock.py",
+    }
+    for event in ("push", "pull_request"):
+        assert required <= set(triggers[event]["paths"])
+
+    job = workflow["jobs"]["task-delivery"]
+    assert set(job) == {"runs-on", "timeout-minutes", "steps"}
+    assert job["runs-on"] == "ubuntu-latest"
+    checkout, setup, install, verify = job["steps"]
+    assert [checkout, setup] == workflow["jobs"]["responsive"]["steps"][:2]
+    assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0}
+    assert setup["with"]["python-version"] == "3.12"
+    assert set(install) == {"name", "run"}
+    commands = [line for line in install["run"].splitlines() if not line.startswith("#")]
+    assert commands == [
+        "python -m pip install --no-cache-dir --force-reinstall --require-hashes -r backend/requirements.lock",
+        "python tools/check_requirements_lock.py backend/requirements.txt backend/requirements.lock",
+        "python -m pip install --only-binary=:all: --no-deps playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5",
+        "python -m playwright install --with-deps chromium",
+    ]
+    assert set(verify) == {"name", "env", "run"}
+    assert verify["env"] == {"FENVER_REQUIRE_WEB_BROWSER": "1"}
+    run = verify["run"]
+    assert run.splitlines()[:3] == [
+        "set -euo pipefail",
+        'report="$RUNNER_TEMP/task-delivery.xml"',
+        "python -m pytest backend/tests/test_task_delivery_browser_backend_e2e.py::"
+        'test_browser_reads_durable_task_receipt -q -rs --tb=short --junitxml="$report"',
+    ]
+    assert 'python - "$report" <<\'PY\'' in run
+    assert 'len(cases) != 1' in run and 'get("name") != "test_browser_reads_durable_task_receipt"' in run
+    assert '{"skipped", "failure", "error"}' in run and "raise SystemExit" in run

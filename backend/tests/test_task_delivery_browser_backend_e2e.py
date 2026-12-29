@@ -1,0 +1,134 @@
+"""FEI-43: Chromium reads real loopback task and chat routes, with no model."""
+import json
+import socket
+import threading
+import time
+import uuid
+from urllib.parse import urlsplit
+
+import pytest
+import uvicorn
+
+from app import main
+from app.agents import task_result_publication, task_store
+from app.core.authz import SESSION_COOKIE
+from app.session.session_store import SessionStore
+from tests.test_task_result_publication import outbox
+from tests.test_web_task_suggestion_browser import product_browser
+
+
+@pytest.fixture
+def delivery_origin(enforced, outbox, monkeypatch):
+    sessions, _, _, _ = outbox
+    monkeypatch.setattr(main, "sessions_store", sessions)
+    # Use the real routes without starting periodic workers. The test drives
+    # publication only after the browser has observed the pending receipt.
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        config = uvicorn.Config(main.app, host="127.0.0.1", port=port, lifespan="off",
+                                log_config=None, proxy_headers=False, ws="none")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while thread.is_alive() and not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+
+
+def test_browser_reads_durable_task_receipt(product_browser, delivery_origin, enforced, outbox):
+    browser, expect = product_browser
+    sessions, _, complete, root = outbox
+    origin = delivery_origin
+    owner, other = enforced("送达甲"), enforced("送达乙")
+    with browser.new_context(service_workers="block") as ctx:
+        assert ctx.request.get(origin + "/v1/auth/me", max_redirects=0).status == 401
+        ctx.add_cookies([dict(name=SESSION_COOKIE, url=origin,
+                              value=owner["Authorization"].removeprefix("Bearer "), httpOnly=True)])
+        me = ctx.request.get(origin + "/v1/auth/me", max_redirects=0)
+        assert me.status == 200
+        uid = me.json()["user_id"]
+        sid = sessions.create("fake-chat", uid)["session_id"]
+        task = complete(user=uid, session=sid, final="合成回执专项结果")
+        tid = task.task_id
+        task_path, chat_path = f"/v1/tasks/{tid}", f"/v1/sessions/{sid}"
+        task_store.restore()
+        assert tid in task_result_publication.pending_ids()
+        assert not SessionStore(str(root / "sessions.json")).get(sid, uid)["messages"]
+
+        blocked, reads, errors = [], [], []
+
+        def local_read(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if f"{url.scheme}://{url.netloc}" != origin or req.method != "GET":
+                blocked.append((req.method, url.path))
+                return route.abort()
+            if url.path in ("/v1/tasks", task_path):
+                reads.append(url.path)
+            route.continue_()
+
+        ctx.route("**/*", local_read)
+        page = ctx.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(10000)
+        # A returning user has a selected chat. Without it boot creates a
+        # fresh session before the task center opens.
+        identity = dict(userId=uid, lastSessionId=sid, providerId="fake-model")
+        page.add_init_script(f"""
+            localStorage.currentId = {json.dumps(uid)};
+            localStorage.identities = JSON.stringify([{json.dumps(identity)}]);
+        """)
+        with page.expect_response(origin + chat_path) as initial:
+            page.goto(origin + "/app/")
+        assert initial.value.json()["messages"] == []
+        with page.expect_response(origin + task_path) as first:
+            page.locator("#navTask").click()
+        assert first.value.json()["result_publication"] == dict(status="pending", message_ref=None)
+        status = page.locator("#taskPublication")
+        expect(status).to_have_text("结果待写入相关聊天，可先在这里查看。")
+        expect(page.locator("#taskOutcome")).to_contain_text(task.final_answer)
+        before = len(reads)
+        with page.expect_response(origin + task_path, timeout=16000) as refreshed:
+            assert task_result_publication.publish(tid, sessions) == "published"
+        receipt = refreshed.value.json()["result_publication"]
+        ref = SessionStore.task_result_ref(sid, uid, tid)
+        assert uuid.UUID(ref).version == 5
+        assert receipt == dict(status="published", message_ref=ref)
+        expect(status).to_have_text("结果已写入相关聊天。")
+        assert reads[before:] == ["/v1/tasks", task_path]
+        page.wait_for_timeout(11000)
+        assert reads[before:] == ["/v1/tasks", task_path]
+
+        page.locator("#setBack").click()
+        page.locator("#closeSettings").click()
+        with page.expect_response(origin + chat_path) as history:
+            page.locator("#sessionGroups .sb-item").first.click()
+        bubble, = history.value.json()["messages"]
+        assert bubble["message_ref"] == ref and bubble["task_result_id"] == tid
+        assert bubble["content"] == task.final_answer
+        expect(page.locator("#messages .msg.assistant")).to_have_count(1)
+        expect(page.locator("#messages .msg.assistant")).to_contain_text(task.final_answer)
+        assert not blocked and not errors
+
+    with browser.new_context(service_workers="block") as second:
+        second.add_cookies([dict(name=SESSION_COOKIE, url=origin,
+                                 value=other["Authorization"].removeprefix("Bearer "), httpOnly=True)])
+        foreign = second.request.get(origin + "/v1/auth/me", max_redirects=0)
+        assert foreign.status == 200 and foreign.json()["user_id"] != uid
+        for path in (task_path, chat_path):
+            assert second.request.get(origin + path, max_redirects=0).status == 404
+
+    task_store.restore()
+    assert task_result_publication.detail(task_store.get_task(tid)) == receipt
+    saved = SessionStore(str(root / "sessions.json")).get(sid, uid)
+    assert saved["task_result_receipts"] == {tid: ref}
+    row, = saved["messages"]
+    assert row["message_ref"] == ref and row["content"] == task.final_answer
