@@ -2522,16 +2522,26 @@ localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-w
                 const cache=await caches.open('ai-assistant-shell-101');
                 return !(await cache.match('/app/readonly-display.js?v=101'));
             }""")
+            # Finish the old product boot (including its actual registration)
+            # before simulating deployment. A normal navigation in the same
+            # browser context is the user entry point and lets Chromium run
+            # its own update job and the app re-register the stable worker URL.
+            page.wait_for_function("state.messages.length === 1 && state.composerReady")
+            playwright.expect(page.locator(".msg-body")).to_have_text("缓存升级后原文")
             live["token"] = "202"
-            page.evaluate("async () => { const r=await navigator.serviceWorker.getRegistration(); await r.update(); }")
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__ASSETS__ === '202' && state.messages.length === 1")
             page.wait_for_function("""async () => {
                 const keys=await caches.keys();
                 if (!keys.includes('ai-assistant-shell-202') || keys.includes('ai-assistant-shell-101')) return false;
                 const cache=await caches.open('ai-assistant-shell-202');
-                return !!(await cache.match('/app/readonly-display.js?v=202'));
+                const registration = await navigator.serviceWorker.getRegistration();
+                const controller = navigator.serviceWorker.controller;
+                return !!controller && controller.state === 'activated' &&
+                    registration?.active === controller &&
+                    !!(await cache.match('/app/readonly-display.js?v=202')) &&
+                    !(await cache.match('/v1/sessions'));
             }""", timeout=30000)
-            page.reload(wait_until="load")
-            page.wait_for_function("window.__ASSETS__ === '202' && state.messages.length === 1")
             assert page.evaluate("typeof window.FenverReadonlyDisplay") == "object"
             expect = playwright.expect
             expect(page.locator(".msg-body")).to_have_text("缓存升级后原文")
