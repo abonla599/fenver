@@ -1,5 +1,7 @@
 package xyz.fenever.assistant.nativeapp
 
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.*
@@ -129,4 +131,38 @@ class MessageHistoryProjectionTest {
         assertEquals("legacy-queue", matched.rows.single().localSend?.queueIntentId)
     }
 
+
+    @Test fun explicitReadonlyDisplayKeepsOriginalAndClearsStalePresentation() {
+        val typed = Json.parseToJsonElement("""{"version":1,"type":"List","items":["薄荷","罗勒"]}""")
+        val remote = StoredMessage("assistant", "完整原文", "answer", message_ref = "ref",
+            readonly_display = typed)
+        val row = projectCanonicalHistory(listOf(remote)).single()
+        assertEquals("完整原文", row.content)
+        assertEquals(ReadonlyDisplay.Items(listOf("薄荷", "罗勒")),
+            parseReadonlyDisplay(row.readonlyDisplaySource))
+        assertNull(projectCanonicalHistory(listOf(remote.copy(readonly_display = null))).single().readonlyDisplaySource)
+        assertNull(canonicalReadonlyDisplaySource(remote.copy(role = "user")))
+        assertNull(canonicalReadonlyDisplaySource(remote.copy(message_id = null)))
+        assertNull(canonicalReadonlyDisplaySource(remote.copy(task_result_id = "task")))
+        assertNull(canonicalReadonlyDisplaySource(remote.copy(readonly_display = JsonPrimitive(typed.toString()))))
+        assertNull(canonicalReadonlyDisplaySource(remote.copy(readonly_display =
+            Json.parseToJsonElement("""{"version":2,"type":"Text","text":"unknown"}"""))))
+        val matched = reconcileMessageMetadata(listOf(row), listOf(row),
+            listOf(remote.copy(readonly_display = null))) as MetadataReconciliation.Matched
+        assertEquals("完整原文", matched.rows.single().content)
+        assertNull(matched.rows.single().readonlyDisplaySource)
+        assertNull(invalidateCanonicalMessageMetadata(listOf(row)).single().readonlyDisplaySource)
+    }
+
+    @Test fun readonlyFieldDoesNotRelaxLegacyIdleWireClassification() {
+        val json = Json { ignoreUnknownKeys = true }
+        val ordinary = """{"role":"assistant","content":"original","message_id":"answer","message_ref":"ref"}"""
+        val typed = ordinary.dropLast(1) + ""","readonly_display":{"version":1,"type":"Text","text":"view"}}"""
+        val old = json.decodeMessageMetadata("""{"messages":[$ordinary]}""")
+        val next = json.decodeMessageMetadata("""{"messages":[$typed]}""")
+        assertEquals(IdleFields.PLAIN, old.idleFields)
+        assertEquals(IdleFields.EVENTS_ONLY, next.idleFields)
+        assertEquals("original", projectCanonicalHistory(next.messages).single().content)
+        assertNotNull(projectCanonicalHistory(next.messages).single().readonlyDisplaySource)
+    }
 }

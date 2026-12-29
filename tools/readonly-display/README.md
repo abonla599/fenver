@@ -4,8 +4,8 @@ This directory is an isolated development fixture, not a released feature.
 The Web candidate also has an optional read-only disclosure in the actual
 conversation renderer, reusing the canonical JS source. The existing text,
 Markdown, task cards, message protocol and persistence remain unchanged.
-Android's companion implementation lives in the debug source set; it is not
-available to release or staging clients.
+The Android candidate also uses the shared Kotlin parser and a local read-only
+disclosure after the original message. Its static design preview remains debug-only.
 
 ## Version 1 data
 
@@ -15,8 +15,11 @@ object on a canonical, non-transient ordinary assistant row with message IDs
 and original content. It adds a separate optional disclosure; it never replaces
 the original body used to read, select, copy and reply. The private view value is
 not serialized into history writes. Current server code does not emit this field;
-server-side capability negotiation, producer, persistence/replay and Android
-product integration are separate work. A missing, unsupported or invalid display
+server-side capability negotiation, producer, persistence/replay, live stream
+and physical device verification are separate work. Android keeps existing strict
+idle-history and replacement protocol classification unchanged; a row with this
+new field is not classified as a legacy plain history. Do not enable server emission
+until that compatibility boundary is explicitly addressed and tested. A missing, unsupported or invalid display
 leaves the entire original plain text alone. The supported shapes are:
 
 - `{"version":1,"type":"Text","text":"中文"}`
@@ -64,5 +67,5 @@ gradle --offline :app:testDebugUnitTest --tests '*ReadonlyDisplay*Test'
 If the runtime dependencies are not cached, the Gradle task cannot be
 claimed to pass. Independent JVM and compile checks are separate evidence.
 The Android preview is a developer-only static fixture, not real-device
-validation. Product integration, compatibility, accessibility on real
-devices and release acceptance remain separate work.
+validation. The candidate's canonical message projection tests are distinct
+from real Android rendering, accessibility, compatibility, and release acceptance.

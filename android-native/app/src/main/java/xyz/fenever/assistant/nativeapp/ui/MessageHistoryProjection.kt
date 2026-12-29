@@ -4,6 +4,13 @@ import xyz.fenever.assistant.nativeapp.MessageMetadataIdentity
 import xyz.fenever.assistant.nativeapp.StoredMessage
 import xyz.fenever.assistant.nativeapp.matchMessageMetadata
 
+// View-only metadata must come from the current canonical ordinary answer.
+internal fun canonicalReadonlyDisplaySource(m: StoredMessage): String? =
+    if (m.role == "assistant" && !m.content.isBlank() &&
+        !m.message_ref.isNullOrBlank() && !m.message_id.isNullOrBlank() &&
+        m.task_result_id == null && m.automation_id == null && m.automation_event_id == null)
+        canonicalReadonlySource(m.readonly_display) else null
+
 private fun projectStoredMessage(m: StoredMessage): UiMsg =
     UiMsg(m.role, m.content, m.message_id, m.model,
         attachments = (m.attachments ?: emptyList()).map { AttItem(it.id, it.name, it.kind, it.size) },
@@ -11,7 +18,8 @@ private fun projectStoredMessage(m: StoredMessage): UiMsg =
         reaction = m.reaction, replyTo = m.reply_to, taskResultId = m.task_result_id,
         replyUserRef = m.reply_user_ref, automationId = m.automation_id,
         automationEventId = m.automation_event_id,
-        createdAtMillis = m.message_ref?.takeIf { it.isNotBlank() }?.let { parseCanonicalMessageTime(m.created_at) })
+        createdAtMillis = m.message_ref?.takeIf { it.isNotBlank() }?.let { parseCanonicalMessageTime(m.created_at) },
+        readonlyDisplaySource = canonicalReadonlyDisplaySource(m))
 
 internal class CanonicalHistoryIntegrityException : IllegalArgumentException("会话消息身份未通过校验")
 
@@ -27,7 +35,8 @@ internal fun projectCanonicalHistory(rows: List<StoredMessage>, taskScope: TaskR
 /** Retain the last visible content, but never let a rejected history read leave
  * stale references, quote links, reactions or server timestamps actionable. */
 internal fun invalidateCanonicalMessageMetadata(rows: List<UiMsg>): List<UiMsg> = rows.map {
-    if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null, replyUserRef = null, createdAtMillis = null)
+    if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null, replyUserRef = null,
+        createdAtMillis = null, readonlyDisplaySource = null)
 }
 
 /** Quoted attachment text can be normalized by the actual server. A whole
@@ -107,7 +116,8 @@ internal fun reconcileMessageMetadata(snapshot: List<UiMsg>, current: List<UiMsg
                 replyTo = remote?.reply_to, replyUserRef = remote?.reply_user_ref,
                 localSend = local.localSend?.reconciled(),
                 createdAtMillis = remote?.message_ref?.takeIf { it.isNotBlank() }
-                    ?.let { parseCanonicalMessageTime(remote.created_at) }))
+                    ?.let { parseCanonicalMessageTime(remote.created_at) },
+                readonlyDisplaySource = remote?.let(::canonicalReadonlyDisplaySource)))
         }
     }
     while (remoteIndex < stored.size) {

@@ -7,16 +7,21 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 
-// Only for separate, synthetic fixtures from tools/readonly-display.
+// Shared parser for explicit structured presentation, separate from ordinary text.
 internal sealed interface ReadonlyDisplay {
     data class Text(val text: String) : ReadonlyDisplay
     data class Items(val items: List<String>) : ReadonlyDisplay
     data class Table(val columns: List<String>, val rows: List<List<String>>) : ReadonlyDisplay
 }
 
-internal fun readonlyDisplay(source: String?, plainText: String): ReadonlyDisplay =
+internal fun parseReadonlyDisplay(source: String?): ReadonlyDisplay? =
     source?.takeIf { it.length <= 8192 && it.hasSafeShape() }?.let(::parseFixture)
-        ?: ReadonlyDisplay.Text(plainText)
+
+internal fun readonlyDisplay(source: String?, plainText: String): ReadonlyDisplay =
+    parseReadonlyDisplay(source) ?: ReadonlyDisplay.Text(plainText)
+
+internal fun canonicalReadonlySource(value: JsonElement?): String? =
+    (value as? JsonObject)?.toString()?.takeIf { parseReadonlyDisplay(it) != null }
 
 // Reject excessive nesting before building the JSON tree. The deepest v1
 // container is a row. Raw control characters in JSON strings are invalid.

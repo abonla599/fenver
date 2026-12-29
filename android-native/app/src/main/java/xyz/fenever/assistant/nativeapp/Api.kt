@@ -88,7 +88,8 @@ internal class MessageScope(val owner: String, val server: String,
                                        val created_at: String? = null,
                                        val source_provider_id: JsonElement? = null,
                                        val upload_ids: JsonElement? = null,
-                                       val memory_ids: JsonElement? = null)
+                                       val memory_ids: JsonElement? = null,
+                                       val readonly_display: JsonElement? = null)
 @Serializable data class SessionDetail(val session_id: String = "", val title: String = "新对话",
                                        val created_at: String = "", val model: String = "",
                                        val messages: List<StoredMessage> = emptyList()) {

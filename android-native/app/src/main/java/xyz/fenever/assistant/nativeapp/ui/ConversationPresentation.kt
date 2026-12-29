@@ -209,6 +209,9 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
                 WorkspaceResponse(messageGesture) {
                     RichText(m.content, scheme.onSurface)
                 }
+                if (m.role == "assistant" && !m.transient && !m.isServerEvent) {
+                    ReadonlyDisplayDisclosure(m.readonlyDisplaySource)
+                }
             }
         }
         // .msg-atts：图片缩略（≤240×168，圆角 10 描边）或 📄 胶囊；只挂在用户侧

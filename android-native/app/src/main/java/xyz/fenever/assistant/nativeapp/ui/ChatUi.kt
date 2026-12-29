@@ -268,7 +268,8 @@ data class UiMsg(val role: String, val content: String,
                  val replyTo: ReplyTarget? = null, val taskResultId: String? = null,
                  val replyUserRef: String? = null, val automationId: String? = null,
                  val automationEventId: String? = null, val localSend: LocalSendPresentation? = null,
-                 val createdAtMillis: Long? = null) {
+                 val createdAtMillis: Long? = null,
+                 val readonlyDisplaySource: String? = null) {
     val isServerEvent: Boolean get() = taskResultId != null || automationId != null || automationEventId != null
 }
 
