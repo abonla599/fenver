@@ -36,3 +36,20 @@ def test_shared_fixture_triggers_android_contract_ci():
     assert "tools/readonly-display/contract.json" in workflow["on"]["push"]["paths"]
     steps = workflow["jobs"]["apk"]["steps"]
     assert any("testDebugUnitTest" in step.get("run", "") for step in steps)
+
+
+def test_readonly_display_sidecar_is_explicit_and_keeps_plain_text_separate():
+    import json
+    from backend.app.core.readonly_display import display_sidecar, readonly_display
+
+    corpus = json.loads((ROOT / DISPLAY / "contract.json").read_text(encoding="utf-8"))
+    original = corpus["original"]
+    for data in corpus["accepted"].values():
+        source = json.dumps(data, ensure_ascii=False)
+        assert display_sidecar(source) is None
+        assert display_sidecar(source, enabled=False) is None
+        assert display_sidecar(source, enabled=True) == data
+    for data in corpus["fallback"].values():
+        source = json.dumps(data, ensure_ascii=False)
+        assert display_sidecar(source, enabled=True) is None
+        assert readonly_display(source, original) == original

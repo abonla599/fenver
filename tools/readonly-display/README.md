@@ -7,7 +7,7 @@ it is not available to release or staging clients.
 
 ## Version 1 data
 
-The original plain text and the optional JSON string are separate inputs.
+The canonical Python validator lives in `backend/app/core/readonly_display.py`; the fixture entry delegates to it. The original plain text and the optional JSON string are separate inputs. An optional sidecar helper is disabled by default; it is not called by the current message path.
 A missing, unsupported or invalid JSON display returns the entire original
 plain text. The supported shapes are:
 
