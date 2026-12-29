@@ -16,7 +16,7 @@ AID = "44444444-4444-5444-8444-444444444444"
 MID = "55555555-5555-4555-8555-555555555555"
 REF = "66666666-6666-4666-8666-666666666666"
 CONFIRM = f"/v1/automations/proposals/{PID}/confirm"
-NOW = "2026-12-28T00:00:00Z"
+NOW = "2026-12-28T00:00:00+00:00"
 PROMPT = "怎么安排合成练习？"
 ANSWER = "先整理测试计划。"
 FOLLOW = "分成哪几个练习阶段？"
@@ -123,7 +123,7 @@ def product_browser():
 
 
 @pytest.fixture
-def ui(product_browser):
+def ui(product_browser, request):
     browser, expect = product_browser
     app = Fixture()
     identity = dict(userId="fixture", lastSessionId=OTHER, provider="fake")
@@ -132,7 +132,7 @@ def ui(product_browser):
         {"name": "currentId", "value": "fixture"},
     ]}]}
     ctx = browser.new_context(service_workers="block", storage_state=storage,
-                              viewport=dict(width=1440, height=900))
+                              viewport=dict(width=1440, height=900), **getattr(request, "param", {}))
     ctx.route("**/*", app.route)
     page = ctx.new_page()
     page.set_default_timeout(15000)
@@ -208,6 +208,7 @@ def test_model_followup_fills_only_and_restores_draft(ui):
     page.locator("#sendBtn").click()
     suggestion = page.locator("#suggestions").get_by_text(FOLLOW, exact=True)
     expect(suggestion).to_be_visible()
+    expect(page.locator(".msg.assistant time")).to_have_attribute("datetime", NOW)
     expect(composer).to_be_focused()
     suggestion.click()
     expect(composer).to_have_value(FOLLOW)
@@ -261,3 +262,56 @@ def test_task_center_decision_expired_and_timeout(ui, choice):
     expect(page.locator("#taskApproval")).to_be_hidden()
     assert app.writes == [("POST", "/v1/tasks/sample/resume",
                            dict(expected_waiting_since=NOW, approval_decision=choice))]
+
+
+@pytest.mark.parametrize("ui", [dict(timezone_id="Asia/Shanghai")], indirect=True)
+def test_message_time(ui):
+    app, page, expect = ui
+    app.history()
+    rows = app.sessions[SID]["messages"]
+    rows[0]["created_at"] = "2026-12-31T16:01:02.123456+00:00"
+    rows.extend([dict(role="user", content="旧消息", message_ref=PID),
+                 dict(role="assistant", content="无引用", created_at=NOW),
+                 dict(role="user", content="错误日期", message_ref=AID, created_at="2026-02-30T00:00:00+00:00")])
+    open_chat(page)
+    user = page.locator(".msg.user").first
+    stamp = user.locator("time")
+    expect(page.locator(".msg time")).to_have_count(2)
+    expect(stamp).to_be_hidden()
+    before = user.bounding_box()
+    user.hover()
+    expect(stamp).to_be_visible()
+    expect(stamp).to_have_text("2027-01-01 00:01:02")
+    assert user.bounding_box() == before
+    page.mouse.move(0, 0)
+    expect(stamp).to_be_hidden()
+    user.focus()
+    page.keyboard.press("Tab")
+    answer = page.locator(".msg.assistant").first
+    expect(answer).to_be_focused()
+    expect(answer.locator("time")).to_be_visible()
+    page.keyboard.press("Shift+F10")
+    expect(answer.locator(".msg-tools button").first).to_be_focused()
+    page.keyboard.press("Escape")
+    expect(answer).to_be_focused()
+    assert not app.writes
+
+
+@pytest.mark.parametrize("ui", [dict(has_touch=True, is_mobile=True)], indirect=True)
+def test_touch_message_time(ui):
+    app, page, expect = ui
+    app.history()
+    open_chat(page)
+    page.set_viewport_size(dict(width=360, height=740))
+    user = page.locator(".msg.user")
+    user.tap()
+    expect(user.locator("time")).to_be_hidden()
+    touch = page.context.new_cdp_session(page)
+    box = user.bounding_box()
+    point = dict(x=box["x"] + 4, y=box["y"] + 8)
+    touch.send("Input.dispatchTouchEvent", dict(type="touchStart", touchPoints=[point]))
+    expect(user.locator(".msg-tools")).to_be_visible()
+    expect(user.locator("time")).to_be_visible()
+    touch.send("Input.dispatchTouchEvent", dict(type="touchEnd", touchPoints=[]))
+    assert page.locator("#messages").evaluate("el => el.scrollWidth <= el.clientWidth")
+    assert not app.writes

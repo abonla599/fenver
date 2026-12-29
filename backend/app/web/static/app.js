@@ -4240,6 +4240,19 @@ function editedUserMessage(m, content) {
 function isServerEvent(m) {
   return !!(m.task_result_id || m.automation_id || m.automation_event_id);
 }
+function messageTimeLabel(m) {
+  if (!m.message_ref?.trim() || m.ref_unverified || m.reply_pending ||
+      !["user", "assistant"].includes(m.role) || typeof m.created_at !== "string") return;
+  // Public history is UTC. Reject dates that JS would roll into another day.
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,6})?\+00:00$/.exec(m.created_at);
+  if (!parts || parts[1].startsWith("0000")) return;
+  const instant = new Date(parts[1] + "Z");
+  if (!Number.isFinite(+instant) || instant.toISOString().slice(0, 19) !== parts[1]) return;
+  const pad = n => String(n).padStart(2, "0");
+  return [String(instant.getFullYear()).padStart(4, "0"), pad(instant.getMonth() + 1), pad(instant.getDate())].join("-") +
+    " " + [instant.getHours(), instant.getMinutes(), instant.getSeconds()].map(pad).join(":");
+}
+
 function messageMeta(m) {
   return { message_ref: typeof m.message_ref === "string" && m.message_ref ? m.message_ref : null,
     task_result_id: m.task_result_id || null, automation_id: m.automation_id || null,
@@ -4457,6 +4470,15 @@ function messageNode(m, index) {
   if (m.role === "user") tools.querySelector('[data-act="edit"]').classList.toggle("hidden",
     !complete || !(canEditLastUser(index) || canEditAnsweredUser(index)));
   if (complete) bindMessageMenu(node, m, index, tools);
+  const label = complete && messageTimeLabel(m);
+  if (label) {
+    const time = document.createElement("time");
+    time.id = "messageTime-" + index;
+    time.dateTime = m.created_at;
+    time.textContent = label;
+    role.appendChild(time);
+    node.setAttribute("aria-describedby", time.id + " messageActionHint");
+  }
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
   const capable = !!m.message_ref && complete;
