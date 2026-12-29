@@ -405,3 +405,27 @@ def test_assistant_time_long_model(ui, width, font):
     }""")
     assert page.locator("#messages").evaluate("el => el.scrollWidth <= el.clientWidth")
     assert not app.writes
+
+
+@pytest.mark.parametrize("ui", [dict(timezone_id="America/Los_Angeles")], indirect=True)
+def test_reminder_detail_plan_timezone(ui):
+    app, page, expect = ui
+    app.history()
+    plan = dict(kind="reminder", title="练习提醒", text="整理笔记", recurrence="monthly",
+                timezone="Asia/Shanghai", due_at="2032-01-30T16:05:00Z", max_runs=4,
+                notification_enabled=True, session_id=SID, automation_id=AID)
+    app.proposal = dict(plan, proposal_id=PID, assistant_message_id=MID, status="confirmed",
+                        expires_at="2032-01-30T16:04:00Z")
+    detail = dict(plan, status="active", next_run_at="2032-02-28T16:05:00Z")
+    page.route(f"{ORIGIN}/v1/automations/{AID}", lambda route: route.fulfill(
+        headers={"Cache-Control": "no-store"}, json=detail)
+        if route.request.method == "GET" else route.fallback())
+    open_chat(page)
+    assert page.evaluate("Intl.DateTimeFormat().resolvedOptions().timeZone") == "America/Los_Angeles"
+    card = page.locator("#messages .scheduled-chat-card")
+    first = "首轮：2032-01-31 00:05:00 GMT+08:00（Asia/Shanghai）"
+    expect(card.get_by_text(first, exact=True)).to_be_visible()
+    card.get_by_role("button", name="查看定时任务").click()
+    expect(card.get_by_text("下次运行：2032-02-29 00:05:00 GMT+08:00（Asia/Shanghai）", exact=True)).to_be_visible()
+    expect(card.get_by_text(first, exact=True)).to_be_visible()
+    assert not app.writes
