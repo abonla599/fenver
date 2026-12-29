@@ -72,6 +72,8 @@ class Fixture:
                               automation_id=AID if allow else None)
                 self.proposal.update(result)
                 return route.fulfill(status=202, json=dict(result, replayed=False))
+            if path == f"/v1/tasks/{AID}/followups":
+                return route.abort("connectionreset")
             if path == "/v1/tasks/sample/resume":
                 allow = req.post_data_json["approval_decision"] == "allow"
                 task = self.tasks["sample"]
@@ -223,6 +225,63 @@ def test_model_followup_fills_only_and_restores_draft(ui):
         ("POST", "/v1/chat/stream"), ("POST", "/v1/chat/suggestions")]
     assert app.writes[0][2]["session_id"] == SID
     assert app.writes[1][2]["message_ref"] == MID
+
+
+def test_unconfirmed_task_followup_preserves_chat_through_completion(ui):
+    app, page, expect = ui
+    app.history()
+    app.sessions[SID]["messages"][0]["source_provider_id"] = "fake"
+    steering = dict(session_id=SID, provider_id="fake", attempt_id=PID,
+                    accepts_input=True, followups=[])
+    task = dict(task_id=AID, user_id="fixture", goal="练习任务", background=True,
+                status="running", stop_requested=False, steering=steering)
+    app.tasks[AID] = task
+    open_chat(page)
+    draft = "这段草稿留给普通对话"
+    composer = page.locator("#input")
+    messages = page.locator("#messages")
+    expect(messages).to_contain_text(ANSWER)
+    composer.fill(draft)
+
+    def return_to_chat():
+        page.locator("#setBack").click()
+        page.locator("#closeSettings").click()
+        expect(composer).to_be_visible()
+        expect(composer).to_have_value(draft)
+        expect(messages.locator(".msg")).to_have_count(2)
+        expect(messages.locator(".msg.user")).to_contain_text(PROMPT)
+        expect(messages.locator(".msg.assistant")).to_contain_text(ANSWER)
+
+    page.locator("#navTask").click()
+    page.locator("#taskFollowupLoad").click()
+    page.locator("#taskFollowupSelect").select_option(REF)
+    expect(page.locator("#taskFollowupPreview")).to_have_text(PROMPT)
+    page.locator("#taskFollowupSend").click()
+    notice = page.locator("#taskFollowupNotice")
+    expect(notice).to_contain_text("尚未确认。只核对")
+    return_to_chat()
+    page.locator("#navTask").click()
+    expect(notice).to_be_visible()
+    expect(notice).to_contain_text("不要重复发送")
+    expect(page.locator("#taskFollowupSend")).to_be_hidden()
+
+    (write,) = app.writes
+    request_id = write[2]["request_id"]
+    assert request_id
+    assert write == ("POST", f"/v1/tasks/{AID}/followups", dict(
+        request_id=request_id, session_id=SID, expected_user_id="fixture",
+        expected_provider_id="fake", expected_attempt_id=PID, message_ref=REF,
+        association="explicit"))
+    steering.update(accepts_input=False, followups=[
+        dict(request_id=request_id, message_ref=REF, status="included", replayed=False)])
+    task.update(status="completed", final_answer="合成练习结果",
+                result_publication=dict(status="pending", message_ref=None))
+    page.locator("#taskRefresh").click()
+    expect(notice).to_contain_text("已纳入一次模型输入")
+    expect(page.locator("#taskSummary")).to_have_text("办完了")
+    expect(page.locator("#taskPublication")).to_have_text("结果待写入相关聊天，可先在这里查看。")
+    return_to_chat()
+    assert app.writes == [write]
 
 
 @pytest.mark.parametrize("choice", ["allow", "reject"])

@@ -42,7 +42,7 @@ private fun String.hasSafeShape(): Boolean {
     return depth == 0 && !quoted
 }
 
-private val jsonNumber = Regex("""(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?""")
+private val jsonNumber = Regex("(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
 
 private fun parseFixture(source: String): ReadonlyDisplay? {
     val data = try {

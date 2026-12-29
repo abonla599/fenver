@@ -35,8 +35,8 @@ internal fun projectCanonicalHistory(rows: List<StoredMessage>, taskScope: TaskR
 /** Retain the last visible content, but never let a rejected history read leave
  * stale references, quote links, reactions or server timestamps actionable. */
 internal fun invalidateCanonicalMessageMetadata(rows: List<UiMsg>): List<UiMsg> = rows.map {
-    if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null, replyUserRef = null,
-        createdAtMillis = null, readonlyDisplaySource = null)
+    if (it.transient) it else it.copy(messageRef = null, reaction = null, replyTo = null, replyUserRef = null, createdAtMillis = null)
+        .copy(readonlyDisplaySource = null)
 }
 
 /** Quoted attachment text can be normalized by the actual server. A whole

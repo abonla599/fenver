@@ -2390,3 +2390,164 @@ Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{
         finally:
             context.close()
             browser.close()
+
+
+def test_readonly_display_service_worker_warm_upgrade_chromium():
+    """Actual prior and new shells, real Service Worker/cache, local fixture only.
+
+    The old checkout predates the readonly display module. Upgrade the
+    installed old shell, verify the actual new asset is present, then exercise
+    the new conversation UI and a cached offline shell without caching data.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Playwright required for warm-cache fixture")
+        pytest.skip("Playwright not installed")
+    root = STATIC.parents[3]
+    old_commit = "e706c94a9bda4412c7fc30d7178641d28dace20b"
+    old_assets = {}
+    live = {"token": "101"}
+    sid = "11111111-1111-4111-8111-111111111111"
+    owner = "synthetic-readonly-warm"
+    summary = {"session_id": sid, "title": "缓存合成会话", "model": "fixture-model"}
+    plain_row = {"role": "assistant", "content": "缓存升级后原文",
+                 "message_ref": "00000000-0000-4000-8000-000000000002",
+                 "message_id": "10000000-0000-4000-8000-000000000002"}
+    typed_row = {**plain_row, "readonly_display": {"version": 1, "type": "List",
+                                                   "items": ["升级后的视图", "第二项"]}}
+
+    def payload(name, token):
+        asset = (STATIC / name).resolve()
+        if not asset.is_relative_to(STATIC):
+            return None
+        if token == "101":
+            if name not in old_assets:
+                result = subprocess.run(
+                    ["git", "show", f"{old_commit}:backend/app/web/static/{name}"],
+                    cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+                old_assets[name] = result.stdout if result.returncode == 0 else None
+            data = old_assets[name]
+        else:
+            data = asset.read_bytes() if asset.is_file() else None
+        if data is not None and name in ("index.html", "sw.js"):
+            data = data.replace(b"__ASSET_TOKEN__", token.encode())
+        if data is not None and name == "index.html":
+            data = re.sub(rb'((?:src|href)="[^"?]+\.(?:css|js|png|jpe?g|svg|webmanifest))"',
+                          rb'\1?v=' + token.encode() + b'"', data)
+        return data
+
+    class Fixture(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+        def reply(self, status, data, mime, immutable=False, revision=False):
+            self.send_response(status)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(len(data)))
+            if revision:
+                self.send_header("X-Fenver-History-Revision", "a" * 64)
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable" if immutable else "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+        def do_GET(self):
+            url = urlparse(self.path)
+            path = unquote(url.path)
+            if path.startswith("/app/"):
+                name = path[len("/app/"):] or "index.html"
+                token = live["token"]
+                # Versioned resources are pinned to the fixture shell version.
+                match = re.fullmatch(r"v=(101|202)", url.query)
+                if match:
+                    token = match.group(1)
+                data = payload(name, token)
+                if data is None:
+                    self.reply(404, b"", "text/plain")
+                else:
+                    mime = ("text/html; charset=utf-8" if name == "index.html" else
+                            mimetypes.guess_type(name)[0] or "application/octet-stream")
+                    self.reply(200, data, mime, immutable=bool(match))
+                return
+            result = {
+                "/v1/auth/me": {"username": "合成验收", "user_id": owner, "role": "user"},
+                "/v1/models": {"models": [{"id": "fixture-model", "name": "fixture", "usable": True}],
+                               "default": "fixture-model", "presets": {}},
+                "/v1/sessions": {"sessions": [summary]},
+                f"/v1/sessions/{sid}": {**summary,
+                    "messages": [plain_row if live["token"] == "101" else typed_row]},
+            }.get(path)
+            self.reply(200 if result is not None else 404,
+                       json.dumps(result if result is not None else {"detail": "fixture only"},
+                                  ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8",
+                       revision=(path == f"/v1/sessions/{sid}"))
+        def do_POST(self):
+            self.reply(404, b'{"detail":"fixture only"}', "application/json")
+        do_PUT = do_POST
+        do_DELETE = do_POST
+
+    with playwright.sync_playwright() as pw:
+        exe = Path(os.environ.get("FENVER_QA_CHROMIUM_EXECUTABLE") or pw.chromium.executable_path)
+        if not exe.is_file():
+            if required:
+                pytest.fail("Chromium required for warm-cache fixture")
+            pytest.skip("Chromium not installed")
+        browser = pw.chromium.launch(executable_path=str(exe), headless=True)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        origin = f"http://127.0.0.1:{server.server_port}"
+        context = browser.new_context(viewport={"width": 390, "height": 900},
+                                      service_workers="allow", reduced_motion="reduce")
+        try:
+            context.add_init_script("""
+localStorage.setItem('currentId', 'synthetic-readonly-warm');
+localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-warm',
+ username:'合成验收',role:'user',lastSessionId:'11111111-1111-4111-8111-111111111111',
+ providerId:'fixture-model'}]));
+""")
+            context.route("**/*", lambda r: r.continue_() if r.request.url.startswith(origin + "/") else r.abort())
+            page = context.new_page()
+            page.goto(origin + "/app/", wait_until="load")
+            assert page.evaluate("window.__ASSETS__") == "101"
+            assert page.evaluate("typeof window.FenverReadonlyDisplay") == "undefined"
+            page.wait_for_function("""async () => {
+                const cache=await caches.open('ai-assistant-shell-101');
+                return !!navigator.serviceWorker.controller &&
+                    !!(await cache.match('/app/app.js?v=101'));
+            }""", timeout=30000)
+            assert page.evaluate("""async () => {
+                const cache=await caches.open('ai-assistant-shell-101');
+                return !(await cache.match('/app/readonly-display.js?v=101'));
+            }""")
+            live["token"] = "202"
+            page.evaluate("async () => { const r=await navigator.serviceWorker.getRegistration(); await r.update(); }")
+            page.wait_for_function("""async () => {
+                const keys=await caches.keys();
+                if (!keys.includes('ai-assistant-shell-202') || keys.includes('ai-assistant-shell-101')) return false;
+                const cache=await caches.open('ai-assistant-shell-202');
+                return !!(await cache.match('/app/readonly-display.js?v=202'));
+            }""", timeout=30000)
+            page.reload(wait_until="load")
+            page.wait_for_function("window.__ASSETS__ === '202' && state.messages.length === 1")
+            assert page.evaluate("typeof window.FenverReadonlyDisplay") == "object"
+            expect = playwright.expect
+            expect(page.locator(".msg-body")).to_have_text("缓存升级后原文")
+            readonly = page.locator(".msg-readonly-display")
+            expect(readonly).to_have_count(1)
+            readonly.locator("summary").click()
+            expect(readonly.get_by_role("listitem")).to_have_text(["升级后的视图", "第二项"])
+            expect(page.locator(".msg-body")).to_have_text("缓存升级后原文")
+            # Worker must serve the new module with the cached shell even offline.
+            # History itself is not a shell cache asset and is not purported to work offline.
+            context.set_offline(True)
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_function("window.__ASSETS__ === '202' && typeof window.FenverReadonlyDisplay === 'object'")
+        finally:
+            context.close()
+            browser.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
