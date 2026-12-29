@@ -7,6 +7,8 @@ on:
   push:
     paths:
       - "android-native/**"
+      # The same static corpus drives Android debug contract tests.
+      - "tools/readonly-display/contract.json"
       - ".github/workflows/build-native-apk.yml"
       # Candidate-signing workflow changes also need ordinary, exact-head CI.
       - ".github/workflows/release-apk.yml"
