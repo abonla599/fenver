@@ -80,3 +80,32 @@ test("inclusive UTF-16, list and table limits", () => {
   assert.deepEqual(parseDisplay(full), text);
   fallback(full + " ");
 });
+
+test("canonical message projection only accepts explicit typed ordinary answer data", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const vm = require("node:vm");
+  const api = require("./display.js");
+  const js = fs.readFileSync(path.resolve(__dirname, "../../backend/app/web/static/app.js"), "utf8");
+  const part = js.slice(js.indexOf("function isServerEvent(m)"), js.indexOf("function quoteMessage(m, node)"));
+  const ctx = vm.createContext({ FenverReadonlyDisplay: api, MESSAGE_REACTIONS: [] });
+  vm.runInContext(part, ctx);
+  const base = { role:"assistant", content:"完整原文", message_ref:"row", message_id:"answer" };
+  const row = ctx.projectCanonicalWebRow({ ...base, readonly_display: list });
+  assert.equal(row.content, base.content);
+  assert.deepEqual(api.parseDisplay(row._readonlyDisplay), list);
+  assert.equal(api.canonicalSource(JSON.stringify(list)), null);
+  const absent = [
+    base,
+    { ...base, content: JSON.stringify(list) },
+    { ...base, readonly_display: { ...list, version:2 } },
+    { ...base, readonly_display: JSON.stringify(list) },
+    { ...base, role:"user", readonly_display:list },
+    { ...base, task_result_id:"task", readonly_display:list },
+    { ...base, transient:true, readonly_display:list },
+    { ...base, message_id:null, readonly_display:list }
+  ];
+  for (const r of absent) {
+    assert.equal(ctx.projectCanonicalWebRow(r, row)._readonlyDisplay, undefined);
+  }
+});

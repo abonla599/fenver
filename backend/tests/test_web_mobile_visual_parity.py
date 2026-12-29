@@ -2267,3 +2267,126 @@ def test_desktop_empty_heading_and_message_action_declutter(tmp_path, engine):
                 context.close()
         finally:
             browser.close()
+
+
+@pytest.mark.parametrize("engine", ("chromium", "webkit"))
+def test_readonly_display_canonical_message_real_browser(engine):
+    """Actual shipping conversation view with a synthetic typed history row.
+
+    The ordinary original remains visible and is the copy/reply source.
+    No live backend, account, model, or new network action is involved.
+    """
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Playwright required for readonly display fixture")
+        pytest.skip("Playwright not installed")
+    origin = "https://fenver-readonly-message-fixture.invalid"
+    sid = "11111111-1111-4111-8111-111111111111"
+    owner = "synthetic-readonly"
+    summary = {"session_id": sid, "title": "合成会话", "model": "fixture-model",
+               "created_at": "2026-12-27T00:00:00Z"}
+    display = {"version": 1, "type": "List", "items": ["薄荷", "罗勒"]}
+    def row(n, role, content, **extra):
+        result = {"role": role, "content": content,
+                  "message_ref": f"00000000-0000-4000-8000-{n:012d}",
+                  "reaction": None, "created_at": "2026-12-27T01:02:03+00:00", **extra}
+        if role == "assistant":
+            result["message_id"] = f"10000000-0000-4000-8000-{n:012d}"
+        return result
+    rows = [
+        row(1, "user", "请整理植物", readonly_display=display),
+        row(2, "assistant", "完整原文保留", readonly_display=display),
+        row(3, "assistant", "未知版本仍显示原文", readonly_display={**display, "version": 2}),
+        row(4, "assistant", "没有结构数据的旧回复"),
+    ]
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+                          or browser_type.executable_path)
+        if not executable.is_file():
+            if required:
+                pytest.fail(f"Required {engine} binary unavailable")
+            pytest.skip(f"{engine} binary not installed")
+        browser = browser_type.launch(executable_path=str(executable), headless=True)
+        context = browser.new_context(viewport={"width": 390 if engine == "webkit" else 1440,
+                                                 "height": 900},
+                                      service_workers="block", reduced_motion="reduce")
+        writes, errors = [], []
+        try:
+            context.add_init_script("""
+localStorage.setItem('currentId', 'synthetic-readonly');
+localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly',
+ username:'合成验收',role:'user',lastSessionId:'11111111-1111-4111-8111-111111111111',
+ providerId:'fixture-model'}]));
+Object.defineProperty(navigator, 'clipboard', {value:{writeText:async text=>{
+ window.fixtureCopied=text;
+}}});
+""")
+            def respond(route):
+                request = route.request
+                url = urlparse(request.url)
+                path = unquote(url.path)
+                if f"{url.scheme}://{url.netloc}" != origin:
+                    route.abort()
+                    return
+                if path.startswith("/app/"):
+                    name = path[len("/app/"):] or "index.html"
+                    asset = (STATIC / name).resolve()
+                    if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                        route.fulfill(status=404, body="")
+                    else:
+                        mime = ("text/html; charset=utf-8" if name == "index.html" else
+                                mimetypes.guess_type(name)[0] or "application/octet-stream")
+                        route.fulfill(content_type=mime, body=_recovery_fixture_asset_bytes(asset))
+                    return
+                if request.method not in ("GET", "HEAD"):
+                    writes.append((request.method, path))
+                if path == "/v1/auth/me":
+                    route.fulfill(json={"username": "合成验收", "user_id": owner, "role": "user"})
+                elif path == "/v1/models":
+                    route.fulfill(json={"models": [{"id": "fixture-model", "name": "fixture",
+                        "usable": True, "supports_vision": False}], "default": "fixture-model", "presets": {}})
+                elif path == "/v1/sessions":
+                    route.fulfill(json={"sessions": [summary]})
+                elif path == f"/v1/sessions/{sid}":
+                    route.fulfill(headers={"X-Fenver-History-Revision": "a" * 64},
+                                  json={**summary, "messages": rows})
+                else:
+                    route.fulfill(status=404, json={"detail": "fixture only"})
+            context.route("**/*", respond)
+            page = context.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(origin + "/app/", wait_until="load")
+            page.wait_for_function("state.messages.length === 4 && state.composerReady")
+            expect = playwright.expect
+            answer = page.locator(".msg[data-index='1']")
+            body = answer.locator(".msg-body")
+            expect(body).to_have_text("完整原文保留")
+            expect(page.locator(".msg-readonly-display")).to_have_count(1)
+            section = answer.locator(".msg-readonly-display")
+            expect(section.locator(".readonly-display-content")).not_to_be_visible()
+            start_writes = list(writes)
+            section.locator("summary").click()
+            expect(section.get_by_role("listitem")).to_have_text(["薄荷", "罗勒"])
+            expect(body).to_have_text("完整原文保留")
+            # Use the real product handlers, with only the clipboard destination
+            # replaced by a synthetic fixture. The structured view is separate.
+            assert page.evaluate("""async () => {
+                const m=state.messages[1], node=document.querySelector('.msg[data-index="1"]');
+                await onTool("copy",1,node.querySelector('[data-act="copy"]'),m,messageScope());
+                quoteMessage(m,node);
+                return window.fixtureCopied === m.content && replyDraft.excerpt === m.content;
+            }""")
+            assert writes == start_writes
+            assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+            await_values = page.evaluate(f"switchSession('{sid}')")
+            assert await_values is None
+            expect(page.locator(".msg-readonly-display")).to_have_count(1)
+            expect(page.locator(".msg[data-index='1'] .msg-body")).to_have_text("完整原文保留")
+            assert not errors
+        finally:
+            context.close()
+            browser.close()

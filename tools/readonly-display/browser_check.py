@@ -12,10 +12,10 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parent
 PREVIEW = "http://fenver-readonly.test/preview.html"
-SCRIPT = "http://fenver-readonly.test/display.js"
+SCRIPT = "http://fenver-readonly.test/backend/app/web/static/readonly-display.js"
 FIXTURES = {
     PREVIEW: (ROOT / "preview.html", "text/html; charset=utf-8"),
-    SCRIPT: (ROOT / "display.js", "text/javascript; charset=utf-8"),
+    SCRIPT: (ROOT.parents[1] / "backend/app/web/static/readonly-display.js", "text/javascript; charset=utf-8"),
 }
 FALLBACK = "原文保留，<b>标签</b> 也按普通文本显示。"
 
@@ -70,7 +70,7 @@ class ReadonlyBrowserCheck(unittest.TestCase):
                     page.screenshot(path=str(output / f"fenver-readonly-{name}-{width}.png"), full_page=True)
                 # Deliberately replace a previous structured view with unsupported v2.
                 # The full ordinary fallback must replace the stale structure.
-                page.locator("div").nth(2).evaluate("""element => renderDisplay(element,
+                page.locator("div").nth(2).evaluate("""element => FenverReadonlyDisplay.renderDisplay(element,
                     JSON.stringify({version: 2, type:'Text', text:'ignored'}),
                     '完整原文\\n第二行')""")
                 expect(page.get_by_role("table")).to_have_count(0)

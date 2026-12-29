@@ -1,15 +1,23 @@
 # Read-only display prototype
 
-This directory is an isolated development fixture, not a production feature.
-The existing text, Markdown, task cards, message protocol and persistence remain
-unchanged. Android's companion implementation lives in the debug source set;
-it is not available to release or staging clients.
+This directory is an isolated development fixture, not a released feature.
+The Web candidate also has an optional read-only disclosure in the actual
+conversation renderer, reusing the canonical JS source. The existing text,
+Markdown, task cards, message protocol and persistence remain unchanged.
+Android's companion implementation lives in the debug source set; it is not
+available to release or staging clients.
 
 ## Version 1 data
 
 The canonical Python validator lives in `backend/app/core/readonly_display.py`; the fixture entry delegates to it. The original plain text and the optional JSON string are separate inputs. An optional sidecar helper is disabled by default; it is not called by the current message path.
-A missing, unsupported or invalid JSON display returns the entire original
-plain text. The supported shapes are:
+The Web candidate accepts only an explicitly supplied typed `readonly_display`
+object on a canonical, non-transient ordinary assistant row with message IDs
+and original content. It adds a separate optional disclosure; it never replaces
+the original body used to read, select, copy and reply. The private view value is
+not serialized into history writes. Current server code does not emit this field;
+server-side capability negotiation, producer, persistence/replay and Android
+product integration are separate work. A missing, unsupported or invalid display
+leaves the entire original plain text alone. The supported shapes are:
 
 - `{"version":1,"type":"Text","text":"中文"}`
 - `{"version":1,"type":"List","items":["第一项","第二项"]}`
@@ -34,8 +42,13 @@ From the repository root, with the project's normal Python and Node environments
 ```sh
 python3 -B -m unittest discover -s tools/readonly-display -v
 node --test tools/readonly-display/display.test.js
+python tools/readonly-display/browser_check.py
 python -m pytest backend/tests/test_readonly_display_contract.py -q
 ```
+
+The preview and Node entry both use `backend/app/web/static/readonly-display.js`.
+The browser check requires actual Chromium and WebKit; missing browsers fail.
+Web QA also exercises the actual chat renderer with synthetic canonical rows.
 
 The pytest entry invokes the two host-side suites and reports a failure if
 a required test file or Node is missing, or a suite returns nonzero.

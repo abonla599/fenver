@@ -4264,7 +4264,14 @@ function messageMeta(m) {
       ? { message_ref: m.reply_to.message_ref, role: m.reply_to.role, excerpt: m.reply_to.excerpt } : null };
 }
 function projectCanonicalWebRow(m, local) {
+  // Optional v1 presentation supplied explicitly on a canonical ordinary
+  // assistant row. No current server caller emits it; the original text
+  // remains canonical and this view-only value is never a history write.
+  const display = m.role === "assistant" && !isServerEvent(m) && !m.transient &&
+    m.message_ref && m.message_id && typeof m.content === "string" && m.content.trim()
+    ? globalThis.FenverReadonlyDisplay?.canonicalSource(m.readonly_display) : null;
   return { role: m.role, content: m.content, message_id: m.message_id,
+    ...(display ? { _readonlyDisplay: display } : {}),
     memory_ids: m.memory_ids, trace: m.trace, model: m.model || local?.model,
     feedback: !isServerEvent(m) ? local?.feedback : undefined,
     attachments: m.attachments || local?.attachments, ...messageMeta(m) };
@@ -4441,6 +4448,9 @@ function messageNode(m, index) {
   const body = node.querySelector(".msg-body");
   if (m.role === "user") body.textContent = m.content;
   else MD.render(body, m.content);
+  if (m.role === "assistant" && !m.transient && !isServerEvent(m) && m._readonlyDisplay) {
+    globalThis.FenverReadonlyDisplay?.mountDisclosure(body, m._readonlyDisplay);
+  }
 
   // v0.31 审批卡片：落盘回放时如果 holder 上挂着未决的审批，也要画出来。
   paintApproval(node, m);

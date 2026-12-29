@@ -319,6 +319,17 @@ button:focus-visible, a:focus-visible, select:focus-visible,
 .msg-body th, .msg-body td { border: 1px solid var(--line); padding: 5px 10px; }
 .msg-body th { background: var(--bg-soft); }
 .msg-body a { color: var(--accent); }
+.msg-readonly-display {
+  box-sizing: border-box; max-width: 100%; min-width: 0;
+  border: 1px solid var(--fv-line, var(--line)); border-radius: var(--fv-radius-md);
+  background: var(--fv-surface, var(--bg-soft)); padding: 8px 12px;
+}
+.msg-readonly-display summary { cursor: pointer; color: var(--text-2); font-size: .9em; }
+.msg-readonly-display summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.readonly-display-content { margin-top: 8px; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.readonly-display-content ul { margin: 0; padding-left: 1.4em; }
+.readonly-display-content table { border-collapse: collapse; width: 100%; table-layout: fixed; text-align: left; }
+.readonly-display-content th, .readonly-display-content td { border: 1px solid var(--line); padding: .35em; vertical-align: top; }
 .msg-body :not(pre) > code {
   background: var(--bg-hover); border-radius: 5px; padding: .1em .38em; font-size: .9em;
   font-family: ui-monospace, "Cascadia Code", Consolas, monospace;

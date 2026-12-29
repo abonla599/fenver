@@ -11,7 +11,7 @@
   th, td { padding: .4rem; border-bottom: 1px solid #bfdad6; }
 </style>
 <h1>只读展示样例</h1>
-<script src="display.js"></script>
+<script src="../../backend/app/web/static/readonly-display.js"></script>
 <script>
   const samples = [
     ["文本", { version: 1, type: "Text", text: "今天观察了两种植物。" }],
@@ -24,7 +24,7 @@
     const heading = document.createElement("h2");
     heading.textContent = label;
     const container = document.createElement("div");
-    renderDisplay(container, JSON.stringify(sample), "原文保留，<b>标签</b> 也按普通文本显示。");
+    FenverReadonlyDisplay.renderDisplay(container, JSON.stringify(sample), "原文保留，<b>标签</b> 也按普通文本显示。");
     document.body.append(heading, container);
   }
 </script>
