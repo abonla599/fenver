@@ -353,3 +353,15 @@ def test_web_mobile_browser_ci_is_read_only_and_requires_both_engines():
     assert steps[3]["env"]["FENVER_REQUIRE_WEB_BROWSER"] == "1"
     assert "python -m pytest --noconftest backend/tests/test_web_mobile_visual_parity.py" in steps[3]["run"]
     assert "secrets." not in rendered and "deploy" not in rendered.lower()
+
+
+def test_web_mobile_browser_paths_cover_composer_helper():
+    import yaml
+    from tests.test_web_composer_prediction import check_real_composer_prediction
+
+    workflow = yaml.safe_load((WORKFLOWS_DIR / "web-mobile-browser.yml").read_text())
+    triggers = workflow.get("on", workflow.get(True))
+    helper = Path(inspect.getfile(check_real_composer_prediction)).name
+    missing = [event for event in ("push", "pull_request")
+               if f"backend/tests/{helper}" not in triggers[event]["paths"]]
+    assert not missing, (helper, missing)

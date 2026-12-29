@@ -4,6 +4,7 @@ on:
     paths:
       - 'backend/app/web/static/**'
       - 'backend/tests/test_web_mobile_visual_parity.py'
+      - 'backend/tests/test_web_composer_prediction.py'
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'
@@ -14,6 +15,7 @@ on:
     paths:
       - 'backend/app/web/static/**'
       - 'backend/tests/test_web_mobile_visual_parity.py'
+      - 'backend/tests/test_web_composer_prediction.py'
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'

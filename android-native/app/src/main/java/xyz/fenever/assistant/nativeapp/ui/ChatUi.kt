@@ -91,6 +91,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -3129,9 +3130,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         !keyboardUp && !fieldPending && !hardwareTyping && input.text.isEmpty() && !hasDraftAttachments() && replyDraft == null &&
         !voice.listening && taskView?.visible != true && relayQueue.items(queueKeyOf(sessionId)).isEmpty()
     val currentTurnAllowed by rememberUpdatedState(showTurnFollowUps)
-    val localTurnPrompts = remember(identityId, homeServer, sessionEpoch, finalAssistant?.localId, finalUser?.localId) {
+    val rotation = remember(identityId, homeServer, sessionId, sessionEpoch) { LocalTurnRotation() }
+    val localTurnPrompts = remember(rotation, finalAssistant?.localId, finalUser?.localId) {
         if (finalAssistant != null && finalUser != null)
-            localTurnFollowUps(finalUser.content, finalAssistant.content, finalAssistant.localId)
+            rotation.localTurnFollowUps(finalUser.content, finalAssistant.content, finalAssistant.localId)
         else emptyList()
     }
     // Paid prediction is opt-in, one-shot and non-blocking. Local phrases are immediate.
@@ -3944,6 +3946,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         }
                     // Pending messages are rendered only in the conversation stream.
                     if (showTurnFollowUps) {
+                        if (modelTurnPrompts == null && finalAssistant != null) {
+                            val turnId = finalAssistant.localId
+                            SideEffect { rotation.recordShown(turnId, localTurnPrompts) }
+                        }
                         FollowUpSuggestions(modelTurnPrompts ?: localTurnPrompts,
                             fromModel = modelTurnPrompts != null, enabled = true,
                             onSuggestion = { text -> chooseTurnSuggestion(text) })
