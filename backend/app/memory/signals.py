@@ -48,6 +48,51 @@ SIGNALS: list[tuple[str, str, re.Pattern]] = [
         r"|我的计划|我的目标|还差|没(完成|做完|背)|进度)", re.I)),
 ]
 
+# 明确的不自动保存/忘掉指令优先于任何正向信号（含同轮改口）。
+# 仅控制自动新增，不删除已有记录，也不改变聊天历史或检索。
+# 不把「别忘记/不要忘记」等正向意图当成否定。
+_ZH_NEGATION = (
+    r"(?:不要|别|不用|不必|无需|不需要|请勿|不准|不许|禁止|不想让你|不希望你)"
+    r"\s*(?:你\s*)?(?:再\s*)?(?:自动\s*)?"
+)
+_ZH_CLAUSE_FRAGMENT = r"[^。！？!?；;\n\r]"
+_ZH_MEMORY_WRITE = r"(?:保存|存|写|加|记录|录)"
+_ZH_MEMORY_TARGET = r"(?:到|进|入|在|至)\s*(?:我的\s*)?(?:长期)?记忆"
+_EN_NEGATION = (
+    r"(?:^|[。！？!?；;.,，:：\n\r])\s*(?:please\s+)?"
+    r"(?:(?:do\s+not|don['’]t|never)\s+"
+    r"|I\s+(?:do\s+not|don['’]t)\s+want\s+you\s+to\s+)"
+)
+_NO_STORE = re.compile(
+    _ZH_NEGATION + r"(?:"
+    r"记住|记下来|记下|记录|记(?:这(?:些|条|段|句|个)|它|我叫|我的名字|我的姓名|(?=[，,。！？!?；;\s]|$))"
+    r"|" + _ZH_MEMORY_WRITE + _ZH_CLAUSE_FRAGMENT + r"{0,80}?" + _ZH_MEMORY_TARGET
+    + r"|(?:把|将)" + _ZH_CLAUSE_FRAGMENT + r"{1,80}?(?:记住|记录下来|记下来|"
+    + _ZH_MEMORY_WRITE + r"\s*" + _ZH_MEMORY_TARGET + r")"
+    r")"
+    r"|" + _EN_NEGATION + r"(?:remember|memori[sz]e)\b"
+    r"|" + _EN_NEGATION + r"(?:save|store|record|write|add)\s+"
+    r"[^.!?;\n\r]{0,80}\bmemor(?:y|ies)\b",
+    re.I,
+)
+# 裸「forget/忘记」后的普通疑问（如忘记密码怎么办）不是删除命令。
+# 但明确对象、明确请求前缀和同轮改口的独立命令仍然保护。
+_FORGET = re.compile(
+    r"(?:^|[。！？!?；;.,，:：\n\r])\s*(?:请(?:你)?|帮我|请帮我)?\s*"
+    r"(?:(?:忘掉|忘记)\s*(?:我|这|那|它|刚才|之前|全部|所有|有关|关于|"
+    r"上面|前面|上述|上一轮|长期记忆|(?=[，,。！？!?；;\n\r]|$))"
+    r"|(?:删除|删掉|清除|清空|擦除|移除)[^。！？!?；;\n\r]{0,80}记忆)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:请(?:你)?|帮我|请帮我)\s*(?:忘掉|忘记)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*please\s+forget\b"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:please\s+)?"
+    r"(?:forget\b(?:\s+(?:that|this|everything|all|it|my)\b|\s*(?=[.!?;\n\r]|$))"
+    r"|(?:delete|remove|clear)\s+[^.!?;\n\r]{0,80}\bmemor(?:y|ies)\b)"
+    r"|(?:^|[。！？!?；;.,，:：\n\r])\s*(?:请(?:你)?|帮我|请帮我)?\s*"
+    r"从(?:长期)?记忆(?:里|中)?\s*(?:删除|删掉|清除|移除)",
+    re.I,
+)
+
+
 _SENTENCE_SPLIT = re.compile(r"[。！？!?；;\n\r]+")
 _NOTHING_BUT_NOISE = re.compile(
     r"[\s。．.，,、：:；;！!？?…·—~_\-「」『』“”\"‘’'()（）【】\[\]《》<>]+"
@@ -57,6 +102,8 @@ _NOTHING_BUT_NOISE = re.compile(
 def classify(text: str) -> Signal | None:
     """这句话值不值得记。值得就返回 (kind, scope, 原文里的那一句)，否则 None。"""
     if not text or not text.strip():
+        return None
+    if _NO_STORE.search(text) or _FORGET.search(text):
         return None
     for sentence in _SENTENCE_SPLIT.split(text):
         sentence = sentence.strip()

@@ -14,9 +14,11 @@ from promote_v044_candidate import require
 from verify_release_apk import require_public_guide_versions
 
 ROOT = Path(__file__).resolve().parents[1]
-PUBLISHED = "530072a8c42f98dcc5828bf38a5140eff2825c5d"
-BASE = "37c4d3f9478e6286b4c3d9fde1e0f98c3a0a7442"
-BASE_TREE = "b74c4cb7e27f58b3be1dc6670dd6d932d70c755d"
+PUBLISHED = "b689d3f00b359449c2bc2754ab48540125a498e1"
+PUBLISHED_TREE = "fd8bbf2c250a9c568d6bad6f715a45ac328edcdd"
+BASE = "2ada67a1b9f8dfa5eb233c2567974c0a02055bec"
+BASE_TREE = "924656d300346db0665b8ce3d316f1abfeed4311"
+SERVICE_NOTE = "docs/releases/v0.45.1.md"
 VERSION = "0.46.0"
 CODE = 86
 TAG = "v" + VERSION
@@ -43,14 +45,15 @@ def check_materials(root, source):
     """
     root = Path(root)
     previous.verify_checkout(root, source)
-    previous.git(root, "merge-base", "--is-ancestor", PUBLISHED, BASE)
+    previous.git(root, "merge-base", "--is-ancestor", PUBLISHED, "HEAD")
+    require(previous.git(root, "rev-parse", PUBLISHED + "^{tree}") == PUBLISHED_TREE, "wrong published service baseline")
     previous.git(root, "merge-base", "--is-ancestor", BASE, "HEAD")
     require(previous.git(root, "rev-parse", BASE + "^{tree}") == BASE_TREE, "wrong dev baseline")
     previous.verify_public_inputs(root)
     previous.verify_tracked_regular(root, NOTE)
     previous.verify_tracked_regular(root, previous.PIN)
     for name in (previous.SEED, previous.PIN, previous.NOTE, previous.CHANGELOG,
-                 previous.README, previous.NATIVE_GUIDE, previous.USER_GUIDE):
+                 previous.README, previous.NATIVE_GUIDE, previous.USER_GUIDE, SERVICE_NOTE):
         require((root / name).read_bytes() == previous.git_bytes(root, "show", PUBLISHED + ":" + name),
                 "published 0.45 material changed: " + name)
     previous.require_seed_binding(previous.read_json(root / previous.PIN), previous.read_json(root / previous.SEED))

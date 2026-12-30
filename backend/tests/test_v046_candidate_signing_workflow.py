@@ -97,7 +97,7 @@ def candidate(tmp_path, monkeypatch):
     git(root, "config", "user.name", "Fixture")
     git(root, "config", "user.email", "fixture@example.invalid")
     for name in (previous.SEED, previous.PIN, previous.NOTE, previous.NATIVE_GUIDE,
-                 previous.USER_GUIDE, previous.README):
+                 previous.USER_GUIDE, previous.README, draft.SERVICE_NOTE):
         put(root, name, previous.git_bytes(ROOT, "show", draft.PUBLISHED + ":" + name))
     put(root, previous.GRADLE, 'versionName "0.45.0"\nversionCode 85\n')
     put(root, "backend/app/web/static/app.js", "/* release-marker-v0.45.0 */\n")
@@ -105,6 +105,7 @@ def candidate(tmp_path, monkeypatch):
     render_changelog(root)
     baseline = commit(root)
     monkeypatch.setattr(draft, "PUBLISHED", baseline["commit"])
+    monkeypatch.setattr(draft, "PUBLISHED_TREE", baseline["tree"])
     monkeypatch.setattr(draft, "BASE", baseline["commit"])
     monkeypatch.setattr(draft, "BASE_TREE", baseline["tree"])
     put(root, previous.GRADLE, 'versionName "0.46.0"\nversionCode 86\n')
@@ -227,11 +228,12 @@ def test_authoritative_evidence_rejects_mismatches(candidate, monkeypatch, mutat
         lane.verify_dispatch(root, env_for(source))
 
 
-@pytest.mark.parametrize("mutation", ["modified-seed", "changed-public-pin", "code85", "published-note", "pin-present", "dirty"])
+@pytest.mark.parametrize("mutation", ["modified-seed", "changed-public-pin", "changed-service-note", "code85", "published-note", "pin-present", "dirty"])
 def test_old_public_material_and_draft_guards(candidate, monkeypatch, mutation):
     root, source = candidate
     if mutation == "modified-seed": put(root, previous.SEED, "{}")
     if mutation == "changed-public-pin": put(root, previous.PIN, "{}")
+    if mutation == "changed-service-note": put(root, draft.SERVICE_NOTE, "# changed service note")
     if mutation == "code85": put(root, previous.GRADLE, 'versionName "0.45.0"\nversionCode 85\n')
     if mutation == "published-note":
         p = root / draft.NOTE
@@ -287,3 +289,11 @@ def test_badging_requires_true_code86_and_same_single_signer(mutation):
     if mutation == "extra-signer": cert = cert.replace("Number of signers: 1", "Number of signers: 2")
     with pytest.raises(ValueError):
         lane.verify_badging(metadata, cert)
+
+
+def test_wrong_published_service_tree_rejected_before_api(candidate, monkeypatch):
+    root, source = candidate
+    monkeypatch.setattr(draft, "PUBLISHED_TREE", "f" * 40)
+    monkeypatch.setattr(lane, "api", lambda _: pytest.fail("API before formal source identity"))
+    with pytest.raises(ValueError, match="wrong published service baseline"):
+        lane.verify_dispatch(root, env_for(source))
