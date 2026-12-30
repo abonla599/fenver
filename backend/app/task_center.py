@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from app.agents import task_store as store
 from app.agents import task_result_publication
+from app.agents.task_delivery_cursor import DeliveryCursor
 from app.agents.orchestrator import _trusted_failed_breakpoint
 from app.agents.task_approval import TaskApproval, is_approval
 from app.agents.task_store import Task, TaskStatus
@@ -74,26 +75,32 @@ class TaskPool:
         self._active = {}
         self._result_sessions = None
         self._result_cursor = None
+        self._result_cursor_file = None
 
     def configure_result_reconciliation(self, sessions):
         # Enabled only while the application's exclusive data-root lock is held.
         with store._lock:
             self._result_sessions = sessions
-            self._result_cursor = None
+            self._result_cursor_file = DeliveryCursor(store._default_path()) if sessions is not None else None
+            self._result_cursor = self._result_cursor_file.load() if self._result_cursor_file else None
 
     def reconcile_results(self):
         with store._lock:
             if self._result_sessions is None:
                 return
+            cursor_file = self._result_cursor_file
             batch = task_result_publication.pending_ids(after=self._result_cursor)
             if batch:
-                # Advance by the attempted batch, not only successful writes.
-                # Persistent individual failures must not monopolize every cycle.
-                # This cursor is scheduling state, not a receipt or durable claim.
+                # Persist the next scan position BEFORE attempting this batch.
+                # Even a process loss mid-batch cannot pin every restart to
+                # the first repeatedly failing rows. It is not proof of any
+                # publication or durable claim; pending rows wrap and retry.
                 self._result_cursor = batch[-1]
+                if cursor_file is not None:
+                    cursor_file.advance(self._result_cursor)
         for task_id in batch:
             with store._lock:
-                if self._result_sessions is None:
+                if self._result_sessions is None or self._result_cursor_file is not cursor_file:
                     return
                 self._publish_result(task_id, self._result_sessions())
 
@@ -109,6 +116,8 @@ class TaskPool:
     def shutdown(self):
         with store._lock:
             self._result_sessions = None
+            self._result_cursor_file = None
+            self._result_cursor = None
             pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=True)

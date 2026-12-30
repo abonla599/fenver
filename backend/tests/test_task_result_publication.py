@@ -229,3 +229,55 @@ def test_pending_batch_can_wrap_when_cursor_is_no_longer_pending(outbox):
     assert publication.pending_ids(limit=2, after=before) == [ids[0], ids[2]]
     assert publication.pending_ids(limit=10, after=ids[3]) == [after, before, ids[0], *ids[2:]]
     assert publication.pending_ids(limit=0, after=ids[3]) == []
+
+
+def test_new_process_retry_cursor_advances_even_when_first_batch_never_published(outbox, monkeypatch):
+    """FEI-17 follow-up: durable scheduling position survives an interrupted scan.
+
+    Actual TaskStore and SessionStore remain authoritative. No task is marked
+    done by the scheduling cursor and no real model is invoked.
+    """
+    sessions, sid, complete, path = outbox
+    blocked = [complete(task_id=str(uuid.UUID(int=i+1))).task_id for i in range(50)]
+    target = sessions.create("model", "other")["session_id"]
+    healthy = complete(task_id=str(uuid.UUID(int=51)), session=target, user="other")
+    store.restore()
+    first = TaskPool()
+    first.configure_result_reconciliation(lambda: sessions)
+
+    class InterruptedScan(RuntimeError):
+        pass
+
+    with monkeypatch.context() as fault:
+        fault.setattr(first, "_publish_result",
+                      lambda *_: (_ for _ in ()).throw(InterruptedScan("synthetic process loss")))
+        try:
+            with pytest.raises(InterruptedScan):
+                first.reconcile_results()
+        finally:
+            first.shutdown()
+    assert len(publication.pending_ids(limit=51)) == 51
+    assert sessions.get(sid, "owner")["messages"] == []
+    store.restore()
+    reopened = SessionStore(str(path / "sessions.json"))
+    second = TaskPool()
+    second.configure_result_reconciliation(lambda: reopened)
+    actual_flush = reopened._flush
+    def failing_selected_flush():
+        if reopened._sessions[sid].get("task_result_receipts"):
+            raise OSError("synthetic selected result write failure")
+        actual_flush()
+    try:
+        with monkeypatch.context() as fault:
+            fault.setattr(reopened, "_flush", failing_selected_flush)
+            second.reconcile_results()
+        receipt = reopened.get(target,"other")["messages"]
+        assert len(receipt) == 1 and receipt[0]["task_result_id"] == healthy.task_id
+        assert reopened.get(sid,"owner")["messages"] == []
+        assert len(publication.pending_ids(limit=51)) == 50
+        second.reconcile_results()
+        assert not publication.pending_ids()
+        assert {m["task_result_id"] for m in reopened.get(sid,"owner")["messages"]} == set(blocked)
+        assert reopened.get(target,"other")["messages"] == receipt
+    finally:
+        second.shutdown()
