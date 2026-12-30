@@ -12,11 +12,23 @@ sys.path.insert(0,str(ROOT/'tools'))
 import check_v046_prepublication as pre
 import preflight_v046_promotion as gate
 import verify_v046_candidate_dispatch as candidate
+import v046_signed_upgrade_qa as qa
 
 
 def identity(root):
     return {"commit":gate.old.git(root,'rev-parse','HEAD'),"tree":gate.old.git(root,'rev-parse','HEAD^{tree}'),
             "android_tree":gate.old.git(root,'rev-parse','HEAD:android-native')}
+
+
+def exact_final_checkout(root):
+    # This isolated combined QA branch is deliberately not a publishable
+    # final source. The production preflight itself remains unchanged.
+    subprocess.run(['git','clone','--quiet','--shared','--no-checkout',str(ROOT),str(root)],check=True)
+    subprocess.run(['git','-C',str(root),'checkout','--quiet','--detach',qa.QA_BASE],check=True)
+    source=identity(root)
+    if source['commit'] != qa.QA_BASE or source['tree'] != qa.QA_TREE:
+        raise AssertionError('wrong exact reviewed final source in QA test')
+    return source
 
 
 def env(source):
@@ -64,13 +76,22 @@ class Guards(unittest.TestCase):
     def test_actual_integrated_source_and_exact_candidate_remain_separate(self):
         # Clean committed locally integrated final source; actual pinned manifest
         # signature verified with openssl, no APK or network evidence here.
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/'final'
+            source=exact_final_checkout(root)
+            pin,seed=gate.check_final_source(root,source,integrated=True)
+            self.assertEqual(pin,pre.EXACT_PIN)
+            gate.require_manifest_pin(pin,seed)
+            pre.public_apk.verify_signature(seed)
+            with self.assertRaises(ValueError):gate.check_final_source(root,source)
+            with self.assertRaises(ValueError):gate.draft.check_materials(root,source)
+        # A distinct QA checkout must not be admitted as the final source,
+        # even though its exact parent is the corrected final source.
         source=identity(ROOT)
-        pin,seed=gate.check_final_source(ROOT,source,integrated=True)
-        self.assertEqual(pin,pre.EXACT_PIN)
-        gate.require_manifest_pin(pin,seed)
-        pre.public_apk.verify_signature(seed)
-        with self.assertRaises(ValueError):gate.check_final_source(ROOT,source)
-        with self.assertRaises(ValueError):gate.draft.check_materials(ROOT,source)
+        self.assertNotEqual(source['commit'],qa.QA_BASE)
+        qa.verify_source(source['commit'])
+        with self.assertRaisesRegex(ValueError,'beyond required metadata-only'):
+            gate.check_final_source(ROOT,source,integrated=True)
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'candidate'
             subprocess.run(['git','clone','--quiet','--shared','--no-checkout',str(ROOT),str(root)],check=True)
@@ -78,7 +99,7 @@ class Guards(unittest.TestCase):
             self.assertEqual(gate.draft.check_materials(root,identity(root)),gate.CANDIDATE)
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)/'final'
-            subprocess.run(['git','clone','--quiet','--shared',str(ROOT),str(root)],check=True)
+            exact_final_checkout(root)
             subprocess.run(['git','-C',str(root),'config','user.name','Synthetic Fixture'],check=True)
             subprocess.run(['git','-C',str(root),'config','user.email','fixture@example.invalid'],check=True)
             (root/'unreviewed.txt').write_text('synthetic')
@@ -95,7 +116,7 @@ class Guards(unittest.TestCase):
         ):
             with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
                 root=Path(tmp)/'final'
-                subprocess.run(['git','clone','--quiet','--shared',str(ROOT),str(root)],check=True)
+                exact_final_checkout(root)
                 subprocess.run(['git','-C',str(root),'config','user.name','Synthetic Fixture'],check=True)
                 subprocess.run(['git','-C',str(root),'config','user.email','fixture@example.invalid'],check=True)
                 path=root/inventory

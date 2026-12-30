@@ -1,0 +1,56 @@
+name: Code86 isolated signed APK replacement QA
+# Independent evidence only. No publication, real account, or real device.
+on:
+  push:
+    branches: [dev/v046-release-rehearsals-20261230]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  signed-upgrade:
+    if: github.repository == 'abonla599/fenver' && github.event_name == 'push' && github.ref == 'refs/heads/dev/v046-release-rehearsals-20261230' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare disposable Android 14 AVD and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          # Disposable hosted KVM device only, never a personal machine.
+          sudo chmod a+rw /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin"
+          image='system-images;android-34;default;x86_64'
+          "$sdk/sdkmanager" --install emulator 'build-tools;34.0.0' "$image"
+          "$ANDROID_HOME/emulator/emulator" -version
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/fenver-code86-upgrade-avd"
+          mkdir -m 700 "$ANDROID_AVD_HOME"
+          printf 'no\n' | "$sdk/avdmanager" create avd --name fenver_code86_upgrade_api34 --package "$image" --device pixel_2
+      - name: Verify and stage official signed APK pair
+        env:
+          # Ephemeral read-only Actions job token, not a signing credential.
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/v046_signed_upgrade_qa.py fetch "$RUNNER_TEMP/fenver-code86-upgrade-apks"
+      - name: Offline replacement installation and synthetic permission continuity
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Even if isolation cannot be created, never run the production APK
+          # in a namespace with a network interface or inherited credentials.
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i \
+              HOME="$2" PATH="$3" JAVA_HOME="$4" ANDROID_HOME="$5" \
+              ANDROID_SDK_ROOT="$5" ANDROID_AVD_HOME="$6" CI=true \
+              bash "$7" "$8"
+          ' _ "$(id -un)" "$RUNNER_TEMP/fenver-code86-upgrade-home" \
+            "$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$JAVA_HOME" "$ANDROID_HOME" "$RUNNER_TEMP/fenver-code86-upgrade-avd" \
+            "tools/run_v046_signed_upgrade_qa.sh" "$RUNNER_TEMP/fenver-code86-upgrade-apks"
