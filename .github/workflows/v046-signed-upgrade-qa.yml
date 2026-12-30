@@ -2,13 +2,13 @@ name: Code86 isolated signed APK replacement QA
 # Independent evidence only. No publication, real account, or real device.
 on:
   push:
-    branches: [dev/v046-release-rehearsals-20261230]
+    branches: [dev/v046-signed-upgrade-correction-20261230]
 permissions:
   contents: read
   actions: read
 jobs:
   signed-upgrade:
-    if: github.repository == 'abonla599/fenver' && github.event_name == 'push' && github.ref == 'refs/heads/dev/v046-release-rehearsals-20261230' && github.event.repository.private == false
+    if: github.repository == 'abonla599/fenver' && github.event_name == 'push' && github.ref == 'refs/heads/dev/v046-signed-upgrade-correction-20261230' && github.event.repository.private == false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

@@ -1,4 +1,5 @@
 """Synthetic contract tests; no emulator, GitHub access or deployment."""
+from contextlib import redirect_stdout, redirect_stderr
 import hashlib
 import io
 import json
@@ -95,26 +96,50 @@ class Contracts(unittest.TestCase):
         self.assertEqual(qa.TREE,"9d6d531f3504aa1f5eec1a32748b068b73f7008c")
         self.assertEqual(qa.QA_BASE,"1dbc79cb74a9f661f0071feebf0d47b56712d736")
         self.assertEqual(qa.QA_TREE,"316713299d7b9e935014a02a21f9fde6678f3176")
+        self.assertEqual(qa.QA_FAILED,"94312db9b9e58a03ee74fe6126507667b04854b4")
+        self.assertEqual(qa.QA_FAILED_TREE,"94312eb887444cc632fbf83eb2b7c68646ea4ca1")
+        self.assertEqual(qa.CORRECTION_PATHS,{qa.WORKFLOW,"tools/v046_signed_upgrade_qa.py",
+                                             "backend/tests/test_v046_signed_upgrade_qa.py"})
         head="a"*40
         exact={
             ("git","rev-parse","HEAD"):head,
             ("git","rev-parse",qa.BASE+"^{tree}"):qa.TREE,
             ("git","rev-parse",qa.QA_BASE+"^{tree}"):qa.QA_TREE,
+            ("git","rev-parse",qa.QA_FAILED+"^{tree}"):qa.QA_FAILED_TREE,
             ("git","status","--porcelain"):"",
             ("git","merge-base",qa.BASE,qa.QA_BASE):qa.BASE,
-            ("git","rev-list","--parents","-n","1",head):f"{head} {qa.QA_BASE}\n",
+            ("git","rev-list","--parents","-n","1",qa.QA_FAILED):f"{qa.QA_FAILED} {qa.QA_BASE}\n",
+            ("git","rev-list","--parents","-n","1",head):f"{head} {qa.QA_FAILED}\n",
+            ("git","diff","--name-only","--no-renames",qa.QA_FAILED,head):
+                "\n".join(sorted(qa.CORRECTION_PATHS))+"\n",
+            ("git","diff","--name-only","--no-renames",qa.QA_BASE,qa.QA_FAILED):
+                "\n".join(sorted(qa.QA_PATHS))+"\n",
             ("git","diff","--name-only","--no-renames",qa.QA_BASE,head):
                 "\n".join(sorted(qa.QA_PATHS))+"\n",
+            ("git","show",qa.QA_FAILED+":"+qa.WORKFLOW):
+                (ROOT/qa.WORKFLOW).read_text().replace(qa.BRANCH,qa.WINDOWS_BRANCH),
         }
         with patch.object(qa,"run",side_effect=lambda *args:exact[args]):
             qa.verify_source(head)
         for key,bad in (
             (("git","rev-parse",qa.QA_BASE+"^{tree}"),"0"*40),
             (("git","rev-parse",qa.BASE+"^{tree}"),"0"*40),
+            (("git","rev-parse",qa.QA_FAILED+"^{tree}"),"0"*40),
             (("git","merge-base",qa.BASE,qa.QA_BASE),"0"*40),
-            (("git","rev-list","--parents","-n","1",head),f"{head} {qa.QA_BASE} {'b'*40}"),
+            (("git","rev-list","--parents","-n","1",qa.QA_FAILED),f"{qa.QA_FAILED} {qa.BASE}"),
+            (("git","rev-list","--parents","-n","1",qa.QA_FAILED),f"{qa.QA_FAILED} {qa.QA_BASE} {'b'*40}"),
+            (("git","rev-list","--parents","-n","1",head),f"{head} {qa.QA_FAILED} {'b'*40}"),
+            (("git","rev-list","--parents","-n","1",head),f"{head} {qa.QA_BASE}"),
             (("git","rev-list","--parents","-n","1",head),f"{head} {qa.BASE}"),
+            (("git","diff","--name-only","--no-renames",qa.QA_FAILED,head),
+             "\n".join(sorted(qa.CORRECTION_PATHS|{qa.WINDOWS_WORKFLOW}))),
+            (("git","diff","--name-only","--no-renames",qa.QA_FAILED,head),
+             "tools/v046_signed_upgrade_qa.py"),
+            (("git","diff","--name-only","--no-renames",qa.QA_BASE,qa.QA_FAILED),
+             "\n".join(sorted(qa.QA_PATHS-{qa.WINDOWS_WORKFLOW}))),
             (("git","status","--porcelain")," M backend/app/main.py"),
+            (("git","show",qa.QA_FAILED+":"+qa.WORKFLOW),
+             exact[("git","show",qa.QA_FAILED+":"+qa.WORKFLOW)].replace("contents: read","contents: write")),
             (("git","diff","--name-only","--no-renames",qa.QA_BASE,head),
              exact[("git","diff","--name-only","--no-renames",qa.QA_BASE,head)]+"backend/app/main.py\n"),
             (("git","diff","--name-only","--no-renames",qa.QA_BASE,head),
@@ -124,27 +149,75 @@ class Contracts(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     qa.verify_source(head)
 
-    def test_windows_context_shares_checkout_gate_without_artifact_api(self):
-        ref="refs/heads/"+qa.BRANCH
-        head="a"*40
+    def test_original_windows_context_shares_frozen_initial_gate_without_artifact_api(self):
+        ref="refs/heads/"+qa.WINDOWS_BRANCH
+        head=qa.QA_FAILED
         env=dict(GITHUB_REPOSITORY=qa.REPO,GITHUB_REPOSITORY_ID=str(qa.RID),GITHUB_EVENT_NAME="push",
-                 GITHUB_REF=ref,GITHUB_REF_TYPE="branch",GITHUB_REF_NAME=qa.BRANCH,GITHUB_SHA=head,
+                 GITHUB_REF=ref,GITHUB_REF_TYPE="branch",GITHUB_REF_NAME=qa.WINDOWS_BRANCH,GITHUB_SHA=head,
                  GITHUB_WORKFLOW_SHA=head,GITHUB_WORKFLOW_REF=f"{qa.REPO}/{qa.WINDOWS_WORKFLOW}@{ref}",
                  GITHUB_SERVER_URL="https://github.com",GITHUB_API_URL="https://api.github.com",
                  GITHUB_RUN_ATTEMPT="1",RUNNER_ENVIRONMENT="github-hosted",RUNNER_OS="Windows",
                  ImageOS="win22",GITHUB_ACTIONS="true")
-        with patch.object(qa,"verify_source") as verify,patch.object(qa,"api") as api:
+        with patch.object(qa,"verify_initial_source") as verify,patch.object(qa,"api") as api:
             qa.verify_windows_checkout(env)
             verify.assert_called_once_with(head)
             api.assert_not_called()
         for key,bad in (("GITHUB_WORKFLOW_REF",f"{qa.REPO}/{qa.WORKFLOW}@{ref}"),
                         ("RUNNER_ENVIRONMENT","self-hosted"),("RUNNER_OS","Linux"),
-                        ("ImageOS","win25"),("GITHUB_RUN_ATTEMPT","2"),("GITHUB_REF","refs/heads/main")):
-            with self.subTest(key=key), patch.object(qa,"verify_source") as verify,patch.object(qa,"api") as api:
+                        ("ImageOS","win25"),("GITHUB_RUN_ATTEMPT","2"),("GITHUB_REF","refs/heads/main"),
+                        ("GITHUB_REF","refs/heads/"+qa.BRANCH)):
+            with self.subTest(key=key), patch.object(qa,"verify_initial_source") as verify,patch.object(qa,"api") as api:
                 with self.assertRaises(ValueError):
                     qa.verify_windows_checkout(dict(env,**{key:bad}))
                 verify.assert_not_called()
                 api.assert_not_called()
+
+    def test_windows_source_gate_retains_exact_direct_parent_and_scope(self):
+        head=qa.QA_FAILED
+        exact={
+            ("git","rev-parse","HEAD"):head,
+            ("git","status","--porcelain"):"",
+            ("git","rev-parse",qa.BASE+"^{tree}"):qa.TREE,
+            ("git","rev-parse",qa.QA_BASE+"^{tree}"):qa.QA_TREE,
+            ("git","rev-parse",qa.QA_FAILED+"^{tree}"):qa.QA_FAILED_TREE,
+            ("git","merge-base",qa.BASE,qa.QA_BASE):qa.BASE,
+            ("git","rev-list","--parents","-n","1",qa.QA_FAILED):f"{qa.QA_FAILED} {qa.QA_BASE}\n",
+            ("git","diff","--name-only","--no-renames",qa.QA_BASE,qa.QA_FAILED):
+                "\n".join(sorted(qa.QA_PATHS))+"\n",
+        }
+        with patch.object(qa,"run",side_effect=lambda *args:exact[args]):
+            qa.verify_initial_source(head)
+            with self.assertRaises(ValueError):
+                qa.verify_initial_source("a"*40)
+        for key,bad in (
+            (("git","rev-parse","HEAD"),"a"*40),
+            (("git","status","--porcelain")," M backend/app/main.py"),
+            (("git","rev-parse",qa.QA_FAILED+"^{tree}"),"0"*40),
+            (("git","rev-list","--parents","-n","1",qa.QA_FAILED),f"{qa.QA_FAILED} {qa.BASE}"),
+            (("git","diff","--name-only","--no-renames",qa.QA_BASE,qa.QA_FAILED),
+             "\n".join(sorted(qa.QA_PATHS|{"backend/app/main.py"}))),
+        ):
+            with self.subTest(key=key), patch.object(qa,"run",side_effect=lambda *args:{**exact,key:bad}[args]):
+                with self.assertRaises(ValueError):
+                    qa.verify_initial_source(head)
+
+    def test_separate_branch_triggers_preserve_original_windows_workflow(self):
+        import yaml
+        self.assertNotEqual(qa.BRANCH,qa.WINDOWS_BRANCH)
+        android=(ROOT/qa.WORKFLOW).read_text(encoding="utf-8")
+        windows=(ROOT/qa.WINDOWS_WORKFLOW).read_text(encoding="utf-8")
+        a=yaml.load(android,Loader=yaml.BaseLoader)
+        w=yaml.load(windows,Loader=yaml.BaseLoader)
+        self.assertEqual(a["on"],{"push":{"branches":[qa.BRANCH]}})
+        self.assertEqual(w["on"],{"push":{"branches":[qa.WINDOWS_BRANCH]}})
+        self.assertIn("refs/heads/"+qa.BRANCH,a["jobs"]["signed-upgrade"]["if"])
+        self.assertNotIn(qa.WINDOWS_BRANCH,a["jobs"]["signed-upgrade"]["if"])
+        self.assertIn("refs/heads/"+qa.WINDOWS_BRANCH,w["jobs"]["windows-real-lifecycle"]["if"])
+        self.assertNotIn(qa.BRANCH,w["jobs"]["windows-real-lifecycle"]["if"])
+        self.assertEqual(windows,qa.run("git","show",qa.QA_FAILED+":"+qa.WINDOWS_WORKFLOW))
+        original=qa.run("git","show",qa.QA_FAILED+":"+qa.WORKFLOW)
+        self.assertEqual(original.count(qa.WINDOWS_BRANCH),2)
+        self.assertEqual(android,original.replace(qa.WINDOWS_BRANCH,qa.BRANCH))
 
     def test_official_origins_only(self):
         qa.verify_origin(record(), artifact())
@@ -268,6 +341,52 @@ class Contracts(unittest.TestCase):
                     else:
                         qa.extract_new(source,dest)
                         self.assertEqual(dest.read_bytes(),apk)
+
+    def test_download_media_type_is_exact_for_each_pinned_endpoint(self):
+        old_path=f"releases/assets/{qa.OLD_ASSET}"
+        new_path=f"actions/artifacts/{qa.ARTIFACT}/zip"
+        dest=Path("/synthetic/pinned")
+        prefix=["gh","api","--hostname","github.com","--method","GET","-H"]
+        with patch.object(qa,"download_bounded") as download:
+            qa.download_asset(old_path,dest,qa.OLD["size"])
+            qa.download_asset(new_path,dest,qa.ARCHIVE_SIZE)
+            self.assertEqual(download.call_args_list,[
+                call(prefix+["Accept: application/octet-stream",f"repos/{qa.REPO}/{old_path}"],
+                     dest,qa.OLD["size"],root=qa.ROOT),
+                call(prefix+["Accept: application/vnd.github+json",f"repos/{qa.REPO}/{new_path}"],
+                     dest,qa.ARCHIVE_SIZE,root=qa.ROOT),
+            ])
+            download.reset_mock()
+            for path,size in ((old_path,qa.ARCHIVE_SIZE),(new_path,qa.OLD["size"]),
+                              ("actions/artifacts/1/zip",qa.ARCHIVE_SIZE),
+                              ("https://other.invalid/download",qa.ARCHIVE_SIZE)):
+                with self.subTest(path=path),self.assertRaises(ValueError):
+                    qa.download_asset(path,dest,size)
+            download.assert_not_called()
+
+    def test_fetch_media_type_refusal_stops_before_install_and_logs_only_stage(self):
+        # Simulated HTTP failure has a deliberately sensitive-looking detail.
+        # The static diagnostic must not echo it, and must not retry.
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out, \
+             redirect_stderr(io.StringIO()) as err, patch.object(qa,"verify_checkout"), \
+             patch.object(qa,"current_old",return_value=qa.OLD_ASSET) as old, \
+             patch.object(qa,"current_new") as new, \
+             patch.object(qa,"download_bounded",side_effect=[None,ValueError("private signed URL: token-example")]) as download, \
+             patch.object(qa,"extract_new") as extract, patch.object(qa,"verify_apk") as verify, \
+             patch.object(qa,"exercise") as exercise:
+            self.assertEqual(qa.main(["fetch",str(Path(tmp)/"apk-dir")]),1)
+            self.assertEqual(download.call_count,2)
+            self.assertEqual(old.call_count,1)
+            self.assertEqual(new.call_count,1)
+            extract.assert_not_called()
+            verify.assert_not_called()
+            exercise.assert_not_called()
+            self.assertIn("SIGNED-UPGRADE-QA=PASS:old-release-download",out.getvalue())
+            self.assertIn("SIGNED-UPGRADE-QA=START:new-actions-zip-download",out.getvalue())
+            self.assertIn("SIGNED-UPGRADE-QA=FAIL:new-actions-zip-download",err.getvalue())
+            self.assertNotIn("SIGNED-UPGRADE-QA=PASS:new-actions-zip-download",out.getvalue())
+            self.assertNotIn("token-example",out.getvalue()+err.getvalue())
+            self.assertNotIn("private signed URL",out.getvalue()+err.getvalue())
 
     def test_user_zero_permission_and_identity(self):
         before=qa.parse_dump(package_dump(qa.OLD, True),qa.OLD,True)

@@ -24,7 +24,12 @@ TREE = "9d6d531f3504aa1f5eec1a32748b068b73f7008c"
 # BASE/TREE identify the signed APK source, not the later QA checkout base.
 QA_BASE = "1dbc79cb74a9f661f0071feebf0d47b56712d736"
 QA_TREE = "316713299d7b9e935014a02a21f9fde6678f3176"
-BRANCH = "dev/v046-release-rehearsals-20261230"
+# Exact initial QA commit whose hosted fetch refused a media type (HTTP 415).
+# This is the sole reviewed correction predecessor, not a new release source.
+QA_FAILED = "94312db9b9e58a03ee74fe6126507667b04854b4"
+QA_FAILED_TREE = "94312eb887444cc632fbf83eb2b7c68646ea4ca1"
+BRANCH = "dev/v046-signed-upgrade-correction-20261230"
+WINDOWS_BRANCH = "dev/v046-release-rehearsals-20261230"
 PACKAGE = "xyz.fenever.assistant.native"
 CERT = "3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002"
 PERMISSION = "android.permission.POST_NOTIFICATIONS"
@@ -64,6 +69,15 @@ QA_PATHS = frozenset({
     "deploy/test-rehearsal-health-gate.ps1",
     "tools/run_v046_signed_upgrade_qa.sh", "tools/v046_signed_upgrade_qa.py",
 })
+CORRECTION_PATHS = frozenset({
+    WORKFLOW, "tools/v046_signed_upgrade_qa.py", "backend/tests/test_v046_signed_upgrade_qa.py",
+})
+FETCH_STAGES = frozenset({
+    "checkout", "prepare-directory", "old-metadata", "new-metadata",
+    "old-release-download", "new-actions-zip-download", "new-archive",
+    "old-apk", "new-apk", "new-metadata-recheck", "old-metadata-recheck",
+})
+
 
 
 
@@ -74,29 +88,55 @@ def run(*args, timeout=60):
 
 def context(env, workflow=WORKFLOW):
     require(workflow in (WORKFLOW, WINDOWS_WORKFLOW), "unknown rehearsal workflow")
-    ref = "refs/heads/" + BRANCH
+    branch = WINDOWS_BRANCH if workflow == WINDOWS_WORKFLOW else BRANCH
+    ref = "refs/heads/" + branch
     head = env.get("GITHUB_SHA", "")
     require(re.fullmatch("[0-9a-f]{40}", head) is not None, "invalid head")
     expected = dict(GITHUB_REPOSITORY=REPO, GITHUB_REPOSITORY_ID=str(RID),
                     GITHUB_EVENT_NAME="push", GITHUB_REF=ref, GITHUB_REF_TYPE="branch",
-                    GITHUB_REF_NAME=BRANCH, GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}",
+                    GITHUB_REF_NAME=branch, GITHUB_WORKFLOW_REF=f"{REPO}/{workflow}@{ref}",
                     GITHUB_WORKFLOW_SHA=head, GITHUB_SERVER_URL="https://github.com",
                     GITHUB_API_URL="https://api.github.com", GITHUB_RUN_ATTEMPT="1")
     require(all(env.get(k) == v for k, v in expected.items()), "wrong QA run context")
     return head
 
 
-def verify_source(head):
-    require(run("git", "rev-parse", "HEAD").strip() == head
-            and run("git", "rev-parse", BASE + "^{tree}").strip() == TREE
+def verify_initial_ancestry():
+    require(run("git", "rev-parse", BASE + "^{tree}").strip() == TREE
             and run("git", "rev-parse", QA_BASE + "^{tree}").strip() == QA_TREE
-            and run("git", "status", "--porcelain") == "", "wrong or dirty QA checkout")
+            and run("git", "rev-parse", QA_FAILED + "^{tree}").strip() == QA_FAILED_TREE,
+            "wrong signed, final or initial QA source tree")
     require(run("git", "merge-base", BASE, QA_BASE).strip() == BASE,
             "signed candidate not ancestor of exact corrected final development source")
-    require(run("git", "rev-list", "--parents", "-n", "1", head).split() == [head, QA_BASE],
-            "combined QA must be a single child of the exact corrected final source")
+    require(run("git", "rev-list", "--parents", "-n", "1", QA_FAILED).split() == [QA_FAILED, QA_BASE],
+            "initial combined QA was not a single child of the exact corrected final source")
+    original = set(run("git", "diff", "--name-only", "--no-renames", QA_BASE, QA_FAILED).splitlines())
+    require(original == QA_PATHS, "initial QA branch changed unexpected path")
+
+
+def verify_initial_source(head):
+    # The original Windows job is independently frozen to the original QA
+    # source/branch. A correction commit cannot pose as that Windows run.
+    require(head == QA_FAILED and run("git", "rev-parse", "HEAD").strip() == head
+            and run("git", "status", "--porcelain") == "", "wrong or dirty initial QA checkout")
+    verify_initial_ancestry()
+
+
+def verify_source(head):
+    require(run("git", "rev-parse", "HEAD").strip() == head
+            and run("git", "status", "--porcelain") == "", "wrong or dirty QA checkout")
+    verify_initial_ancestry()
+    require(run("git", "rev-list", "--parents", "-n", "1", head).split() == [head, QA_FAILED],
+            "correction must be a single child of the exact reviewed failed QA source")
+    correction = set(run("git", "diff", "--name-only", "--no-renames", QA_FAILED, head).splitlines())
+    require(correction == CORRECTION_PATHS, "correction changed unexpected path")
     paths = set(run("git", "diff", "--name-only", "--no-renames", QA_BASE, head).splitlines())
     require(paths == QA_PATHS, "QA branch changed unexpected path")
+    original_workflow = run("git", "show", QA_FAILED + ":" + WORKFLOW)
+    old_ref, new_ref = WINDOWS_BRANCH, BRANCH
+    require(original_workflow.count(old_ref) == 2
+            and (ROOT / WORKFLOW).read_text(encoding="utf-8") == original_workflow.replace(old_ref, new_ref),
+            "Android correction workflow changed beyond exact branch exclusion")
 
 
 def verify_checkout(env):
@@ -109,7 +149,7 @@ def verify_windows_checkout(env):
     expected = dict(RUNNER_ENVIRONMENT="github-hosted", RUNNER_OS="Windows",
                     ImageOS="win22", GITHUB_ACTIONS="true")
     require(all(env.get(k) == v for k, v in expected.items()), "wrong hosted Windows QA context")
-    verify_source(head)
+    verify_initial_source(head)
 
 
 def api(path):
@@ -257,23 +297,56 @@ def build_tools():
     return Path(os.environ["ANDROID_HOME"]) / "build-tools" / "34.0.0"
 
 
-def fetch(directory):
-    verify_checkout(os.environ)
-    directory.mkdir(mode=0o700)
-    aid = current_old()
-    current_new()
-    def download(path, target, size):
-        download_bounded(["gh", "api", "--hostname", "github.com", "--method", "GET",
-                          "-H", "Accept: application/octet-stream", f"repos/{REPO}/{path}"],
-                         target, size, root=ROOT)
-    download(f"releases/assets/{aid}", directory / OLD["name"], OLD["size"])
-    archive = directory / "code86.zip"
-    download(f"actions/artifacts/{ARTIFACT}/zip", archive, ARCHIVE_SIZE)
-    extract_new(archive, directory / NEW["name"])
-    for identity in (OLD, NEW):
-        verify_apk(directory / identity["name"], identity, build_tools())
-    current_new()
+def stage(label, action, *args, **kwargs):
+    # Only static labels; never echo command arguments, exception details,
+    # credentials, signed redirect URLs or an arbitrary remote response.
+    require(label in FETCH_STAGES, "unknown fetch stage")
+    print("SIGNED-UPGRADE-QA=START:" + label, flush=True)
+    try:
+        result = action(*args, **kwargs)
+    except Exception:
+        print("SIGNED-UPGRADE-QA=FAIL:" + label, file=sys.stderr, flush=True)
+        raise
+    print("SIGNED-UPGRADE-QA=PASS:" + label, flush=True)
+    return result
+
+
+def download_asset(path, target, size):
+    # GitHub documents different media types for release-asset binary
+    # download and the Actions artifact ZIP redirect. Preserve the exact
+    # endpoint/size pins and fail closed; no fallback or unpinned URL.
+    if path == f"releases/assets/{OLD_ASSET}":
+        require(size == OLD["size"], "wrong release asset size")
+        accept = "application/octet-stream"
+    elif path == f"actions/artifacts/{ARTIFACT}/zip":
+        require(size == ARCHIVE_SIZE, "wrong signed archive size")
+        accept = "application/vnd.github+json"
+    else:
+        raise ValueError("unexpected download path")
+    download_bounded(["gh", "api", "--hostname", "github.com", "--method", "GET",
+                      "-H", "Accept: " + accept, f"repos/{REPO}/{path}"],
+                     target, size, root=ROOT)
+
+
+def verify_old_recheck(aid):
     require(current_old() == aid, "old release asset changed")
+
+
+def fetch(directory):
+    stage("checkout", verify_checkout, os.environ)
+    stage("prepare-directory", directory.mkdir, mode=0o700)
+    aid = stage("old-metadata", current_old)
+    stage("new-metadata", current_new)
+    stage("old-release-download", download_asset, f"releases/assets/{aid}",
+          directory / OLD["name"], OLD["size"])
+    archive = directory / "code86.zip"
+    stage("new-actions-zip-download", download_asset, f"actions/artifacts/{ARTIFACT}/zip",
+          archive, ARCHIVE_SIZE)
+    stage("new-archive", extract_new, archive, directory / NEW["name"])
+    stage("old-apk", lambda: verify_apk(directory / OLD["name"], OLD, build_tools()))
+    stage("new-apk", lambda: verify_apk(directory / NEW["name"], NEW, build_tools()))
+    stage("new-metadata-recheck", current_new)
+    stage("old-metadata-recheck", verify_old_recheck, aid)
     print("Verified exact official origin, both APK digests and package identities, single signer v2")
 
 
