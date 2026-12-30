@@ -1411,7 +1411,17 @@ a.set-mini { text-decoration: none; }
 .app .messages-inner { gap: 28px; }
 .app .msg { gap: 7px; }
 .app .msg-atts:empty { display: none; }
-.app .msg-role { font-size: 12px; font-weight: 600; }
+.app .msg-role { position: relative; font-size: 12px; font-weight: 600; }
+.app .msg-role time {
+  position: absolute; top: 0; right: 4px; visibility: hidden;
+  white-space: nowrap; font-weight: 400; color: var(--fv-text-2);
+  background: var(--fv-bg); pointer-events: none; user-select: none;
+}
+.app .msg.user .msg-role time { right: 100%; }
+.app .msg:is(:focus-visible, .menu-open) .msg-role time { visibility: visible; }
+@media (hover: hover) and (pointer: fine) {
+  .app .msg:hover .msg-role time { visibility: visible; }
+}
 .app .msg.assistant .msg-role {
   padding-left: 12px;
   border-left: 2px solid var(--fv-accent);

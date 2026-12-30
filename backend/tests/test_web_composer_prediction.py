@@ -232,6 +232,32 @@ def check_real_composer_prediction(page, width, expect, writes):
     expect(proposal).to_be_hidden()
     input_box.evaluate("el=>{el.setSelectionRange(el.value.length,el.value.length);el.dispatchEvent(new Event('select'));}")
     expect(proposal).to_be_visible()
+    result = input_box.evaluate("""el => {
+      const form = el.form, submits = [];
+      const intercept = e => {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        submits.push(el.value);
+      };
+      const enter = init => el.dispatchEvent(new KeyboardEvent("keydown",
+        {key:"Enter", bubbles:true, cancelable:true, ...init}));
+      form.addEventListener("submit", intercept, true);
+      try {
+        const composing = enter({isComposing:true});
+        el.dispatchEvent(new CompositionEvent("compositionstart"));
+        const active = enter({keyCode:13, isComposing:false});
+        el.dispatchEvent(new CompositionEvent("compositionend"));
+        const confirm = enter({keyCode:229, isComposing:false});
+        const newline = enter({shiftKey:true});
+        const normal = enter({keyCode:13});
+        return [composing, active, confirm, newline, normal, submits];
+      } finally {
+        form.removeEventListener("submit", intercept, true);
+      }
+    }""")
+    assert result == [True, True, True, True, width <= 860, ["帮我制定"] if width > 860 else []]
+    expect(input_box).to_be_focused()
+    expect(input_box).to_have_value("帮我制定")
     input_box.dispatch_event("compositionstart")
     expect(proposal).to_be_hidden()
     input_box.dispatch_event("compositionend")

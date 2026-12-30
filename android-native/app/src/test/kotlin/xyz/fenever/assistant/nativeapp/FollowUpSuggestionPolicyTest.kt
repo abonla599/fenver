@@ -15,6 +15,22 @@ class FollowUpSuggestionPolicyTest {
         assertNotEquals(choices, localTurnFollowUps("帮我看代码", "函数报错", 2))
     }
 
+    @Test fun onlyAnIdenticalGroupOnAnotherShownTurnRotates() {
+        val rotation = LocalTurnRotation()
+        fun preview(id: Long) = rotation.localTurnFollowUps("代码", "函数", id)
+        val first = preview(2)
+        assertEquals(first, preview(7))
+        rotation.recordShown(2, first)
+        val second = preview(7)
+        assertEquals(localTurnFollowUps("代码", "函数", 3), second)
+        assertNotEquals(first, second)
+        rotation.recordShown(7, second)
+        assertEquals(second, preview(7))
+        assertEquals(first, preview(12))
+        assertEquals(localTurnFollowUps("代码", "函数", 4), preview(13))
+        assertEquals(second, LocalTurnRotation().localTurnFollowUps("代码", "函数", 13))
+    }
+
     @Test fun mealPlanningSuggestionsAreSpecificAndRotateWithoutEchoingText() {
         val question = "今天晚饭吃什么？帮我想个菜单"
         val answer = "搭配两道家常菜和一份汤，先准备食材，再做饭。"

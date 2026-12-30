@@ -427,3 +427,25 @@ if(scenario==='reenter'){
   assert.equal(document.activeElement,node,'Escape within actions returns to its message');
 }
 """)
+
+
+def test_canonical_message_timestamp_is_local_and_rejects_unverified_rows(tmp_path):
+    app = (STATIC / "app.js").read_text(encoding="utf-8")
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    function = app[app.index("function messageTimeLabel("):app.index("function messageMeta(")]
+    _run(tmp_path, """
+const assert=require('node:assert/strict');
+process.env.TZ='Asia/Shanghai';
+""" + function + """
+const row={role:'user',message_ref:'canonical',created_at:'2026-12-31T16:01:02.123456+00:00'};
+assert.equal(messageTimeLabel(row),'2027-01-01 00:01:02');
+assert.equal(messageTimeLabel({...row,role:'assistant'}),'2027-01-01 00:01:02');
+for (const patch of [{message_ref:null},{message_ref:'  '},{ref_unverified:true},{reply_pending:true},{role:'system'},{created_at:null},{created_at:'2026-02-30T00:00:00+00:00'},{created_at:'2026-12-31T24:00:00+00:00'},{created_at:'0000-01-01T00:00:00+00:00'},{created_at:'2026-12-31T16:01:02Z'},{created_at:'2026-12-31T16:01:02+08:00'}]) {
+  assert.equal(messageTimeLabel({...row,...patch}),undefined,JSON.stringify(patch));
+}
+""")
+    assert 'complete && messageTimeLabel(m)' in app
+    assert 'time.dateTime = m.created_at' in app
+    assert 'time.textContent = label' in app
+    assert '.app .msg:is(:focus-visible, .menu-open) .msg-role time' in css
+    assert '.app .msg:hover .msg-role time' in css
