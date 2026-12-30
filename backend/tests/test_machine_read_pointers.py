@@ -526,10 +526,37 @@ def test_the_exemption_engine_still_has_teeth():
             "哨兵子路径那一次探测坏了（`<路径>/__gitignore_probe__`），干净检出又要开始必红")
 
 
+# The isolated Windows rehearsal reads an onedir PyInstaller output, not
+# a checkout-relative _internal directory. Resolve ONLY these two exact
+# references against the source asset and the actual spec data mapping.
+_REHEARSAL_PACKAGED_FRONTEND_ORIGINS = {
+    "windows-real-lifecycle-rehearsal.yml#step3:Build two actual onedir packages from frozen source commits",
+    "deploy/rehearse-real-windows-lifecycle.ps1",
+}
+
+
+def _rehearsal_packaged_source(origin, token):
+    if origin not in _REHEARSAL_PACKAGED_FRONTEND_ORIGINS or token != "_internal/app/web/static/app.js":
+        return None
+    spec = (REPO_ROOT / "run_backend.spec").read_text(encoding="utf-8")
+    assert "('backend/app/web/static', 'app/web/static')" in spec
+    return REPO_ROOT / "backend/app/web/static/app.js"
+
+
+def test_rehearsal_packaged_frontend_mapping_is_exact_and_source_backed():
+    refs = set(_corpus())
+    for origin in _REHEARSAL_PACKAGED_FRONTEND_ORIGINS:
+        token = "_internal/app/web/static/app.js"
+        assert (origin, token) in refs
+        assert _rehearsal_packaged_source(origin, token).is_file()
+        assert _rehearsal_packaged_source(origin, token + ".missing") is None
+    assert _rehearsal_packaged_source("deploy/unrelated.ps1", token) is None
+
+
 @pytest.mark.parametrize("origin,token", _corpus())
 def test_every_machine_read_path_exists(origin, token):
     """CI 正文与脚本字面量里出现的每个路径，要么仓库里真有，要么 .gitignore 真说过不要它。"""
-    target = REPO_ROOT / token
+    target = _rehearsal_packaged_source(origin, token) or REPO_ROOT / token
     if target.exists():
         return
     verdict = _is_deliberately_excluded(token)
