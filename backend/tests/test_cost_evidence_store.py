@@ -83,7 +83,3 @@ class CostEvidenceStoreTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.store.record(dict())
         self.assertIsNone(self.read())
-
-
-if __name__ == "__main__":
-    unittest.main()

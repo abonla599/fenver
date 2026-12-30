@@ -93,7 +93,3 @@ class CostBasisTests(unittest.TestCase):
         for field in ("receipt_id", "owner_id", "provider_id", "price_revision"):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.calc(**{field: " "})
-
-
-if __name__ == "__main__":
-    unittest.main()
