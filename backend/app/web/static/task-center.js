@@ -16,6 +16,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       taskDraft: null,         // 仅在本页保留提交编号，断网重试沿用
       taskCreating: false,
       taskRefreshTimer: null,
+      taskListRecoveryDelay: 0,
+      taskListRecoveryMessage: "",
       taskListRead: null,
       taskDetailRead: null,
       taskEpoch: epoch,
@@ -635,7 +637,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     return String(e.message || "任务状态没读到。");
   }
 
-  function watchTasks() {
+  function watchTasks(minimumDelay = 0) {
     clearTimeout(state.taskRefreshTimer);
     const visible = state.taskDetail ? state.tasks.concat(state.taskDetail) : state.tasks;
     const running = visible.some(t => !t.interrupted_by_restart
@@ -654,7 +656,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
           state.taskDetail.task_id !== state.taskOpenId || !taskPublicationView(state.taskDetail).pending)) return;
       if (state.taskPending.size || state.taskCreating) watchTasks();
       else loadTasks(false, true);
-    }, running ? 3000 : 10000);
+    }, Math.max(minimumDelay, running ? 3000 : 10000));
   }
 
   async function loadTasks(listOnly = false, quiet = false) {
@@ -667,6 +669,12 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     try {
       const out = await API.listTasks({ offset: state.taskOffset || 0, status: $("taskFilter").value });
       if (epoch !== state.taskEpoch || read !== state.taskListRead) return;
+      // Clear only this read's recovery notice; never erase a write error or
+      // a newer selection's notice when an old request eventually succeeds.
+      if (selection === state.taskDetailRead && state.taskListRecoveryMessage &&
+          $("taskError")?.textContent === state.taskListRecoveryMessage) setTaskError("");
+      state.taskListRecoveryMessage = "";
+      state.taskListRecoveryDelay = 0;
       const rows = (out && Array.isArray(out.tasks)) ? out.tasks.filter(taskBelongsToMe) : [];
       state.taskTotal = Number.isInteger(out.total) ? out.total : rows.length;
       state.taskWaitingTotal = Number.isInteger(out.waiting_total)
@@ -676,6 +684,23 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     } catch (e) {
       if (epoch !== state.taskEpoch || read !== state.taskListRead
           || selection !== state.taskDetailRead || listOnly) return;
+      const transient = e instanceof TypeError || [502, 503, 504].includes(e?.status);
+      const selected = state.taskDetail;
+      // A transient LIST failure used to cancel the last pending-delivery
+      // timer forever. Retain the existing owner-bound receipt as stale,
+      // retry only this visible GET path at a capped cadence, never a write.
+      if (quiet && transient && taskBelongsToMe(selected) &&
+          selected.task_id === state.taskOpenId && taskPublicationView(selected).pending &&
+          document.visibilityState === "visible" && tasksPageOpen()) {
+        state.taskListRecoveryDelay = Math.min(60000, Math.max(10000, state.taskListRecoveryDelay * 2));
+        state.taskListRecoveryMessage = "暂时无法刷新任务（保留上次状态），将自动重试。";
+        setTaskError(state.taskListRecoveryMessage);
+        NetMinder.note(e);
+        watchTasks(state.taskListRecoveryDelay);
+        return;
+      }
+      state.taskListRecoveryDelay = 0;
+      state.taskListRecoveryMessage = "";
       setTaskError(taskErrorLine(e));
       if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
       return;

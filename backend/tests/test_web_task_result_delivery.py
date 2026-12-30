@@ -110,3 +110,56 @@ def test_delivery_status_is_wired_into_both_existing_detail_surfaces():
     card = ui.split("private fun TaskDetailCard(", 1)[1]
     assert "if (task.publicationLine.isNotBlank()) Text(task.publicationLine," in card
     assert "TaskCenterReadPolicy.refreshInterval(rows, detail)" in ui
+
+
+def test_pending_delivery_recovers_after_transient_list_failure_without_writes():
+    run_task_js(r"""
+await center.openTaskDetail("a");
+const originalList=API.listTasks;
+let failedReads=0;
+API.listTasks=async()=>{
+ reads.push(["failed-list"]);
+ failedReads++;
+ if(failedReads===1)throw new TypeError("offline");
+ throw Object.assign(new Error("temporarily unavailable"),{status:503});
+};
+async function tick(){
+ const entries=[...timers.entries()];
+ assert.equal(entries.length,1,"one foreground read timer must be scheduled");
+ const [id,t]=entries[0];timers.delete(id);t.fn();await new Promise(setImmediate);
+}
+await tick();
+assert.equal(line(),"结果待写入相关聊天，可先在这里查看。");
+assert.equal(timers.size,1,"network failure must not disable selected delivery polling");
+assert.match($("taskError").textContent,/上次状态/);
+assert.equal([...timers.values()][0].ms,10000);
+await tick();assert.equal([...timers.values()][0].ms,20000);
+API.listTasks=originalList;
+selected=detail("a","published",ref);
+await tick();
+assert.equal(line(),"结果已写入相关聊天。");
+assert.equal($("taskError").textContent,"");
+assert.equal(timers.size,0,"terminal receipt stops polling");
+assert.equal(failedReads,2);
+
+selected=detail("a","pending");await center.openTaskDetail("a");
+API.listTasks=async()=>{throw Object.assign(new Error("forbidden"),{status:403})};
+await tick();assert.equal(timers.size,0,"permission errors are not automatically retried");
+
+selected=detail("a","pending");await center.openTaskDetail("a");
+API.listTasks=async()=>{throw new TypeError("offline")};
+for(const delay of [10000,20000,40000,60000,60000]){
+ await tick();assert.equal([...timers.values()][0].ms,delay);
+}
+document.visibilityState="hidden";
+const count=reads.length;await tick();
+assert.equal(reads.length,count);assert.equal(timers.size,0);
+document.visibilityState="visible";await center.openTaskDetail("a");
+API.listTasks=async()=>{throw Object.assign(new Error("login required"),{status:401})};
+await tick();assert.equal(timers.size,0,"authentication errors are not automatically retried");
+await center.openTaskDetail("a");
+API.listTasks=async()=>{throw new TypeError("offline")};await tick();
+let old=[...timers.values()][0];assert.ok(old);
+center.reset();owner="new-owner";old.fn();await new Promise(setImmediate);
+assert.equal(timers.size,0);assert.equal(line(),"");
+""")
