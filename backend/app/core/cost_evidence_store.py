@@ -52,21 +52,24 @@ class CostEvidenceStore:
 
     def record(self, basis: CostBasis) -> str:
         """Return recorded/duplicate after an atomic transaction, or raise."""
-        payload = _payload(basis)
         with closing(self._connect()) as connection, connection:
-            result = connection.execute("""
-                INSERT INTO cost_evidence_v1 (owner_id, receipt_id, payload)
-                VALUES (?, ?, ?)
-                ON CONFLICT(owner_id, receipt_id) DO NOTHING
-            """, (basis.owner_id, basis.receipt_id, payload))
-            if result.rowcount == 1:
-                return "recorded"
-            previous = connection.execute("""
-                SELECT payload FROM cost_evidence_v1 WHERE owner_id=? AND receipt_id=?
-            """, (basis.owner_id, basis.receipt_id)).fetchone()
-            if previous is None or previous[0] != payload:
-                raise ReceiptConflict("receipt already recorded with different evidence")
-            return "duplicate"
+            return self._record_in(connection, basis)
+
+    def _record_in(self, connection, basis):
+        payload = _payload(basis)
+        result = connection.execute("""
+            INSERT INTO cost_evidence_v1 (owner_id, receipt_id, payload)
+            VALUES (?, ?, ?)
+            ON CONFLICT(owner_id, receipt_id) DO NOTHING
+        """, (basis.owner_id, basis.receipt_id, payload))
+        if result.rowcount == 1:
+            return "recorded"
+        previous = connection.execute("""
+            SELECT payload FROM cost_evidence_v1 WHERE owner_id=? AND receipt_id=?
+        """, (basis.owner_id, basis.receipt_id)).fetchone()
+        if previous is None or previous[0] != payload:
+            raise ReceiptConflict("receipt already recorded with different evidence")
+        return "duplicate"
 
     def read_for_owner(self, *, owner_id: str, receipt_id: str) -> CostBasis | None:
         """Internal read only. Caller must already have established owner."""

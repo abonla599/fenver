@@ -85,29 +85,36 @@ class QuotaJournal:
             return self._snapshot(db, owner, period)
 
     def reserve(self, *, owner, period, receipt, limit, estimate):
+        with self._write() as db:
+            return self._reserve_in(db, owner=owner, period=period, receipt=receipt, limit=limit, estimate=estimate)
+
+    def _reserve_in(self, db, *, owner, period, receipt, limit, estimate):
         owner, period, receipt = map(_key, (owner, period, receipt))
         limit, estimate = _units(limit), _units(estimate, positive=True)
-        with self._write() as db:
-            db.execute("""INSERT INTO quota_period_v1(owner, period, cap) VALUES(?,?,?)
-                        ON CONFLICT(owner, period) DO NOTHING""", (owner, period, limit))
-            snapshot = self._snapshot(db, owner, period)
-            if snapshot.limit != limit:
-                raise ReservationConflict("period limit changed; reconciliation required")
-            previous = db.execute("""SELECT period, reserved, status FROM quota_reservation_v1
-                                  WHERE owner=? AND receipt=?""",
-                                  (owner, receipt)).fetchone()
-            if previous is not None:
-                if previous[0] != period or previous[1] != estimate:
-                    raise ReservationConflict("reservation period or estimate differs")
-                # A terminal receipt is never eligibility for a new dispatch.
-                return "duplicate_" + previous[2]
-            if estimate > snapshot.remaining:
-                return "exhausted"
-            db.execute("""INSERT INTO quota_reservation_v1(owner,period,receipt,reserved,status)
-                        VALUES(?,?,?,?,'held')""", (owner, period, receipt, estimate))
-            return "reserved"
+        db.execute("""INSERT INTO quota_period_v1(owner, period, cap) VALUES(?,?,?)
+                    ON CONFLICT(owner, period) DO NOTHING""", (owner, period, limit))
+        snapshot = self._snapshot(db, owner, period)
+        if snapshot.limit != limit:
+            raise ReservationConflict("period limit changed; reconciliation required")
+        previous = db.execute("""SELECT period, reserved, status FROM quota_reservation_v1
+                              WHERE owner=? AND receipt=?""",
+                              (owner, receipt)).fetchone()
+        if previous is not None:
+            if previous[0] != period or previous[1] != estimate:
+                raise ReservationConflict("reservation period or estimate differs")
+            # A terminal receipt is never eligibility for a new dispatch.
+            return "duplicate_" + previous[2]
+        if estimate > snapshot.remaining:
+            return "exhausted"
+        db.execute("""INSERT INTO quota_reservation_v1(owner,period,receipt,reserved,status)
+                    VALUES(?,?,?,?,'held')""", (owner, period, receipt, estimate))
+        return "reserved"
 
     def finish(self, *, owner, period, receipt, actual=None, cancelled_before_dispatch=False):
+        with self._write() as db:
+            return self._finish_in(db, owner=owner, period=period, receipt=receipt, actual=actual, cancelled_before_dispatch=cancelled_before_dispatch)
+
+    def _finish_in(self, db, *, owner, period, receipt, actual, cancelled_before_dispatch):
         owner, period, receipt = map(_key, (owner, period, receipt))
         if type(cancelled_before_dispatch) is not bool:
             raise ValueError("explicit boolean cancellation evidence required")
@@ -116,21 +123,20 @@ class QuotaJournal:
         target = "released" if cancelled_before_dispatch else "settled"
         if actual is not None:
             actual = _units(actual)
-        with self._write() as db:
-            previous = db.execute("""SELECT status, actual FROM quota_reservation_v1
-                                  WHERE owner=? AND period=? AND receipt=?""",
-                                  (owner, period, receipt)).fetchone()
-            if previous is None:
-                raise ReservationConflict("no matching reservation")
-            if not cancelled_before_dispatch and actual is None:
-                if previous[0] != "held":
-                    raise ReservationConflict("terminal receipt cannot become unknown")
-                return "held"
+        previous = db.execute("""SELECT status, actual FROM quota_reservation_v1
+                              WHERE owner=? AND period=? AND receipt=?""",
+                              (owner, period, receipt)).fetchone()
+        if previous is None:
+            raise ReservationConflict("no matching reservation")
+        if not cancelled_before_dispatch and actual is None:
             if previous[0] != "held":
-                if previous == (target, actual):
-                    return "duplicate_" + target
-                raise ReservationConflict("terminal evidence differs")
-            db.execute("""UPDATE quota_reservation_v1 SET status=?,actual=?
-                        WHERE owner=? AND period=? AND receipt=?""",
-                       (target, actual, owner, period, receipt))
-            return target
+                raise ReservationConflict("terminal receipt cannot become unknown")
+            return "held"
+        if previous[0] != "held":
+            if previous == (target, actual):
+                return "duplicate_" + target
+            raise ReservationConflict("terminal evidence differs")
+        db.execute("""UPDATE quota_reservation_v1 SET status=?,actual=?
+                    WHERE owner=? AND period=? AND receipt=?""",
+                   (target, actual, owner, period, receipt))
+        return target

@@ -62,9 +62,13 @@ class EntitlementStore:
     def current(self, *, owner_id):
         owner_id = _key(owner_id)
         with closing(self._connect()) as db:
-            row = db.execute("""SELECT r.payload FROM membership_current_v1 AS c
-                JOIN membership_revision_v1 AS r ON r.owner=c.owner AND r.revision=c.revision
-                WHERE c.owner=?""", (owner_id,)).fetchone()
+            return self._current_in(db, owner_id=owner_id)
+
+    def _current_in(self, db, *, owner_id):
+        owner_id = _key(owner_id)
+        row = db.execute("""SELECT r.payload FROM membership_current_v1 AS c
+            JOIN membership_revision_v1 AS r ON r.owner=c.owner AND r.revision=c.revision
+            WHERE c.owner=?""", (owner_id,)).fetchone()
         return _decode(row[0]) if row else None
 
     def replace(self, *, entitlement, expected_revision):
