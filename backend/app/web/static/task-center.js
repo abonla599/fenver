@@ -18,6 +18,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       taskRefreshTimer: null,
       taskListRecoveryDelay: 0,
       taskListRecoveryMessage: "",
+      taskDetailRecovery: null,
       taskListRead: null,
       taskDetailRead: null,
       taskEpoch: epoch,
@@ -575,6 +576,23 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     return { ok: true, scope };
   }
 
+  // An interrupted detail GET keeps only the owner-bound read retry token.
+  // It does not retain a stale actionable detail or authorize any write.
+  function pendingDetailRetry() {
+    const r = state.taskDetailRecovery;
+    return r && r.owner === ownerId() && r.id === state.taskOpenId ? r : null;
+  }
+
+  function pendingDeliveryRead() {
+    const selected = state.taskDetail;
+    return !!pendingDetailRetry() || (taskBelongsToMe(selected) &&
+      selected.task_id === state.taskOpenId && taskPublicationView(selected).pending);
+  }
+
+  function transientTaskRead(e) {
+    return e instanceof TypeError || [502, 503, 504].includes(e?.status);
+  }
+
   async function openTaskDetail(taskId, quiet = false) {
     const id = String(taskId || "");
     // 换身份会把 taskEpoch +1。这个函数自己也要从头记一次、落地前再比一次：await 可以被
@@ -582,9 +600,15 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     // 对不上就整段丢掉：不写 state、不画 DOM、不动错误条与输入框。
     const epoch = state.taskEpoch;
     const read = state.taskDetailRead = Symbol();
+    const readOwner = ownerId();
     const previous = state.taskDetail;
-    const wasPendingDelivery = taskPublicationView(previous).pending;
-    if (!quiet && wasPendingDelivery) clearTimeout(state.taskRefreshTimer);
+    const wasPendingDelivery = taskBelongsToMe(previous) && taskPublicationView(previous).pending;
+    const priorRetry = pendingDetailRetry();
+    if (!quiet || state.taskOpenId !== id) {
+      if (wasPendingDelivery || priorRetry) clearTimeout(state.taskRefreshTimer);
+      state.taskDetailRecovery = null;
+    }
+    const retry = quiet && priorRetry?.id === id ? priorRetry : null;
     const input = $("taskAnswerInput");
     if (state.taskOpenId !== id) {
       input.value = "";
@@ -594,7 +618,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     state.taskOpenId = id;
     if (!quiet || !id || !previous || previous.task_id !== id) {
       state.taskDetail = null;
-      setTaskError("");
+      if (!retry) setTaskError("");
       paintTasks();
     }
     renderTaskList();
@@ -612,10 +636,24 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
         input.value = "";
       }
       state.taskDetail = detail;
+      if (retry && $("taskError")?.textContent === retry.message) setTaskError("");
+      state.taskDetailRecovery = null;
     } catch (e) {
       if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
       state.taskDetail = null;
       input.value = "";
+      if (quiet && transientTaskRead(e) && readOwner && readOwner === ownerId() &&
+          (retry || (wasPendingDelivery && previous.task_id === id)) &&
+          document.visibilityState === "visible" && tasksPageOpen()) {
+        const delay = Math.min(60000, Math.max(10000, (retry?.delay || 0) * 2));
+        const message = "上次结果待写入相关聊天，暂时无法确认最新状态，将自动重试。";
+        state.taskDetailRecovery = { owner: readOwner, id, delay, message };
+        setTaskError(message);
+        NetMinder.note(e);
+        paintTasks();
+        return;
+      }
+      state.taskDetailRecovery = null;
       setTaskError(taskErrorLine(e));
       // 404 是服务端好好回的一句话，不是"请求根本没出设备"，不该弹断网卡片；
       // 401 由 needsAuth 落登录页，也不该在这里再说一句读不到。
@@ -643,20 +681,17 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     const running = visible.some(t => !t.interrupted_by_restart
       && (t.status === "running" || t.status === "pending"));
     const waiting = visible.some(t => t.status === "waiting_user");
-    const selected = state.taskDetail;
-    const pendingDelivery = taskBelongsToMe(selected) && selected.task_id === state.taskOpenId &&
-      taskPublicationView(selected).pending;
+    const pendingDelivery = pendingDeliveryRead();
     if ((!running && !waiting && !pendingDelivery)
         || document.visibilityState !== "visible" || !tasksPageOpen()) return;
     const epoch = state.taskEpoch, selection = state.taskDetailRead;
     const deliveryOnly = !running && !waiting;
     state.taskRefreshTimer = setTimeout(() => {
       if (epoch !== state.taskEpoch || document.visibilityState !== "visible" || !tasksPageOpen()) return;
-      if (deliveryOnly && (selection !== state.taskDetailRead || !taskBelongsToMe(state.taskDetail) ||
-          state.taskDetail.task_id !== state.taskOpenId || !taskPublicationView(state.taskDetail).pending)) return;
+      if (deliveryOnly && (selection !== state.taskDetailRead || !pendingDeliveryRead())) return;
       if (state.taskPending.size || state.taskCreating) watchTasks();
       else loadTasks(false, true);
-    }, Math.max(minimumDelay, running ? 3000 : 10000));
+    }, Math.max(minimumDelay, pendingDetailRetry()?.delay || 0, running ? 3000 : 10000));
   }
 
   async function loadTasks(listOnly = false, quiet = false) {
@@ -684,13 +719,9 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     } catch (e) {
       if (epoch !== state.taskEpoch || read !== state.taskListRead
           || selection !== state.taskDetailRead || listOnly) return;
-      const transient = e instanceof TypeError || [502, 503, 504].includes(e?.status);
-      const selected = state.taskDetail;
       // A transient LIST failure used to cancel the last pending-delivery
-      // timer forever. Retain the existing owner-bound receipt as stale,
-      // retry only this visible GET path at a capped cadence, never a write.
-      if (quiet && transient && taskBelongsToMe(selected) &&
-          selected.task_id === state.taskOpenId && taskPublicationView(selected).pending &&
+      // timer forever. Keep the owner-bound read, even if the detail is absent.
+      if (quiet && transientTaskRead(e) && pendingDeliveryRead() &&
           document.visibilityState === "visible" && tasksPageOpen()) {
         state.taskListRecoveryDelay = Math.min(60000, Math.max(10000, state.taskListRecoveryDelay * 2));
         state.taskListRecoveryMessage = "暂时无法刷新任务（保留上次状态），将自动重试。";
@@ -701,6 +732,7 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       }
       state.taskListRecoveryDelay = 0;
       state.taskListRecoveryMessage = "";
+      state.taskDetailRecovery = null;
       setTaskError(taskErrorLine(e));
       if (!(e && e.status === 404) && !needsAuth(e)) NetMinder.note(e);
       return;
@@ -715,12 +747,13 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     // 待回复的任务会移到首屏，已经选中的任务可能因此落在下一页。轮询只刷新它，
     // 不替用户换选择。手动刷新也不要在读取同一条记录时先销毁已展开的步骤。
     const chosen = state.tasks.find(t => t.task_id === state.taskOpenId)
-      || (quiet && state.taskDetail) || state.tasks[0];
+      || (quiet && state.taskDetail)
+      || (quiet && pendingDetailRetry() && { task_id: pendingDetailRetry().id }) || state.tasks[0];
     await openTaskDetail(chosen && chosen.task_id, true);
     if (epoch === state.taskEpoch && read === state.taskListRead) {
       // The selected task can disappear after moving off this page. Do not retry its 404,
       // but keep watching other listed active tasks; the next read can select a surviving row.
-      if (state.taskDetail || (quiet && !state.tasks.some(t => t.task_id === state.taskOpenId))) {
+      if (state.taskDetail || pendingDetailRetry() || (quiet && !state.tasks.some(t => t.task_id === state.taskOpenId))) {
         watchTasks();
       }
     }

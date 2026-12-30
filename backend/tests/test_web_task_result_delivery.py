@@ -163,3 +163,45 @@ let old=[...timers.values()][0];assert.ok(old);
 center.reset();owner="new-owner";old.fn();await new Promise(setImmediate);
 assert.equal(timers.size,0);assert.equal(line(),"");
 """)
+
+
+def test_pending_delivery_detail_failure_recovers_without_stale_actions():
+    run_task_js(r"""
+await center.openTaskDetail("a");
+const originalGet=API.getTask,originalList=API.listTasks;
+API.getTask=async id=>{reads.push(["failed-detail",id]);throw new TypeError("offline")};
+async function tick(expected=10000){
+ const items=[...timers.entries()];assert.equal(items.length,1);
+ const [id,t]=items[0];assert.equal(t.ms,expected);timers.delete(id);t.fn();await new Promise(setImmediate);
+}
+await tick();
+assert.equal(timers.size,1,"transient detail failure must not permanently stop delivery refresh");
+assert.equal(line(),"","do not retain actionable stale detail");
+assert.match($("taskError").textContent,/待写入/);
+assert.equal([...timers.values()][0].ms,10000);
+for(const delay of [10000,20000,40000,60000])await tick(delay);
+assert.equal([...timers.values()][0].ms,60000);
+API.listTasks=async()=>{throw Object.assign(new Error("gateway"),{status:503})};
+await tick(60000);assert.equal([...timers.values()][0].ms,60000);
+API.listTasks=async()=>({tasks:[other]});
+API.getTask=originalGet;selected=detail("a","published",ref);
+await tick(60000);assert.equal(line(),"结果已写入相关聊天。");
+assert.equal($("taskError").textContent,"");
+assert.equal(timers.size,0);assert.deepEqual(reads.at(-1),["detail","a"]);
+API.listTasks=originalList;
+selected=detail("a","pending");await center.openTaskDetail("a");
+API.getTask=async()=>{throw Object.assign(new Error("forbidden"),{status:403})};
+await tick();assert.equal(timers.size,0);assert.equal(line(),"");
+API.getTask=originalGet;await center.openTaskDetail("a");
+API.getTask=async()=>{throw new TypeError("offline")};
+await tick();assert.equal(timers.size,1);
+const old=[...timers.values()][0];
+API.getTask=originalGet;await center.openTaskDetail("b");
+assert.equal(timers.size,0);old.fn();await new Promise(setImmediate);
+assert.equal(timers.size,0);assert.equal(line(),"");
+// Even if an owner changes before the page reset callback, never create a
+// retry token in the new owner's scope from an old in-flight GET.
+await center.openTaskDetail("a");
+API.getTask=async()=>{owner="different-owner";throw new TypeError("offline")};
+await tick();assert.equal(timers.size,0);assert.equal(line(),"");
+""")
