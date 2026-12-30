@@ -62,7 +62,7 @@ def main():
             or os.environ.get("ImageOS") != "win22"
             or os.environ.get("GITHUB_EVENT_NAME") != "push"
             or os.environ.get("GITHUB_REPOSITORY") != "abonla599/fenver"
-            or os.environ.get("GITHUB_REF") != "refs/heads/test/v045-code85-real-windows-lifecycle"):
+            or os.environ.get("GITHUB_REF") != "refs/heads/dev/v0451-isolated-windows-rehearsal-20261230"):
         raise SystemExit("REFUSED: not the isolated Windows rehearsal job")
     if len(sys.argv) != 3:
         raise SystemExit("REFUSED: expected fixture root and nonce")

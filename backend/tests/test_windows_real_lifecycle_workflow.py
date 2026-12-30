@@ -1,6 +1,7 @@
 """The disposable Windows lifecycle lane cannot run on production or tag refs."""
 from copy import deepcopy
 from pathlib import Path
+import ast
 import json
 import re
 import subprocess
@@ -270,3 +271,68 @@ def test_exact_frontend_bytes_required_on_both_sides_and_after_restart():
                   "$sha.ComputeHash($bytes)", "if ($HasMarker) { $NewJsHash } else { $OldJsHash }",
                   "if ($served -cne $expected) { throw", "frontend-sha256=$served"):
         assert wait.index(token) < wait.index("return [int]")
+
+
+FIXTURE = ROOT / "deploy/rehearsal-embedding-fixture.py"
+
+
+def _assert_fixture_guard(source):
+    # Inspect the first executable statement without importing or starting the server.
+    main, = (node for node in ast.parse(source).body
+             if isinstance(node, ast.FunctionDef) and node.name == "main")
+    guard = main.body[0]
+    assert isinstance(guard, ast.If) and not guard.orelse
+    assert isinstance(guard.test, ast.BoolOp) and isinstance(guard.test.op, ast.Or)
+    assert [ast.unparse(term) for term in guard.test.values] == [
+        "os.name != 'nt'",
+        "os.environ.get('GITHUB_ACTIONS') != 'true'",
+        "os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'",
+        "os.environ.get('RUNNER_OS') != 'Windows'",
+        "os.environ.get('ImageOS') != 'win22'",
+        "os.environ.get('GITHUB_EVENT_NAME') != 'push'",
+        "os.environ.get('GITHUB_REPOSITORY') != 'abonla599/fenver'",
+        f"os.environ.get('GITHUB_REF') != 'refs/heads/{BRANCH}'",
+    ]
+    assert [ast.unparse(stmt) for stmt in guard.body] == [
+        "raise SystemExit('REFUSED: not the isolated Windows rehearsal job')"
+    ]
+
+
+def test_single_rehearsal_ref_across_workflow_harness_and_fixture():
+    assert BRANCH == "dev/v0451-isolated-windows-rehearsal-20261230"
+    doc = _config()
+    _assert_scope(doc)
+    scope = doc["jobs"][JOB]["steps"][2]["run"]
+    harness = (ROOT / "deploy/rehearse-real-windows-lifecycle.ps1").read_text(encoding="ascii")
+    for code, op in ((scope, "-ne"), (harness, "-cne")):
+        assert [line.strip() for line in code.splitlines() if "GITHUB_REF" in line] == [
+            f"$env:GITHUB_REF {op} 'refs/heads/{BRANCH}' -or"
+        ]
+    _assert_fixture_guard(FIXTURE.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(("literal", "invalid"), [
+    (f"refs/heads/{BRANCH}", "refs/heads/test/v045-code85-real-windows-lifecycle"),
+    (f"refs/heads/{BRANCH}", "refs/heads/main"),
+    (f"refs/heads/{BRANCH}", "refs/tags/v0.45.0"),
+    ("abonla599/fenver", "other/fenver"),
+    ("push", "pull_request"),
+    ("github-hosted", "self-hosted"),
+    ("Windows", "Linux"),
+    ("win22", "win25"),
+    ("true", "false"),
+])
+def test_reject_fixture_guard_drift(literal, invalid):
+    source = FIXTURE.read_text(encoding="utf-8")
+    assert source.count(f'"{literal}"') == 1
+    with pytest.raises(AssertionError):
+        _assert_fixture_guard(source.replace(f'"{literal}"', f'"{invalid}"'))
+
+
+def test_reject_multiple_fixture_refs():
+    source = FIXTURE.read_text(encoding="utf-8")
+    changed = source.replace(f'!= "refs/heads/{BRANCH}"',
+                             f'not in ("refs/heads/{BRANCH}", "refs/heads/main")')
+    assert changed != source
+    with pytest.raises(AssertionError):
+        _assert_fixture_guard(changed)
