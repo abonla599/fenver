@@ -76,6 +76,52 @@ public class ApkDownloaderTest {
         }
     }
 
+    @Test
+    public void unknownLengthReportsFirstThrottledAndFinalBytesOnly() throws Exception {
+        files();
+        byte[] body = new byte[10 * 8192 + 3];
+        List<Long> seen = new ArrayList<>();
+        ApkDownloader.Result r = ApkDownloader.download("https://x/y", temp, target,
+                body.length, hex(sha256(body)), connector(200, -1L, body, null),
+                (percent, done, total) -> {
+                    assertEquals(-1, percent);
+                    assertEquals(-1L, total);
+                    assertEquals(temp.length(), done);
+                    seen.add(done);
+                });
+        assertTrue(r.error, r.ok());
+        assertEquals(java.util.Arrays.asList(8192L, 73728L, (long) body.length), seen);
+    }
+
+    @Test
+    public void zeroDeclaredLengthDoesNotRepeatLastProgressAtEof() throws Exception {
+        files();
+        List<Long> seen = new ArrayList<>();
+        ApkDownloader.Result r = ApkDownloader.download("https://x/y", temp, target,
+                PAYLOAD.length, PAYLOAD_SHA, connector(200, 0L, PAYLOAD, null),
+                (percent, done, total) -> {
+                    assertEquals(-1, percent);
+                    assertEquals(-1L, total);
+                    seen.add(done);
+                });
+        assertTrue(r.error, r.ok());
+        assertEquals(java.util.Collections.singletonList((long) PAYLOAD.length), seen);
+    }
+
+    @Test
+    public void interruptedUnknownLengthDoesNotFlushPendingProgress() throws Exception {
+        files();
+        byte[] body = new byte[4 * 8192];
+        List<Long> seen = new ArrayList<>();
+        ApkDownloader.Result r = ApkDownloader.download("https://x/y", temp, target,
+                body.length, hex(sha256(body)), connector(200, -1L, body, new IOException("取消")),
+                (percent, done, total) -> seen.add(done));
+        assertEquals("下载失败：取消", r.error);
+        assertEquals(java.util.Collections.singletonList(8192L), seen);
+        assertFalse(temp.exists());
+        assertFalse(target.exists());
+    }
+
     // ---------- 还没出门就被拦下的 ----------
 
     @Test

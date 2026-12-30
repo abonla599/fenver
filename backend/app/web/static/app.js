@@ -1,5 +1,13 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.52.0 */
+/* release-marker-v0.51.0 */
+/* release-marker-v0.50.0 */
+/* release-marker-v0.49.0 */
+/* release-marker-v0.48.0 */
+/* release-marker-v0.47.0 */
+/* release-marker-v0.46.1 */
 /* release-marker-v0.46.0 */
+/* release-marker-v0.45.1 */
 /* release-marker-v0.45.0 */
 /* release-marker-v0.44.0 */
 /* release-marker-v0.43.0：用户主动授权的单文件元数据找回，严格确认、撤销及发布验收。 */
@@ -1434,11 +1442,15 @@ function isAdmin() {
 
 async function loadWho() {
   const generation = state.composerAuthGeneration;
+  const previousOwner = state.me?.user_id;
   try {
     const me = await API.me();
     if (generation !== state.composerAuthGeneration) return null;
     state.me = me;
     setStatus("");      // 认出人了：上一轮"还没登录/连不上"那句已经过期
+    // The auth generation rejects stale login probes. On the same owner,
+    // keep the memory form and list; on a changed owner, clear before rendering.
+    if (previousOwner !== me?.user_id && typeof resetMemoryView === "function") resetMemoryView();
     ensureIdentityFromMe(state.me);   // 清单还空着就先把他记进来，否则下面三行全是空转
     touchIdentity(state.me);
     // 冷启动已登录、以及切换之后都走这一条：服务端说他是谁，壳那边就按谁隔离提醒
@@ -1446,6 +1458,7 @@ async function loadWho() {
     SHELL.setOwner(state.me.user_id);
   } catch (e) {
     if (generation !== state.composerAuthGeneration) return null;
+    if (typeof resetMemoryView === "function") resetMemoryView();
     state.me = null;
     // 401/403 是"这台设备还没登录"这一种正常状态；其余（连不上、服务端没配凭据
     // 的 503）得照原样抛出去，由 boot 说成后端连接问题。
@@ -3621,6 +3634,7 @@ function onComposerStorageChanged(e) {
   if ((e.key === CURRENT_KEY || e.key === ID_KEY) && pref.userId !== state.me?.user_id)
     globalThis.profileAvatar?.reset();
   if (e.key !== ID_KEY && e.key !== CURRENT_KEY) return;
+  if (typeof resetMemoryView === "function") resetMemoryView();
   const ready = state.composerReady;
   if (!ready || sameComposerRoute(ready)) return;
   invalidateComposerAuth();
@@ -3655,6 +3669,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  if (typeof resetMemoryView === "function") resetMemoryView();
   globalThis.FenverHomeDeck?.reset();
   globalThis.profileAvatar?.reset();
   state.composerAuthBlocked = true;
@@ -4184,6 +4199,19 @@ function editedUserMessage(m, content) {
 function isServerEvent(m) {
   return !!(m.task_result_id || m.automation_id || m.automation_event_id);
 }
+function messageTimeLabel(m) {
+  if (!m.message_ref?.trim() || m.ref_unverified || m.reply_pending ||
+      !["user", "assistant"].includes(m.role) || typeof m.created_at !== "string") return;
+  // Public history is UTC. Reject dates that JS would roll into another day.
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,6})?\+00:00$/.exec(m.created_at);
+  if (!parts || parts[1].startsWith("0000")) return;
+  const instant = new Date(parts[1] + "Z");
+  if (!Number.isFinite(+instant) || instant.toISOString().slice(0, 19) !== parts[1]) return;
+  const pad = n => String(n).padStart(2, "0");
+  return [String(instant.getFullYear()).padStart(4, "0"), pad(instant.getMonth() + 1), pad(instant.getDate())].join("-") +
+    " " + [instant.getHours(), instant.getMinutes(), instant.getSeconds()].map(pad).join(":");
+}
+
 function messageMeta(m) {
   return { message_ref: typeof m.message_ref === "string" && m.message_ref ? m.message_ref : null,
     task_result_id: m.task_result_id || null, automation_id: m.automation_id || null,
@@ -4395,6 +4423,15 @@ function messageNode(m, index) {
   if (m.role === "user") tools.querySelector('[data-act="edit"]').classList.toggle("hidden",
     !complete || !(canEditLastUser(index) || canEditAnsweredUser(index)));
   if (complete) bindMessageMenu(node, m, index, tools);
+  const label = complete && messageTimeLabel(m);
+  if (label) {
+    const time = document.createElement("time");
+    time.id = "messageTime-" + index;
+    time.dateTime = m.created_at;
+    time.textContent = label;
+    role.appendChild(time);
+    node.setAttribute("aria-describedby", time.id + " messageActionHint");
+  }
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
   const capable = !!m.message_ref && complete;
@@ -6254,21 +6291,88 @@ function emptyItem(text) {
   return li;
 }
 
+// The DOM and mutation intents are bound to the authenticated owner, origin,
+// auth generation and a unique submitted-query ticket (including A -> B -> A).
+let memoryReadTicket = null;
+let memoryMutation = null;
+function captureMemoryScope() {
+  const owner = state.me?.user_id;
+  return owner && owner === pref.userId && !state.composerAuthBlocked && !state.switching
+    ? { owner, origin: location.origin, generation: state.composerAuthGeneration || 0 } : null;
+}
+function currentMemoryScope(scope) {
+  const current = captureMemoryScope();
+  return !!scope && !!current && scope.owner === current.owner && scope.origin === current.origin &&
+    scope.generation === current.generation;
+}
+function currentMemoryRead(ticket) {
+  return memoryReadTicket === ticket && currentMemoryScope(ticket?.scope);
+}
+function resetMemoryView() {
+  memoryReadTicket = null;
+  memoryMutation = null;
+  state.memoryQuery = "";
+  for (const id of ["memoryQuery", "memoryInput"]) { const el = $(id); if (el) el.value = ""; }
+  const list = $("memoryList"), count = $("memoryVal");
+  if (list) list.innerHTML = "";
+  if (count) count.textContent = "";
+}
+async function mutateMemory(ticket, operation) {
+  if (!currentMemoryRead(ticket) || !ticket.ready || memoryMutation) return;
+  const scope = ticket.scope, mutation = {};
+  memoryMutation = mutation;
+  memoryReadTicket = null; // an older completed read cannot regain mutation rights
+  $("memoryList").innerHTML = "";
+  $("memoryVal").textContent = "";
+  const current = () => memoryMutation === mutation && currentMemoryScope(scope);
+  try {
+    await operation(scope, current);
+  } catch (e) {
+    if (current()) setStatus(e.message || "记忆操作结果未确认", true);
+  } finally {
+    if (current()) {
+      memoryMutation = null;
+      // Reload the current query even after an ambiguous receipt; never assume success.
+      loadMemories();
+    }
+  }
+}
+async function submitMemoryAdd() {
+  const ticket = memoryReadTicket, el = $("memoryInput"), original = el.value;
+  const content = original.trim();
+  if (!content) return;
+  if (!ticket || !ticket.ready || !currentMemoryRead(ticket)) {
+    setStatus("请先刷新长期记忆，确认当前账号后再添加", true);
+    return;
+  }
+  await mutateMemory(ticket, async (scope, current) => {
+    const ack = await API.addMemory(content, scope.owner);
+    if (ack?.status !== "success" || typeof ack.memory_id !== "string" || !ack.memory_id)
+      throw new Error("添加结果未确认，请刷新后检查");
+    if (current() && el.value === original) el.value = "";
+  });
+}
 async function loadMemories() {
-  const ul = $("memoryList");
+  const scope = captureMemoryScope(), ul = $("memoryList");
+  if (!scope) return;
+  // Every request has an immutable query and unique ticket; only the newest
+  // response may draw rows, update the count, or expose a delete button.
+  const query = state.memoryQuery;
+  const ticket = { scope, query, ready: false };
+  memoryReadTicket = ticket;
   ul.innerHTML = "";
   try {
-    // 20 = 后端肯给的条数上限（api.js 的 MEMORY_TOP_K_MAX，两处由测试对齐）。
-    // 以前这里发 30，后端 le=20 直接 422：搜索框永远是坏的，而看起来只是"没结果"。
-    const data = state.memoryQuery
-      ? await API.searchMemory(state.memoryQuery, 20)
-      : await API.listMemory(50);
-    const items = data.memories || data.results || [];
-    // 行上的值只在"浏览全部"时写：搜索态那个数是筛选结果，不是库存量，写进去就是骗人。
-    // listMemory 的上限是 50，正好 50 条说明后面还有，不能报成"50 条"。
-    if (!state.memoryQuery) $("memoryVal").textContent = items.length >= 50 ? "50+ 条" : `${items.length} 条`;
+    const data = query
+      ? await API.searchMemory(query, 20, scope.owner)
+      : await API.listMemory(50, scope.owner);
+    if (!currentMemoryRead(ticket)) return;
+    const items = query ? data.results : data.memories;
+    if (!Array.isArray(items)) throw new Error("记忆清单结果未确认");
+    ticket.ready = true;
+    // 搜索结果数不是库存量；只有完整清单允许写入 count。
+    if (!query) $("memoryVal").textContent = items.length >= 50 ? "50+ 条" : `${items.length} 条`;
     if (!items.length) {
-      ul.appendChild(emptyItem(state.memoryQuery ? "没有匹配的记忆" : "还没有记忆"));
+      ul.appendChild(emptyItem(query ? "没有匹配的记忆" : "还没有记忆"));
       return;
     }
     items.forEach((m) => {
@@ -6283,15 +6387,24 @@ async function loadMemories() {
       del.textContent = "×";
       del.setAttribute("aria-label", "删除这条记忆");
       del.onclick = async () => {
+        if (!currentMemoryRead(ticket)) return;
         const id = m.id || m.memory_id;
-        if (!id) { setStatus("这条记忆没有 id，无法删除", true); return; }
-        await API.deleteMemory([id]).catch((e) => setStatus("删除失败：" + e.message, true));
-        loadMemories();
+        if (typeof id !== "string" || !id) { setStatus("这条记忆没有 id，无法删除", true); return; }
+        await mutateMemory(ticket, async (scope, current) => {
+          const ack = await API.deleteMemory([id], scope.owner);
+          if (ack?.status !== "success" || ![0, 1].includes(ack.deleted_count))
+            throw new Error("删除结果未确认，请刷新后检查");
+          if (current() && ack.deleted_count === 0)
+            setStatus("本次未确认删除任何记录，请刷新后检查", true);
+        });
       };
       li.append(w, txt, del);
       ul.appendChild(li);
     });
   } catch (e) {
+    if (!currentMemoryRead(ticket)) return;
+    ticket.ready = false;
+    if (!query) $("memoryVal").textContent = "";
     ul.appendChild(emptyItem(memoryListErrorText(e)));
   }
 }
@@ -6816,7 +6929,8 @@ function bind() {
   const input = $("input");
   input.addEventListener("keydown", (e) => {
     if (handleComposerPredictionKey(e)) return;
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing && window.innerWidth > 860) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing &&
+        e.keyCode !== 229 && !composerPredictionComposing && window.innerWidth > 860) {
       e.preventDefault();
       $("chatForm").requestSubmit();
     }
@@ -6962,10 +7076,7 @@ function bind() {
   // 预算的落点是上下文账本与模型卡，两处读写同一份 map，不再有第三份。
   $("memoryAddForm").onsubmit = async (e) => {
     e.preventDefault();
-    const el = $("memoryInput");
-    if (!el.value.trim()) return;
-    try { await API.addMemory(el.value.trim()); el.value = ""; loadMemories(); }
-    catch (err) { setStatus("添加记忆失败：" + err.message, true); }
+    await submitMemoryAdd();
   };
   $("memorySearchForm").onsubmit = (e) => {
     e.preventDefault();
@@ -7195,18 +7306,104 @@ function staleBuild(local, server) {
 /* "现在线上是哪一版"问 sw.js：它是全站唯一一个刻意不缓存的文件，内容里就带着当下的
    水印。排在 boot 最后发，不挡首屏、也不进任何一条等待链。跳过去的那一个地址带上
    ?b=<水印>，等于换一个没人缓存过的 URL，同时给"下一趟还是旧的"留一个止损点。 */
-function checkBuild(local) {
+function checkBuild(local, decide) {
   fetch("sw.js?build-check=" + Date.now(), { cache: "no-store" })
-    .then((res) => res.text())
+    .then((res) => res.ok === false ? "" : res.text())
     .then((text) => {
       const live = (text.match(/const V = "([^"]+)"/) || [])[1];
       const jumped = new URLSearchParams(location.search).get("b");
-      if (!staleBuild(local, live) || jumped === live) return;
-      location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!live || !local) { if (decide) decide(undefined); return; }
+      const jump = () => location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!staleBuild(local, live) || jumped === live) {
+        if (decide) decide(null);
+        return;
+      }
+      if (decide) decide(jump);
+      else jump();
     })
-    .catch(() => { /* 问不到就不动：这一趟不值得让界面变红 */ });
+    .catch(() => { if (decide) decide(undefined); });
 }
 
+// 草稿和排队消息可能留在别的会话里，跳转前必须重新看，不能沿用探测时的快照。
+function webBuildBusy() {
+  return $("input").value || state.pending.length || replyDraft || composerTextDrafts.size ||
+    attachmentDrafts.size || attachmentOperationsBusy() || answeredEditDrafts.size ||
+    $("messages").querySelector(".edit-box") || state.streaming || state.controller ||
+    state.currentRunId || state.composerPreparing || state.regeneration || state.pendingDispatch ||
+    Object.values(state.queues || {}).some(q => q.items.length || q.sendingId) ||
+    state.registering || state.switching || state.editingProvider || state.modelManage ||
+    Object.values(state.compactingBySession || {}).some(Boolean) ||
+    voice.armed || voice.active || cam.scope || cam.stream || Layers.depth();
+}
+
+function watchWebBuild(local) {
+  if (SHELL.present || !local) return checkBuild(local);
+  let latest = 0, notice, pending = false, timer, navigating = false;
+  let lastActivity = -Infinity, activity = 0;
+  const touch = () => { lastActivity = Date.now(); activity++; };
+  const idle = () => !document.hidden && !webBuildBusy() &&
+    !document.activeElement?.matches("input, textarea, select, [contenteditable]") &&
+    Date.now() - lastActivity >= 1500;
+  const stopTimer = () => { clearTimeout(timer); timer = undefined; };
+  function retry(delay = 1000) {
+    stopTimer();
+    if (!pending || navigating) return;
+    timer = setTimeout(() => {
+      // Only poll local state while busy. Re-fetch the version once safe, so a
+      // superseded or rolled-back release cannot trigger an old pending jump.
+      if (idle()) probe();
+      else retry();
+    }, delay);
+  }
+  function probe(manual = false) {
+    if (navigating || document.hidden) return;
+    stopTimer();
+    const id = ++latest, requestedActivity = activity;
+    checkBuild(local, jump => {
+      if (id !== latest || navigating) return;
+      if (jump === undefined) { retry(10000); return; }
+      if (!jump) {
+        pending = false;
+        notice?.remove();
+        notice = null;
+        return;
+      }
+      pending = true;
+      if (idle() || (manual && requestedActivity === activity && !document.hidden && !webBuildBusy())) {
+        navigating = true;
+        stopTimer();
+        return jump();
+      }
+      if (!notice) {
+        notice = document.createElement("button");
+        notice.id = "webBuildNotice";
+        notice.type = "button";
+        notice.className = "btn";
+        notice.setAttribute("aria-live", "polite");
+        notice.onmousedown = event => event.preventDefault();
+        $("chatForm").before(notice);
+      }
+      notice.textContent = "网页有更新，空闲时自动刷新";
+      notice.onclick = () => {
+        if (webBuildBusy()) {
+          notice.textContent = "请先处理草稿或等待生成结束，空闲时会自动刷新";
+          return;
+        }
+        probe(true);
+      };
+      retry();
+    });
+  }
+  const resume = () => { if (!document.hidden) probe(); };
+  ["pointerdown", "keydown", "input", "scroll", "touchstart"].forEach(event =>
+    document.addEventListener(event, touch, { capture: true, passive: true }));
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
+  window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
+  // An always-open foreground tab also receives updates without user action.
+  setInterval(resume, 60000);
+  probe();
+}
 async function boot() {
   // 先确认静态模块齐备：失败时保留原身份与草稿，不进行凭据迁移、API 调用或部分绑定。
   try {
@@ -7266,7 +7463,7 @@ async function boot() {
      报的，不是令牌的属性）。没有桥时 maybeAskUpdate 第一句就 return，浏览器里连一次
      fetch 都不会发出去。 */
   maybeAskUpdate();
-  checkBuild(window.__ASSETS__);
+  watchWebBuild(window.__ASSETS__);
   if (typeof startIdleEventPolling === "function") startIdleEventPolling();
 }
 

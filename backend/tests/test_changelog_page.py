@@ -136,12 +136,14 @@ def _changelog_is_not_behind(newest_entry: str, version_name: str) -> bool:
 
 
 def _draft_development_consistent(public, drafts, declared, manifest, ref, base_ref=""):
-    # The literal code85 signing-candidate branch is still an unpublished
+    # The exact code85/code86 signing-candidate branches remain unpublished
     # draft, with the prior signed download seed. This is not a formal
     # release-prep allowance for any other branch, tag, version or PR base.
     exact_candidate = (
-        ref == "refs/heads/release-prep/v0450-final-code85-candidate"
-        and not base_ref and declared == "0.45.0" and manifest == "0.44.0"
+        not base_ref and (ref, declared, manifest) in {
+            ("refs/heads/release-prep/v0450-final-code85-candidate", "0.45.0", "0.44.0"),
+            ("refs/heads/release-prep/v0460-final-code86-candidate", "0.46.0", "0.45.0"),
+        }
     )
     development = (
         ref != "refs/heads/main" and base_ref != "main"
@@ -1275,3 +1277,22 @@ def test_removing_only_the_marker_cannot_publish_draft_prose(tmp_path):
     root = _fake_release_root(tmp_path, {"v0.9.9.md": note})
     with pytest.raises(ValueError, match="remove draft disclaimer"):
         gen.build(str(root))
+
+
+def test_exact_code86_candidate_draft_context_stays_private():
+    ref = "refs/heads/release-prep/v0460-final-code86-candidate"
+    official = [{"version": "0.45.0", "server_only": False}]
+    draft = {"version": "0.46.0", "server_only": False, "sections": [{"heading": "Draft"}]}
+    assert _draft_development_consistent(official, [draft], "0.46.0", "0.45.0", ref)
+    for wrong in ("refs/heads/main", "refs/tags/v0.46.0",
+                  "refs/heads/release-prep/v0450-final-code85-candidate", ref + "-copy", ref + "/extra"):
+        assert not _draft_development_consistent(official, [draft], "0.46.0", "0.45.0", wrong)
+    for base in ("main", "dev/unpublished"):
+        assert not _draft_development_consistent(official, [draft], "0.46.0", "0.45.0", ref, base)
+    for declared, manifest in (("0.45.0", "0.44.0"), ("0.46.0", "0.44.0"), ("0.47.0", "0.46.0")):
+        assert not _draft_development_consistent(
+            [{"version": manifest, "server_only": False}], [dict(draft, version=declared)],
+            declared, manifest, ref)
+    for bad_drafts in ([], [draft, draft], [dict(draft, server_only=True)],
+                       [dict(draft, sections=[])], [dict(draft, version="0.47.0")]):
+        assert not _draft_development_consistent(official, bad_drafts, "0.46.0", "0.45.0", ref)

@@ -48,10 +48,29 @@ private val continuationTemplates = mapOf(
 )
 
 /** A small rotation of relevant continuations, not a claim of model prediction. */
-internal fun localTurnFollowUps(user: String, assistant: String, turnSeed: Long): List<String> {
+internal fun localTurnFollowUps(
+    user: String, assistant: String, turnSeed: Long, previous: List<String> = emptyList(),
+): List<String> {
     val choices = continuationTemplates.getValue(followUpIntent(user, assistant))
     val start = ((turnSeed % choices.size) + choices.size).rem(choices.size).toInt()
-    return (0..2).map { choices[(start + it) % choices.size] }
+    fun pick(offset: Int) = (0..2).map { choices[(start + offset + it) % choices.size] }
+    val prompts = pick(0)
+    return if (prompts == previous) pick(1) else prompts
+}
+
+/** One mounted session. Only a committed offline row advances the rotation. */
+internal class LocalTurnRotation {
+    private var lastId: Long? = null
+    private var lastPrompts = emptyList<String>()
+
+    fun localTurnFollowUps(user: String, assistant: String, turnId: Long): List<String> =
+        if (turnId == lastId) lastPrompts
+        else localTurnFollowUps(user, assistant, turnId, lastPrompts)
+
+    fun recordShown(turnId: Long, prompts: List<String>) {
+        lastId = turnId
+        lastPrompts = prompts
+    }
 }
 
 /** Defence-in-depth for server-proposed phrases; do not echo credentials or addresses. */
