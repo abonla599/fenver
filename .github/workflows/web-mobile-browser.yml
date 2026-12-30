@@ -8,6 +8,9 @@ on:
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'
+      - 'backend/tests/test_scheduled_recurrence.py'
+      - 'backend/tests/test_web_scheduled_chat_cards.py'
+      - 'backend/tests/test_web_selected_task_followup.py'
       - 'backend/app/web/web_router.py'
       - 'backend/app/main.py'
       - 'backend/app/task*.py'
@@ -34,6 +37,9 @@ on:
       - 'backend/tests/test_web_compact_model_switch.py'
       - 'backend/tests/test_web_stream_paint_latency.py'
       - 'backend/tests/test_web_task_suggestion_browser.py'
+      - 'backend/tests/test_scheduled_recurrence.py'
+      - 'backend/tests/test_web_scheduled_chat_cards.py'
+      - 'backend/tests/test_web_selected_task_followup.py'
       - 'backend/app/web/web_router.py'
       - 'backend/app/main.py'
       - 'backend/app/task*.py'
@@ -124,4 +130,30 @@ jobs:
           if (len(cases) != 1 or cases[0].get("name") != "test_browser_reads_durable_task_receipt"
                   or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
               raise SystemExit("Expected exactly one passing task delivery test")
+          PY
+      - name: Verify plan offsets and followup receipts in Chromium
+        env:
+          FENVER_REQUIRE_WEB_BROWSER: '1'
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/plan-receipts.xml"
+          python -m pytest -q -rs --tb=short --junitxml="$report" \
+            backend/tests/test_web_scheduled_chat_cards.py::test_plan_card_browser_offsets \
+            backend/tests/test_web_selected_task_followup.py::test_three_followups_browser_terminal_readback
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          labels = ("DST repeat", "DST gap", "quarter hour", "half hour", "fraction", "weekend", "non-leap month")
+          expected = {("backend.tests.test_web_scheduled_chat_cards", f"test_plan_card_browser_offsets[{label}-ui0]")
+                      for label in labels}
+          expected.add(("backend.tests.test_web_selected_task_followup", "test_three_followups_browser_terminal_readback"))
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = root.findall("testsuite")
+          cases = root.findall(".//testcase")
+          actual = {(case.get("classname"), case.get("name")) for case in cases}
+          if (len(suites) != 1 or suites[0].get("tests") != "8"
+                  or any(suites[0].get(key) != "0" for key in ("errors", "failures", "skipped"))
+                  or len(cases) != 8 or actual != expected
+                  or any(node.tag in {"failure", "error", "skipped"} for node in root.iter())):
+              raise SystemExit(f"Expected eight passing Chromium cases, got {len(cases)}. Mismatch: {actual ^ expected}")
           PY
