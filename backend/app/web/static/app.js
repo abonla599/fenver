@@ -1,4 +1,5 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.47.0 */
 /* release-marker-v0.46.0 */
 /* release-marker-v0.45.1 */
 /* release-marker-v0.45.0 */
@@ -7276,16 +7277,74 @@ function staleBuild(local, server) {
 /* "现在线上是哪一版"问 sw.js：它是全站唯一一个刻意不缓存的文件，内容里就带着当下的
    水印。排在 boot 最后发，不挡首屏、也不进任何一条等待链。跳过去的那一个地址带上
    ?b=<水印>，等于换一个没人缓存过的 URL，同时给"下一趟还是旧的"留一个止损点。 */
-function checkBuild(local) {
+function checkBuild(local, decide) {
   fetch("sw.js?build-check=" + Date.now(), { cache: "no-store" })
-    .then((res) => res.text())
+    .then((res) => res.ok === false ? "" : res.text())
     .then((text) => {
       const live = (text.match(/const V = "([^"]+)"/) || [])[1];
       const jumped = new URLSearchParams(location.search).get("b");
-      if (!staleBuild(local, live) || jumped === live) return;
-      location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!live || !local) return;
+      const jump = () => location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!staleBuild(local, live) || jumped === live) {
+        if (decide) decide(null);
+        return;
+      }
+      if (decide) decide(jump);
+      else jump();
     })
     .catch(() => { /* 问不到就不动：这一趟不值得让界面变红 */ });
+}
+
+// 草稿和排队消息可能留在别的会话里，跳转前必须重新看，不能沿用探测时的快照。
+function webBuildBusy() {
+  return $("input").value || state.pending.length || replyDraft || composerTextDrafts.size ||
+    attachmentDrafts.size || attachmentOperationsBusy() || answeredEditDrafts.size ||
+    $("messages").querySelector(".edit-box") || state.streaming || state.controller ||
+    state.currentRunId || state.composerPreparing || state.regeneration || state.pendingDispatch ||
+    Object.values(state.queues || {}).some(q => q.items.length || q.sendingId) ||
+    voice.armed || voice.active || cam.scope || cam.stream || Layers.depth();
+}
+
+function watchWebBuild(local) {
+  if (SHELL.present || !local) return checkBuild(local);
+  let latest = 0, notice;
+  function probe(initial) {
+    const id = ++latest;
+    checkBuild(local, jump => {
+      if (id !== latest) return;
+      if (!jump) {
+        notice?.remove();
+        notice = null;
+        return;
+      }
+      if (initial && !document.hidden && !webBuildBusy() &&
+          !document.activeElement?.matches("input, textarea, [contenteditable]")) return jump();
+      // 旧 HTML 配新脚本也要能提示，不依赖新版 HTML 里预埋的节点。
+      if (!notice) {
+        notice = document.createElement("button");
+        notice.id = "webBuildNotice";
+        notice.type = "button";
+        notice.className = "btn";
+        notice.setAttribute("aria-live", "polite");
+        // 窄屏空输入框失焦会立即收起，避免按下到抬起之间按钮移出指针。
+        notice.onmousedown = event => event.preventDefault();
+        $("chatForm").before(notice);
+      }
+      notice.textContent = "网页有更新，点此刷新";
+      notice.onclick = () => {
+        if (webBuildBusy()) {
+          notice.textContent = "请先处理草稿或等待生成结束，再点刷新";
+          return;
+        }
+        jump();
+      };
+    });
+  }
+  const resume = () => { if (!document.hidden) probe(false); };
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
+  window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
+  probe(true);
 }
 
 async function boot() {
@@ -7347,7 +7406,7 @@ async function boot() {
      报的，不是令牌的属性）。没有桥时 maybeAskUpdate 第一句就 return，浏览器里连一次
      fetch 都不会发出去。 */
   maybeAskUpdate();
-  checkBuild(window.__ASSETS__);
+  watchWebBuild(window.__ASSETS__);
   if (typeof startIdleEventPolling === "function") startIdleEventPolling();
 }
 

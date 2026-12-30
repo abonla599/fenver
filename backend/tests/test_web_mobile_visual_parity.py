@@ -1043,12 +1043,124 @@ def check_deck_motion(page):
     assert page.evaluate(measure) == initial
 
 
-def _recovery_fixture_asset_bytes(asset):
+def _recovery_fixture_asset_bytes(asset, token="fixture"):
     # The real Web router stamps both index.html and sw.js with the same
     # build identity. Preserve that contract, including the real SW source.
     if asset.name in ("index.html", "sw.js"):
-        return asset.read_text(encoding="utf-8").replace("__ASSET_TOKEN__", "fixture").encode("utf-8")
+        return asset.read_text(encoding="utf-8").replace("__ASSET_TOKEN__", token).encode("utf-8")
     return asset.read_bytes()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("scenario", ["late", "online", "stream", "restore"])
+def test_browser_build_change(engine, scenario):
+    """A normal tab must protect active work before navigating to a new shell."""
+    def unavailable(reason):
+        if os.getenv("FENVER_REQUIRE_WEB_BROWSER") == "1":
+            pytest.fail(f"Required {engine} build check unavailable: {reason}")
+        pytest.skip(f"{engine} build check unavailable: {reason}")
+
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        unavailable("Playwright not installed")
+
+    origin = "https://build.invalid"
+    live = "101"
+    sid = "11111111-1111-4111-8111-111111111111"
+    summary = dict(session_id=sid, title="fixture", model="fixture")
+    held, assets = [], []
+
+    def respond(route):
+        route.fulfill(body=_recovery_fixture_asset_bytes(STATIC / "sw.js", live),
+                      content_type="application/javascript")
+
+    def serve(route):
+        url = urlparse(route.request.url)
+        if f"{url.scheme}://{url.netloc}" != origin:
+            return route.abort()
+        if url.path == "/app/sw.js":
+            if live == "101" and scenario in ("late", "stream"):
+                held.append(route)
+                return
+            return respond(route)
+        if url.path.startswith("/app/"):
+            asset = (STATIC / (url.path[5:] or "index.html")).resolve()
+            if not asset.is_relative_to(STATIC) or not asset.is_file():
+                return route.fulfill(status=404)
+            assets.append(url.path + "?" + url.query)
+            data = _recovery_fixture_asset_bytes(asset, live)
+            if asset.name == "index.html":
+                # Mirror the public JS/CSS query stamp without importing the server.
+                data = re.sub(rb'((?:src|href)="[^"?]+\.(?:js|css))"', rb'\1?v=' + live.encode() + b'"', data)
+            route.fulfill(body=data, content_type=mimetypes.guess_type(asset)[0] or "application/octet-stream")
+            return
+        responses = {
+            "/v1/auth/me": dict(user_id="fixture", username="fixture", role="user"),
+            "/v1/models": dict(models=[dict(id="fixture", name="fixture", usable=True)], default="fixture"),
+            "/v1/sessions": dict(sessions=[summary]),
+            "/v1/sessions/" + sid: dict(**summary, messages=[]),
+        }
+        route.fulfill(status=200 if url.path in responses else 404, json=responses.get(url.path, {}),
+                      headers={"X-Fenver-History-Revision": "a" * 64})
+
+    with playwright.sync_playwright() as pw:
+        browser_type = getattr(pw, engine)
+        exe = Path(os.getenv(f"FENVER_QA_{engine.upper()}_EXECUTABLE") or browser_type.executable_path)
+        if not exe.is_file():
+            unavailable("browser binary not installed")
+        browser = browser_type.launch(executable_path=str(exe), headless=True)
+        width = {"restore": 1440, "stream": 820}.get(scenario, 390)
+        context = browser.new_context(service_workers="block", viewport={"width": width, "height": 844},
+                                      reduced_motion="reduce")
+        context.route("**/*", serve)
+        context.add_init_script("""
+          localStorage.currentId='fixture';
+          localStorage.identities=JSON.stringify([{userId:'fixture',username:'fixture',
+            lastSessionId:'%s',providerId:'fixture'}]);
+        """ % sid)
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        with page.expect_request("**/sw.js?build-check=*"):
+            page.goto(origin + "/app/")
+        editor = page.locator("#input")
+        editor.wait_for()
+        if scenario == "online":
+            context.set_offline(True)
+        if scenario == "stream":
+            page.evaluate("state.streaming = true")
+        else:
+            editor.fill("尚未发送")
+        live = "202"
+        if scenario == "online":
+            with page.expect_request("**/sw.js?build-check=*"):
+                context.set_offline(False)
+        elif scenario == "restore":
+            with page.expect_request("**/sw.js?build-check=*"):
+                page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted:true}))")
+        if scenario in ("late", "stream"):
+            assert len(held) == 1
+            respond(held.pop())
+        notice = page.locator("#webBuildNotice")
+        page.wait_for_function("window.__ASSETS__ !== '101' || document.querySelector('#webBuildNotice')?.offsetHeight")
+        assert page.url == origin + "/app/"
+        assert notice.is_visible()
+        if scenario == "stream":
+            assert page.evaluate("state.streaming")
+            notice.click()
+            assert page.evaluate("state.streaming")
+            page.evaluate("state.streaming = false")
+        else:
+            assert editor.input_value() == "尚未发送"
+            notice.click()
+            assert editor.input_value() == "尚未发送"
+            editor.fill("")
+        notice.click()
+        page.wait_for_url("**/app/?b=202")
+        assert page.evaluate("window.__ASSETS__") == "202"
+        assert "/app/app.js?v=202" in assets
+        assert "/app/style.css?v=202" in assets
+        browser.close()
 
 
 def test_recovery_fixture_build_stamp_uses_real_reload_policy(tmp_path):
