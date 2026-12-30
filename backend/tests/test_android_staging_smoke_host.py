@@ -22,7 +22,8 @@ def test_hosted_staging_boundary():
     source = workflow.read_text(encoding="utf-8")
     spec = yaml.load(source, Loader=yaml.BaseLoader)
     branch = "dev/v046-hosted-smoke"
-    assert spec["on"] == {"push": {"branches": [branch]}}
+    candidate = "release-prep/v0460-final-code86-candidate"
+    assert spec["on"] == {"push": {"branches": [branch, candidate]}}
     assert spec["permissions"] == {"contents": "read"}
     # This job needs no interpolated expressions, even in env or action inputs.
     assert "${{" not in source
@@ -30,7 +31,8 @@ def test_hosted_staging_boundary():
     job, = spec["jobs"].values()
     assert job["runs-on"] == "ubuntu-24.04"
     assert "github.event.repository.private == false" in job["if"]
-    assert f"github.ref == 'refs/heads/{branch}'" in job["if"]
+    assert job["if"] == (f"github.event_name == 'push' && github.event.repository.private == false && "
+                         f"(github.ref == 'refs/heads/{branch}' || github.ref == 'refs/heads/{candidate}')")
     steps = job["steps"]
     assert steps[0]["with"]["persist-credentials"] == "false"
     for step in steps:

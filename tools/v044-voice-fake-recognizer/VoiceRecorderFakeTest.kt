@@ -10,6 +10,7 @@ import org.junit.Test
 
 class VoiceRecorderFakeTest {
     private lateinit var rec: VoiceRecorder
+    private lateinit var context: Context
     private val sends = mutableListOf<String>()
     private val drafts = mutableListOf<Pair<String, String?>>()
     private val errors = mutableListOf<String>()
@@ -18,7 +19,8 @@ class VoiceRecorderFakeTest {
     @Before fun reset() {
         Handler.reset()
         SpeechRecognizer.reset()
-        rec = VoiceRecorder(Context()).apply {
+        context = Context()
+        rec = VoiceRecorder(context).apply {
             onFinal = { sends.add(it) }
             onDeferredFinal = { t, error -> drafts.add(t to error) }
             onError = { errors.add(it) }
@@ -240,5 +242,107 @@ class VoiceRecorderFakeTest {
         assertFalse(rec.finalizing)
         assertTrue(sends.isEmpty() && drafts.isEmpty())
         assertTrue(errors.single().contains("没有发送"))
+    }
+
+    @Test fun earlyClientErrorRebindsOnceAfterDelayAndIgnoresOldCallbacks() {
+        val a = start()
+        a.onCancel = { a.result("旧引擎取消回调") }
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        assertTrue(rec.listening)
+        assertEquals(1, SpeechRecognizer.created.size)
+        Handler.advance(199)
+        assertEquals(1, SpeechRecognizer.created.size)
+        Handler.advance(1)
+        val b = SpeechRecognizer.created.last()
+        assertNotSame(a, b)
+        assertEquals(1, a.destroyed)
+        a.result("旧引擎")
+        assertEquals("", rec.heard)
+        b.partial("恢复识别")
+        assertTrue(sends.isEmpty())
+        rec.finish(true)
+        assertEquals(listOf("恢复识别"), sends)
+        Handler.advance(1_000)
+        assertEquals(2, SpeechRecognizer.created.size)
+    }
+
+    @Test fun persistentClientErrorDoesNotLoopOrSilentlyChangeEngine() {
+        val a = start()
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        Handler.advance(200)
+        val b = SpeechRecognizer.created.last()
+        assertNotSame(a, b)
+        b.error(SpeechRecognizer.ERROR_CLIENT)
+        Handler.advance(1_000)
+        assertEquals(2, SpeechRecognizer.created.size)
+        assertTrue(sends.isEmpty())
+        rec.finish(true)
+        assertEquals(listOf(rec.errText(SpeechRecognizer.ERROR_CLIENT)), errors)
+        assertTrue(engineErrors.isEmpty())
+    }
+
+    @Test fun releaseBeforeClientRetryNeverStartsAnotherRecorderOrSends() {
+        val a = start()
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        rec.finish(true)
+        Handler.advance(200)
+        assertEquals(1, SpeechRecognizer.created.size)
+        assertEquals(listOf(rec.errText(SpeechRecognizer.ERROR_CLIENT)), errors)
+        assertTrue(sends.isEmpty() && drafts.isEmpty())
+        assertFalse(rec.listening)
+    }
+
+    @Test fun cancellationAndDisposalInvalidatePendingClientRetry() {
+        start().error(SpeechRecognizer.ERROR_CLIENT)
+        rec.finish(false)
+        Handler.advance(200)
+        assertEquals(1, SpeechRecognizer.created.size)
+        start().error(SpeechRecognizer.ERROR_CLIENT)
+        rec.destroy()
+        Handler.advance(200)
+        assertEquals(2, SpeechRecognizer.created.size)
+        assertTrue(errors.isEmpty() && sends.isEmpty() && drafts.isEmpty())
+    }
+
+    @Test fun clientErrorAfterSpeechBeginsCannotDiscardAnInProgressUtterance() {
+        val a = start()
+        a.listener.onBeginningOfSpeech()
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        Handler.advance(200)
+        assertEquals(1, SpeechRecognizer.created.size)
+        rec.finish(true)
+        assertEquals(listOf(rec.errText(SpeechRecognizer.ERROR_CLIENT)), errors)
+        assertTrue(sends.isEmpty())
+    }
+
+    @Test fun clientErrorWithPartialTextPreservesWordsAndWaitsForRelease() {
+        val a = start()
+        a.partial("已经识别")
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        Handler.advance(200)
+        assertEquals(1, SpeechRecognizer.created.size)
+        assertTrue(sends.isEmpty())
+        rec.finish(true)
+        assertEquals(listOf("已经识别"), sends)
+    }
+
+    @Test fun micRevokedBeforeClientRetryPreventsRebinding() {
+        start().error(SpeechRecognizer.ERROR_CLIENT)
+        context.micGranted = false
+        Handler.advance(200)
+        assertEquals(1, SpeechRecognizer.created.size)
+        assertFalse(rec.listening)
+        assertEquals(listOf(rec.errText(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)), errors)
+        assertTrue(sends.isEmpty())
+    }
+
+    @Test fun releasedClientErrorDoesNotRetry() {
+        val a = start()
+        rec.finish(true)
+        a.error(SpeechRecognizer.ERROR_CLIENT)
+        Handler.advance(1_000)
+        assertEquals(1, SpeechRecognizer.created.size)
+        assertEquals(listOf(rec.errText(SpeechRecognizer.ERROR_CLIENT)), errors)
+        assertTrue(sends.isEmpty() && drafts.isEmpty())
     }
 }
