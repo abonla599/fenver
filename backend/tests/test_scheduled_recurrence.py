@@ -153,3 +153,36 @@ def test_manual_monitor_does_not_confirm_rapid_repeat_or_reschedule(setup):
     assert fourth["status"] == "active" and fourth["next_run_at"] == before
     assert fourth["runs_started"] == 0 and fourth["manual_runs_started"] == 4
     assert len(sessions.get(sid, "owner")["messages"]) == 2
+
+
+# Fixed UTC instants and independently specified plan-local labels for Web cards.
+PLAN_TIME_CASES = [
+    ('DST repeat', 'America/New_York', 'periodic', 60,
+     '2027-11-07T05:30:00+00:00', '2027-11-07T06:30:00+00:00',
+     '2027-11-07 01:30:00 GMT-04:00', '2027-11-07 01:30:00 GMT-05:00'),
+    ('DST gap', 'America/New_York', 'daily', None,
+     '2027-03-13T07:30:00+00:00', '2027-03-14T07:00:00+00:00',
+     '2027-03-13 02:30:00 GMT-05:00', '2027-03-14 03:00:00 GMT-04:00'),
+    ('quarter hour', 'Asia/Kathmandu', 'daily', None,
+     '2027-01-01T18:30:00+00:00', '2027-01-02T18:30:00+00:00',
+     '2027-01-02 00:15:00 GMT+05:45', '2027-01-03 00:15:00 GMT+05:45'),
+    ('half hour', 'Australia/Adelaide', 'daily', None,
+     '2027-06-01T14:45:00+00:00', '2027-06-02T14:45:00+00:00',
+     '2027-06-02 00:15:00 GMT+09:30', '2027-06-03 00:15:00 GMT+09:30'),
+    ('fraction', 'Europe/Paris', 'daily', None,
+     '2027-01-01T23:59:59.123456+00:00', '2027-01-02T23:59:59.123456+00:00',
+     '2027-01-02 00:59:59.123456 GMT+01:00', '2027-01-03 00:59:59.123456 GMT+01:00'),
+    ('weekend', 'Asia/Shanghai', 'weekdays', None,
+     '2027-01-01T00:15:00+00:00', '2027-01-04T00:15:00+00:00',
+     '2027-01-01 08:15:00 GMT+08:00', '2027-01-04 08:15:00 GMT+08:00'),
+    ('non-leap month', 'Pacific/Auckland', 'monthly', None,
+     '2027-01-30T11:05:00+00:00', '2027-02-27T11:05:00+00:00',
+     '2027-01-31 00:05:00 GMT+13:00', '2027-02-28 00:05:00 GMT+13:00'),
+]
+
+
+@pytest.mark.parametrize("case", PLAN_TIME_CASES, ids=lambda case: case[0])
+def test_plan_occurrence_exact_instant(case):
+    _, zone, rule, interval, start, following, _, _ = case
+    anchor = dt(start)
+    assert next_due(anchor, rule, zone, interval, anchor) == dt(following)

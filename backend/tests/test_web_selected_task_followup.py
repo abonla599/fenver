@@ -6,6 +6,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from tests.test_web_task_suggestion_browser import product_browser, ui
 
 from app import main
 from app.agents import task_agent, orchestrator
@@ -231,3 +232,113 @@ await center.openTaskDetail(id,true);
 assert.match($("taskFollowupNotice").textContent,/纳入一次模型输入/);
 assert.equal(writes.length,2);
 """)
+
+
+@pytest.mark.parametrize("scenario", [
+    "middle", "partial", "all", "duplicate", "wrong-request", "bad-replayed",
+    "foreign", "terminal", "resolved",
+])
+def test_three_followup_receipts(scenario):
+    run_task_js("const scenario=" + json.dumps(scenario) + ";\n" + r"""
+for (const name of ["taskFollowup", "taskFollowupSend"]) {
+  const classes = new Set();
+  $(name).classList = {
+    toggle(k,on) { if(on) classes.add(k); else classes.delete(k); },
+    contains(k) { return classes.has(k); }
+  };
+}
+const target = {origin,owner:user,id,session:sid,provider:"p",attempt};
+const makeId = n => "00000000-0000-4000-8000-"+String(n).padStart(12,"0");
+const entries = [1,2,3].map(n=>({target:{...target},state:"unknown",
+  body:{request_id:makeId(n),message_ref:makeId(10+n)}}));
+const [a,b,c] = entries;
+const receipt = (entry,status="included") => ({...entry.body,status,replayed:false});
+const partial = ["partial","all"].includes(scenario);
+const terminal = ["terminal","resolved"].includes(scenario);
+if (!partial) a.state="included";
+c.state = partial ? "included" : "recorded";
+const rows = [receipt(a),receipt(c,c.state)];
+if (scenario==="duplicate") rows.push(receipt(b),receipt(b));
+if (scenario==="wrong-request") rows.push({...receipt(b),request_id:makeId(999)});
+if (scenario==="bad-replayed") rows.push({...receipt(b),replayed:"false"});
+if (scenario==="foreign") {
+  b.target.owner="u2";
+  c.target.attempt=makeId(999);
+  c.state="unknown";
+  rows.pop();
+}
+if (terminal) {
+  detail.status="completed";
+  detail.steering.accepts_input=false;
+}
+detail.steering.followups=rows;
+const intents = center.state.taskFollowupIntents;
+for (const entry of entries) {
+  const t = entry.target;
+  intents.set(JSON.stringify([t.origin,t.owner,t.id,t.session,t.provider,t.attempt,entry.body.message_ref]),entry);
+}
+await center.openTaskDetail(id);
+const notice = () => $("taskFollowupNotice").textContent;
+assert.match(notice(),scenario==="foreign" ? /已纳入一次模型输入/ : /未确认.*不要重复发送/);
+assert.equal(a.state,"included");
+assert.equal(b.state,"unknown");
+if (scenario==="foreign") assert.equal(c.state,"unknown");
+if (terminal) {
+  assert.equal($("taskFollowupLoad").disabled,true);
+  assert.equal($("taskFollowupSend").classList.contains("hidden"),true);
+  assert.equal($("taskFollowup").classList.contains("hidden"),false);
+}
+if (scenario==="all" || scenario==="resolved") {
+  rows.splice(1,0,receipt(b));
+  await center.openTaskDetail(id,true);
+  assert.equal(b.state,"included");
+  assert.match(notice(),terminal ? /已记录补充.*尚未确认任务读取/ : /已纳入一次模型输入/);
+  assert.equal($("taskFollowupSend").classList.contains("hidden"),true);
+}
+assert.deepEqual(writes,[]);
+""")
+
+
+def test_three_followups_browser_terminal_readback(ui):
+    from tests.test_web_task_suggestion_browser import AID, PID, SID, open_chat
+
+    app, page, expect = ui
+    refs = [f"00000000-0000-4000-8000-{n:012d}" for n in (1, 2, 3)]
+    app.sessions[SID]["messages"] = [
+        dict(role="user", content=f"补充 {n}", message_ref=ref, source_provider_id="fake")
+        for n, ref in enumerate(refs)]
+    steering = dict(session_id=SID, provider_id="fake", attempt_id=PID,
+                    accepts_input=True, followups=[])
+    task = dict(task_id=AID, user_id="fixture", goal="合成任务", background=True,
+                status="running", stop_requested=False, steering=steering)
+    app.tasks[AID] = task
+    open_chat(page)
+    page.locator("#navTask").click()
+    notice = page.locator("#taskFollowupNotice")
+    send = page.locator("#taskFollowupSend")
+    load = page.locator("#taskFollowupLoad")
+    receipts = []
+    for n, ref in enumerate(refs):
+        load.click()
+        page.locator("#taskFollowupSelect").select_option(ref)
+        expect(page.locator("#taskFollowupPreview")).to_have_text(f"补充 {n}")
+        send.click()
+        expect(notice).to_contain_text("尚未确认。只核对")
+        assert len(app.writes) == n + 1
+        method, path, body = app.writes[-1]
+        assert (method, path, body["message_ref"]) == ("POST", f"/v1/tasks/{AID}/followups", ref)
+        receipts.append(dict(request_id=body["request_id"], message_ref=ref,
+                             replayed=False, status="recorded" if n == 2 else "included"))
+    assert len({r["request_id"] for r in receipts}) == 3
+    steering.update(accepts_input=False, followups=[receipts[0], receipts[2]])
+    task.update(status="completed", final_answer="合成结果")
+    page.locator("#taskRefresh").click()
+    expect(page.locator("#taskSummary")).to_have_text("办完了")
+    expect(notice).to_contain_text("未确认；请刷新任务状态核对。不要重复发送")
+    expect(load).to_be_disabled()
+    expect(send).to_be_hidden()
+    steering["followups"] = receipts
+    page.locator("#taskRefresh").click()
+    expect(notice).to_have_text("已记录补充；尚未确认任务读取。")
+    expect(send).to_be_hidden()
+    assert len(app.writes) == 3

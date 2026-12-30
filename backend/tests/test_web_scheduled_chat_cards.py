@@ -1,11 +1,14 @@
 """Real Web card source and protected scheduled API; synthetic fixtures only."""
 from pathlib import Path
+import json
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
 import uuid
 
 import pytest
+from tests.test_web_task_suggestion_browser import product_browser, ui
+from tests.test_scheduled_recurrence import PLAN_TIME_CASES
 from app import main
 from app.core import scheduled_actions as sa
 from app.session.session_store import SessionStore
@@ -240,3 +243,45 @@ def test_scheduled_reads_reject_changed_cookie_before_projection(client, enforce
         assert client.get(route,headers=owner).status_code == 200 # legacy
     assert len(actions.actions(owner_id,sid)) == 1
     assert actions.actions(owner_id,sid)[0]["runs_started"] == 0
+
+
+@pytest.mark.parametrize("host", ["America/Los_Angeles", "Asia/Shanghai", "Pacific/Auckland"])
+@pytest.mark.parametrize("case", PLAN_TIME_CASES, ids=lambda case: case[0])
+def test_plan_card_ignores_host_zone(tmp_path, monkeypatch, host, case):
+    monkeypatch.setenv("TZ", host)
+    test_real_scheduled_card_source(tmp_path, f"""
+    const [,timezone,recurrence,interval_minutes,due_at,next_run_at,first,second]={json.dumps(case)};
+    Object.assign(a,{{timezone,recurrence,interval_minutes,due_at,next_run_at,max_runs:4}});
+    const rows=[notice],root=mount(rows);
+    await cards.refresh(root,scope,rows);
+    btn(root,"查看定时任务").onclick();await tick();
+    const shown=root.textContent;
+    assert.ok(shown.includes("首轮："+first+"（"+timezone+"）"),shown);
+    assert.ok(shown.includes("下次运行："+second+"（"+timezone+"）"),shown);
+    assert.deepEqual(writes,[]);
+    """)
+
+
+@pytest.mark.parametrize("ui", [dict(timezone_id="America/Los_Angeles")], indirect=True)
+@pytest.mark.parametrize("case", PLAN_TIME_CASES, ids=lambda case: case[0])
+def test_plan_card_browser_offsets(ui, case):
+    from tests.test_web_task_suggestion_browser import AID, MID, ORIGIN, PID, SID, open_chat
+
+    app, page, expect = ui
+    app.history()
+    _, zone, rule, interval, start, following, first, second = case
+    plan = dict(kind="reminder", title="合成计划", text="复习", recurrence=rule,
+                interval_minutes=interval, timezone=zone, due_at=start, max_runs=4,
+                notification_enabled=True, session_id=SID, automation_id=AID)
+    app.proposal = dict(plan, proposal_id=PID, assistant_message_id=MID, status="confirmed",
+                        expires_at="2026-12-31T00:00:00Z")
+    detail = dict(plan, status="active", next_run_at=following)
+    page.route(f"{ORIGIN}/v1/automations/{AID}", lambda route: route.fulfill(
+        headers={"Cache-Control": "no-store"}, json=detail)
+        if route.request.method == "GET" else route.fallback())
+    open_chat(page)
+    card = page.locator("#messages .scheduled-chat-card")
+    card.get_by_role("button", name="查看定时任务").click()
+    for label in (f"首轮：{first}（{zone}）", f"下次运行：{second}（{zone}）"):
+        expect(card.get_by_text(label, exact=True)).to_be_visible()
+    assert not app.writes

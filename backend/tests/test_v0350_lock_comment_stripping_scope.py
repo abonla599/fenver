@@ -380,6 +380,8 @@ def test_task_delivery_job_requires_real_backend_chromium_and_a_passing_case():
         "backend/tests/_prod_data_guard.py", "backend/tests/test_task_result_publication.py",
         "backend/tests/test_web_task_suggestion_browser.py", "backend/tests/" + Path(__file__).name,
         "backend/tests/test_task_delivery_browser_backend_e2e.py",
+        "backend/tests/test_scheduled_recurrence.py", "backend/tests/test_web_scheduled_chat_cards.py",
+        "backend/tests/test_web_selected_task_followup.py",
         "backend/requirements.lock", "backend/requirements.txt", "tools/check_requirements_lock.py",
     }
     for event in ("push", "pull_request"):
@@ -388,7 +390,7 @@ def test_task_delivery_job_requires_real_backend_chromium_and_a_passing_case():
     job = workflow["jobs"]["task-delivery"]
     assert set(job) == {"runs-on", "timeout-minutes", "steps"}
     assert job["runs-on"] == "ubuntu-latest"
-    checkout, setup, install, verify = job["steps"]
+    checkout, setup, install, verify, browser = job["steps"]
     assert [checkout, setup] == workflow["jobs"]["responsive"]["steps"][:2]
     assert checkout["with"] == {"persist-credentials": False, "fetch-depth": 0}
     assert setup["with"]["python-version"] == "3.12"
@@ -412,3 +414,51 @@ def test_task_delivery_job_requires_real_backend_chromium_and_a_passing_case():
     assert 'python - "$report" <<\'PY\'' in run
     assert 'len(cases) != 1' in run and 'get("name") != "test_browser_reads_durable_task_receipt"' in run
     assert '{"skipped", "failure", "error"}' in run and "raise SystemExit" in run
+
+    assert job["timeout-minutes"] == 20
+    assert set(browser) == {"name", "env", "run"}
+    assert browser["env"] == {"FENVER_REQUIRE_WEB_BROWSER": "1"}
+    assert browser["run"].splitlines()[:6] == [
+        "set -euo pipefail",
+        'report="$RUNNER_TEMP/plan-receipts.xml"',
+        'python -m pytest -q -rs --tb=short --junitxml="$report" \\',
+        '  backend/tests/test_web_scheduled_chat_cards.py::test_plan_card_browser_offsets \\',
+        '  backend/tests/test_web_selected_task_followup.py::test_three_followups_browser_terminal_readback',
+        'python - "$report" <<\'PY\'',
+    ]
+
+
+def test_plan_receipt_gate_rejects_incomplete_or_substituted_results(tmp_path):
+    import subprocess
+    import xml.etree.ElementTree as ET
+    import yaml
+
+    workflow = yaml.safe_load((WORKFLOWS_DIR / "web-mobile-browser.yml").read_text())
+    run = workflow["jobs"]["task-delivery"]["steps"][-1]["run"]
+    lines = run.splitlines()
+    assert lines[-1] == "PY"
+    gate = "\n".join(lines[6:-1])
+    labels = ("DST repeat", "DST gap", "quarter hour", "half hour", "fraction", "weekend", "non-leap month")
+    names = [("backend.tests.test_web_scheduled_chat_cards", f"test_plan_card_browser_offsets[{label}-ui0]")
+             for label in labels]
+    names.append(("backend.tests.test_web_selected_task_followup", "test_three_followups_browser_terminal_readback"))
+    report = tmp_path / "results.xml"
+
+    def check(rows, problem=None):
+        root = ET.Element("testsuites")
+        suite = ET.SubElement(root, "testsuite", tests="8", skipped="0", failures="0", errors="0")
+        for module, name in rows:
+            ET.SubElement(suite, "testcase", classname=module, name=name)
+        if problem:
+            ET.SubElement(suite[0], problem)
+        ET.ElementTree(root).write(report)
+        return subprocess.run([sys.executable, "-I", "-c", gate, str(report)],
+                              capture_output=True, timeout=10).returncode
+
+    assert check(names) == 0
+    for problem in ("skipped", "failure", "error"):
+        assert check(names, problem) != 0, problem
+    assert check(names[:-1]) != 0
+    assert check(names + names[:1]) != 0
+    assert check(names[:-1] + names[:1]) != 0
+    assert check(names[:-1] + [("other", names[-1][1])]) != 0
