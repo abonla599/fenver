@@ -576,23 +576,6 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     return { ok: true, scope };
   }
 
-  // An interrupted detail GET keeps only the owner-bound read retry token.
-  // It does not retain a stale actionable detail or authorize any write.
-  function pendingDetailRetry() {
-    const r = state.taskDetailRecovery;
-    return r && r.owner === ownerId() && r.id === state.taskOpenId ? r : null;
-  }
-
-  function pendingDeliveryRead() {
-    const selected = state.taskDetail;
-    return !!pendingDetailRetry() || (taskBelongsToMe(selected) &&
-      selected.task_id === state.taskOpenId && taskPublicationView(selected).pending);
-  }
-
-  function transientTaskRead(e) {
-    return e instanceof TypeError || [502, 503, 504].includes(e?.status);
-  }
-
   async function openTaskDetail(taskId, quiet = false) {
     const id = String(taskId || "");
     // 换身份会把 taskEpoch +1。这个函数自己也要从头记一次、落地前再比一次：await 可以被
@@ -603,7 +586,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     const readOwner = ownerId();
     const previous = state.taskDetail;
     const wasPendingDelivery = taskBelongsToMe(previous) && taskPublicationView(previous).pending;
-    const priorRetry = pendingDetailRetry();
+    // Only this exact read may reuse its owner-bound retry token; keep the
+    // decision local to the lifecycle boundary rather than an outer helper.
+    const savedRetry = state.taskDetailRecovery;
+    const priorRetry = savedRetry && savedRetry.owner === readOwner &&
+      savedRetry.id === state.taskOpenId ? savedRetry : null;
     if (!quiet || state.taskOpenId !== id) {
       if (wasPendingDelivery || priorRetry) clearTimeout(state.taskRefreshTimer);
       state.taskDetailRecovery = null;
@@ -642,7 +629,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       if (epoch !== state.taskEpoch || read !== state.taskDetailRead) return;
       state.taskDetail = null;
       input.value = "";
-      if (quiet && transientTaskRead(e) && readOwner && readOwner === ownerId() &&
+      if (quiet && (e instanceof TypeError || [502, 503, 504].includes(e?.status)) &&
+          readOwner && readOwner === ownerId() &&
           (retry || (wasPendingDelivery && previous.task_id === id)) &&
           document.visibilityState === "visible" && tasksPageOpen()) {
         const delay = Math.min(60000, Math.max(10000, (retry?.delay || 0) * 2));
@@ -676,6 +664,17 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
   }
 
   function watchTasks(minimumDelay = 0) {
+    // These guards are evaluated again inside the timer, not captured as
+    // permission to read from whichever account is current when it fires.
+    const retry = () => {
+      const r = state.taskDetailRecovery;
+      return r && r.owner === ownerId() && r.id === state.taskOpenId ? r : null;
+    };
+    const pendingDeliveryRead = () => {
+      const selected = state.taskDetail;
+      return !!retry() || (taskBelongsToMe(selected) &&
+        selected.task_id === state.taskOpenId && taskPublicationView(selected).pending);
+    };
     clearTimeout(state.taskRefreshTimer);
     const visible = state.taskDetail ? state.tasks.concat(state.taskDetail) : state.tasks;
     const running = visible.some(t => !t.interrupted_by_restart
@@ -691,10 +690,21 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       if (deliveryOnly && (selection !== state.taskDetailRead || !pendingDeliveryRead())) return;
       if (state.taskPending.size || state.taskCreating) watchTasks();
       else loadTasks(false, true);
-    }, Math.max(minimumDelay, pendingDetailRetry()?.delay || 0, running ? 3000 : 10000));
+    }, Math.max(minimumDelay, retry()?.delay || 0, running ? 3000 : 10000));
   }
 
   async function loadTasks(listOnly = false, quiet = false) {
+    // Re-read the token at every post-await use. It is not a task detail
+    // object or an actionable receipt and cannot follow a new selection.
+    const pendingDetailRetry = () => {
+      const r = state.taskDetailRecovery;
+      return r && r.owner === ownerId() && r.id === state.taskOpenId ? r : null;
+    };
+    const pendingDeliveryRead = () => {
+      const selected = state.taskDetail;
+      return !!pendingDetailRetry() || (taskBelongsToMe(selected) &&
+        selected.task_id === state.taskOpenId && taskPublicationView(selected).pending);
+    };
     if (!listOnly && !quiet && typeof resetFollowupSelection === "function" && $("taskFollowup"))
       resetFollowupSelection();
     clearTimeout(state.taskRefreshTimer);
@@ -721,7 +731,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
           || selection !== state.taskDetailRead || listOnly) return;
       // A transient LIST failure used to cancel the last pending-delivery
       // timer forever. Keep the owner-bound read, even if the detail is absent.
-      if (quiet && transientTaskRead(e) && pendingDeliveryRead() &&
+      if (quiet && (e instanceof TypeError || [502, 503, 504].includes(e?.status)) &&
+          pendingDeliveryRead() &&
           document.visibilityState === "visible" && tasksPageOpen()) {
         state.taskListRecoveryDelay = Math.min(60000, Math.max(10000, state.taskListRecoveryDelay * 2));
         state.taskListRecoveryMessage = "暂时无法刷新任务（保留上次状态），将自动重试。";
