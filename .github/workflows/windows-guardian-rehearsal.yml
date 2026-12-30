@@ -6,6 +6,7 @@ on:
   push:
     paths:
       - '.github/workflows/windows-guardian-rehearsal.yml'
+      - '.github/workflows/release-apk.yml'
       - '.gitattributes'
       - 'backend/requirements.lock'
       - 'backend/tests/test_v041_guardian_*.py'
@@ -16,6 +17,7 @@ on:
   pull_request:
     paths:
       - '.github/workflows/windows-guardian-rehearsal.yml'
+      - '.github/workflows/release-apk.yml'
       - '.gitattributes'
       - 'backend/requirements.lock'
       - 'backend/tests/test_v041_guardian_*.py'
@@ -24,11 +26,14 @@ on:
       - 'deploy/register-guardian.ps1'
       - 'deploy/guardian-hidden.vbs'
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 jobs:
   windows-mock-rehearsal:
+    if: github.event_name != 'workflow_dispatch' || (github.repository == 'abonla599/fenver' && github.ref == 'refs/heads/release-prep/v0460-final-code86-candidate')
     runs-on: windows-2022
     timeout-minutes: 15
     defaults:

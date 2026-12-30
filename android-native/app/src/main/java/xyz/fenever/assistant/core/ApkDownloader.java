@@ -35,7 +35,7 @@ public final class ApkDownloader {
         void closeQuietly();
     }
 
-    /** 进度回调。percent 为 0..100；总体积未知（服务端没报 Content-Length）时不回调。 */
+    /** 进度回调。总体积已知时 percent 为 0..100；未知时 percent 和 total 均为 -1，只显示实收字节。 */
     public interface Progress {
         void onProgress(int percent, long done, long total);
     }
@@ -90,6 +90,7 @@ public final class ApkDownloader {
                 byte[] buf = new byte[8192];
                 int read;
                 int lastPercent = -1;
+                long lastReportedBytes = 0L;
                 while ((read = in.read(buf)) > 0) {
                     done += read;
                     if (done > maxBytes) {
@@ -107,7 +108,14 @@ public final class ApkDownloader {
                             lastPercent = percent;
                             progress.onProgress(percent, done, declared);
                         }
+                    } else if (progress != null && (lastReportedBytes == 0L
+                            || done - lastReportedBytes >= 64 * 1024L)) {
+                        lastReportedBytes = done;
+                        progress.onProgress(-1, done, -1L);
                     }
+                }
+                if (progress != null && declared <= 0 && read == -1 && done > lastReportedBytes) {
+                    progress.onProgress(-1, done, -1L);
                 }
             } finally {
                 in.close();
