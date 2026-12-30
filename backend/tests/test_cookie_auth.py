@@ -148,11 +148,16 @@ def test_csrf_gate_blocks_unsafe_cookie_requests_and_passes_declared_ones(enforc
     assert blocked.status_code == 403, \
         "不安全方法带 Cookie 无 X-CSRF 竟然放行：CSRF 第二道闸没关门"
     assert authz.CSRF_DETAIL in blocked.text
+    owner = client.get("/v1/auth/me").json()["user_id"]
+    # CSRF declaration alone no longer proves which account the old Web form
+    # belongs to. Keep both guards independently tested.
+    stale = client.post("/v1/memory/add", json={"content":"旧视图"}, headers={"X-CSRF":"1"})
+    assert stale.status_code == 409
     ok = client.post("/v1/memory/add", json={"content": "同源声明过了", "summarize": False},
-                     headers={"X-CSRF": "1"})
+                     headers={"X-CSRF": "1", "X-Fenver-Expected-Owner": owner})
     assert ok.status_code == 200, f"带声明的同源写被挡了：{ok.text}"
-    # GET 不收检查：只读方法本来就不是改状态的那一半
-    assert client.get("/v1/memory/list?limit=5").status_code == 200
+    # GET 不收 CSRF 检查，但记忆视图仍需确认所属账号。
+    assert client.get("/v1/memory/list?limit=5", headers={"X-Fenver-Expected-Owner":owner}).status_code == 200
 
 
 def test_header_authenticated_clients_are_exempt_from_the_csrf_gate(enforced, client):
