@@ -1315,7 +1315,8 @@ def _my_provider_name(provider_id: str) -> str:
 
 
 @router.get("/v1/me/usage")
-def my_usage(day: str = None, principal: Principal = CurrentPrincipal):
+def my_usage(request: Request, response: Response, day: str = None,
+             principal: Principal = CurrentPrincipal):
     """v0.25 R4a：每个人读自己的用量，只有这一面答"我自己"。
 
     与 /v1/admin/usage 的分工：那边答"所有人"（require_admin 原样保留），这边
@@ -1328,6 +1329,16 @@ def my_usage(day: str = None, principal: Principal = CurrentPrincipal):
     本地估算拿去对账是错的，见 usage.py 头部）；`unknown_usage` > 0 的行 token
     是**下限**——上游没回 usage 的那几次记的是 0，别把它读成"没用过"。
     """
+    # Same authenticated principal and ledger selection as legacy callers.
+    # A Web tab may retain its old identity while a different tab adopts a
+    # new Cookie. The optional precondition refuses that mismatch before IO.
+    expected = request.headers.getlist("x-fenver-expected-owner")
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    if expected and expected != [principal.user_id]:
+        raise HTTPException(status_code=409, detail="账户已切换", headers=headers)
+    response.headers.update(headers)
+    if expected:
+        response.headers["X-Fenver-Usage-Owner"] = principal.user_id
     if day is not None and not _DAY_RE.match(day.strip()):
         raise HTTPException(status_code=400, detail="day 要写成 YYYY-MM-DD")
     target = day.strip() if day else _today()

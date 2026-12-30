@@ -15,7 +15,8 @@ internal class TaskWriteScopeChanged : IllegalStateException()
  * tests can exercise the real OkHttp transport.
  */
 internal class TaskWriteTransport(baseClient: OkHttpClient) {
-    data class Result(val code: Int, val text: String, val cacheControl: String? = null) {
+    data class Result(val code: Int, val text: String, val cacheControl: String? = null,
+                      val usageOwner: String? = null) {
         // Avoid accidental debug stringification of one-shot private response bodies.
         override fun toString() = "TaskWriteTransport.Result(code=$code)"
     }
@@ -61,6 +62,8 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
             .header("Authorization", "Bearer " + token)
             .apply {
                 if (expectedOwner != null) header("X-Fenver-Expected-Owner", expectedOwner)
+                if (expectedOwner != null && (path == "/v1/me/usage" ||
+                        path.startsWith("/v1/me/usage?day="))) header("Cache-Control", "no-store")
                 if (deviceId != null) header("X-Fenver-Device-Id", deviceId)
             }
             .method(method, if (method == "GET") null else oneShot).build()
@@ -74,7 +77,10 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
             ensureCurrent()
             val cacheControl = if (expectedOwner != null) response.headers("Cache-Control")
                 .takeIf { it.isNotEmpty() }?.joinToString(", ") else null
-            Result(response.code, text, cacheControl)
+            val usageOwner = if (expectedOwner != null && (path == "/v1/me/usage" ||
+                    path.startsWith("/v1/me/usage?day=")))
+                response.headers("X-Fenver-Usage-Owner").singleOrNull() else null
+            Result(response.code, text, cacheControl, usageOwner)
         }
     }
 }

@@ -7,9 +7,15 @@ internal class SettingsRoute(val page: String)
 private const val ACCOUNTS_FROM_DETAILS = "account-details/accounts"
 internal const val DIRECT_ACCOUNT_DETAILS = "chat/account-details"
 private const val ACCOUNTS_FROM_DIRECT = "chat/account-details/accounts"
+private const val USAGE_FROM_DETAILS = "account-details/personalusage"
+private const val USAGE_FROM_DIRECT = "chat/account-details/personalusage"
 
 internal fun settingsDestination(currentPage: String?, requested: String?): String? =
     when {
+        currentPage == DIRECT_ACCOUNT_DETAILS && requested == "personalusage" -> USAGE_FROM_DIRECT
+        currentPage == USAGE_FROM_DIRECT && requested == "" -> DIRECT_ACCOUNT_DETAILS
+        currentPage == "account-details" && requested == "personalusage" -> USAGE_FROM_DETAILS
+        currentPage == USAGE_FROM_DETAILS && requested == "" -> "account-details"
         currentPage == DIRECT_ACCOUNT_DETAILS && requested == "accounts" -> ACCOUNTS_FROM_DIRECT
         currentPage == ACCOUNTS_FROM_DIRECT && requested == "" -> DIRECT_ACCOUNT_DETAILS
         currentPage == DIRECT_ACCOUNT_DETAILS && requested == "" -> null
@@ -25,6 +31,7 @@ internal fun settingsBackDestination(currentPage: String): String? =
 internal fun settingsContentPage(route: String): String =
     when (route) {
         ACCOUNTS_FROM_DETAILS, ACCOUNTS_FROM_DIRECT -> "accounts"
+        USAGE_FROM_DETAILS, USAGE_FROM_DIRECT -> "personalusage"
         DIRECT_ACCOUNT_DETAILS -> "account-details"
         else -> route
     }

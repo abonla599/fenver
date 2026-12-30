@@ -354,6 +354,9 @@
             <button class="set-row" id="rowPassword">
               <span class="set-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#fv-key"/></svg></span>
               <span class="set-lbl">改密码</span><span class="set-go">›</span></button>
+            <button class="set-row hidden" id="rowPersonalUsage" type="button">
+              <span class="set-ico"><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#fv-model"/></svg></span>
+              <span class="set-lbl">我的用量</span><span class="set-go">›</span></button>
           </div>
 
           <p class="set-group">模型</p>
@@ -590,6 +593,24 @@
         <!-- 提醒：整块内容由 app.js 的 renderReminders 铺——这一页要么只有壳，
              要么只有一个空壳，HTML 里写死任何一行都会在浏览器里露出一个按不动的表单。 -->
         <section class="set-page hidden" data-page="reminders" id="paneReminders"></section>
+
+        <section class="set-page hidden" data-page="personalusage" id="panePersonalUsage">
+          <p class="pane-note">查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。</p>
+          <div class="set-card">
+            <label class="set-row">
+              <span class="set-lbl">日期</span>
+              <select class="set-sel" id="personalUsageDay" aria-label="用量日期" disabled>
+                <option value="">今天（服务器日期）</option>
+              </select>
+            </label>
+            <div class="set-row set-plain"><span class="set-lbl">调用次数</span><span class="set-val" id="personalUsageCalls">—</span></div>
+            <div class="set-row set-plain"><span class="set-lbl">已知 Token 总量</span><span class="set-val" id="personalUsageTokens">—</span></div>
+            <div class="set-row set-plain"><span class="set-lbl">未返回用量的调用</span><span class="set-val" id="personalUsageUnknown">—</span></div>
+          </div>
+          <p class="pane-note" id="personalUsageStatus" role="status" aria-live="polite">尚未查询</p>
+          <div class="set-card" id="personalUsageRows"></div>
+          <button class="btn btn-block" id="personalUsageRefresh" type="button">刷新用量</button>
+        </section>
 
         <section class="set-page hidden" data-page="devicecontext" id="paneDeviceContext">
           <p class="pane-note">此处仅查询服务器暂存的只读快照，不代表手机在线。网页无法读取手机屏幕或启用权限；真实设备屏幕共享入口尚未开放。</p>
@@ -1047,6 +1068,7 @@
   <script src="settings-feedback.js"></script>
   <script src="schedule-page.js"></script>
   <script src="device-context-page.js"></script>
+  <script src="personal-usage-page.js"></script>
   <script src="profile-avatar.js"></script>
   <script src="home-deck.js"></script>
   <script src="readonly-display.js"></script>

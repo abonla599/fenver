@@ -1,0 +1,49 @@
+package xyz.fenever.assistant.nativeapp
+
+import kotlinx.serialization.json.Json
+import org.junit.Assert.*
+import org.junit.Test
+
+class PersonalUsageTest {
+    private val json = Json { ignoreUnknownKeys = true }
+    private fun payload(tokens: Long=8, unknown: Long=1, floor: Boolean=true,
+                        total: Long=tokens, day: String="2026-12-31") =
+        """{"day":"$day","days":["2026-12-30"],"rows":[{"provider":{"id":"p","name":"fixture"},
+          "paid_by":"operator","calls":1,"total_tokens":$tokens,"unknown_usage":$unknown,"tokens_are_floor":$floor}],
+          "totals":{"calls":1,"total_tokens":$total,"unknown_usage":$unknown,"tokens_are_floor":$floor}}"""
+
+    @Test fun authenticCounterShapePreservesLowerBound() {
+        val result = parsePersonalUsage(json, payload(), null)
+        assertEquals("2026-12-31", result.day)
+        assertEquals(8L, result.totals.total_tokens)
+        assertEquals(1L, result.totals.unknown_usage)
+        assertTrue(result.totals.tokens_are_floor)
+    }
+    @Test fun malformedOrHistoryMismatchIsRejectedNotZero() {
+        val bad = listOf(payload(tokens=-1), payload(total=7), payload(floor=false),
+            payload(day="tomorrow"), payload().replace("\"paid_by\":\"operator\"", "\"paid_by\":\"unknown\""),
+            payload().replace("\"tokens_are_floor\":true", "\"bad\":true"))
+        for (value in bad) assertTrue(runCatching { parsePersonalUsage(json,value,null) }.isFailure)
+        assertTrue(runCatching { parsePersonalUsage(json,payload(),"2026-12-30") }.isFailure)
+    }
+    @Test fun realEmptyDayHasZeroKnownCounts() {
+        val empty="""{"day":"2026-12-30","days":[],"rows":[],
+          "totals":{"calls":0,"total_tokens":0,"unknown_usage":0,"tokens_are_floor":false}}"""
+        val result=parsePersonalUsage(json,empty,"2026-12-30")
+        assertEquals(0L,result.totals.calls)
+        assertFalse(result.totals.tokens_are_floor)
+        assertTrue(result.rows.isEmpty())
+    }
+    @Test fun unknownUsageEvenWhenZeroIsNotFree() {
+        val result=parsePersonalUsage(json,payload(tokens=0),null)
+        assertEquals(0L,result.totals.total_tokens)
+        assertTrue(result.totals.tokens_are_floor)
+    }
+    @Test fun receiptMustMatchOwnerAndPrivateCache() {
+        assertTrue(personalUsageReceiptMatches("a","a","no-store, private"))
+        for (cache in listOf(null,"public, no-store","max-age=5, no-store","no-cache"))
+            assertFalse(personalUsageReceiptMatches("a","a",cache))
+        assertFalse(personalUsageReceiptMatches("a","b","no-store"))
+        assertFalse(personalUsageReceiptMatches("a",null,"no-store"))
+    }
+}

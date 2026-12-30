@@ -263,6 +263,7 @@ object Api {
     // Only the already-existing second read attempt uses a fresh idle-free pool.
     private val freshMetaClient = metaClient.newBuilder().connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS)).build()
     private val canonicalMetadataRead = ScopedMetadataRead(metaClient)
+    private val personalUsageTransport = TaskWriteTransport(metaClient)
 
     private fun failDetail(body: String, status: Int): String =
         runCatching {
@@ -559,6 +560,29 @@ object Api {
         if (response.code !in 200..299)
             throw ApiException(response.code, failDetail(response.text, response.code))
         return response.text
+    }
+
+    // Read-only owner-bound use of the existing personal ledger. No model call, no charge.
+    internal suspend fun personalUsage(identity: RenewalIdentity, day: String?,
+                                       stillCurrent: () -> Boolean): PersonalUsageSnapshot {
+        val scope = messageScope(identity.owner, identity.server)
+        if (scope.renewal?.identity != identity) throw ApiException(409, "账户已变化")
+        fun current() = scope.current() && stillCurrent()
+        if (day != null && !Regex("^\\d{4}-\\d{2}-\\d{2}$").matches(day))
+            throw ApiException(400, "用量日期无效")
+        val path = "/v1/me/usage" + (day?.let { "?day=" + enc(it) } ?: "")
+        val response = try {
+            withContext(Dispatchers.IO) {
+                personalUsageTransport.exchangeExpectedOwner(path, null, scope.server, scope.token,
+                    "GET", scope.owner, maxResponseBytes = 1024L * 1024L, current = ::current)
+            }
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "账户已变化")
+        }
+        if (!current()) throw ApiException(409, "账户已变化")
+        if (response.code != 200 || !personalUsageReceiptMatches(scope.owner, response.usageOwner, response.cacheControl))
+            throw ApiException(response.code.takeIf { it !in 200..299 } ?: 502, "暂时无法核对本人用量")
+        return parsePersonalUsage(json, response.text, day)
     }
 
     // Dormant one-shot context wire API. No capture or automatic caller exists.

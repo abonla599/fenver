@@ -1,4 +1,5 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.60.0 */
 /* release-marker-v0.59.0 */
 /* release-marker-v0.58.0 */
 /* release-marker-v0.57.0 */
@@ -317,7 +318,7 @@ const state = {
 
 // 实例只在三个工厂齐备后建立。旧缓存 HTML 可能仍只有 app.js。
 let accumulateTrace, closePendingTrace, paintTrace, setTraceOpen, traceTickStart, traceTickStop;
-let feedbackPage, taskCenter, schedulePage, deviceContextPage, scheduledChatCards;
+let feedbackPage, taskCenter, schedulePage, deviceContextPage, scheduledChatCards, personalUsagePage;
 
 function initializePageModules() {
   if (taskCenter) return;
@@ -335,6 +336,21 @@ function initializePageModules() {
       const confirmed = state.me && state.me.user_id;
       return confirmed && confirmed === pref.userId ? confirmed : "";
     } });
+  }
+  if (["rowPersonalUsage","panePersonalUsage","personalUsageDay","personalUsageCalls","personalUsageTokens",
+       "personalUsageUnknown","personalUsageStatus","personalUsageRows","personalUsageRefresh"].every(id => $(id))
+      && typeof API.personalUsage === "function" && typeof createPersonalUsagePage !== "undefined"
+      && pageModuleReady(createPersonalUsagePage)) {
+    personalUsagePage = createPersonalUsagePage({ $, API,
+      scope: () => {
+        const owner = state.me?.user_id;
+        return owner && owner === pref.userId && !state.composerAuthBlocked && !state.switching
+          ? { owner, generation: state.composerAuthGeneration || 0, origin: location.origin } : null;
+      },
+      visible: () => document.visibilityState === "visible" &&
+        !$("settings").classList.contains("hidden") && !$("setPages").classList.contains("hidden") &&
+        !$("panePersonalUsage").classList.contains("hidden"),
+    });
   }
   schedulePage = createSchedulePage({ $, API, needsAuth, ownerId: () => {
     const confirmed = state.me && state.me.user_id;
@@ -3724,6 +3740,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof resetMemoryView === "function") resetMemoryView();
   globalThis.FenverHomeDeck?.reset();
   globalThis.profileAvatar?.reset();
@@ -5720,7 +5737,7 @@ $("sdSearchForm").onsubmit = async (e) => {
  */
 const SET_PAGES = { providers: "模型服务", accounts: "账户",
                     persona: "角色设定", memory: "长期记忆", reminders: "提醒",
-                    schedule: "日程", tasks: "任务", feedback: "意见反馈", searchkeys: "搜索源", devicecontext: "设备感知" };
+                    schedule: "日程", tasks: "任务", feedback: "意见反馈", searchkeys: "搜索源", devicecontext: "设备感知", personalusage: "我的用量" };
 
 function openSettings(page, profileOnly = false) {
   // 从侧栏点进别的页面，也是离开日程页：先确认，再把弹层换掉。
@@ -5739,6 +5756,7 @@ function openSettings(page, profileOnly = false) {
   if (page) openSetPage(page);
 }
 function hideSettings() {
+  if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   globalThis.profileAvatar?.close();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   $("settings").classList.add("hidden");
@@ -5747,6 +5765,7 @@ function hideSettings() {
 function closeSettings() { Layers.close("settings"); }
 
 function showSetList() {
+  if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   $("setPages").classList.add("hidden");
   $("setList").classList.remove("hidden");
@@ -5758,6 +5777,7 @@ function openSetPage(name) {
   if (!page) { showSetList(); return; }
   // 从日程页换去别的二级页同样是"离开这一页"：先问一句，别让人以为改动还在。
   if (name !== "schedule" && !schedulePage.canLeave()) return;
+  if (name !== "personalusage" && typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage && name !== "devicecontext") deviceContextPage.reset();
   $("setPageTitle").textContent = SET_PAGES[name];
   $("setList").classList.add("hidden");
@@ -5770,6 +5790,7 @@ function openSetPage(name) {
   if (name === "persona") syncPersonaChip();
   if (name === "reminders") renderReminders($("paneReminders"));
   if (name === "devicecontext" && typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.show();
+  if (name === "personalusage" && typeof personalUsagePage !== "undefined") personalUsagePage?.show();
   if (name === "schedule") schedulePage.load();
   // 任务面每次进来都重读一遍（v0.35 #133）：卡片状态只在 GET 里，而这一页开着的这几秒
   // 可能正好有一次编排在外面跑完了——不缓存、不猜，进来就问。
@@ -6310,6 +6331,7 @@ function resetViewForIdentity() {
   taskCenter.reset();
   feedbackPage.reset();
   schedulePage.reset();
+  if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof deviceContextPage !== "undefined" && deviceContextPage) deviceContextPage.reset();
   // 刻意不动 lastSessionId：setCurrent 之后 pref.sessionId 读到的就是新那个人自己
   // 记着的那条。把上一个人的指针一起擦掉，切回来就变成"我刚才聊的呢？"（实测）。
@@ -7109,6 +7131,16 @@ function bind() {
   $("rowPersona").onclick = () => openSetPage("persona");
   $("rowMemory").onclick = () => openSetPage("memory");
   $("rowReminders").onclick = () => openSetPage("reminders");
+  if (typeof personalUsagePage !== "undefined" && personalUsagePage) {
+    $("rowPersonalUsage").classList.remove("hidden");
+    $("rowPersonalUsage").onclick = () => openSetPage("personalusage");
+    personalUsagePage.bind();
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") personalUsagePage.reset();
+    });
+    window.addEventListener("storage", () => personalUsagePage.reset());
+    window.addEventListener("pagehide", () => personalUsagePage.reset());
+  }
   if (deviceContextPage) {
     $("rowDeviceContext").classList.remove("hidden");
     $("rowDeviceContext").onclick = () => openSetPage("devicecontext");

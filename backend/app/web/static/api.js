@@ -378,10 +378,11 @@ const API = (() => {
     const memoryScope = (method === "GET" && path.startsWith("/v1/memory/list?limit=")) ||
       (method === "POST" && (path === "/v1/memory/search" || path === "/v1/memory/add")) ||
       (method === "DELETE" && path === "/v1/memory/delete");
-    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope;
+    const personalUsage = method === "GET" && (path === "/v1/me/usage" || path.startsWith("/v1/me/usage?day="));
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || personalUsage;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        ((composerRequest || followupScope || automationChat || memoryScope) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat || memoryScope || personalUsage) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -447,6 +448,15 @@ const API = (() => {
       if (res.status !== 200 || res.headers?.get("X-Fenver-Memory-Scope") !== "owner-bound-v1" ||
           !cacheControl.split(",").some(v => v.trim().toLowerCase() === "no-store")) {
         throw Object.assign(new Error("记忆操作结果未核对，请刷新后重试"), { status: 502 });
+      }
+      NetMinder.ok();
+      return res.json();
+    }
+    if (personalUsage) {
+      const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
+      if (res.status !== 200 || res.headers?.get("X-Fenver-Usage-Owner") !== expectedOwner ||
+          !cc.includes("no-store") || cc.some(v => !["no-store","private","no-cache","must-revalidate"].includes(v))) {
+        throw Object.assign(new Error("无法核对本人用量响应"), { status: 502 });
       }
       NetMinder.ok();
       return res.json();
@@ -1105,6 +1115,8 @@ const API = (() => {
       { method: "PUT", body: { day, items } }),
 
     // Metadata only. Web does not upload snapshots or read screen content.
+    personalUsage: (expectedOwner, day, signal) => request("/v1/me/usage" +
+      (day ? "?day=" + encodeURIComponent(day) : ""), { expectedOwner, signal }),
     deviceContextStatus: (expectedOwner) => request("/v1/device/context", { expectedOwner }),
     revokeDeviceContext: (expectedOwner) => request("/v1/device/context", { method: "DELETE", expectedOwner }),
 

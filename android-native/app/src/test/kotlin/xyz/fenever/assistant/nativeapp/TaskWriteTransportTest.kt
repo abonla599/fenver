@@ -262,4 +262,26 @@ class TaskWriteTransportTest {
         }
     }
 
+    @Test fun personalUsagePinsOwnerCacheAndSingleResponseReceipt() {
+        val path = "/v1/me/usage?day=2026-12-31"
+        Loopback({ response("200 OK", "Cache-Control: no-store\r\nX-Fenver-Usage-Owner: fixture-owner\r\n") }).use { server ->
+            val result = transport.exchangeExpectedOwner(path, null, server.origin,
+                "fixture-token", "GET", "fixture-owner", maxResponseBytes = 4096L) { true }
+            assertEquals("fixture-owner", result.usageOwner)
+            assertEquals("no-store", result.cacheControl)
+            val sent = server.received.single()
+            assertEquals("GET $path HTTP/1.1", sent.line)
+            assertEquals("fixture-owner", sent.headers["x-fenver-expected-owner"])
+            assertEquals("no-store", sent.headers["cache-control"])
+            assertEquals("", sent.body)
+        }
+        for (headers in listOf("", "X-Fenver-Usage-Owner: fixture-owner\r\nX-Fenver-Usage-Owner: fixture-owner\r\n")) {
+            Loopback({ response("200 OK", headers) }).use { server ->
+                val result = transport.exchangeExpectedOwner(path, null, server.origin,
+                    "fixture-token", "GET", "fixture-owner") { true }
+                assertNull(result.usageOwner)
+                assertEquals(1, server.received.size)
+            }
+        }
+    }
 }

@@ -36,6 +36,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -54,6 +56,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -66,6 +69,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -107,6 +111,7 @@ import xyz.fenever.assistant.nativeapp.export.SessionDownloads
 import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.Prefs
+import xyz.fenever.assistant.nativeapp.PersonalUsageSnapshot
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import xyz.fenever.assistant.nativeapp.ReminderScheduler
@@ -186,7 +191,7 @@ private val memoryReads = MemoryReadRepository<JsonElement>(
 private val SET_PAGES = mapOf(
     "providers" to "模型服务", "accounts" to "账户", "account-details" to "账号资料", "persona" to "角色设定",
     "memory" to "长期记忆", "reminders" to "提醒", "schedule" to "日程",
-    "feedback" to "反馈", "tasks" to "任务中心", "automations" to "定时任务",
+    "feedback" to "反馈", "tasks" to "任务中心", "automations" to "定时任务", "personalusage" to "我的用量",
 )
 
 /* ：「关于」页对外的三句话在这里只写一遍，网页侧
@@ -347,6 +352,9 @@ internal fun SettingsSheet(page: String, cachedProviders: List<ModelInfo>,
                     "account-details" -> AccountDetailsPage(accountIdentity, accountHostCurrent,
                         accountAvatar, onEditAccountAvatar, onRefreshAccountAvatar,
                         onOpenPage, onRequireAuth, onLoggedOut)
+                    "personalusage" -> key(accountIdentity) {
+                        PersonalUsagePage(accountIdentity) { variantRouteCurrent() && accountHostCurrent() }
+                    }
                     "accounts" -> AccountsPage(identityTick, accountIdentity, accountHostCurrent,
                         onTick = { identityTick++ },
                         onSwitched = { reenterRequested = true; onLoggedOut() })
@@ -1069,12 +1077,130 @@ private fun AccountDetailsPage(identity: RenewalIdentity, hostCurrent: () -> Boo
     }
     SetGroup("账号管理")
     SetCard {
+        SetRow(FenverIcon.Model, "我的用量") { if (current()) onOpenPage("personalusage") }
         SetRow(FenverIcon.PasswordKey, "修改密码") { if (current()) onRequireAuth("recover") }
         SetRow(FenverIcon.SwapAccounts, "切换账户") { if (current()) onOpenPage("accounts") }
         SetRow(FenverIcon.Plus, "添加账户", divider = false) { if (current()) onRequireAuth("register") }
     }
     Spacer(Modifier.height(24.dp))
     AccountLogoutRow(identity, hostCurrent, onLoggedOut)
+}
+
+/** Read-only personal usage; no ledger writes, model calls, paid access or global cache. */
+@Composable
+private fun PersonalUsagePage(identity: RenewalIdentity, hostCurrent: () -> Boolean) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val currentHost by rememberUpdatedState(hostCurrent)
+    var visible by remember(identity) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    var mounted by remember(identity) { mutableStateOf(true) }
+    var snapshot by remember(identity) { mutableStateOf<PersonalUsageSnapshot?>(null) }
+    var dates by remember(identity) { mutableStateOf<List<String>>(emptyList()) }
+    var day by remember(identity) { mutableStateOf<String?>(null) }
+    var menu by remember(identity) { mutableStateOf(false) }
+    var refresh by remember(identity) { mutableIntStateOf(0) }
+    var loading by remember(identity) { mutableStateOf(false) }
+    var note by remember(identity) { mutableStateOf("尚未查询") }
+    fun current() = mounted && visible && currentHost() && Prefs.requestIdentity() == identity
+    DisposableEffect(identity, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) {
+                visible = false
+                snapshot = null
+                dates = emptyList()
+                day = null
+                menu = false
+                note = "请刷新本人用量"
+            } else if (event == Lifecycle.Event.ON_RESUME) {
+                visible = true
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            mounted = false
+            snapshot = null
+            dates = emptyList()
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    LaunchedEffect(identity, visible, refresh, day) {
+        if (!current()) return@LaunchedEffect
+        val wanted = day
+        val request = refresh
+        fun stillCurrent() = current() && wanted == day && request == refresh
+        snapshot = null
+        loading = true
+        note = "正在查询本人用量…"
+        try {
+            val result = Api.personalUsage(identity, wanted, ::stillCurrent)
+            if (stillCurrent()) {
+                snapshot = result
+                dates = (result.days + listOfNotNull(wanted)).distinct().sortedDescending()
+                note = result.day + " · " + when {
+                    result.totals.unknown_usage > 0 -> "部分用量未知，Token 为已知下限。"
+                    result.totals.calls == 0L -> "该日没有记录到模型调用。"
+                    else -> "用量来自服务商已回传统计。"
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (stillCurrent()) note = "暂时无法核对本人用量，请刷新重试。"
+        } finally {
+            if (stillCurrent()) loading = false
+        }
+    }
+    SetNote("查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。")
+    val data = snapshot.takeIf { current() }
+    SetCard {
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+            TextButton(onClick = { if (current()) menu = true },
+                enabled = current() && !loading && dates.isNotEmpty()) {
+                Text(day ?: "今天（服务器日期）")
+            }
+            DropdownMenu(expanded = menu && current(), onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("今天（服务器日期）") }, onClick = {
+                    menu = false
+                    if (current()) { snapshot = null; day = null; refresh++ }
+                })
+                dates.forEach { date ->
+                    DropdownMenuItem(text = { Text(date) }, onClick = {
+                        menu = false
+                        if (current()) { snapshot = null; day = date; refresh++ }
+                    })
+                }
+            }
+        }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("调用次数：${data?.totals?.calls ?: "—"}")
+            Text("已知 Token 总量：" + (data?.totals?.let {
+                (if (it.unknown_usage > 0) "至少 " else "") + it.total_tokens
+            } ?: "—"))
+            Text("未返回用量的调用：${data?.totals?.unknown_usage ?: "—"}")
+        }
+    }
+    SetNote(if (current()) note else "请重新确认账号")
+    if (data != null && data.rows.isNotEmpty()) {
+        SetGroup("按模型")
+        SetCard {
+            data.rows.forEach { row ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(row.provider.name, style = MaterialTheme.typography.bodyLarge)
+                    Text((if (row.paid_by == "user") "本人模型服务" else "平台模型服务") +
+                        " · ${row.calls} 次 · " + (if (row.unknown_usage > 0) "至少 " else "") +
+                        "${row.total_tokens} Token" +
+                        (if (row.unknown_usage > 0) " · ${row.unknown_usage} 次用量未知" else ""),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+    TextButton(onClick = { if (current()) { snapshot = null; refresh++ } },
+        enabled = current() && !loading, modifier = Modifier.heightIn(min = 48.dp)) { Text("刷新用量") }
 }
 
 /** Both settings entry points share one guarded destructive operation and confirmation. */

@@ -69,4 +69,13 @@ class ProfileCenterNavigationTest {
         assertEquals("", settingsBackDestination("accounts"))
         assertEquals("account-details", settingsContentPage("account-details"))
     }
+    @Test fun personalUsageReturnsToItsOwnProfileOrigin() {
+        val direct = settingsDestination(DIRECT_ACCOUNT_DETAILS, "personalusage")!!
+        assertEquals("personalusage", settingsContentPage(direct))
+        assertEquals(DIRECT_ACCOUNT_DETAILS, settingsBackDestination(direct))
+        assertFalse(accountAvatarRouteAllowsEditing(direct))
+        val details = settingsDestination("account-details", "personalusage")!!
+        assertEquals("personalusage", settingsContentPage(details))
+        assertEquals("account-details", settingsBackDestination(details))
+    }
 }

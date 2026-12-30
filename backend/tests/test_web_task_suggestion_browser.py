@@ -493,3 +493,50 @@ def test_reminder_detail_plan_timezone(ui):
     expect(card.get_by_text("下次运行：2032-02-29 00:05:00 GMT+08:00（Asia/Shanghai）", exact=True)).to_be_visible()
     expect(card.get_by_text(first, exact=True)).to_be_visible()
     assert not app.writes
+
+
+@pytest.mark.parametrize("width",[390,1440])
+def test_personal_usage_owner_bound_readout_and_legacy_refusal(ui,width):
+    """Actual profile page under synthetic HTTP, not a billing or real-account test."""
+    app,page,expect=ui
+    open_chat(page)
+    page.set_viewport_size({"width":width,"height":900})
+    reads=[]
+    scenario={"legacy":False}
+    malicious="<img src=x onerror=alert(1)>"
+    def personal(route):
+        request=route.request
+        assert request.method=="GET"
+        assert request.headers["x-fenver-expected-owner"]=="fixture"
+        day=parse_qs(urlsplit(request.url).query).get("day",["2026-12-31"])[0]
+        reads.append(day)
+        count=0 if day=="2026-12-30" else 1
+        row=dict(provider={"id":"p","name":malicious},paid_by="operator",
+                 calls=count,total_tokens=8*count,unknown_usage=count,tokens_are_floor=bool(count))
+        headers={"Cache-Control":"no-store"}
+        if not scenario["legacy"]:
+            headers["X-Fenver-Usage-Owner"]="fixture"
+        route.fulfill(headers=headers,json={"day":day,"days":["2026-12-30","2026-12-31"],
+            "rows":[row] if count else [],"totals":{k:row[k] for k in
+                ("calls","total_tokens","unknown_usage","tokens_are_floor")}})
+    page.route("**/v1/me/usage*",personal)
+    page.locator("#topAvatarBtn" if width <= 860 else "#whoRow").click()
+    expect(page.locator("#rowPersonalUsage")).to_be_visible()
+    page.locator("#rowPersonalUsage").click()
+    expect(page.locator("#personalUsageTokens")).to_have_text("至少 8")
+    expect(page.locator("#personalUsageStatus")).to_contain_text("下限")
+    expect(page.locator("#personalUsageRows")).to_contain_text(malicious)
+    assert page.locator("#personalUsageRows img").count()==0
+    assert page.locator("#panePersonalUsage").evaluate("(e)=>e.scrollWidth<=e.clientWidth+1")
+    page.locator("#personalUsageDay").select_option("2026-12-30")
+    expect(page.locator("#personalUsageTokens")).to_have_text("0")
+    expect(page.locator("#personalUsageStatus")).to_contain_text("没有记录")
+    scenario["legacy"]=True
+    page.locator("#personalUsageRefresh").click()
+    expect(page.locator("#personalUsageStatus")).to_contain_text("暂时无法核对")
+    expect(page.locator("#personalUsageTokens")).to_have_text("—")
+    assert page.locator("#personalUsageRows").inner_text()==""
+    page.locator("#setBack").click()
+    expect(page.locator("#rowPersonalUsage")).to_be_visible()
+    assert reads==["2026-12-31","2026-12-30","2026-12-30"]
+    assert app.writes==[]

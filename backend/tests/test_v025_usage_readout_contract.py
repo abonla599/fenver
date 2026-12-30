@@ -263,3 +263,38 @@ def test_no_money_fields_on_this_face_yet(enforced, client):
         assert money not in text, f"钱的东西混进了 R4a 的读面：{money}"
     for row in [body["totals"], *body["rows"]]:
         assert not any(f in row for f in ("cost", "price", "amount", "currency"))
+
+
+def test_personal_usage_expected_owner_receipt_and_no_store(enforced, client, monkeypatch):
+    """An old tab cannot display the ledger selected by another tab's Cookie."""
+    ha, hb = enforced("用量甲"), enforced("用量乙")
+    ua, ub = _uid(client, ha), _uid(client, hb)
+    _record(ua, prompt_tokens=1, completion_tokens=2, total_tokens=3)
+    _record(ub, prompt_tokens=999, completion_tokens=1, total_tokens=1000)
+    observed = []
+    original = usage.snapshot_for_user
+
+    def spy(owner, day):
+        observed.append(owner)
+        return original(owner, day)
+
+    monkeypatch.setattr(usage, "snapshot_for_user", spy)
+    mismatch = client.get("/v1/me/usage", headers={**hb, "X-Fenver-Expected-Owner": ua})
+    assert mismatch.status_code == 409
+    assert observed == []
+    assert mismatch.headers["cache-control"] == "no-store"
+    assert "1000" not in mismatch.text
+    duplicate = client.get("/v1/me/usage", headers=[*ha.items(),
+        ("X-Fenver-Expected-Owner", ua), ("X-Fenver-Expected-Owner", ua)])
+    assert duplicate.status_code == 409 and observed == []
+    success = client.get("/v1/me/usage", headers={**ha, "X-Fenver-Expected-Owner": ua})
+    assert success.status_code == 200
+    assert success.headers["X-Fenver-Usage-Owner"] == ua
+    assert success.headers["Cache-Control"] == "no-store"
+    assert success.json()["totals"]["total_tokens"] == 3
+    assert observed == [ua]
+    legacy = client.get("/v1/me/usage", headers=hb)
+    assert legacy.status_code == 200 and legacy.json()["totals"]["total_tokens"] == 1000
+    assert legacy.headers["Cache-Control"] == "no-store"
+    assert "X-Fenver-Usage-Owner" not in legacy.headers
+    assert set(legacy.json()) == set(success.json())

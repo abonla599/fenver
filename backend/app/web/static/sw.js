@@ -24,6 +24,7 @@ const ASSETS = [
   "settings-feedback.js",
   "schedule-page.js",
   "device-context-page.js",
+  "personal-usage-page.js",
   "api.js",
   "shell.js",
   "layers.js",

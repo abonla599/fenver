@@ -1951,3 +1951,12 @@ a.set-mini { text-decoration: none; }
     }
   }
 }
+
+
+/* 本人用量只读普通列表；长模型名及读数可换行，不在窄屏制造横向滚动。 */
+.personal-usage-entry { padding: 12px 14px; overflow-wrap: anywhere; }
+.personal-usage-entry + .personal-usage-entry { border-top: 1px solid var(--line); }
+.personal-usage-entry .pane-note { margin: 5px 0 0; }
+#panePersonalUsage .set-lbl { white-space: normal; overflow-wrap: anywhere; }
+#panePersonalUsage .set-val { display: block; min-width: 0; white-space: normal; overflow-wrap: anywhere; max-width: 55%; text-align: right; }
+#panePersonalUsage .set-sel { max-width: 60%; }
