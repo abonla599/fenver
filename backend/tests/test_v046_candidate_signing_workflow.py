@@ -32,7 +32,8 @@ def test_old_lanes_and_guarded_new_lane():
         assert old["jobs"][key] == new["jobs"][key]
     assert old["jobs"]["scope"]["steps"] == new["jobs"]["scope"]["steps"]
     assert new["jobs"]["scope"]["if"] == (old["jobs"]["scope"]["if"] +
-        " && github.ref != '" + REF + "' && github.ref != 'refs/tags/v0.46.0'")
+        " && github.ref != '" + REF + "' && github.ref != 'refs/tags/v0.46.0'"
+        + " && github.ref != 'refs/heads/dev/v046-final-publication-20261230'")
     assert new["jobs"]["release"]["needs"] == "scope"
     assert "always()" not in new["jobs"]["release"]["if"]
     blocked = new["jobs"]["code86_tag_closed"]
@@ -166,12 +167,19 @@ def test_fixture_passes_before_mutations(candidate, monkeypatch):
     assert set(calls) == set(rows)
 
 
-def test_actual_current_tree_materials_and_synthetic_official_runs(monkeypatch):
-    # Real repository source/anchor/seed bytes, no network/keys. The source
-    # must be clean, so this also guards the exact committed patch test.
-    source = identity(ROOT)
+def test_exact_candidate_tree_materials_and_synthetic_official_runs(monkeypatch, tmp_path):
+    # A finalized publication branch has real signed material, not the draft.
+    # Keep the real-source candidate test strict by checking the immutable exact
+    # candidate in a disposable independent checkout, never the final tree.
+    candidate_sha = "9cdf54f30c1ea40535c4ed23a824037c501f21dd"
+    root = tmp_path / "exact-candidate"
+    subprocess.run(["git", "clone", "--quiet", "--shared", "--no-checkout", str(ROOT), str(root)], check=True)
+    git(root, "checkout", "--detach", candidate_sha)
+    source = identity(root)
+    assert source == {"commit": candidate_sha, "tree": "9d6d531f3504aa1f5eec1a32748b068b73f7008c",
+                      "android_tree": "b71ac26b0136a59deced18657138bf5089191ec0"}
     rows, calls = mock_api(monkeypatch, source)
-    assert lane.verify_dispatch(ROOT, env_for(source)) == source
+    assert lane.verify_dispatch(root, env_for(source)) == source
     assert set(calls) == set(rows)
     assert calls.count(lane.BRANCH_PATH) == calls.count(lane.TAG_MATCH_PATH) == 2
 

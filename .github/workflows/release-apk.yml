@@ -57,7 +57,7 @@ permissions:
 jobs:
   scope:
     # Dedicated candidates and blocked 0.46 tag never enter privileged legacy jobs.
-    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate' && github.ref != 'refs/tags/v0.45.0' && github.ref != 'refs/heads/release-prep/v0460-final-code86-candidate' && github.ref != 'refs/tags/v0.46.0'
+    if: github.ref != 'refs/heads/release-prep/v0450-final-code85-candidate' && github.ref != 'refs/tags/v0.45.0' && github.ref != 'refs/heads/release-prep/v0460-final-code86-candidate' && github.ref != 'refs/tags/v0.46.0' && github.ref != 'refs/heads/dev/v046-final-publication-20261230'
     runs-on: ubuntu-24.04
     outputs:
       server_only: ${{ steps.read.outputs.server_only }}

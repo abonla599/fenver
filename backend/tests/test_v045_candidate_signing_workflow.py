@@ -38,7 +38,8 @@ def test_historical_scope_and_release_steps_are_byte_equivalent():
     predicate = "github.ref != '" + REF + "' && github.ref != 'refs/tags/v0.45.0'"
     assert new["jobs"]["scope"]["if"] == (predicate
             + " && github.ref != 'refs/heads/release-prep/v0460-final-code86-candidate'"
-            + " && github.ref != 'refs/tags/v0.46.0'")
+            + " && github.ref != 'refs/tags/v0.46.0'"
+            + " && github.ref != 'refs/heads/dev/v046-final-publication-20261230'")
     # The unchanged release job needs successful scope. GHA implicitly
     # skips dependent jobs when a dependency is skipped (no always()).
     assert new["jobs"]["release"]["if"] == old["jobs"]["release"]["if"]
