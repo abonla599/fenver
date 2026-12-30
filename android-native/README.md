@@ -1,6 +1,6 @@
 # android-native — Fenver Android 原生客户端
 
-本工程使用 Kotlin 和 Jetpack Compose。0.45.0 正式版安装包是原生客户端，不是旧 WebView 壳；浏览器网页版位于 `backend/app/web/static`，仍独立提供服务。普通用户安装与自部署连接步骤见[安装指南](../docs/INSTALL.md)。
+本工程使用 Kotlin 和 Jetpack Compose。0.46.1 正式版安装包是原生客户端，不是旧 WebView 壳；浏览器网页版位于 `backend/app/web/static`，仍独立提供服务。普通用户安装与自部署连接步骤见[安装指南](../docs/INSTALL.md)。
 
 ## 界面与功能
 
@@ -21,7 +21,7 @@
 
 ## 开发与构建
 
-- 正式 0.45.0：`versionName` 为 `0.45.0`、`versionCode` 为 85，`applicationId` 为 `xyz.fenever.assistant.native`。实际开发配置以 `app/build.gradle` 为准；开发分支的源码版本号不能证明已正式发布，正式安装包以 [Releases](https://github.com/abonla599/fenver/releases) 为准。
+- 正式 0.46.1：`versionName` 为 `0.46.1`、`versionCode` 为 87，`applicationId` 为 `xyz.fenever.assistant.native`。实际开发配置以 `app/build.gradle` 为准；开发分支的源码版本号不能证明已正式发布，正式安装包以 [官网下载](https://ai.fenever.xyz/site/download/android.apk) 为准，GitHub Releases 独立归档。
 - 开发环境需 JDK 17、Gradle 8.7 与 Android SDK（当前编译 SDK 34、最低 SDK 24）；现有 Android CI 工作流为 `.github/workflows/build-native-apk.yml`。本地构建示例：
 
   ```bash

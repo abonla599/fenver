@@ -61,3 +61,22 @@ def test_final_only_wait_is_hidden_bounded_and_draft_only():
     watchdog = voice.split("private fun armWatchdog(", 1)[1].split("private fun releaseRecognizer(", 1)[0]
     assert "onFinal?.invoke(" not in watchdog
     assert "closePress()" in watchdog
+
+
+def test_early_client_interruption_rebind_is_bounded_to_the_original_hold():
+    voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
+    listener = voice.split("private fun listener(", 1)[1].split("private fun reportError", 1)[0]
+    assert "if (attempts.accepts(ticket) && holding) speechStarted = true" in listener
+    assert "error == SpeechRecognizer.ERROR_CLIENT &&" in listener
+    assert "!speechStarted && heard.isBlank() && pending.isNullOrBlank()" in listener
+    assert "keepSend && holding)" in listener
+    assert listener.index("val retry = attempts.retry(ticket)") < listener.index("releaseRecognizer()", listener.index("val retry = attempts.retry(ticket)"))
+    resume = listener.split("val resume = Runnable", 1)[1].split("retryStart = resume", 1)[0]
+    assert "if (!attempts.accepts(retry) || !holding || !keepSend) return@Runnable" in resume
+    assert "startAttempt(retry)" in resume
+    assert "mainHandler.postDelayed(resume, CLIENT_RETRY_DELAY_MS)" in listener
+    assert "const val CLIENT_RETRY_DELAY_MS = 200L" in voice
+    close = voice.split("private fun closePress()", 1)[1].split("private fun requireMicForPress()", 1)[0]
+    assert close.index("attempts.close()") < close.index("clearRetryStart()") < close.index("releaseRecognizer()")
+    start = voice.split("private fun startAttempt(", 1)[1].split("private fun armWatchdog(", 1)[0]
+    assert start.index("if (!requireMicForPress()) return") < start.index("SpeechRecognizer.createSpeechRecognizer")

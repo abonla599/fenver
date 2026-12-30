@@ -1314,7 +1314,8 @@ def test_browser_build_change(engine, scenario):
             notice.click()
             assert editor.input_value() == "尚未发送"
             editor.fill("")
-        notice.click()
+            editor.evaluate("el => el.blur()")
+        # No click or page navigation: the deferred reload must run by itself.
         page.wait_for_url("**/app/?b=202")
         assert page.evaluate("window.__ASSETS__") == "202"
         assert "/app/app.js?v=202" in assets
@@ -2112,7 +2113,7 @@ def test_desktop_empty_heading_and_message_action_declutter(tmp_path, engine):
             for width, height, touch in layouts:
                 context = browser.new_context(viewport={"width": width, "height": height},
                     **({"is_mobile": True, "has_touch": True} if touch else {}),
-                    service_workers="block", reduced_motion="reduce")
+                    service_workers="block", reduced_motion="reduce", timezone_id="Asia/Shanghai")
                 writes, denied, errors = [], [], []
                 def route(r):
                     req = r.request
@@ -2203,7 +2204,7 @@ def test_desktop_empty_heading_and_message_action_declutter(tmp_path, engine):
                 page.evaluate("""() => {
                     state.messages = [
                       {role:'user', content:'Synthetic user'},
-                      {role:'assistant', content:'Synthetic answer', message_ref:'ref-a', message_id:'id-a'}
+                      {role:'assistant', content:'Synthetic answer', message_ref:'ref-a', message_id:'id-a', created_at:'2026-12-31T16:01:02.123456+00:00'}
                     ];
                     renderMessages();
                 }""")
@@ -2218,10 +2219,24 @@ def test_desktop_empty_heading_and_message_action_declutter(tmp_path, engine):
                 page.keyboard.press("Escape")
                 expect(user).to_be_focused()
                 message = page.locator(".msg.assistant")
+                stamp = message.locator("time")
+                expect(user.locator("time")).to_have_count(0)
+                expect(stamp).to_have_attribute("datetime", "2026-12-31T16:01:02.123456+00:00")
+                expect(stamp).to_be_hidden()
+                before = message.bounding_box()
+                if not touch:
+                    message.hover()
+                    expect(stamp).to_be_visible()
+                    expect(stamp).to_have_text("2027-01-01 00:01:02")
+                    assert message.bounding_box() == before
+                    page.mouse.move(0, 0)
+                    expect(stamp).to_be_hidden()
                 tools = message.locator(".msg-tools")
                 message.focus()
                 page.keyboard.press("Shift+F10")
                 expect(tools).to_be_visible()
+                expect(stamp).to_be_visible()
+                expect(stamp).to_have_text("2027-01-01 00:01:02")
                 select = tools.locator('[data-act="select"]')
                 if touch:
                     expect(select).to_be_visible()

@@ -1,5 +1,16 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.55.0 */
+/* release-marker-v0.54.0 */
+/* release-marker-v0.53.0 */
+/* release-marker-v0.52.0 */
+/* release-marker-v0.51.0 */
+/* release-marker-v0.50.0 */
+/* release-marker-v0.49.0 */
+/* release-marker-v0.48.0 */
+/* release-marker-v0.47.0 */
+/* release-marker-v0.46.1 */
 /* release-marker-v0.46.0 */
+/* release-marker-v0.45.1 */
 /* release-marker-v0.45.0 */
 /* release-marker-v0.44.0 */
 /* release-marker-v0.43.0：用户主动授权的单文件元数据找回，严格确认、撤销及发布验收。 */
@@ -7382,7 +7393,7 @@ function checkBuild(local, decide) {
     .then((text) => {
       const live = (text.match(/const V = "([^"]+)"/) || [])[1];
       const jumped = new URLSearchParams(location.search).get("b");
-      if (!live || !local) return;
+      if (!live || !local) { if (decide) decide(undefined); return; }
       const jump = () => location.replace(location.pathname + "?b=" + encodeURIComponent(live));
       if (!staleBuild(local, live) || jumped === live) {
         if (decide) decide(null);
@@ -7391,7 +7402,7 @@ function checkBuild(local, decide) {
       if (decide) decide(jump);
       else jump();
     })
-    .catch(() => { /* 问不到就不动：这一趟不值得让界面变红 */ });
+    .catch(() => { if (decide) decide(undefined); });
 }
 
 // 草稿和排队消息可能留在别的会话里，跳转前必须重新看，不能沿用探测时的快照。
@@ -7401,51 +7412,79 @@ function webBuildBusy() {
     $("messages").querySelector(".edit-box") || state.streaming || state.controller ||
     state.currentRunId || state.composerPreparing || state.regeneration || state.pendingDispatch ||
     Object.values(state.queues || {}).some(q => q.items.length || q.sendingId) ||
+    state.registering || state.switching || state.editingProvider || state.modelManage ||
+    Object.values(state.compactingBySession || {}).some(Boolean) ||
     voice.armed || voice.active || cam.scope || cam.stream || Layers.depth();
 }
 
 function watchWebBuild(local) {
   if (SHELL.present || !local) return checkBuild(local);
-  let latest = 0, notice;
-  function probe(initial) {
-    const id = ++latest;
+  let latest = 0, notice, pending = false, timer, navigating = false;
+  let lastActivity = -Infinity, activity = 0;
+  const touch = () => { lastActivity = Date.now(); activity++; };
+  const idle = () => !document.hidden && !webBuildBusy() &&
+    !document.activeElement?.matches("input, textarea, select, [contenteditable]") &&
+    Date.now() - lastActivity >= 1500;
+  const stopTimer = () => { clearTimeout(timer); timer = undefined; };
+  function retry(delay = 1000) {
+    stopTimer();
+    if (!pending || navigating) return;
+    timer = setTimeout(() => {
+      // Only poll local state while busy. Re-fetch the version once safe, so a
+      // superseded or rolled-back release cannot trigger an old pending jump.
+      if (idle()) probe();
+      else retry();
+    }, delay);
+  }
+  function probe(manual = false) {
+    if (navigating || document.hidden) return;
+    stopTimer();
+    const id = ++latest, requestedActivity = activity;
     checkBuild(local, jump => {
-      if (id !== latest) return;
+      if (id !== latest || navigating) return;
+      if (jump === undefined) { retry(10000); return; }
       if (!jump) {
+        pending = false;
         notice?.remove();
         notice = null;
         return;
       }
-      if (initial && !document.hidden && !webBuildBusy() &&
-          !document.activeElement?.matches("input, textarea, [contenteditable]")) return jump();
-      // 旧 HTML 配新脚本也要能提示，不依赖新版 HTML 里预埋的节点。
+      pending = true;
+      if (idle() || (manual && requestedActivity === activity && !document.hidden && !webBuildBusy())) {
+        navigating = true;
+        stopTimer();
+        return jump();
+      }
       if (!notice) {
         notice = document.createElement("button");
         notice.id = "webBuildNotice";
         notice.type = "button";
         notice.className = "btn";
         notice.setAttribute("aria-live", "polite");
-        // 窄屏空输入框失焦会立即收起，避免按下到抬起之间按钮移出指针。
         notice.onmousedown = event => event.preventDefault();
         $("chatForm").before(notice);
       }
-      notice.textContent = "网页有更新，点此刷新";
+      notice.textContent = "网页有更新，空闲时自动刷新";
       notice.onclick = () => {
         if (webBuildBusy()) {
-          notice.textContent = "请先处理草稿或等待生成结束，再点刷新";
+          notice.textContent = "请先处理草稿或等待生成结束，空闲时会自动刷新";
           return;
         }
-        jump();
+        probe(true);
       };
+      retry();
     });
   }
-  const resume = () => { if (!document.hidden) probe(false); };
+  const resume = () => { if (!document.hidden) probe(); };
+  ["pointerdown", "keydown", "input", "scroll", "touchstart"].forEach(event =>
+    document.addEventListener(event, touch, { capture: true, passive: true }));
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("online", resume);
   window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
-  probe(true);
+  // An always-open foreground tab also receives updates without user action.
+  setInterval(resume, 60000);
+  probe();
 }
-
 async function boot() {
   // 先确认静态模块齐备：失败时保留原身份与草稿，不进行凭据迁移、API 调用或部分绑定。
   try {
