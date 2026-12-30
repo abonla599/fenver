@@ -8,15 +8,60 @@ import kotlinx.serialization.json.Json
 @Serializable internal data class PersonalUsageProvider(val id: String, val name: String)
 @Serializable internal data class PersonalUsageTotals(
     val calls: Long, val total_tokens: Long, val unknown_usage: Long, val tokens_are_floor: Boolean,
+    val ok: Long? = null, val failed: Long? = null,
+    val prompt_tokens: Long? = null, val completion_tokens: Long? = null,
 )
 @Serializable internal data class PersonalUsageRow(
     val provider: PersonalUsageProvider, val paid_by: String, val calls: Long,
     val total_tokens: Long, val unknown_usage: Long, val tokens_are_floor: Boolean,
+    val ok: Long? = null, val failed: Long? = null,
+    val prompt_tokens: Long? = null, val completion_tokens: Long? = null,
 )
 @Serializable internal data class PersonalUsageSnapshot(
     val day: String, val days: List<String>, val rows: List<PersonalUsageRow>,
     val totals: PersonalUsageTotals,
 )
+
+internal data class PersonalUsageDetails(val first: Long? = null, val second: Long? = null,
+                                         val notice: String? = null)
+
+private data class UsagePair(val first: Long?, val second: Long?, val calls: Long)
+
+/** Verify optional additive counters independently from the mandatory basic
+ * snapshot. Legacy absence and contradictory values are not reported as 0. */
+private fun verifiedUsagePair(total: UsagePair, rows: List<UsagePair>,
+                              outcomes: Boolean = false): PersonalUsageDetails {
+    val all = listOf(total) + rows
+    if (all.all { it.first == null && it.second == null })
+        return PersonalUsageDetails(notice = "未返回明细")
+    val unknown = PersonalUsageDetails(notice = "未能核对")
+    val max = 9_007_199_254_740_991L
+    if (all.any { row ->
+        val first = row.first
+        val second = row.second
+        first == null || second == null || first !in 0L..max || second !in 0L..max ||
+            (outcomes && (first > max - second || first + second != row.calls))
+    }) return unknown
+    var first = 0L
+    var second = 0L
+    for (row in rows) {
+        val a = row.first ?: return unknown
+        val b = row.second ?: return unknown
+        if (first > max - a || second > max - b) return unknown
+        first += a
+        second += b
+    }
+    return if (first == total.first && second == total.second) PersonalUsageDetails(first, second)
+        else unknown
+}
+
+internal fun PersonalUsageSnapshot.outcomeBreakdown(): PersonalUsageDetails =
+    verifiedUsagePair(UsagePair(totals.ok, totals.failed, totals.calls),
+        rows.map { UsagePair(it.ok, it.failed, it.calls) }, outcomes = true)
+
+internal fun PersonalUsageSnapshot.tokenBreakdown(): PersonalUsageDetails =
+    verifiedUsagePair(UsagePair(totals.prompt_tokens, totals.completion_tokens, totals.calls),
+        rows.map { UsagePair(it.prompt_tokens, it.completion_tokens, it.calls) })
 
 private val usageDay = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 

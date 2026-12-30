@@ -34,7 +34,7 @@ cloudflared tunnel run fenver
 
 1. 浏览器开 `https://你的域名/app/`，登录、发消息、传附件都过一遍；
 2. 手机端 APK 的「设置 → 连接」填同一个 `https://` 地址；
-3. 管理员确认 `GET /v1/config` 返回的 `update_repo` 是自己的仓库（见下节）。
+3. 管理员只读核对本机托管的版本清单、`GET /v1/update/info` 和官网下载是否一致（见下节）；未通过发布校验的候选不能放入正式通道。
 
 多用户注意：注册默认关闭（`registration_open=false`），这是防"公网一开人人可注册"的默认姿态。给人开号两种方式：管理员在 `/admin` 建号发初密；或临时打开注册、发完邀请链接再关掉。禁用某人：`/admin` 账号 Tab 禁用即可，对方下一个请求就 401。
 
@@ -42,17 +42,21 @@ cloudflared tunnel run fenver
 
 ## 3. 更新通道（APK 自动检查更新怎么找到你）
 
-安卓端不直连 GitHub——它问你的后端，后端再去拉 GitHub Release。链路：
+从 v0.34 起，正式更新通道使用本站自托管版本清单，**不依赖 GitHub Releases 最新状态**。官网已通过必要发布门禁并完成交付的版本才算正式版；GitHub Release 可以随后独立归档，不能用标签、构建完成或候选包代替正式交付。
 
 ```
-App「检查更新」→ 你的后端 /v1/update/check → 按 data/config.json 的 update_repo 探测
-                                        ↳ 失败自动回退 abonla599/ai-assistant（旧仓兜底；
-                                          该仓自 v0.24.1 起私有，对新部署等于没有这条兜底）
+Android「检查更新」 → GET /v1/update/info
+版本提示卡片         → GET /v1/release/latest
+官网下载安装包       → /site/download/android.apk
+                   → 版本与 SHA-256 绑定的本站下载链接
+共同来源             → 运行时清单 / 包内种子 + 已核对的 APK
 ```
 
-- `update_repo` 默认 `abonla599/fenver`；**你自己 fork 部署的话，把它改成你自己的 `用户/仓库`**，否则用户会收到别人家的更新包。改法：`POST /v1/admin/config` `{"update_repo":"you/fenver"}`，或删掉 `data/config.json` 里这个键用默认。
-- 新版本发布 = 在你配置的仓库打 `v*` tag 触发 CI：构建 APK、正式签名、上传 Release、附 SHA256。客户端下载后校验 SHA256 才安装，校验不过会明说。
-- 签名：CI 从仓库 Secrets 取 keystore（`APK_KEYSTORE_BASE64` / 口令两项），换仓库要把 Secrets 一起搬。本地生成 keystore 的说明不在源码分发范围（属发布方私有材料）。
+- 运行时清单：`RELEASE_MANIFEST_PATH` 指定的生产路径；未指定时为 `data/version.json`。只有运行时清单不存在才回落到包内 `app/web/site/version.json`。运行时清单存在但无效时应报告读取失败，不冒充已是最新。
+- 正式交付必须通过当前适用的自动检查、正式 APK 签名与现有证书一致性、升级与数据保全、生产部署健康及回滚门禁。候选包、debug 包和未经验证的清单不得进入正式下载。
+- 受保护的发布流程应先准备并验证完整 APK 与签名清单，再切换生产交付；核对官网 `/site/download/android.apk`、同版本固定下载、更新接口以及完整文件 SHA-256。仅更新 GitHub 标记或仅改包内种子都不构成官网发布。
+- `update_repo` 保留作历史仓库配置；不再是正式自托管更新的默认取数源。签名密钥与发布凭据仍由原受保护通道管理，不能复制至普通开发环境、提交仓库或改为未签名安装包。
+- Android 用户看到更新后自主决定是否安装；网页使用当前生产服务及静态资源，更新时应保留活跃输入与操作，不把未部署的网页开发候选当成线上新版。
 
 ## 4. 数据备份与迁移
 
@@ -71,4 +75,4 @@ chroma_db/     长期记忆向量库
 - 启动日志第一屏有中文的配置口径与鉴权模式行，先看它;
 - `502/连接重置`：隧道或反代层问题，后端本身可能好好的——本机 curl 127.0.0.1:8000 分段排查；
 - `503 未配置访问凭据`：见 INSTALL 常见问题，fail-closed 不是坏了；
-- 收不到更新检查：多半是 `update_repo` 没改成自己的仓，或 tag 没打。
+- 收不到更新检查：先只读核对运行时清单与包内种子优先级、服务健康、签名清单、固定下载及 APK 摘要；不要通过改变 GitHub 标签、编辑未经签名的清单或关闭验证来绕过失败。

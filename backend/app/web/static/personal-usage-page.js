@@ -14,6 +14,23 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
     a.generation === b.generation && a.origin === b.origin;
   const fields = ["calls", "total_tokens", "unknown_usage"];
 
+  // Optional counters are additive evidence, not a substitute for the
+  // existing basic totals. Old servers can omit them; contradictory values
+  // must be shown as unknown instead of filling with estimated zero.
+  function detailPair(data, first, second, outcomes = false) {
+    const all = [data.totals, ...data.rows];
+    if (all.every(row => row[first] == null && row[second] == null))
+      return { status: "未返回明细" };
+    if (!all.every(row => counter(row[first]) && counter(row[second]) &&
+        (!outcomes || (counter(row[first] + row[second]) &&
+          row[first] + row[second] === row.calls)))) return { status: "未能核对" };
+    for (const field of [first, second]) {
+      const sum = data.rows.reduce((n, row) => n + row[field], 0);
+      if (!counter(sum) || sum !== data.totals[field]) return { status: "未能核对" };
+    }
+    return { first: data.totals[first], second: data.totals[second] };
+  }
+
   function normalize(data, wanted) {
     if (!data || !validDay(data.day) || (wanted && data.day !== wanted) ||
         !Array.isArray(data.days) || !Array.isArray(data.rows) || !data.totals ||
@@ -33,7 +50,9 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
       if (!counter(sum) || sum !== data.totals[k]) return null;
     }
     return { day: data.day, days: [...new Set(data.days)].sort().reverse(), rows,
-      calls: data.totals.calls, tokens: data.totals.total_tokens, unknown: data.totals.unknown_usage };
+      calls: data.totals.calls, tokens: data.totals.total_tokens, unknown: data.totals.unknown_usage,
+      outcomes: detailPair(data, "ok", "failed", true),
+      tokenDetails: detailPair(data, "prompt_tokens", "completion_tokens") };
   }
 
   function setOptions() {
@@ -55,7 +74,7 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
   }
 
   function clear(status) {
-    for (const id of ["personalUsageCalls","personalUsageTokens","personalUsageUnknown"]) {
+    for (const id of ["personalUsageCalls","personalUsageTokens","personalUsageUnknown","personalUsageOutcomes","personalUsageTokenDetails"]) {
       $(id).textContent = "—";
     }
     $("personalUsageRows").replaceChildren();
@@ -77,6 +96,11 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
     $("personalUsageCalls").textContent = String(data.calls);
     $("personalUsageTokens").textContent = (data.unknown ? "至少 " : "") + String(data.tokens);
     $("personalUsageUnknown").textContent = String(data.unknown);
+    $("personalUsageOutcomes").textContent = data.outcomes.status ||
+      ("成功 " + data.outcomes.first + " / 失败 " + data.outcomes.second);
+    const floor = data.unknown ? "至少 " : "";
+    $("personalUsageTokenDetails").textContent = data.tokenDetails.status ||
+      (floor + data.tokenDetails.first + " / " + floor + data.tokenDetails.second);
     const box = $("personalUsageRows");
     box.replaceChildren();
     for (const row of data.rows) {
@@ -87,7 +111,7 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
       name.textContent = row.name;
       const detail = document.createElement("p");
       detail.className = "pane-note";
-      detail.textContent = (row.paidBy === "user" ? "本人模型服务" : "平台模型服务") +
+      detail.textContent = "最近一次：" + (row.paidBy === "user" ? "本人模型服务" : "平台模型服务") +
         " · " + row.calls + " 次 · " + (row.unknown ? "至少 " : "") +
         row.tokens + " Token" + (row.unknown ? " · " + row.unknown + " 次用量未知" : "");
       card.append(name, detail);

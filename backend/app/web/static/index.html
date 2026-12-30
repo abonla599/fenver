@@ -595,7 +595,7 @@
         <section class="set-page hidden" data-page="reminders" id="paneReminders"></section>
 
         <section class="set-page hidden" data-page="personalusage" id="panePersonalUsage">
-          <p class="pane-note">查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。</p>
+          <p class="pane-note">查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。按模型聚合的次数与 Token 不区分同一天服务归属变化；最近一次归属不能用作全日费用归属。</p>
           <div class="set-card">
             <label class="set-row">
               <span class="set-lbl">日期</span>
@@ -606,6 +606,8 @@
             <div class="set-row set-plain"><span class="set-lbl">调用次数</span><span class="set-val" id="personalUsageCalls">—</span></div>
             <div class="set-row set-plain"><span class="set-lbl">已知 Token 总量</span><span class="set-val" id="personalUsageTokens">—</span></div>
             <div class="set-row set-plain"><span class="set-lbl">未返回用量的调用</span><span class="set-val" id="personalUsageUnknown">—</span></div>
+            <div class="set-row set-plain"><span class="set-lbl">成功 / 失败调用</span><span class="set-val" id="personalUsageOutcomes">—</span></div>
+            <div class="set-row set-plain"><span class="set-lbl">已知输入 / 输出 Token</span><span class="set-val" id="personalUsageTokenDetails">—</span></div>
           </div>
           <p class="pane-note" id="personalUsageStatus" role="status" aria-live="polite">尚未查询</p>
           <div class="set-card" id="personalUsageRows"></div>

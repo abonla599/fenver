@@ -66,6 +66,27 @@ def test_a_failed_call_is_counted_but_not_mixed_with_success(isolated):
     assert row["calls"] == 2 and row["ok"] == 1 and row["failed"] == 1
 
 
+def test_personal_day_provider_payer_is_last_observation_not_full_day_attribution(isolated):
+    # Both synthetic calls are preserved across a same-day payer change.
+    # The old aggregation has one last-observed payer only; it cannot be
+    # interpreted as per-payer money or token history by either UI.
+    day = "2030-01-02"
+    usage.record_call(user_id="a", provider_id="p", paid_by="operator",
+                      prompt_tokens=5, completion_tokens=2, total_tokens=7, day=day)
+    usage.record_call(user_id="a", provider_id="p", paid_by="user",
+                      prompt_tokens=3, completion_tokens=0, total_tokens=3, ok=False, day=day)
+    usage.record_call(user_id="b", provider_id="p", paid_by="operator",
+                      prompt_tokens=99, total_tokens=99, day=day)
+    usage.restore(path=str(isolated))
+    from app.core.usage_readout import personal_rows_and_totals
+    rows, totals = personal_rows_and_totals(usage.snapshot_for_user("a", day),
+        provider_name=lambda _: "fixture", fields=usage.FIELDS)
+    assert len(rows) == 1 and rows[0]["paid_by"] == "user"
+    assert totals["calls"] == 2 and totals["ok"] == 1 and totals["failed"] == 1
+    assert totals["prompt_tokens"] == 8 and totals["completion_tokens"] == 2
+    assert totals["total_tokens"] == 10
+
+
 def test_the_ledger_survives_a_restart(isolated):
     usage.record_call(user_id="u-1", provider_id="p-ds", paid_by="operator",
                       prompt_tokens=3, completion_tokens=4, total_tokens=7)

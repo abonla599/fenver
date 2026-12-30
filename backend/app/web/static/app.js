@@ -1,5 +1,5 @@
 /* Fenver PWA 主逻辑 */
-/* release-marker-v0.61.0 */
+/* release-marker-v0.62.0 */
 /* release-marker-v0.60.0 */
 /* release-marker-v0.59.0 */
 /* release-marker-v0.58.0 */

@@ -39,6 +39,22 @@ class PersonalUsageTest {
         assertEquals(0L,result.totals.total_tokens)
         assertTrue(result.totals.tokens_are_floor)
     }
+    @Test fun optionalBreakdownIsVerifiedWithoutInventingLegacyCounts() {
+        val base = parsePersonalUsage(json, payload(), null)
+        assertEquals("未返回明细", base.outcomeBreakdown().notice)
+        assertEquals("未返回明细", base.tokenBreakdown().notice)
+        val full = base.copy(rows = listOf(base.rows.single().copy(
+            calls = 2, ok = 1, failed = 1, prompt_tokens = 6, completion_tokens = 2)),
+            totals = base.totals.copy(calls = 2, ok = 1, failed = 1,
+                prompt_tokens = 6, completion_tokens = 2))
+        assertEquals(PersonalUsageDetails(1, 1), full.outcomeBreakdown())
+        assertEquals(PersonalUsageDetails(6, 2), full.tokenBreakdown())
+        val inconsistent = full.copy(totals = full.totals.copy(failed = 0, prompt_tokens = 99))
+        assertEquals("未能核对", inconsistent.outcomeBreakdown().notice)
+        assertEquals("未能核对", inconsistent.tokenBreakdown().notice)
+        assertEquals("未能核对", full.copy(rows = listOf(full.rows.single().copy(ok = null)))
+            .outcomeBreakdown().notice)
+    }
     @Test fun receiptMustMatchOwnerAndPrivateCache() {
         assertTrue(personalUsageReceiptMatches("a","a","no-store, private"))
         for (cache in listOf(null,"public, no-store","max-age=5, no-store","no-cache"))

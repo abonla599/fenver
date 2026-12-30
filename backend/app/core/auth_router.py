@@ -1350,7 +1350,8 @@ def my_usage(request: Request, response: Response, day: str = None,
     return {"day": target, "days": usage.days_for_user(principal.user_id),
             "rows": rows, "totals": totals,
             "note": "token 数一律取上游回传的 usage；tokens_are_floor 为真的行是下限，"
-                    "不是 0。这里没有钱：价格估算随 R4b 才接入。"}
+                    "不是 0。paid_by 是该日该模型最近一次记录的服务归属，不能用来分摊整日用量。"
+                    "这里没有钱：价格估算随 R4b 才接入。"}
 
 
 @router.get("/v1/admin/users")

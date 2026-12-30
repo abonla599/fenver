@@ -512,13 +512,15 @@ def test_personal_usage_owner_bound_readout_and_legacy_refusal(ui,width):
         reads.append(day)
         count=0 if day=="2026-12-30" else 1
         row=dict(provider={"id":"p","name":malicious},paid_by="operator",
-                 calls=count,total_tokens=8*count,unknown_usage=count,tokens_are_floor=bool(count))
+                 calls=count,total_tokens=8*count,unknown_usage=count,tokens_are_floor=bool(count),
+                 ok=count,failed=0,prompt_tokens=6*count,completion_tokens=2*count)
         headers={"Cache-Control":"no-store"}
         if not scenario["legacy"]:
             headers["X-Fenver-Usage-Owner"]="fixture"
         route.fulfill(headers=headers,json={"day":day,"days":["2026-12-30","2026-12-31"],
             "rows":[row] if count else [],"totals":{k:row[k] for k in
-                ("calls","total_tokens","unknown_usage","tokens_are_floor")}})
+                ("calls","total_tokens","unknown_usage","tokens_are_floor",
+                 "ok","failed","prompt_tokens","completion_tokens")}})
     page.route("**/v1/me/usage*",personal)
     page.locator("#topAvatarBtn" if width <= 860 else "#whoRow").click()
     expect(page.locator("#rowPersonalUsage")).to_be_visible()
@@ -526,10 +528,15 @@ def test_personal_usage_owner_bound_readout_and_legacy_refusal(ui,width):
     expect(page.locator("#personalUsageTokens")).to_have_text("至少 8")
     expect(page.locator("#personalUsageStatus")).to_contain_text("下限")
     expect(page.locator("#personalUsageRows")).to_contain_text(malicious)
+    expect(page.locator("#personalUsageRows")).to_contain_text("最近一次")
+    expect(page.locator("#personalUsageOutcomes")).to_have_text("成功 1 / 失败 0")
+    expect(page.locator("#personalUsageTokenDetails")).to_have_text("至少 6 / 至少 2")
     assert page.locator("#personalUsageRows img").count()==0
     assert page.locator("#panePersonalUsage").evaluate("(e)=>e.scrollWidth<=e.clientWidth+1")
     page.locator("#personalUsageDay").select_option("2026-12-30")
     expect(page.locator("#personalUsageTokens")).to_have_text("0")
+    expect(page.locator("#personalUsageOutcomes")).to_have_text("成功 0 / 失败 0")
+    expect(page.locator("#personalUsageTokenDetails")).to_have_text("0 / 0")
     expect(page.locator("#personalUsageStatus")).to_contain_text("没有记录")
     scenario["legacy"]=True
     page.locator("#personalUsageRefresh").click()

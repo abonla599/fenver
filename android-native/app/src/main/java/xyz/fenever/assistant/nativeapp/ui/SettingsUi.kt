@@ -112,6 +112,8 @@ import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.PersonalUsageSnapshot
+import xyz.fenever.assistant.nativeapp.outcomeBreakdown
+import xyz.fenever.assistant.nativeapp.tokenBreakdown
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.ReminderChannels
 import xyz.fenever.assistant.nativeapp.ReminderScheduler
@@ -1151,7 +1153,7 @@ private fun PersonalUsagePage(identity: RenewalIdentity, hostCurrent: () -> Bool
             if (stillCurrent()) loading = false
         }
     }
-    SetNote("查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。")
+    SetNote("查看本人模型调用次数及服务商回传的用量。这不是余额、价格或扣费账单。按模型聚合的次数与 Token 不区分同一天服务归属变化；最近一次归属不能用作全日费用归属。")
     val data = snapshot.takeIf { current() }
     SetCard {
         Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
@@ -1179,6 +1181,14 @@ private fun PersonalUsagePage(identity: RenewalIdentity, hostCurrent: () -> Bool
                 (if (it.unknown_usage > 0) "至少 " else "") + it.total_tokens
             } ?: "—"))
             Text("未返回用量的调用：${data?.totals?.unknown_usage ?: "—"}")
+            Text("成功 / 失败调用：" + (data?.outcomeBreakdown()?.let {
+                it.notice ?: "成功 ${it.first} / 失败 ${it.second}"
+            } ?: "—"))
+            Text("已知输入 / 输出 Token：" + (data?.let { snapshot ->
+                val detail = snapshot.tokenBreakdown()
+                val prefix = if (snapshot.totals.unknown_usage > 0) "至少 " else ""
+                detail.notice ?: "${prefix}${detail.first} / ${prefix}${detail.second}"
+            } ?: "—"))
         }
     }
     SetNote(if (current()) note else "请重新确认账号")
@@ -1189,7 +1199,7 @@ private fun PersonalUsagePage(identity: RenewalIdentity, hostCurrent: () -> Bool
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(row.provider.name, style = MaterialTheme.typography.bodyLarge)
-                    Text((if (row.paid_by == "user") "本人模型服务" else "平台模型服务") +
+                    Text("最近一次：" + (if (row.paid_by == "user") "本人模型服务" else "平台模型服务") +
                         " · ${row.calls} 次 · " + (if (row.unknown_usage > 0) "至少 " else "") +
                         "${row.total_tokens} Token" +
                         (if (row.unknown_usage > 0) " · ${row.unknown_usage} 次用量未知" else ""),
