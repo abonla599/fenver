@@ -1,0 +1,30 @@
+name: Code86 read-only prepublication check
+on:
+  workflow_dispatch:
+    inputs:
+      selection:
+        description: 'Independent exact final source commit/tree/android_tree and four final CI [run ID, attempt] pairs (JSON)'
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  official_materials_and_live:
+    if: github.repository == 'abonla599/fenver' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev/v046-final-publication-20261230'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    concurrency:
+      group: fenver-code86-prepublication-check
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify official materials and live public distribution only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V046_FINAL_SELECTION: ${{ inputs.selection }}
+        run: python3 tools/check_v046_prepublication.py

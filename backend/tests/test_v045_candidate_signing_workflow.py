@@ -35,7 +35,11 @@ def test_historical_scope_and_release_steps_are_byte_equivalent():
         assert old["jobs"][job]["steps"] == new["jobs"][job]["steps"]
         for key in ("needs", "outputs", "runs-on"):
             assert old["jobs"][job].get(key) == new["jobs"][job].get(key)
-    assert new["jobs"]["scope"]["if"] == "github.ref != '" + REF + "' && github.ref != 'refs/tags/v0.45.0'"
+    predicate = "github.ref != '" + REF + "' && github.ref != 'refs/tags/v0.45.0'"
+    assert new["jobs"]["scope"]["if"] == (predicate
+            + " && github.ref != 'refs/heads/release-prep/v0460-final-code86-candidate'"
+            + " && github.ref != 'refs/tags/v0.46.0'"
+            + " && github.ref != 'refs/heads/dev/v046-final-publication-20261230'")
     # The unchanged release job needs successful scope. GHA implicitly
     # skips dependent jobs when a dependency is skipped (no always()).
     assert new["jobs"]["release"]["if"] == old["jobs"]["release"]["if"]
@@ -110,7 +114,9 @@ def test_optional_inputs_preserve_old_dispatch_and_never_enter_shell():
     doc = workflow()
     triggers = doc.get("on", doc.get(True))
     inputs = triggers["workflow_dispatch"]["inputs"]
-    assert len(inputs) == 8
+    assert set(inputs) == {"expected_commit", "expected_tree", "expected_android_tree",
+                           "ci_backend", "ci_android", "ci_web", "ci_secret", "ci_cloud",
+                           "ci_guardian", "candidate_sign"}
     assert inputs["candidate_sign"]["type"] == "boolean"
     assert inputs["candidate_sign"]["default"] is False and not inputs["candidate_sign"]["required"]
     assert all(not v.get("required") and v["type"] == "string"

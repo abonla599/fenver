@@ -1,5 +1,11 @@
 /* Fenver PWA 主逻辑 */
+/* release-marker-v0.50.0 */
+/* release-marker-v0.49.0 */
+/* release-marker-v0.48.0 */
+/* release-marker-v0.47.0 */
+/* release-marker-v0.46.1 */
 /* release-marker-v0.46.0 */
+/* release-marker-v0.45.1 */
 /* release-marker-v0.45.0 */
 /* release-marker-v0.44.0 */
 /* release-marker-v0.43.0：用户主动授权的单文件元数据找回，严格确认、撤销及发布验收。 */
@@ -4191,6 +4197,19 @@ function editedUserMessage(m, content) {
 function isServerEvent(m) {
   return !!(m.task_result_id || m.automation_id || m.automation_event_id);
 }
+function messageTimeLabel(m) {
+  if (!m.message_ref?.trim() || m.ref_unverified || m.reply_pending ||
+      !["user", "assistant"].includes(m.role) || typeof m.created_at !== "string") return;
+  // Public history is UTC. Reject dates that JS would roll into another day.
+  const parts = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,6})?\+00:00$/.exec(m.created_at);
+  if (!parts || parts[1].startsWith("0000")) return;
+  const instant = new Date(parts[1] + "Z");
+  if (!Number.isFinite(+instant) || instant.toISOString().slice(0, 19) !== parts[1]) return;
+  const pad = n => String(n).padStart(2, "0");
+  return [String(instant.getFullYear()).padStart(4, "0"), pad(instant.getMonth() + 1), pad(instant.getDate())].join("-") +
+    " " + [instant.getHours(), instant.getMinutes(), instant.getSeconds()].map(pad).join(":");
+}
+
 function messageMeta(m) {
   return { message_ref: typeof m.message_ref === "string" && m.message_ref ? m.message_ref : null,
     task_result_id: m.task_result_id || null, automation_id: m.automation_id || null,
@@ -4402,6 +4421,15 @@ function messageNode(m, index) {
   if (m.role === "user") tools.querySelector('[data-act="edit"]').classList.toggle("hidden",
     !complete || !(canEditLastUser(index) || canEditAnsweredUser(index)));
   if (complete) bindMessageMenu(node, m, index, tools);
+  const label = complete && messageTimeLabel(m);
+  if (label) {
+    const time = document.createElement("time");
+    time.id = "messageTime-" + index;
+    time.dateTime = m.created_at;
+    time.textContent = label;
+    role.appendChild(time);
+    node.setAttribute("aria-describedby", time.id + " messageActionHint");
+  }
   const scopeAtRender = messageScope();
   const reactions = tools.querySelector(".msg-reactions");
   const capable = !!m.message_ref && complete;
@@ -7275,18 +7303,104 @@ function staleBuild(local, server) {
 /* "现在线上是哪一版"问 sw.js：它是全站唯一一个刻意不缓存的文件，内容里就带着当下的
    水印。排在 boot 最后发，不挡首屏、也不进任何一条等待链。跳过去的那一个地址带上
    ?b=<水印>，等于换一个没人缓存过的 URL，同时给"下一趟还是旧的"留一个止损点。 */
-function checkBuild(local) {
+function checkBuild(local, decide) {
   fetch("sw.js?build-check=" + Date.now(), { cache: "no-store" })
-    .then((res) => res.text())
+    .then((res) => res.ok === false ? "" : res.text())
     .then((text) => {
       const live = (text.match(/const V = "([^"]+)"/) || [])[1];
       const jumped = new URLSearchParams(location.search).get("b");
-      if (!staleBuild(local, live) || jumped === live) return;
-      location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!live || !local) { if (decide) decide(undefined); return; }
+      const jump = () => location.replace(location.pathname + "?b=" + encodeURIComponent(live));
+      if (!staleBuild(local, live) || jumped === live) {
+        if (decide) decide(null);
+        return;
+      }
+      if (decide) decide(jump);
+      else jump();
     })
-    .catch(() => { /* 问不到就不动：这一趟不值得让界面变红 */ });
+    .catch(() => { if (decide) decide(undefined); });
 }
 
+// 草稿和排队消息可能留在别的会话里，跳转前必须重新看，不能沿用探测时的快照。
+function webBuildBusy() {
+  return $("input").value || state.pending.length || replyDraft || composerTextDrafts.size ||
+    attachmentDrafts.size || attachmentOperationsBusy() || answeredEditDrafts.size ||
+    $("messages").querySelector(".edit-box") || state.streaming || state.controller ||
+    state.currentRunId || state.composerPreparing || state.regeneration || state.pendingDispatch ||
+    Object.values(state.queues || {}).some(q => q.items.length || q.sendingId) ||
+    state.registering || state.switching || state.editingProvider || state.modelManage ||
+    Object.values(state.compactingBySession || {}).some(Boolean) ||
+    voice.armed || voice.active || cam.scope || cam.stream || Layers.depth();
+}
+
+function watchWebBuild(local) {
+  if (SHELL.present || !local) return checkBuild(local);
+  let latest = 0, notice, pending = false, timer, navigating = false;
+  let lastActivity = -Infinity, activity = 0;
+  const touch = () => { lastActivity = Date.now(); activity++; };
+  const idle = () => !document.hidden && !webBuildBusy() &&
+    !document.activeElement?.matches("input, textarea, select, [contenteditable]") &&
+    Date.now() - lastActivity >= 1500;
+  const stopTimer = () => { clearTimeout(timer); timer = undefined; };
+  function retry(delay = 1000) {
+    stopTimer();
+    if (!pending || navigating) return;
+    timer = setTimeout(() => {
+      // Only poll local state while busy. Re-fetch the version once safe, so a
+      // superseded or rolled-back release cannot trigger an old pending jump.
+      if (idle()) probe();
+      else retry();
+    }, delay);
+  }
+  function probe(manual = false) {
+    if (navigating || document.hidden) return;
+    stopTimer();
+    const id = ++latest, requestedActivity = activity;
+    checkBuild(local, jump => {
+      if (id !== latest || navigating) return;
+      if (jump === undefined) { retry(10000); return; }
+      if (!jump) {
+        pending = false;
+        notice?.remove();
+        notice = null;
+        return;
+      }
+      pending = true;
+      if (idle() || (manual && requestedActivity === activity && !document.hidden && !webBuildBusy())) {
+        navigating = true;
+        stopTimer();
+        return jump();
+      }
+      if (!notice) {
+        notice = document.createElement("button");
+        notice.id = "webBuildNotice";
+        notice.type = "button";
+        notice.className = "btn";
+        notice.setAttribute("aria-live", "polite");
+        notice.onmousedown = event => event.preventDefault();
+        $("chatForm").before(notice);
+      }
+      notice.textContent = "网页有更新，空闲时自动刷新";
+      notice.onclick = () => {
+        if (webBuildBusy()) {
+          notice.textContent = "请先处理草稿或等待生成结束，空闲时会自动刷新";
+          return;
+        }
+        probe(true);
+      };
+      retry();
+    });
+  }
+  const resume = () => { if (!document.hidden) probe(); };
+  ["pointerdown", "keydown", "input", "scroll", "touchstart"].forEach(event =>
+    document.addEventListener(event, touch, { capture: true, passive: true }));
+  document.addEventListener("visibilitychange", resume);
+  window.addEventListener("online", resume);
+  window.addEventListener("pageshow", event => { if (event.persisted) resume(); });
+  // An always-open foreground tab also receives updates without user action.
+  setInterval(resume, 60000);
+  probe();
+}
 async function boot() {
   // 先确认静态模块齐备：失败时保留原身份与草稿，不进行凭据迁移、API 调用或部分绑定。
   try {
@@ -7346,7 +7460,7 @@ async function boot() {
      报的，不是令牌的属性）。没有桥时 maybeAskUpdate 第一句就 return，浏览器里连一次
      fetch 都不会发出去。 */
   maybeAskUpdate();
-  checkBuild(window.__ASSETS__);
+  watchWebBuild(window.__ASSETS__);
   if (typeof startIdleEventPolling === "function") startIdleEventPolling();
 }
 
