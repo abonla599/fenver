@@ -122,6 +122,7 @@ class VoiceRecorder(context: Context) {
 
     private var keepSend = true
     private var holding = false        // 手指是否还按着：错误自动重试只发生在按住期间
+    private var speechStarted = false // Do not restart an utterance that has already begun.
     private val attempts = VoiceAttemptGate()
     // 第 13 轮（用户点名「还没松手就发送了」）：手指还按着时引擎提前回了终包/
     // 提前报错——绝不当场发送、绝不当场退场，把结果暂存这里，UI 原地留住，
@@ -136,6 +137,12 @@ class VoiceRecorder(context: Context) {
     // 才允许极短的无 UI 尾包读取，避免只在 stopListening 后提供终包的服务被直接取消。
     private var watchdog: Runnable? = null
     private var finalTimeout: Runnable? = null
+    private var retryStart: Runnable? = null
+
+    private fun clearRetryStart() {
+        retryStart?.let { mainHandler.removeCallbacks(it) }
+        retryStart = null
+    }
 
     private fun clearFinalTimeout() {
         finalTimeout?.let { mainHandler.removeCallbacks(it) }
@@ -162,6 +169,7 @@ class VoiceRecorder(context: Context) {
         if (!attempts.accepts(ticket)) return
         // Permission may disappear between the gesture and a service retry.
         if (!requireMicForPress()) return
+        speechStarted = false
         val r = try {
             (engine?.let { e ->
                 runCatching { SpeechRecognizer.createSpeechRecognizer(appCtx, e) }.getOrNull()
@@ -224,6 +232,7 @@ class VoiceRecorder(context: Context) {
 
     private fun closePress() {
         attempts.close()
+        clearRetryStart()
         clearWatchdog()
         clearFinalTimeout()
         pending = null; pendingError = null
@@ -328,7 +337,9 @@ class VoiceRecorder(context: Context) {
 
     private fun listener(ticket: VoiceAttemptGate.Ticket) = object : RecognitionListener {
         override fun onReadyForSpeech(params: Bundle?) = Unit
-        override fun onBeginningOfSpeech() = Unit
+        override fun onBeginningOfSpeech() {
+            if (attempts.accepts(ticket) && holding) speechStarted = true
+        }
         override fun onEndOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) {
             if (!attempts.accepts(ticket)) return
@@ -375,13 +386,38 @@ class VoiceRecorder(context: Context) {
                 reportError(error)
                 return
             }
-            if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS && keepSend && holding) {
+            // Some system recognizers fail at the client/binder boundary even
+            // after RECORD_AUDIO was granted. Rebind once only before speech or
+            // text, while the original physical press still owns this attempt.
+            // Never silently restart a partial utterance or retry a released one.
+            val earlyClientError = error == SpeechRecognizer.ERROR_CLIENT &&
+                !speechStarted && heard.isBlank() && pending.isNullOrBlank()
+            if ((error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || earlyClientError) &&
+                keepSend && holding) {
                 val retry = attempts.retry(ticket)
                 if (retry != null) {
                     releaseRecognizer()
                     clearWatchdog()
-                    pending = null; pendingError = null; heard = ""; level = 0.15f
-                    startAttempt(retry)
+                    pending = null; heard = ""; level = 0.15f
+                    if (earlyClientError) {
+                        // Give the old binder time to release. Keep the actual
+                        // error until the new attempt starts, so release during
+                        // this window reports the interruption rather than sending.
+                        val resume = Runnable {
+                            retryStart = null
+                            if (!attempts.accepts(retry) || !holding || !keepSend) return@Runnable
+                            pendingError = null
+                            startAttempt(retry)
+                        }
+                        retryStart = resume
+                        if (!mainHandler.postDelayed(resume, CLIENT_RETRY_DELAY_MS)) {
+                            closePress()
+                            reportError(error)
+                        }
+                    } else {
+                        pendingError = null
+                        startAttempt(retry)
+                    }
                     return
                 }
             }
@@ -443,7 +479,7 @@ class VoiceRecorder(context: Context) {
     /** 错码 → 一句日常话。自检界面也读它，别在两处各写一份说法。 */
     fun errText(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "没收到声音，凑近麦克风再说一次"
-        SpeechRecognizer.ERROR_CLIENT -> "语音中断了，再按住试一次"
+        SpeechRecognizer.ERROR_CLIENT -> "系统语音识别服务中断了，再按住试一次；仍失败请检查系统语音输入服务"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
             "还没允许用麦克风，点「允许」之后就能按住说话"
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
@@ -469,6 +505,7 @@ class VoiceRecorder(context: Context) {
         /** 抬手丢失时关闭录音，不发送未经明确松手确认的内容。 */
         const val MAX_SESSION_MS = 60_000L
         const val FINAL_RESULT_WAIT_MS = 1_200L
+        const val CLIENT_RETRY_DELAY_MS = 200L
     }
 }
 

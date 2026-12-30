@@ -1,9 +1,9 @@
 {
-  "version": "0.46.0",
-  "apk_name": "fenver-0.46.0.apk",
-  "sha256": "518642b543c466e2fd18fe9ce2ac84ed6de39fc9119f38135614854e65384826",
-  "size": 8772547,
+  "version": "0.46.1",
+  "apk_name": "fenver-0.46.1.apk",
+  "sha256": "e4ad1d94f9704e901f1320064864ce1e3642f19fb02bfff4d725693281992325",
+  "size": 8773579,
   "url": "https://ai.fenever.xyz/site/android.apk",
-  "changelog": "v0.46.0",
-  "signature": "304502200da9a0d5ec76c6019c6e48b5733024147950a71039c0e0bfffa5b5c5e9965e200221009529d0ac2fb4096970e52fb14bd1d055717f9c46c0090797e022f008eecb3994"
+  "changelog": "v0.46.1",
+  "signature": "3045022100d1bbb9c2ae9a13e53a086a4aa95d2a06e79c9f5f65a876c53502a12f4f46244d022054a6a7ac16ccbf87c5087a3d9e0349c9c263eec1f3ef3d7be6e577ecbaec6812"
 }

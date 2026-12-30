@@ -1155,7 +1155,8 @@ def test_browser_build_change(engine, scenario):
             notice.click()
             assert editor.input_value() == "尚未发送"
             editor.fill("")
-        notice.click()
+            editor.evaluate("el => el.blur()")
+        # No click or page navigation: the deferred reload must run by itself.
         page.wait_for_url("**/app/?b=202")
         assert page.evaluate("window.__ASSETS__") == "202"
         assert "/app/app.js?v=202" in assets
