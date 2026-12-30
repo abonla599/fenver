@@ -2,6 +2,20 @@
   "generated_from": "docs/releases/*.md",
   "releases": [
     {
+      "version": "0.46.1",
+      "server_only": false,
+      "title": "v0.46.1 更新说明",
+      "intro": "本版为 Android 语音输入热修复；平板实际使用体验仍待补充验证。",
+      "sections": [
+        {
+          "heading": "修复了什么",
+          "items": [
+            "Android 系统语音识别服务在按住说话初期发生客户端中断时，允许一次安全重连；已开始说话、有识别文字、松手、取消或权限撤回时不会擅自重试或发送。真实平板兼容效果仍待验证。"
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.46.0",
       "server_only": false,
       "title": "v0.46.0 更新说明",

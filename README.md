@@ -73,10 +73,13 @@ venv\Scripts\python.exe run_backend.py
 
 **0.46.0** 优化语音输入生命周期、附件授权和会话切换期间的上传处理，以及官网安装包下载一致性。普通设备体验持续补充验证。
 
-正式安装包及已发布功能以 [Releases](https://github.com/abonla599/fenver/releases) 为准。独立测试包不作正式升级使用。
+**0.46.1** 修复按住说话初期系统识别服务中断后的有限安全恢复逻辑；设备实际体验仍待补充验收。
+
+正式安装包以 [Fenver 官网下载](https://ai.fenever.xyz/site/download/android.apk) 为准；GitHub Releases 为独立归档。独立测试包不作正式升级使用。
 
 0.43.0 的自主定时唤醒和服务端推送提醒尚未实现，已有任务记录持久化不是定时调度。0.44 的经确认定时提醒与监控结果写入关联会话，不等同于系统推送，后台执行取决于服务端配置。
 
+- [0.46.1 热修复说明](docs/releases/v0.46.1.md)
 - [0.46 更新说明](docs/releases/v0.46.0.md)
 - [0.45.1 服务端更新说明](docs/releases/v0.45.1.md)
 - [0.45 更新说明](docs/releases/v0.45.0.md)
