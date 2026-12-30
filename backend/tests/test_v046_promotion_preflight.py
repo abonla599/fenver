@@ -180,7 +180,3 @@ class SourceTests(unittest.TestCase):
             git("add","-u");git("commit","--quiet","-m","synthetic bad code change")
             with self.assertRaisesRegex(ValueError,"beyond required metadata-only"):
                 gate.check_final_source(root,identity())
-
-
-if __name__=="__main__":
-    unittest.main()

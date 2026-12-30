@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from test_v046_promotion_preflight import ci, pin, manifest, signing, gate
+from backend.tests.test_v046_promotion_preflight import ci, pin, manifest, signing, gate
 import check_v046_official_materials as live
 
 
@@ -79,5 +79,3 @@ class ReadTests(unittest.TestCase):
             with patch.object(gate,'check_final_source') as source_check:
                 with self.assertRaises(ValueError):live.check(root,dict(selection,publish=True),archive)
                 source_check.assert_not_called()
-
-if __name__=='__main__': unittest.main()

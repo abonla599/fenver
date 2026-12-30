@@ -51,6 +51,7 @@ INTEGRATION_PATHS = frozenset({
     "backend/tests/test_v046_official_materials.py", "backend/tests/test_v046_prepublication.py",
     "backend/tests/test_v046_candidate_signing_workflow.py", "backend/tests/test_v045_candidate_signing_workflow.py",
     ".github/workflows/release-apk.yml", ".github/workflows/v046-prepublication.yml",
+    "backend/tests/test_v0350_lock_comment_stripping_scope.py",
 })
 SIGN_STEPS = (
     "Build exact code86 candidate with existing signing key",
@@ -123,6 +124,19 @@ def check_final_source(root, approved, *, integrated=False):
         insertion = marker + b" && github.ref != 'refs/heads/" + FINAL_BRANCH.encode() + b"'"
         require(original.count(marker) == 1 and (root / old.WORKFLOW).read_bytes() == original.replace(marker, insertion),
                 "existing candidate or historical release workflow differs")
+        # Extend only the literal audited inventory for the newly reviewed
+        # workflow; the ban, expected hits, reader and all assertions remain
+        # byte-identical to the signed candidate source.
+        inventory = "backend/tests/test_v0350_lock_comment_stripping_scope.py"
+        prior_inventory = old.git_bytes(root, "show", head + ":" + inventory)
+        marker = (b'                                 "release-apk.yml", "tests.yml",\n'
+                  b'                                 "web-mobile-browser.yml", "windows-guardian-rehearsal.yml")')
+        addition = (b'                                 "release-apk.yml", "tests.yml",\n'
+                    b'                                 "v046-prepublication.yml",\n'
+                    b'                                 "web-mobile-browser.yml", "windows-guardian-rehearsal.yml")')
+        require(prior_inventory.count(marker) == 1
+                and (root / inventory).read_bytes() == prior_inventory.replace(marker, addition),
+                "workflow ban inventory differs beyond the reviewed addition")
     # Android README is the single documentation exception; all Kotlin/Gradle,
     # resources, manifests, native libraries and build inputs are unchanged.
     require({path for path in changed if path.startswith("android-native/")} == {old.NATIVE_GUIDE},

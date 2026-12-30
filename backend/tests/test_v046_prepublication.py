@@ -87,6 +87,28 @@ class Guards(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'beyond required metadata-only'):
                 gate.check_final_source(root,identity(root),integrated=True)
 
+    def test_workflow_inventory_cannot_weaken_the_existing_ban(self):
+        inventory = "backend/tests/test_v0350_lock_comment_stripping_scope.py"
+        for old, new in (
+            (b'"gitleaks.yml",', b''),
+            (b'_TOKEN_HITS_EXPECTED = ()', b'_TOKEN_HITS_EXPECTED = ("v046-prepublication.yml",)'),
+        ):
+            with self.subTest(old=old), tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)/'final'
+                subprocess.run(['git','clone','--quiet','--shared',str(ROOT),str(root)],check=True)
+                subprocess.run(['git','-C',str(root),'config','user.name','Synthetic Fixture'],check=True)
+                subprocess.run(['git','-C',str(root),'config','user.email','fixture@example.invalid'],check=True)
+                path=root/inventory
+                contents=path.read_bytes()
+                # Remove just the existing name, leaving all other coverage
+                # assertions intact; alternatively change the expected token hits.
+                self.assertEqual(contents.count(old),1)
+                path.write_bytes(contents.replace(old,new))
+                subprocess.run(['git','-C',str(root),'add',inventory],check=True)
+                subprocess.run(['git','-C',str(root),'commit','--quiet','-m','synthetic inventory drift'],check=True)
+                with self.assertRaisesRegex(ValueError,'workflow ban inventory differs'):
+                    gate.check_final_source(root,identity(root),integrated=True)
+
     def test_workflow_is_read_only_and_legacy_exact(self):
         import yaml
         workflow=yaml.safe_load((ROOT/pre.WORKFLOW).read_text())
@@ -103,5 +125,3 @@ class Guards(unittest.TestCase):
         changed['jobs']['scope']['if']=original['jobs']['scope']['if']
         self.assertEqual(original,changed)
         self.assertIn('exit 1',changed['jobs']['code86_tag_closed']['steps'][0]['run'])
-
-if __name__=='__main__': unittest.main()
