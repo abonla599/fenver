@@ -362,10 +362,13 @@ const API = (() => {
        path.startsWith("/v1/automations?session_id=") ||
        /^\/v1\/automations\/[0-9a-f-]{36}$/.test(path))) ||
       (method === "POST" && /^\/v1\/automations\/proposals\/[0-9a-f-]{36}\/confirm$/.test(path));
-    const ownerBound = deviceContext || composerRequest || followupScope || automationChat;
+    const memoryScope = (method === "GET" && path.startsWith("/v1/memory/list?limit=")) ||
+      (method === "POST" && (path === "/v1/memory/search" || path === "/v1/memory/add")) ||
+      (method === "DELETE" && path === "/v1/memory/delete");
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        ((composerRequest || followupScope || automationChat) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat || memoryScope) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -422,6 +425,16 @@ const API = (() => {
     }
     if (automationChat) {
       if (res.status !== 202) throw Object.assign(new Error("计划确认结果未核对"), { status: 502 });
+      return res.json();
+    }
+    if (memoryScope) {
+      // Do not paint a response from a legacy server that ignored the owner guard.
+      const cacheControl = res.headers?.get("Cache-Control") || "";
+      if (res.status !== 200 || res.headers?.get("X-Fenver-Memory-Scope") !== "owner-bound-v1" ||
+          !cacheControl.split(",").some(v => v.trim().toLowerCase() === "no-store")) {
+        throw Object.assign(new Error("记忆操作结果未核对，请刷新后重试"), { status: 502 });
+      }
+      NetMinder.ok();
       return res.json();
     }
     if (deviceContext) {
@@ -1129,15 +1142,16 @@ const API = (() => {
     cancelStreamRun: (runId) =>
       request("/v1/chat/stream/" + encodeURIComponent(runId) + "/cancel", { method: "POST" }),
 
-    /* 记忆：身份只来自访问令牌，这些函数不收任何身份参数（也不该收）。 */
-    addMemory: (content) =>
-      request("/v1/memory/add", { method: "POST", body: { content, summarize: false } }),
-    listMemory: (limit = 50) =>
-      request(`/v1/memory/list?limit=${limit}`),
-    searchMemory: (query, topK = 10) =>
-      request("/v1/memory/search", { method: "POST", body: { query, top_k: clampTopK(topK) } }),
-    deleteMemory: (memoryIds) =>
-      request("/v1/memory/delete", { method: "DELETE", body: { memory_ids: memoryIds } }),
+    /* 记忆：身份仍只由凭据决定。expectedOwner 是服务器核对 Cookie 的前置条件，
+     * 不属于请求体，不能选择目标账号。 */
+    addMemory: (content, expectedOwner) =>
+      request("/v1/memory/add", { method: "POST", body: { content, summarize: false }, expectedOwner }),
+    listMemory: (limit = 50, expectedOwner) =>
+      request(`/v1/memory/list?limit=${limit}`, { expectedOwner }),
+    searchMemory: (query, topK = 10, expectedOwner) =>
+      request("/v1/memory/search", { method: "POST", body: { query, top_k: clampTopK(topK) }, expectedOwner }),
+    deleteMemory: (memoryIds, expectedOwner) =>
+      request("/v1/memory/delete", { method: "DELETE", body: { memory_ids: memoryIds }, expectedOwner }),
     // 全库统计是管理员端点：调用前先看角色（app.js 的 isAdmin），
     // 别把一个"你没权限"报成"服务挂了"。
     memoryStats: () => request("/v1/memory/stats"),
