@@ -1,0 +1,100 @@
+name: Android synthetic-signer upgrade rehearsal
+
+# Isolated supplemental test only. No publishing, real release signing keys,
+# real accounts, Internet-connected app, or uploading APK artifacts.
+on:
+  push:
+    branches:
+      - dev/v048-hosted-upgrade-rehearsal-20261231
+    paths:
+      - '.github/workflows/android-upgrade-rehearsal.yml'
+      - 'tools/android-upgrade-rehearsal.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-upgrade:
+    if: github.event_name == 'push' && github.event.repository.private == false && github.ref == 'refs/heads/dev/v048-hosted-upgrade-rehearsal-20261231'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          path: rehearsal
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 18e64ed86d23d1e717463ae9deca5dbcbefc8627
+          path: old-source
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: 63ec4bb33f886a12028f7e23e903743952c2b070
+          path: new-source
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: "8.7"
+          cache-disabled: true
+      - name: Build exact sources with disposable synthetic signer
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C old-source rev-parse HEAD)" = 18e64ed86d23d1e717463ae9deca5dbcbefc8627
+          test "$(git -C new-source rev-parse HEAD)" = 63ec4bb33f886a12028f7e23e903743952c2b070
+          git -C old-source rev-parse HEAD HEAD^{tree}
+          git -C new-source rev-parse HEAD HEAD^{tree}
+          export APK_KEYSTORE="$RUNNER_TEMP/fenver-synthetic.jks"
+          export APK_KEYSTORE_PASSWORD="$(openssl rand -hex 24)"
+          export APK_KEY_PASSWORD="$APK_KEYSTORE_PASSWORD"
+          export APK_KEY_ALIAS=synthetic-only
+          keytool -genkeypair -noprompt -keystore "$APK_KEYSTORE" -storetype JKS \
+            -storepass "$APK_KEYSTORE_PASSWORD" -keypass "$APK_KEY_PASSWORD" \
+            -alias "$APK_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 2 \
+            -dname 'CN=FENVER Synthetic Upgrade QA'
+          gradle -p old-source/android-native --no-daemon --max-workers=2 :app:assembleRelease
+          gradle -p new-source/android-native --no-daemon --max-workers=2 :app:assembleRelease
+          unset APK_KEYSTORE_PASSWORD APK_KEY_PASSWORD APK_KEY_ALIAS APK_KEYSTORE
+          old="$GITHUB_WORKSPACE/old-source/android-native/app/build/outputs/apk/release/app-release.apk"
+          new="$GITHUB_WORKSPACE/new-source/android-native/app/build/outputs/apk/release/app-release.apk"
+          signer="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          aapt="$ANDROID_HOME/build-tools/34.0.0/aapt"
+          for apk in "$old" "$new"; do
+            "$signer" verify --print-certs "$apk"
+            sha256sum "$apk"
+          done
+          oldfp=$("$signer" verify --print-certs "$old" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          newfp=$("$signer" verify --print-certs "$new" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          test -n "$oldfp" && test "$oldfp" = "$newfp"
+          test "$oldfp" != 3431c4a92473abc8d753d1a1fa0536f47cb9063220a98bc0655011ecaa067002
+          "$aapt" dump badging "$old" | grep -F "package: name='xyz.fenever.assistant.native' versionCode='88' versionName='0.47.0'"
+          "$aapt" dump badging "$new" | grep -F "package: name='xyz.fenever.assistant.native' versionCode='89' versionName='0.48.0'"
+      - name: Prepare disposable API34 emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo chmod a+rw /dev/kvm
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpulse0
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator 'system-images;android-34;default;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -version
+          mkdir -p "$RUNNER_TEMP/fenver-synthetic-home/avd"
+      - name: Install and upgrade in loopback-only namespace
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo unshare --net -- bash -ec '
+            ip link set lo up
+            exec runuser -u "$1" -- env -i HOME="$2" PATH="$3" JAVA_HOME="$4" ANDROID_HOME="$5" ANDROID_SDK_ROOT="$5" CI=true \
+              bash "$6" "$7" "$8"
+          ' _ "$(id -un)" "$RUNNER_TEMP/fenver-synthetic-home" \
+            "$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "$JAVA_HOME" "$ANDROID_HOME" "$GITHUB_WORKSPACE/rehearsal/tools/android-upgrade-rehearsal.sh" \
+            "$GITHUB_WORKSPACE/old-source/android-native/app/build/outputs/apk/release/app-release.apk" \
+            "$GITHUB_WORKSPACE/new-source/android-native/app/build/outputs/apk/release/app-release.apk"
