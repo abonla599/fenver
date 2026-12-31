@@ -479,7 +479,7 @@ class VoiceRecorder(context: Context) {
     /** 错码 → 一句日常话。自检界面也读它，别在两处各写一份说法。 */
     fun errText(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "没收到声音，凑近麦克风再说一次"
-        SpeechRecognizer.ERROR_CLIENT -> "系统语音识别服务中断了，再按住试一次；仍失败请检查系统语音输入服务"
+        SpeechRecognizer.ERROR_CLIENT -> "语音识别中断了，再按住试一次"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
             "还没允许用麦克风，点「允许」之后就能按住说话"
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
@@ -487,7 +487,7 @@ class VoiceRecorder(context: Context) {
         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没听清，再说一遍"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "上一条还在识别，稍等一下"
         SpeechRecognizer.ERROR_SERVER -> "识别服务开了个小差，稍后再试"
-        else -> "语音识别没成功（$code）"
+        else -> "语音没识别成功，再试一次"
     }
 
     companion object {
@@ -606,7 +606,7 @@ fun rememberSystemVoiceFallback(onText: (String) -> Unit, onFail: (String) -> Un
         if (res.resultCode == android.app.Activity.RESULT_OK && !txt.isNullOrBlank()) onText(txt)
         // 第 6 轮改口径：这条路和长按用的是**同一个**识别引擎，它挂了这里也挂——
         // 再喊"去开麦克风"就是误导（真机：开完权限照样白框「似乎出错了呢(2)」）。
-        else onFail("系统语音输入也没成——它和长按用的是同一个引擎，点「换个语音引擎」挑一个再试")
+        else onFail("系统语音输入也没识别成功；它和长按用的是同一个引擎，可在设置中检查。")
     }
     return {
         runCatching {
@@ -615,7 +615,7 @@ fun rememberSystemVoiceFallback(onText: (String) -> Unit, onFail: (String) -> Un
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1))
-        }.onFailure { onFail("这台手机连系统语音界面都起不来，只能去给语音服务开麦克风") }
+        }.onFailure { onFail("系统语音输入打不开，请在设置中检查，或先打字。") }
     }
 }
 
