@@ -2586,3 +2586,64 @@ localStorage.setItem('identities', JSON.stringify([{userId:'synthetic-readonly-w
             server.shutdown()
             server.server_close()
             thread.join(timeout=5)
+
+
+
+def test_reduced_motion_stops_voice_wave_and_model_picker_animations():
+    # The inline per-bar timing supplied by bindVoiceHold overrides a CSS
+    # duration-only change; it cannot make animation-name:none animate.
+    blocks = re.findall(r"@media *\(prefers-reduced-motion: reduce\) *\{((?:[^{}]|\{[^{}]*\})*)\}", CSS, re.S)
+    assert any(re.search(r"[^{}]*\.model-menu[^{}]*\{[^{}]*animation: none", block)
+               for block in blocks)
+    assert re.search(r"@media *\(prefers-reduced-motion: reduce\) *\{\s*\.voice-bars i\s*\{\s*animation: none;", CSS)
+    assert "animation: voiceBar 720ms" in CSS and "animation: pop" in CSS
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_voice_and_picker_reduced_motion_css(engine):
+    """Real stylesheet/DOM rendered offline; synthetic visual states, no microphone."""
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1":
+            pytest.fail("Required browser not installed")
+        pytest.skip("Playwright not installed")
+    with playwright.sync_playwright() as pw:
+        kind = getattr(pw, engine)
+        executable = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE")
+                          or kind.executable_path)
+        if not executable.is_file():
+            if os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1":
+                pytest.fail(f"Required {engine} binary not installed")
+            pytest.skip(f"{engine} binary not installed")
+        with kind.launch(executable_path=str(executable), headless=True) as browser:
+            page = browser.new_page(viewport={"width": 390, "height": 844},
+                                    reduced_motion="no-preference")
+            # Use the real index markup without scripts/network; emulate the
+            # visible state and a representative inline voice-bar duration
+            # set by bindVoiceHold (not an actual voice session).
+            page.route("**/*", lambda route: route.abort())
+            page.set_content(re.sub(r"<script\b[^>]*>.*?</script>", "", HTML, flags=re.S | re.I))
+            page.add_style_tag(content=(STATIC / "style.css").read_text(encoding="utf-8"))
+            page.evaluate("""() => {
+                for (const selector of ['#voiceMask', '.model-menu', '.attach-menu']) {
+                    const el = document.querySelector(selector);
+                    if (!el) throw new Error(selector);
+                    el.classList.remove('hidden');
+                    document.body.appendChild(el);
+                }
+                const bar = document.createElement('i');
+                bar.style.height = '70%';
+                bar.style.animationDuration = '723ms';
+                bar.style.animationDelay = '-342ms';
+                document.querySelector('#voiceBars').appendChild(bar);
+            }""")
+            read = """() => ['#voiceBars i', '.model-menu', '.attach-menu'].map(s =>
+                getComputedStyle(document.querySelector(s)).animationName)"""
+            assert page.evaluate(read) == ["voiceBar", "pop", "pop"]
+            page.emulate_media(reduced_motion="reduce")
+            assert page.evaluate(read) == ["none", "none", "none"]
+            assert page.locator("#voiceHint").inner_text() == "松手发送，上移取消"
+            assert page.locator("#voiceBars i").evaluate("e => e.offsetHeight") > 0
+            page.emulate_media(reduced_motion="no-preference")
+            assert page.evaluate(read) == ["voiceBar", "pop", "pop"]

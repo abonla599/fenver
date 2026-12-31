@@ -1067,7 +1067,7 @@ a.set-mini { text-decoration: none; }
    「正在思考」那三点轮亮——三条一起收，另外箭头那 180° 的过渡也收。 */
 @media (prefers-reduced-motion: reduce) {
   .sidebar, .backdrop { transition: none; }
-  .auth.intro-brand .auth-brand, .auth.intro-sheet .auth-sheet, .attach-menu,
+  .auth.intro-brand .auth-brand, .auth.intro-sheet .auth-sheet, .attach-menu, .model-menu,
   .update-sheet.show, .trace-tool-status.pending, .trace-status-spin,
   .trace-now-dots, .trace-now-dots::before, .trace-now-dots::after,
   .typing .msg-body::after { animation: none; }
@@ -1181,7 +1181,7 @@ a.set-mini { text-decoration: none; }
 .voice-mask.cancelling .voice-bars i { background: var(--fv-danger); }
 .voice-hint { color: var(--fv-text); font-size: 15px; font-weight: 600; }
 @keyframes voiceBar { from { transform: scaleY(.35); } to { transform: scaleY(1); } }
-@media (prefers-reduced-motion: reduce) { .voice-bars i { animation-duration: 1.6s; } }
+@media (prefers-reduced-motion: reduce) { .voice-bars i { animation: none; } }
 
 /* ============================================================
    日程面板（v0.23 R3 · T2.6）
