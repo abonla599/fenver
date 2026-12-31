@@ -13,6 +13,7 @@
 /* release-marker-v0.50.0 */
 /* release-marker-v0.49.0 */
 /* release-marker-v0.48.0 */
+/* release-marker-v0.47.1 */
 /* release-marker-v0.47.0 */
 /* release-marker-v0.46.1 */
 /* release-marker-v0.46.0 */
@@ -7274,11 +7275,22 @@ async function exportCurrent() {
      下载请求带上 Authorization 头。改成先向服务端换一张一次性票据，再把浏览器/壳
      直接指到那个真实链接上——响应带 Content-Disposition，下载自然发生。 */
   if (!state.messages.some((m) => !m.transient)) { setStatus("当前没有可导出的对话", true); return; }
+  const scope = composerScope();
+  const current = () => sameComposerRoute(scope) && !state.composerAuthBlocked && !state.switching;
+  if (!scope.sid || !current()) { setStatus("当前对话尚未确认，请刷新后重试。", true); return; }
   try {
-    const t = await API.exportTicket(pref.sessionId);
+    const t = await API.exportTicket(scope.sid, scope.owner);
+    if (!current()) return;
+    // The server's one-time URL is a private receipt. Never navigate to it
+    // after an owner/session transition, or accept a different URL shape.
+    if (typeof t?.path !== "string" || t.path.length !== 34 ||
+        !/^\/v1\/exports\/[A-Za-z0-9_-]{22}$/.test(t.path)) {
+      setStatus("导出链接未核对，请重试。", true);
+      return;
+    }
     location.href = t.path;
   } catch (e) {
-    setStatus("导出失败：" + e.message, true);
+    if (current()) setStatus("导出失败：" + e.message, true);
   }
 }
 

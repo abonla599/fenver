@@ -71,9 +71,11 @@ def test_silent_release_always_exits():
     # 硬顶闹钟：连事件都丢了（系统吞掉 up），最迟 MAX_SESSION_MS 自己收场
     assert "const val MAX_SESSION_MS = 60_000L" in VOICE, \
         "60 秒会话硬顶：任何路径都不许让录音状态无限挂死"
-    assert re.search(r"mainHandler\.postDelayed\(wd, MAX_SESSION_MS\)", VOICE) \
+    assert "pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS" in VOICE \
+        and "val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)" in VOICE \
+        and "mainHandler.postDelayed(wd, remaining)" in VOICE \
         and re.search(r"Runnable \{[\s\S]{0,260}closePress\(\)", VOICE), \
-        "start 挂 watchdog 闹钟，到点强制退场"
+        "start 挂 watchdog 闹钟，到原始按压截止点强制退场，重试不得延长"
     assert re.search(r"fun finish\(send: Boolean\) \{[\s\S]{0,340}clearWatchdog\(\)", VOICE), \
         "松手即撤硬顶闹钟：即时收尾或关闭 UI 后短暂取回尾包"
 
