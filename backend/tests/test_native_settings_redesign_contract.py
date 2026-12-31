@@ -15,20 +15,22 @@ def test_settings_groups_keep_related_actions_and_destinations():
         "模型与对话": ("ModelPickRow(", 'onOpenPage("providers")', 'onOpenPage("persona")', "setSmartFollowUp("),
         "数据与存储": ("startExport(Prefs.lastSessionId)", 'onOpenPage("memory")', "confirmClearCache = true", '"/site/privacy.html"'),
         "任务与日程": ('onOpenPage("tasks")', 'onOpenPage("automations")', 'onOpenPage("schedule")', 'onOpenPage("reminders")'),
-        "应用偏好": ("Prefs.hapticsEnabled", "openSystemNotificationSettings(appCtx)"),
+        "应用偏好": ("Prefs.hapticsEnabled", "openSystemNotificationSettings(appCtx)", 'onOpenPage("voice-input")'),
         "关于": ("Updater.attemptDownload", 'onOpenPage("feedback")', "onOpenUrl(ABOUT_REPO_URL)", "ABOUT_LICENSE"),
     }
     for group, expected in actions.items():
         assert "SetCard {" in groups[group]
         assert all(action in groups[group] for action in expected)
     assert set(re.findall(r'onOpenPage\("([^"]+)"\)', ROOT)) == {
-        "account-details", "providers", "persona", "memory", "tasks", "automations", "schedule", "reminders", "feedback"
+        "account-details", "providers", "persona", "memory", "tasks", "automations", "schedule", "reminders", "voice-input", "feedback"
     }
     for duplicate in ('onOpenPage("accounts")', 'onRequireAuth("recover")', 'onRequireAuth("register")',
                       "AccountLogoutRow(", "FenverIcon.ServiceAddress"):
         assert duplicate not in ROOT
     assert ROOT.count('onOpenPage("feedback")') == 1
     assert ROOT.count('onOpenPage("automations")') == 1
+    assert ROOT.count('onOpenPage("voice-input")') == 1
+    assert 'if (accountCurrent()) onOpenPage("voice-input")' in groups["应用偏好"]
     assert '"automations" ->' in SETTINGS
     assert "if (accountCurrent()) onOpenUrl(accountIdentity.server.trimEnd('/') + \"/site/privacy.html\")" in ROOT
     privacy = Path(__file__).resolve().parents[2] / "backend/app/web/site/privacy.html"
