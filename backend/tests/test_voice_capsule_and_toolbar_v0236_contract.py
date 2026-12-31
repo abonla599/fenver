@@ -44,7 +44,9 @@ def test_release_exits_without_stuck_overlay():
     # 保留第15轮「松手界面立即退出」的体验，0.44 只允许空文字的当前
     # binder 在 UI 已退场后收尾，不会自动发送迟到结果。
     assert "SETTLE_MS" not in VOICE and "clearSettle" not in VOICE
-    assert "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE
+    assert "mainHandler.postDelayed(wd, remaining)" in VOICE
+    assert "pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS" in VOICE
+    assert "val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)" in VOICE
     assert "const val FINAL_RESULT_WAIT_MS = 1_200L" in VOICE
     finish = VOICE.split("fun finish(send: Boolean)", 1)[1].split("private fun awaitFinalResult", 1)[0]
     assert re.search(r"if \(t\.isNotBlank\(\)\) \{\s*closePress\(\)\s*onFinal\?\.invoke\(t\)", finish)

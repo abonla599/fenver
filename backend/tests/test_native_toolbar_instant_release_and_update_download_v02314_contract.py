@@ -118,7 +118,9 @@ def test_release_closes_the_session_on_the_spot():
     # 第 13 轮铁律不回退：按住期间提前回包仍只进 pending；硬顶 watchdog 仍值守未知
     assert re.search(r"if \(holding\) \{[\s\S]{0,200}pending = t\n\s*releaseRecognizer\(\)\n\s*return", VOICE), \
         "还没松手就来的终包照旧暂存——松手发送是铁律"
-    assert "const val MAX_SESSION_MS = 60_000L" in VOICE and "mainHandler.postDelayed(wd, MAX_SESSION_MS)" in VOICE
+    assert "const val MAX_SESSION_MS = 60_000L" in VOICE and "mainHandler.postDelayed(wd, remaining)" in VOICE
+    assert "pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS" in VOICE
+    assert "val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)" in VOICE
     finish = VOICE.split("fun finish(send: Boolean)", 1)[1].split("private fun awaitFinalResult", 1)[0]
     assert finish.index("clearWatchdog()") < finish.index("if (send)") < finish.index("attempts.beginFinalWait(")
     watchdog = VOICE.split("private fun armWatchdog(", 1)[1].split("private fun releaseRecognizer()", 1)[0]
