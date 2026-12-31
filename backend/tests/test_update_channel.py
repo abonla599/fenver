@@ -641,3 +641,34 @@ def test_the_exit_net_masks_a_path_in_text_we_did_not_write(enforced, tmp_path, 
     assert "〈路径已隐去〉" in info.json()["detail"], info.text
     assert "问不到发布信息" in info.json()["detail"], "整句被吞了：该隐去的只有路径"
     assert "不把对不上号的字节端出去" in info.json()["detail"], info.text
+
+
+@pytest.mark.parametrize("host", ["ai.fenever.xyz", "www.fenever.xyz", "cross-origin.invalid"])
+def test_fixed_manifest_alias_survives_forwarded_peer(host, enforced):
+    # A reverse proxy can leave the app with the original public client peer.
+    # Use the verified release's fixed official URL, not any untrusted header.
+    from tests.conftest import peer_client
+    prime()
+    client = peer_client(("192.0.2.10", 54321))
+    try:
+        response = client.get("/v1/update/info", headers={"host": host})
+        assert response.status_code == 200
+        body = response.json()
+        assets = _assets(body)
+        assert set(assets) == {NAME, "ai-assistant-native-" + VERSION + ".apk"}
+        assert body["apk_sha256"] == SHA
+        assert all(a["browser_download_url"] == SELF_URL for a in assets.values())
+        assert all(a["size"] == len(PKG) for a in assets.values())
+        assert releases.download_plan()[0]["url"] == SELF_URL
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("suffix", ["/download.apk", "/site/android.apk?extra=1",
+                                    "/site/android.apk#fragment"])
+def test_fixed_manifest_alias_is_not_added_for_noncanonical_path(suffix):
+    manifest = make_manifest(url="https://ai.fenever.xyz" + suffix)
+    payload = releases._synthesize_release(manifest)
+    assert [asset["name"] for asset in payload["assets"]] == [NAME]
+    assert payload["assets"][0]["browser_download_url"] == manifest["url"]
+    assert payload["apk_sha256"] == SHA
