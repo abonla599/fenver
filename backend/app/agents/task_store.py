@@ -493,6 +493,10 @@ class _TaskStore(dict):
 task_store = _TaskStore()
 # A lossy restore cannot prove absence of references for pair editing.
 edit_dependency_restore_uncertain = False
+# Keep undecodable legacy rows out of the execution pool but in the durable
+# snapshot, so a normal write cannot discard history still needing recovery.
+_unreadable_records = {}
+_restore_write_blocked = False
 
 
 def save(task: "Task") -> "Task":
@@ -878,7 +882,12 @@ def _flush() -> None:
 
 
 def _write_unlocked() -> None:
-    payload = {"tasks": {tid: t.to_dict() for tid, t in task_store.items()}}
+    if _restore_write_blocked:
+        raise OSError("task snapshot could not be preserved")
+    if _unreadable_records.keys() & task_store.keys():
+        raise ValueError("task identity conflicts with unreadable history")
+    payload = {"tasks": {**_unreadable_records,
+                         **{tid: t.to_dict() for tid, t in task_store.items()}}}
     # 写法收编进公共函数（tmp+fsync+replace），与其余七家同源；判据见
     # tests/test_v024_foundation_contract.py。
     write_json_atomic(_default_path(), payload)
@@ -886,14 +895,18 @@ def _write_unlocked() -> None:
 
 def restore(path: str = None) -> int:
     """从盘上把任务读回来（启动时一次；测试用它等价于"重启进程"）。"""
-    global edit_dependency_restore_uncertain
+    global edit_dependency_restore_uncertain, _restore_write_blocked
     target = os.path.abspath(path or _default_path())
     with _lock:
         edit_dependency_restore_uncertain = False
+        _restore_write_blocked = False
+        _unreadable_records.clear()
         task_store.clear()
         try:
             with open(target, "r", encoding="utf-8") as f:
                 data = json.load(f)
+                if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+                    raise ValueError("invalid task snapshot structure")
         except FileNotFoundError:
             return 0
         except (ValueError, OSError) as e:
@@ -902,27 +915,30 @@ def restore(path: str = None) -> int:
             # 与 providers 那套同一形状——坏掉的东西要看得见，不能被当成空。
             backup = target + ".corrupt"
             try:
+                if os.path.lexists(backup):
+                    backup += "." + uuid.uuid4().hex
                 os.replace(target, backup)
                 print("⚠️ 任务存储读不了，已保留损坏备份")
             except OSError:
+                _restore_write_blocked = True
                 print("⚠️ 任务存储读不了且无法备份")
             return 0
-        items = (data or {}).get("tasks") or {}
+        items = data["tasks"]
         #  归属维度之前写下的条目没有 user_id。判据是"缺或不等于有"
         # 而不是 "user_id" not in record（与会话/附件回填同一口径）：手工写成 null
         # 也算没迁完，放过去会让它永远等于谁的都不像。认领给部署者主账号并打
         # legacy 标——老数据不许崩，老用户也不该开页看到一片空。
         backfilled = 0
-        for record in items.values():
-            if not isinstance(record, dict):
-                continue                     # 坏记录留给下面的逐条 try 报给人看
-            uid = record.get("user_id")
-            if not (uid.strip() if isinstance(uid, str) else ""):
-                record["user_id"] = LEGACY_OWNER
-                record["legacy"] = True
-                backfilled += 1
-        for tid, record in items.items():
+        for tid, original in items.items():
             try:
+                record = original.copy() if isinstance(original, dict) else original
+                migrated = False
+                if isinstance(record, dict):
+                    uid = record.get("user_id")
+                    if not (uid.strip() if isinstance(uid, str) else ""):
+                        record["user_id"] = LEGACY_OWNER
+                        record["legacy"] = True
+                        migrated = True
                 task = Task.from_dict(record)
                 # 文件里的键才是 id 的权威：早期条目没有 task_id 字段时，
                 # from_dict 会现造一个 uuid，内存键与对象 id 从此两个答案——
@@ -930,8 +946,10 @@ def restore(path: str = None) -> int:
                 task.task_id = tid
                 # 直接塞进父类：这里逐条写盘毫无意义，恢复完再统一一次
                 dict.__setitem__(task_store, tid, task)
+                backfilled += int(migrated)
             except Exception as e:                       # 一条坏记录不许带走其余的
                 edit_dependency_restore_uncertain = True
+                _unreadable_records[tid] = original
                 print("⚠️ 跳过一条读不懂的任务记录")
         #  ：重启前还 PENDING/RUNNING 的任务，恢复即标注"被重启打断"，
         # 并把标注写回一次盘——不然内存里标了、盘上还是 RUNNING，下次重启
