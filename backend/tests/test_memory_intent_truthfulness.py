@@ -201,3 +201,49 @@ def test_save_only_optout_preserves_read_and_refuses_write():
     assert MEMORY in enriched[0]["content"] and PREFERENCE in enriched[0]["content"]
     pipe.save_interaction(query)
     assert [event[0] for event in calls] == ["memory", "preference"]
+
+
+@pytest.mark.parametrize("persona", [True, False])
+def test_context_injection_preserves_raw_request_for_reuse(persona):
+    calls = []
+    pipe = _pipeline(calls)
+    first = "讲讲向量数据库"
+    original = _messages(first)
+    if not persona:
+        original.pop(0)
+    snapshot = deepcopy(original)
+    result, ids = pipe.inject_context(original, first)
+    assert ids == ["synthetic-memory-id"]
+    assert MEMORY in result[0]["content"]
+    assert original == snapshot
+    assert result is not original
+    assert result[0] is not original[0]
+
+
+def test_context_retry_does_not_duplicate_anchors_or_accumulate_personalization():
+    pipe = _pipeline([])
+    original = _messages("讲讲向量数据库")
+    first, _ = pipe.inject_context(original, original[-1]["content"])
+    snapshot = deepcopy(first)
+    second, _ = pipe.inject_context(original, original[-1]["content"])
+    assert second == snapshot
+    assert first == snapshot
+    assert second[0]["content"].count("DATE_ANCHOR") == 1
+    assert second[0]["content"].count("ENV_ANCHOR") == 1
+    assert second[0]["content"].count(MEMORY) == 1
+
+
+def test_reusing_raw_history_after_read_optout_keeps_only_explicit_context():
+    calls = []
+    pipe = _pipeline(calls)
+    raw = _messages("讲讲向量数据库")
+    first, _ = pipe.inject_context(raw, raw[-1]["content"])
+    first_snapshot = deepcopy(first)
+    query = "本轮不要读取我的长期记忆"
+    raw[-1] = {"role": "user", "content": query}
+    calls.clear()
+    result, ids = pipe.inject_context(raw, query)
+    assert calls == [] and ids == []
+    assert MEMORY not in result[0]["content"] and PREFERENCE not in result[0]["content"]
+    assert result[0]["content"].startswith(PERSONA + "\n\nDATE_ANCHOR\n\nENV_ANCHOR")
+    assert first == first_snapshot

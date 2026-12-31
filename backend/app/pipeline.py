@@ -146,6 +146,10 @@ class ChatPipeline:
         返回 (消息列表, 本次用到的记忆 id 列表)——后者用于反馈闭环，
         否则无法知道该给哪些记忆加权。
         """
+        # Context is request-local: do not attach retrieved personalization to
+        # the caller's raw history (including an explicitly supplied persona).
+        # Copy the list and message mappings, not large immutable media payloads.
+        messages = [dict(message) for message in messages]
         used_ids = []
         self._stored_context_opted_out = signals.skip_stored_context(query)
 
