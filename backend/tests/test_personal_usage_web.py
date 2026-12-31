@@ -23,8 +23,7 @@ class PersonalUsageContract(unittest.TestCase):
         func.decorator_list=[]
         observed=[]
         ledger=SimpleNamespace(FIELDS=("calls","total_tokens","unknown_usage"),
-            snapshot_for_user=lambda owner,day:observed.append((owner,day)) or [],
-            days_for_user=lambda owner: [])
+            personal_snapshot_for_user=lambda owner,day:observed.append((owner,day)) or ([], [], None))
         ns=dict(Request=Request,Response=Response,Principal=object,CurrentPrincipal=None,
             HTTPException=HTTPException,_DAY_RE=re.compile(r"^\d{4}-\d{2}-\d{2}$"),
             _today=lambda:"2026-12-31",usage=ledger,usage_readout=usage_readout,
@@ -79,6 +78,17 @@ function response(day="2026-12-31",unknown=1,count=1) {
  assert.match($("personalUsageRows").children[0].children[1].textContent,/最近一次/);
  assert.equal($("personalUsageOutcomes").textContent,"未返回明细");
  assert.equal($("personalUsageTokenDetails").textContent,"未返回明细");
+ const history = response();
+ history.daily_history=Array.from({length:7},(_,i)=>({day:`2026-12-${25+i}`,calls:0,total_tokens:0,unknown_usage:0}));
+ Object.assign(history.daily_history[6],{calls:1,total_tokens:8,unknown_usage:1});
+ p=page.refresh();pending.shift().resolve(history);await p;
+ assert.equal($("personalUsageHistory").children.length,8);
+ assert.match($("personalUsageHistory").children[7].textContent,/至少 8 Token/);
+ history.daily_history[6].total_tokens=9;
+ p=page.refresh();pending.shift().resolve(history);await p;
+ assert.equal($("personalUsageHistory").children.length,0);
+ assert.equal($("personalUsageTokens").textContent,"至少 8");
+
  let extended=response("2026-12-31",1,2);
  Object.assign(extended.rows[0],{ok:1,failed:1,prompt_tokens:12,completion_tokens:4});
  Object.assign(extended.totals,{ok:1,failed:1,prompt_tokens:12,completion_tokens:4});
@@ -103,7 +113,7 @@ function response(day="2026-12-31",unknown=1,count=1) {
  assert.deepEqual(calls.at(-1),["b",""]);
  p=page.show();const hidden=pending.shift();shown=false;page.reset();hidden.resolve(response());await p;
  assert.equal($("personalUsageTokens").textContent,"—");
- assert.equal($("personalUsageRows").children.length,0);assert.ok(aborts>=2);
+ assert.equal($("personalUsageRows").children.length,0);assert.equal($("personalUsageHistory").children.length,0);assert.ok(aborts>=2);
  shown=true;p=page.show();pending.shift().reject(Error("network"));await p;
  assert.equal($("personalUsageTokens").textContent,"—");
  assert.match($("personalUsageStatus").textContent,/无法核对/);

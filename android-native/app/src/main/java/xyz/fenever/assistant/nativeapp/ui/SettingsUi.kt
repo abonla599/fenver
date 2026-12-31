@@ -112,6 +112,7 @@ import xyz.fenever.assistant.nativeapp.ModelInfo
 import xyz.fenever.assistant.nativeapp.MessageScope
 import xyz.fenever.assistant.nativeapp.Prefs
 import xyz.fenever.assistant.nativeapp.PersonalUsageSnapshot
+import xyz.fenever.assistant.nativeapp.verifiedHistory
 import xyz.fenever.assistant.nativeapp.outcomeBreakdown
 import xyz.fenever.assistant.nativeapp.tokenBreakdown
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
@@ -1208,6 +1209,21 @@ private fun PersonalUsagePage(identity: RenewalIdentity, hostCurrent: () -> Bool
                         (if (row.unknown_usage > 0) " · ${row.unknown_usage} 次用量未知" else ""),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+    data?.verifiedHistory()?.let { history ->
+        SetGroup("所选日期及之前 6 天")
+        SetNote("仅显示已记录用量，不是扣费账单。")
+        SetCard {
+            history.forEach { row ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    Text(row.day, style = MaterialTheme.typography.bodyLarge)
+                    Text("${row.calls} 次 · " + (if (row.unknown_usage > 0) "至少 " else "") +
+                        "${row.total_tokens} Token" +
+                        (if (row.unknown_usage > 0) " · ${row.unknown_usage} 次未知" else ""),
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

@@ -55,6 +55,18 @@ class PersonalUsageTest {
         assertEquals("未能核对", full.copy(rows = listOf(full.rows.single().copy(ok = null)))
             .outcomeBreakdown().notice)
     }
+    @Test fun optionalSevenDayHistoryIsConsistentAndKeepsOldServersWorking() {
+        val base = parsePersonalUsage(json, payload(), null)
+        assertNull(base.verifiedHistory())
+        val history = (25..31).map { d -> PersonalUsageDay("2026-12-$d",
+            if (d == 31) 1L else 0L, if (d == 31) 8L else 0L, if (d == 31) 1L else 0L) }
+        val full = base.copy(daily_history=history)
+        assertEquals(history, full.verifiedHistory())
+        assertNull(full.copy(daily_history=history.drop(1)).verifiedHistory())
+        assertNull(full.copy(daily_history=history.dropLast(1)+history.last().copy(total_tokens=9)).verifiedHistory())
+        assertNull(full.copy(daily_history=history.toMutableList().apply { this[1]=this[0] }).verifiedHistory())
+        assertNull(full.copy(daily_history=history.toMutableList().apply { this[2]=this[2].copy(unknown_usage=1) }).verifiedHistory())
+    }
     @Test fun receiptMustMatchOwnerAndPrivateCache() {
         assertTrue(personalUsageReceiptMatches("a","a","no-store, private"))
         for (cache in listOf(null,"public, no-store","max-age=5, no-store","no-cache"))

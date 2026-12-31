@@ -31,6 +31,21 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
     return { first: data.totals[first], second: data.totals[second] };
   }
 
+  function verifiedHistory(data) {
+    const history = data.daily_history;
+    if (!Array.isArray(history) || history.length !== 7) return null;
+    for (let i=0; i<history.length; i++) {
+      const row = history[i];
+      if (!row || !validDay(row.day) || !fields.every(k => counter(row[k])) ||
+          row.unknown_usage > row.calls) return null;
+      const stamp = Date.parse(row.day + "T00:00:00Z");
+      if (!Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0,10) !== row.day) return null;
+      if (i && stamp - Date.parse(history[i-1].day + "T00:00:00Z") !== 86400000) return null;
+    }
+    const last = history[6];
+    return last.day === data.day && fields.every(k => last[k] === data.totals[k]) ? history : null;
+  }
+
   function normalize(data, wanted) {
     if (!data || !validDay(data.day) || (wanted && data.day !== wanted) ||
         !Array.isArray(data.days) || !Array.isArray(data.rows) || !data.totals ||
@@ -51,6 +66,7 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
     }
     return { day: data.day, days: [...new Set(data.days)].sort().reverse(), rows,
       calls: data.totals.calls, tokens: data.totals.total_tokens, unknown: data.totals.unknown_usage,
+      history: verifiedHistory(data),
       outcomes: detailPair(data, "ok", "failed", true),
       tokenDetails: detailPair(data, "prompt_tokens", "completion_tokens") };
   }
@@ -78,6 +94,7 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
       $(id).textContent = "—";
     }
     $("personalUsageRows").replaceChildren();
+    if ($("personalUsageHistory")) $("personalUsageHistory").replaceChildren();
     $("personalUsageStatus").textContent = status;
   }
 
@@ -120,6 +137,24 @@ function createPersonalUsagePage({ $, API, scope, visible }) {
     $("personalUsageStatus").textContent = data.day + " · " +
       (data.unknown ? "部分服务商未返回用量，Token 为已知下限。" :
         (data.calls ? "用量来自服务商已回传统计。" : "该日没有记录到模型调用。"));
+    const historyBox = $("personalUsageHistory");
+    if (historyBox) {
+      historyBox.replaceChildren();
+      if (data.history) {
+        const title = document.createElement("p");
+        title.className = "pane-note";
+        title.textContent = "所选日期及之前 6 天 · 已记录用量（非账单）";
+        historyBox.append(title);
+        for (const row of data.history) {
+          const line = document.createElement("p");
+          line.className = "pane-note";
+          line.textContent = row.day + " · " + row.calls + " 次 · " +
+            (row.unknown_usage ? "至少 " : "") + row.total_tokens + " Token" +
+            (row.unknown_usage ? " · " + row.unknown_usage + " 次未知" : "");
+          historyBox.append(line);
+        }
+      }
+    }
     days = data.days;
     if (selected && !days.includes(selected)) days = [selected, ...days];
     setOptions();

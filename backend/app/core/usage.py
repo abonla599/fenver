@@ -14,7 +14,7 @@ total_tokens`，外加 `completion_tokens_details.reasoning_tokens` 与
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 from app.core.atomic_write import write_json_atomic
 from app.core.paths import data_root
@@ -153,6 +153,30 @@ def days_for_user(user_id: str) -> list:
     """这个人有哪几天留了账——只含他自己的天，给日期选择器用，不替别人报户口。"""
     with _lock:
         return sorted(day for day, per_user in _days.items() if user_id in per_user)
+
+
+def daily_history_for_user(user_id: str, end_day: str):
+    """Seven calendar days of recorded counters, not a bill or a usage estimate."""
+    try:
+        end = date.fromisoformat(end_day)
+        calendar = [(end - timedelta(days=n)).isoformat() for n in range(6, -1, -1)]
+    except (ValueError, OverflowError, TypeError):
+        return None
+    with _lock:
+        fields = ("calls", "total_tokens", "unknown_usage")
+        history = []
+        for day in calendar:
+            rows = _days.get(day, {}).get(user_id, {}).values()
+            totals = {field: sum(row.get(field, 0) for row in rows) for field in fields}
+            history.append({"day": day, **totals})
+        return history
+
+
+def personal_snapshot_for_user(user_id: str, day: str):
+    """Keep the selected counters, available dates and week on one snapshot."""
+    with _lock:
+        return (snapshot_for_user(user_id, day), days_for_user(user_id),
+                daily_history_for_user(user_id, day))
 
 
 restore()

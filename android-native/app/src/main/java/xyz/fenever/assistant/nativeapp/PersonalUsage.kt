@@ -17,9 +17,13 @@ import kotlinx.serialization.json.Json
     val ok: Long? = null, val failed: Long? = null,
     val prompt_tokens: Long? = null, val completion_tokens: Long? = null,
 )
+@Serializable internal data class PersonalUsageDay(
+    val day: String, val calls: Long, val total_tokens: Long, val unknown_usage: Long,
+)
 @Serializable internal data class PersonalUsageSnapshot(
     val day: String, val days: List<String>, val rows: List<PersonalUsageRow>,
     val totals: PersonalUsageTotals,
+    val daily_history: List<PersonalUsageDay>? = null,
 )
 
 internal data class PersonalUsageDetails(val first: Long? = null, val second: Long? = null,
@@ -64,6 +68,27 @@ internal fun PersonalUsageSnapshot.tokenBreakdown(): PersonalUsageDetails =
         rows.map { UsagePair(it.prompt_tokens, it.completion_tokens, it.calls) })
 
 private val usageDay = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+/** Optional server-authored seven-day history; reject inconsistent dates or totals. */
+internal fun PersonalUsageSnapshot.verifiedHistory(): List<PersonalUsageDay>? {
+    val history = daily_history ?: return null
+    if (history.size != 7) return null
+    val parser = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.ROOT).apply {
+        isLenient = false
+        timeZone = java.util.TimeZone.getTimeZone("UTC")
+    }
+    var previous: Long? = null
+    for (row in history) {
+        if (!usageDay.matches(row.day) || row.calls !in 0L..9_007_199_254_740_991L ||
+            row.total_tokens !in 0L..9_007_199_254_740_991L || row.unknown_usage !in 0L..row.calls) return null
+        val date = runCatching { parser.parse(row.day) }.getOrNull() ?: return null
+        if (parser.format(date) != row.day || previous?.let { date.time - it != 86_400_000L } == true) return null
+        previous = date.time
+    }
+    val last = history.last()
+    return history.takeIf { last.day == day && last.calls == totals.calls &&
+        last.total_tokens == totals.total_tokens && last.unknown_usage == totals.unknown_usage }
+}
 
 internal fun parsePersonalUsage(json: Json, text: String, day: String?): PersonalUsageSnapshot {
     val value = json.decodeFromString<PersonalUsageSnapshot>(text)

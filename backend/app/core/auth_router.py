@@ -1342,13 +1342,14 @@ def my_usage(request: Request, response: Response, day: str = None,
     if day is not None and not _DAY_RE.match(day.strip()):
         raise HTTPException(status_code=400, detail="day 要写成 YYYY-MM-DD")
     target = day.strip() if day else _today()
+    selected_rows, dates, daily_history = usage.personal_snapshot_for_user(principal.user_id, target)
     rows, totals = usage_readout.personal_rows_and_totals(
-        usage.snapshot_for_user(principal.user_id, target),
+        selected_rows,
         provider_name=_my_provider_name,
         fields=usage.FIELDS,
     )
-    return {"day": target, "days": usage.days_for_user(principal.user_id),
-            "rows": rows, "totals": totals,
+    return {"day": target, "days": dates,
+            "rows": rows, "totals": totals, "daily_history": daily_history,
             "note": "token 数一律取上游回传的 usage；tokens_are_floor 为真的行是下限，"
                     "不是 0。paid_by 是该日该模型最近一次记录的服务归属，不能用来分摊整日用量。"
                     "这里没有钱：价格估算随 R4b 才接入。"}

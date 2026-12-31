@@ -298,3 +298,18 @@ def test_personal_usage_expected_owner_receipt_and_no_store(enforced, client, mo
     assert legacy.headers["Cache-Control"] == "no-store"
     assert "X-Fenver-Usage-Owner" not in legacy.headers
     assert set(legacy.json()) == set(success.json())
+
+
+def test_personal_week_is_owner_bound_and_ends_on_selected_day(enforced, client):
+    ha = enforced("周用量合成甲")
+    hb = enforced("周用量合成乙")
+    ua, ub = _uid(client, ha), _uid(client, hb)
+    _record(ua, day="2026-12-29", total_tokens=8)
+    _record(ua, day="2027-01-01", total_tokens=3)
+    _record(ub, day="2027-01-01", total_tokens=987654)
+    body = client.get("/v1/me/usage", params={"day":"2027-01-01"}, headers=ha).json()
+    history = body["daily_history"]
+    assert len(history) == 7 and history[0]["day"] == "2026-12-26"
+    assert history[3] == {"day":"2026-12-29", "calls":1, "total_tokens":8, "unknown_usage":0}
+    assert history[-1] == {"day":"2027-01-01", "calls":1, "total_tokens":3, "unknown_usage":0}
+    assert history[-1]["total_tokens"] == body["totals"]["total_tokens"]
