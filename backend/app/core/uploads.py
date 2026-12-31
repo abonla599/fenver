@@ -332,12 +332,60 @@ def _docx_document_xml(blob: bytes) -> bytes:
     return xml
 
 
-def _docx_text(blob: bytes) -> str:
-    """提取 .docx 正文，只用标准库。
+def _docx_paragraph_text(para: ET.Element) -> str:
+    parts = []
+    for node in para.iter():
+        if node.tag == DOCX_NS + "t":
+            parts.append(node.text or "")
+        elif node.tag == DOCX_NS + "tab":
+            parts.append("\t")
+        elif node.tag == DOCX_NS + "br":
+            parts.append("\n")
+    return "".join(parts)
 
-    不引 python-docx：冻结版 EXE 少一个隐藏导入点（这类依赖在打包后"本地能跑、
-    线上炸"是本项目反复踩过的），而且这里只要文字，zip 里的 word/document.xml
-    顺着 w:p 走一遍就够——表格单元格本身也是 w:p，所以表里的内容一起读到。
+
+def _docx_paragraph_lines(element: ET.Element) -> list[str]:
+    return [text for para in element.iter(DOCX_NS + "p")
+            if (text := _docx_paragraph_text(para)).strip()]
+
+
+def _docx_simple_table_rows(table: ET.Element) -> list[list[str]] | None:
+    """Preserve only rectangular, directly represented cell layouts.
+
+    Merges, omitted grid positions, nested tables, and wrapper structures need
+    richer layout semantics; don't guess coordinates from their physical cells.
+    """
+    w = DOCX_NS
+    if any(child.tag not in {w + "tblPr", w + "tblGrid", w + "tr"} for child in table):
+        return None
+    unsupported = {w + name for name in ("gridSpan", "vMerge", "hMerge", "gridBefore", "gridAfter")}
+    if any(node.tag in unsupported for node in table.iter()):
+        return None
+    rows = []
+    for row in table.findall(w + "tr"):
+        if any(child.tag not in {w + "trPr", w + "tc"} for child in row):
+            return None
+        cells = []
+        for cell in row.findall(w + "tc"):
+            if any(child.tag not in {w + "tcPr", w + "p"} for child in cell):
+                return None
+            paragraphs = cell.findall(w + "p")
+            if any(sum(1 for _ in para.iter(w + "p")) != 1 for para in paragraphs):
+                return None
+            cells.append("\n".join(_docx_paragraph_text(para) for para in paragraphs))
+        if not cells or (rows and len(cells) != len(rows[0])):
+            return None
+        rows.append(cells)
+    return rows
+
+
+def _docx_text(blob: bytes) -> str:
+    """Extract ordered paragraphs and unambiguous table rows, using stdlib only.
+
+    Preserve blank cells and paragraph boundaries with one JSON array per row.
+    Complex tables retain the previous paragraph extraction with an explicit
+    limitation, rather than implying an incorrect relationship between cells.
+    No new parser dependency, format limit or permission changes.
     """
     xml = _docx_document_xml(blob)
     if DOCX_FORBIDDEN.search(xml):
@@ -348,21 +396,28 @@ def _docx_text(blob: bytes) -> str:
         raise UploadError(f".docx 正文无法解析：{e}") from e
 
     lines = []
-    for para in root.iter(DOCX_NS + "p"):
-        parts = []
-        for node in para.iter():
-            tag = node.tag
-            if tag == DOCX_NS + "t":
-                parts.append(node.text or "")
-            elif tag == DOCX_NS + "tab":
-                parts.append("\t")
-            elif tag == DOCX_NS + "br":
-                parts.append("\n")
-        text = "".join(parts)
-        if text.strip():
-            lines.append(text)
+    # Iterative traversal keeps source order without recursion through wrappers.
+    pending = [iter((root,))]
+    while pending:
+        node = next(pending[-1], None)
+        if node is None:
+            pending.pop()
+            continue
+        if node.tag == DOCX_NS + "tbl":
+            rows = _docx_simple_table_rows(node)
+            if rows is None:
+                text = _docx_paragraph_lines(node)
+                if text:
+                    lines.extend(["〔复杂表格：按段落提取，单元格关系未保留〕", *text])
+            elif any(cell.strip() for row in rows for cell in row):
+                lines.append("〔表格：每行按原单元格顺序〕")
+                lines.extend(json.dumps(row, ensure_ascii=False) for row in rows)
+                lines.append("〔表格结束〕")
+        elif node.tag == DOCX_NS + "p":
+            lines.extend(_docx_paragraph_lines(node))
+        else:
+            pending.append(iter(node))
     return "\n".join(lines)
-
 
 DOC_EXTRACTORS = {".pdf": _pdf_text, ".docx": _docx_text}
 
