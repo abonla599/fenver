@@ -265,7 +265,7 @@ def _synthesize_release(manifest: dict) -> dict:
     只有为真才拦，所以我们**不放**这两格。
     """
     version = normalize_version(manifest["version"])
-    return {
+    payload = {
         "tag_name": "v" + version,
         "assets": [{
             "name": manifest["apk_name"],
@@ -277,6 +277,14 @@ def _synthesize_release(manifest: dict) -> dict:
         # M-7：清单签名原样透传给壳；旧壳忽略这一格，新壳拿它验"清单没被改"。
         "apk_signature": str(manifest.get("signature") or ""),
     }
+    # The verified manifest's exact official fixed URL needs no request-derived
+    # origin. Keep the legacy name even when a reverse proxy has normalized the
+    # client peer, without trusting additional peers or changing any URL.
+    fixed = manifest["url"]
+    origin = fixed[:-len(SELF_APK_PATH)] if fixed.endswith(SELF_APK_PATH) else ""
+    if fixed == self_hosted_apk_url(origin):
+        alias_legacy_asset_to_self_host(payload, origin, "")
+    return payload
 
 
 def _point_self_hosted_assets(manifest: dict, origin: str) -> int:

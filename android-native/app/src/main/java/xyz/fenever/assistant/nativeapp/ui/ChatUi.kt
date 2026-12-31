@@ -514,21 +514,21 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     // 语音模式使用独立按住说话控件，不依赖键盘状态的隐式手势。
     var voiceMode by remember { mutableStateOf(false) }
     // 识别服务拒绝录音时使用其实际包名与应用名提示权限入口，区别服务和本应用权限。
-    var voiceServicePkg by remember { mutableStateOf<String?>(null) }
-    var voiceServiceLabel by remember { mutableStateOf<String?>(null) }
-    var voiceHintOn by remember { mutableStateOf(false) }
-    // 引擎错误码 11/SERVER_TERMINATED 表示服务连接异常；连续失败计数触发候选切换，允许手动选择识别引擎。
-    var enginePickerOpen by remember { mutableStateOf(false) }
+    var voiceServicePkg by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf<String?>(null) }
+    var voiceServiceLabel by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf<String?>(null) }
+    // Engine diagnostics are an explicit settings action, never a persistent composer control.
+    var enginePickerOpen by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf(false) }
+    var voiceAdvancedOpen by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf(false) }
     var engineDeadStreak by remember { mutableStateOf(0) }
-    // 识别候选通过 IO effect 查询 PackageManager，避免主线程同步 Binder 查询；null 表示尚未完成。
-    var engineCands by remember { mutableStateOf<List<SpeechServiceInfo>?>(null) }
-    LaunchedEffect(enginePickerOpen) {
-        if (!enginePickerOpen) return@LaunchedEffect
+    // Enumerate only after the user expands advanced settings, away from composition.
+    var engineCands by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf<List<SpeechServiceInfo>?>(null) }
+    LaunchedEffect(enginePickerOpen, voiceAdvancedOpen, navigationStore, sessionId, sessionEpoch) {
+        if (!enginePickerOpen || !voiceAdvancedOpen) return@LaunchedEffect
         engineCands = withContext(Dispatchers.IO) { speechServiceCandidates(ctx) }
     }
-    // 语音诊断依次呈现服务、引擎、麦克风授权及最后一次失败；null 表示尚未测量。
-    var voiceCheckOpen by remember { mutableStateOf(false) }
-    var voiceCheck by remember { mutableStateOf<VoiceCheckup?>(null) }
+    // Voice diagnostics are scoped to the same chat/identity as the recorder.
+    var voiceCheckOpen by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf(false) }
+    var voiceCheck by remember(navigationStore, sessionId, sessionEpoch) { mutableStateOf<VoiceCheckup?>(null) }
     val listState = rememberLazyListState()
     var readingAboveIdleTail by remember(sessionId, sessionEpoch) { mutableStateOf<Long?>(null) }
     val inputFocus = remember { FocusRequester() }
@@ -2832,7 +2832,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     voice.onFinal = { t ->
         val lease = takePress()
         if (lease != null) {
-            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0; sendRecognized(t, lease)
+            voiceServicePkg = null; voiceServiceLabel = null; engineDeadStreak = 0; sendRecognized(t, lease)
         }
     }
     voice.onDeferredFinal = { t, error ->
@@ -2840,7 +2840,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             val retained = retainVoiceTranscript(input.text, t)
             if (retained != input.text) input = TextFieldValue(retained, selection = TextRange(retained.length))
             voiceMode = false // Show the editable draft without forcing the keyboard open.
-            voiceHintOn = false; voiceServicePkg = null; engineDeadStreak = 0
+            voiceServicePkg = null; voiceServiceLabel = null; engineDeadStreak = 0
             setStatus(error?.let { "$it；已保留文字，请确认后发送" } ?: "已保留识别文字，请确认后发送",
                 error != null)
         }
@@ -2849,12 +2849,9 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     voice.onMicServiceDenied = denied@{
         if (takePress() == null) return@denied
         val cands = speechServiceCandidates(ctx)
-        voiceServicePkg = speechServicePackage(ctx) ?: cands.firstOrNull()?.pkg
+        voiceServicePkg = voice.engine?.packageName ?: speechServicePackage(ctx) ?: cands.firstOrNull()?.pkg
         voiceServiceLabel = cands.firstOrNull { it.pkg == voiceServicePkg }?.label
-        voiceHintOn = true
-        val who = if (voiceServiceLabel != null) "「$voiceServiceLabel」" else "语音服务"
-        setStatus("不肯录音的是" + who + "那个App自己（不是本助手），先打字聊；" +
-            "打开「语音帮助」检查权限，或试系统语音输入")
+        setStatus("系统语音服务没能录音（不是本助手拒绝）；再试一次，或先打字聊。")
     }
     // 引擎连接失败时展示候选切换入口，多次连续失败可轮换候选；权限问题与引擎异常分别处理。
     // Keep the selected engine in screen state, not a frozen startup snapshot.
@@ -2872,36 +2869,35 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         voice.engine = selectedVoiceEngine
         pressSlot.consume()
         voice.destroy()   // 拆掉旧 binder：下次长按重绑新引擎
+        voiceServicePkg = null; voiceServiceLabel = null
         engineDeadStreak = 0
     }
-    voice.onEngineDead = dead@{ code ->
+    voice.onEngineDead = dead@{ _ ->
         if (takePress() == null) return@dead
         val cands = speechServiceCandidates(ctx)
         val curPkg = voice.engine?.packageName ?: speechServicePackage(ctx)
         voiceServicePkg = curPkg
         voiceServiceLabel = cands.firstOrNull { it.pkg == curPkg }?.label
-        voiceHintOn = true
         engineDeadStreak++
-        val who = if (voiceServiceLabel != null) "「$voiceServiceLabel」" else "这个语音引擎"
         val manual = Prefs.voiceEngineCls.isNotEmpty()
         if (!manual && cands.size > 1 && engineDeadStreak >= 2) {
             val i = cands.indexOfFirst { it.pkg == curPkg }
             val nxt = cands[((i + 1) + cands.size) % cands.size]
             applyEngine(nxt)
-            setStatus(who + "连不上它自己的服务器（$code），已自动切到「${nxt.label}」，再按住说一句试试")
+            setStatus("已自动切到「${nxt.label}」，再按住说一句试试")
         } else {
-            setStatus(who + "连不上它自己的服务器（$code），请重试，或打开「语音帮助」")
+            setStatus("语音暂时不可用，再按住试一次；仍失败可到设置中检查。", true)
         }
     }
     val launchSystemVoice = key(navigationStore) {
         rememberSystemVoiceFallback(
             onText = { t ->
                 val lease = systemVoiceSlot.consume()
-                if (lease != null && voiceCurrent(lease.origin)) { voiceHintOn = false; sendRecognized(t, lease) }
+                if (lease != null && voiceCurrent(lease.origin)) sendRecognized(t, lease)
             },
             onFail = { m ->
                 val lease = systemVoiceSlot.consume()
-                if (lease != null && voiceCurrent(lease.origin)) setStatus(m)
+                if (lease != null && voiceCurrent(lease.origin)) setStatus(m, true)
             })
     }
     fun trySystemVoice() {
@@ -4214,13 +4210,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                         },
                         voiceArmed = voiceArmed,
                         voiceLive = voice.listening,
-                        voiceHintOn = voiceHintOn,
-                        onPickEngine = { if (voiceCurrent(voiceOrigin)) enginePickerOpen = true },
                         voiceTick = voiceGestureTick,
                     )
                     // 识别引擎选择提供候选、系统默认及系统语音设置入口。
                     if (enginePickerOpen) {
-                        // 候选由 IO effect 查询，组合只读结果并提示加载状态。
+                        // Reuse FEI-45's exact component selector; advanced choices stay out of chat.
                         val cands = engineCands ?: emptyList()
                         fun isSelectedEngine(info: SpeechServiceInfo) =
                             voiceEngineCandidateSelected(
@@ -4231,40 +4225,17 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 color = MaterialTheme.colorScheme.surface,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)) {
                                 Column(Modifier.padding(vertical = 14.dp)) {
-                                    Text("语音帮助", fontSize = 16.sp,
+                                    Text("语音输入", fontSize = 16.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp))
-                                    Text("选一个语音识别引擎，或尝试系统语音输入。",
+                                    Text("按住说话，松手识别。没听清就按住再试一次。",
                                         fontSize = 12.sp, color = text3Color(),
                                         modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp))
                                     Column(Modifier.heightIn(max = 320.dp)
                                         .verticalScroll(rememberScrollState())) {
-                                        Text("换个语音引擎", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-                                        EngineRow("跟随系统默认", selectedVoiceEngine == null) {
-                                            applyEngine(null); enginePickerOpen = false
-                                            setStatus("已切回系统默认引擎，按住说一句试试")
+                                        EngineRow("返回聊天重试") {
+                                            if (voiceCurrent(voiceOrigin)) enginePickerOpen = false
                                         }
-                                        if (engineCands == null)
-                                            Text("正在查找可用引擎…",
-                                                fontSize = 12.sp, color = text3Color(),
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-                                        if (cands.isNotEmpty()) cands.forEach { info ->
-                                            EngineRow(info.label, isSelectedEngine(info)) {
-                                                applyEngine(info); enginePickerOpen = false
-                                                setStatus("已切到「${info.label}」，按住说一句试试")
-                                            }
-                                        }
-                                        if (engineCands != null && cands.isEmpty())
-                                            Text("未找到可列出的语音引擎，可在系统应用管理中检查语音服务是否启用。",
-                                                fontSize = 12.sp, color = text3Color(),
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
-                                        else if (engineCands != null && selectedVoiceEngine != null &&
-                                            cands.none { isSelectedEngine(it) })
-                                            Text("当前引擎未出现在候选中，可重新选择或切回系统默认。",
-                                                fontSize = 12.sp, color = text3Color(),
-                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
                                         EngineRow("用系统语音输入") {
                                             if (voiceCurrent(voiceOrigin)) {
                                                 enginePickerOpen = false
@@ -4272,35 +4243,75 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                 trySystemVoice()
                                             }
                                         }
-                                        EngineRow(if (voiceServiceLabel != null)
-                                            "检查「$voiceServiceLabel」麦克风权限" else "检查语音服务权限") {
-                                            if (voiceCurrent(voiceOrigin)) {
-                                                enginePickerOpen = false
-                                                val pkg = voiceServicePkg
-                                                if (pkg == null) {
-                                                    setStatus("请在系统应用管理中检查语音服务权限。")
-                                                } else runCatching {
-                                                    ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
-                                                        .setData(Uri.fromParts("package", pkg, null))
-                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                                }.onFailure { setStatus("无法打开权限设置，请在系统设置中检查。") }
-                                            }
+                                        EngineRow(if (voiceAdvancedOpen) "收起高级选项" else "高级选项") {
+                                            if (voiceCurrent(voiceOrigin)) voiceAdvancedOpen = !voiceAdvancedOpen
                                         }
-                                        EngineRow("语音与麦克风检测") {
-                                            if (voiceCurrent(voiceOrigin)) {
-                                                enginePickerOpen = false
-                                                voiceCheck = null
-                                                voiceCheckOpen = true
+                                        if (voiceAdvancedOpen) {
+                                            Text("换个语音引擎", fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                            Text("选一个语音识别引擎，或跟随系统默认。",
+                                                fontSize = 12.sp, color = text3Color(),
+                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp))
+                                            EngineRow("跟随系统默认", selectedVoiceEngine == null) {
+                                                if (voiceCurrent(voiceOrigin)) {
+                                                    applyEngine(null); enginePickerOpen = false
+                                                    setStatus("已切回系统默认，按住说一句试试")
+                                                }
                                             }
-                                        }
-                                        EngineRow("打开系统语音设置") {
-                                            enginePickerOpen = false
-                                            runCatching {
-                                                ctx.startActivity(
-                                                    Intent("android.settings.VOICE_INPUT_SETTINGS")
-                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                                            }.onFailure {
-                                                setStatus("这台手机没有系统语音设置页，去「设置 → 应用管理」里找语音服务")
+                                            if (engineCands == null)
+                                                Text("正在查找可用引擎…",
+                                                    fontSize = 12.sp, color = text3Color(),
+                                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                            if (cands.isNotEmpty()) cands.forEach { info ->
+                                                EngineRow(info.label, isSelectedEngine(info)) {
+                                                    if (voiceCurrent(voiceOrigin)) {
+                                                        applyEngine(info); enginePickerOpen = false
+                                                        setStatus("已切到「${info.label}」，按住说一句试试")
+                                                    }
+                                                }
+                                            }
+                                            if (engineCands != null && cands.isEmpty())
+                                                Text("未找到可列出的语音引擎，可在系统应用管理中检查语音服务是否启用。",
+                                                    fontSize = 12.sp, color = text3Color(),
+                                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                            else if (engineCands != null && selectedVoiceEngine != null &&
+                                                cands.none { isSelectedEngine(it) })
+                                                Text("当前引擎未出现在候选中，可重新选择或切回系统默认。",
+                                                    fontSize = 12.sp, color = text3Color(),
+                                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp))
+                                            EngineRow(if (voiceServiceLabel != null)
+                                                "检查「$voiceServiceLabel」麦克风权限" else "检查语音服务权限") {
+                                                if (voiceCurrent(voiceOrigin)) {
+                                                    enginePickerOpen = false
+                                                    val pkg = selectedVoiceEngine?.packageName ?: voiceServicePkg
+                                                    if (pkg == null) {
+                                                        setStatus("请在系统应用管理中检查语音服务权限。")
+                                                    } else runCatching {
+                                                        ctx.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                                                            .setData(Uri.fromParts("package", pkg, null))
+                                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                                    }.onFailure { setStatus("无法打开权限设置，请在系统设置中检查。") }
+                                                }
+                                            }
+                                            EngineRow("语音与麦克风检测") {
+                                                if (voiceCurrent(voiceOrigin)) {
+                                                    enginePickerOpen = false
+                                                    voiceCheck = null
+                                                    voiceCheckOpen = true
+                                                }
+                                            }
+                                            EngineRow("打开系统语音设置") {
+                                                if (voiceCurrent(voiceOrigin)) {
+                                                    enginePickerOpen = false
+                                                    runCatching {
+                                                        ctx.startActivity(
+                                                            Intent("android.settings.VOICE_INPUT_SETTINGS")
+                                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                                                    }.onFailure {
+                                                        setStatus("这台手机没有系统语音设置页，去「设置 → 应用管理」里找语音服务")
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -4609,9 +4620,19 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     onRefreshAccountAvatar = ::refreshAccountAvatar,
                     onOpenPage = { destination ->
                         if (settingsRoute === displayedRoute && avatarController.editor == null && drawerCurrent()) {
-                            if (destination == "automations") scheduledTarget = null
-                            setSettingsPage(if (destination == null) settingsBackDestination(displayedRoute.page)
-                                else settingsDestination(displayedRoute.page, destination))
+                            if (destination == "voice-input") {
+                                if (voiceCurrent(voiceOrigin) && !voice.listening && !voice.finalizing) {
+                                    setSettingsPage(null)
+                                    closeDrawer()
+                                    voiceAdvancedOpen = false
+                                    engineCands = null
+                                    enginePickerOpen = true
+                                }
+                            } else {
+                                if (destination == "automations") scheduledTarget = null
+                                setSettingsPage(if (destination == null) settingsBackDestination(displayedRoute.page)
+                                    else settingsDestination(displayedRoute.page, destination))
+                            }
                         }
                     },
                     onRequireAuth = { mode ->
@@ -4914,8 +4935,6 @@ private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFie
                       imeProgress: () -> Float,
                       onComposerFocus: (Boolean) -> Unit,
                       voiceArmed: Boolean, voiceLive: Boolean,
-                      voiceHintOn: Boolean,
-                      onPickEngine: () -> Unit,
                       voiceTick: Int) {
     val scheme = MaterialTheme.colorScheme
     // InputCard fills the viewport minus the composer's two 12dp outside margins.
@@ -5119,13 +5138,6 @@ private fun InputCard(input: TextFieldValue, editorLease: Any, onInput: (TextFie
                     Spacer(Modifier.width(8.dp))
                     Text("补全", modifier = Modifier.clearAndSetSemantics {}, color = scheme.primary,
                         style = MaterialTheme.typography.labelMedium)
-                }
-            }
-            // 语音异常时显示帮助入口，由帮助面板处理权限与引擎选择。
-            if (voiceHintOn) {
-                Row(Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.End) {
-                    ActionPill(onClick = onPickEngine, text = "语音帮助", filled = false)
                 }
             }
             // 状态提示定时收起。生成进度由助手消息呈现，输入卡仅显示可操作提示及错误。
