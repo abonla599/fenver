@@ -283,7 +283,7 @@ class UploadError(Exception):
 
 
 def _pdf_text(blob: bytes) -> str:
-    """提取 PDF 全文。fitz 延迟导入：缺少该组件时只让本次上传失败，不拖垮模块。"""
+    """提取 PDF 文本层，保留物理页序；不将空页或图像内容当成已识别文字。"""
     try:
         import fitz
     except ImportError as e:
@@ -295,7 +295,18 @@ def _pdf_text(blob: bytes) -> str:
     try:
         if doc.needs_pass:
             raise UploadError("该 PDF 已加密，无法提取文本")
-        return "\n".join(page.get_text() for page in doc)
+        # PDF 自定义页码和印刷页码可能不同；引用统一使用文件内的实际顺序。
+        # 保留部分无文本页面的位置，同时使完全不可读的扫描文档继续走原有 OCR 提示。
+        lines = ["〔PDF：仅提取可读文本层，页码为文件实际页序；不含图片文字或版式〕"]
+        has_text = False
+        for number, page in enumerate(doc, 1):
+            text = page.get_text()
+            if text.strip():
+                has_text = True
+                lines.extend((f"〔PDF 第 {number} 页〕", text.rstrip("\r\n")))
+            else:
+                lines.append(f"〔PDF 第 {number} 页：未提取到文字〕")
+        return "\n".join(lines) if has_text else ""
     finally:
         doc.close()
 
