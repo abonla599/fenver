@@ -58,7 +58,7 @@ TEXT_EXTS = {".txt", ".md", ".markdown", ".py", ".js", ".ts", ".json", ".yaml", 
              ".csv", ".tsv", ".log", ".ini", ".cfg", ".html", ".css", ".c", ".h",
              ".cpp", ".java", ".go", ".rs", ".sh", ".bat", ".ps1", ".sql", ".xml"}
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}
-DOC_EXTS = {".pdf", ".docx", ".pptx"}
+DOC_EXTS = {".pdf", ".docx", ".pptx", ".xlsx"}
 # 能拼进落盘文件名的扩展名全集：detect_kind 认下的三类，一个不多。
 # save() 落盘前把 splitext 的结果对着它筛一遍——白名单而不是"看着不像有分隔符"，
 # 因为 splitext 的输出形状由客户端给的文件名决定，黑名单永远少一条。
@@ -67,6 +67,7 @@ DOC_MIMES = {
     ".pdf": "application/pdf",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 
 # 文件头签名 -> 规范 MIME，避免伪造扩展名或 Content-Type
@@ -428,7 +429,15 @@ def _pptx_text(blob: bytes) -> str:
         raise UploadError(str(error)) from None
 
 
-DOC_EXTRACTORS = {".pdf": _pdf_text, ".docx": _docx_text, ".pptx": _pptx_text}
+def _xlsx_text(blob: bytes) -> str:
+    from app.core.xlsx_text import SpreadsheetError, extract_spreadsheet_text
+    try:
+        return extract_spreadsheet_text(blob)
+    except SpreadsheetError as exc:
+        raise UploadError(str(exc)) from None
+
+
+DOC_EXTRACTORS = {".pdf": _pdf_text, ".docx": _docx_text, ".pptx": _pptx_text, ".xlsx": _xlsx_text}
 
 
 def detect_kind(filename: str, blob: bytes):
