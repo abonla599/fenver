@@ -2828,7 +2828,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         val cands = speechServiceCandidates(ctx)
         voiceServicePkg = voice.engine?.packageName ?: speechServicePackage(ctx) ?: cands.firstOrNull()?.pkg
         voiceServiceLabel = cands.firstOrNull { it.pkg == voiceServicePkg }?.label
-        setStatus("系统语音服务没能录音（不是本助手拒绝）；再试一次，或先打字聊。", true)
+        setStatus("系统语音服务没能录音（不是本助手拒绝）；再试一次，或先打字聊。")
     }
     // 引擎连接失败时展示候选切换入口，多次连续失败可轮换候选；权限问题与引擎异常分别处理。
     // Keep the selected engine in screen state, not a frozen startup snapshot.
