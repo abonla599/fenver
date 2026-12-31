@@ -7,7 +7,7 @@
    并拆掉旧 binder；普通错码的报错路径不许被牵连；
 ② 识别器要能按 ComponentName(pkg, cls) 直绑指定引擎，选择持久化到 Prefs，
    冷启动装回；连续两次引擎死且机器上不止一个候选时自动轮换；
-③ 输入栏修复行第一位必须是「换个语音引擎」（FlowRow 摊开），弹窗列全部候选
+③ 普通输入栏无常驻语音帮助按钮；设置入口默认仅重试与系统语音，展开高级选项后列全部候选
    + 跟随系统默认 + 系统语音设置直达；备用通路失败文案不许再喊"去开麦克风"；
 ④ 第 4/5 轮的门控（长按让键盘、粘贴空壳、点名开麦、不自动弹系统语音）不许回退。
 """
@@ -88,14 +88,16 @@ def test_round45_gates_do_not_regress():
     assert "PopupTextToolbar" in CHAT and "NoopTextToolbar" not in CHAT, \
         "长按必出菜单（第 11 轮口径）：第 15 轮起是系统 PopupMenu 壳，空壳不许复活"
     assert re.search(r"enabled = \{[^}]*voiceMode \|\| \(input\.text\.isEmpty\(\) && !keyboardUp\)", CHAT)
-    assert "voiceHintOn" in CHAT
-    hint = CHAT.split("if (voiceHintOn) {", 1)[1].split("//", 1)[0]
-    assert hint.count("ActionPill(") == 1 and 'text = "语音帮助"' in hint
+    assert "voiceHintOn" not in CHAT and "onPickEngine" not in CHAT
+    assert 'text = "语音帮助"' not in CHAT
     assert 'EngineRow("用系统语音输入")' in CHAT and 'EngineRow("语音与麦克风检测")' in CHAT
-
+    settings = _read(UI / "ui" / "SettingsUi.kt")
+    assert 'SetRow(FenverIcon.Mic, "语音输入")' in settings
+    assert 'if (accountCurrent()) onOpenPage("voice-input")' in settings
+    assert 'if (destination == "voice-input")' in CHAT
 
 def test_picker_marks_current_component_not_just_service_package():
-    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split('EngineRow("用系统语音输入")', 1)[0]
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split("// 语音诊断依次显示", 1)[0]
     assert 'EngineRow("跟随系统默认", selectedVoiceEngine == null)' in picker
     assert "voiceEngineCandidateSelected(" in picker
     assert "selectedVoiceEngine?.packageName, selectedVoiceEngine?.className" in picker
@@ -105,9 +107,47 @@ def test_picker_marks_current_component_not_just_service_package():
 
 
 def test_picker_describes_missing_candidate_without_changing_engine():
-    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split('EngineRow("用系统语音输入")', 1)[0]
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split("// 语音诊断依次显示", 1)[0]
     assert "当前引擎未出现在候选中" in picker
     assert "未找到可列出的语音引擎" in picker
     assert "engineCands != null && selectedVoiceEngine != null" in picker
     assert "cands.none { isSelectedEngine(it) }" in picker
     assert picker.count("applyEngine(") == 2  # Only the existing two explicit selection callbacks.
+
+
+def test_voice_settings_defaults_to_two_ordinary_actions_and_folded_diagnostics():
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split("// 语音诊断依次显示", 1)[0]
+    ordinary, advanced = picker.split("if (voiceAdvancedOpen) {", 1)
+    assert 'EngineRow("返回聊天重试")' in ordinary
+    assert 'EngineRow("用系统语音输入")' in ordinary
+    assert 'EngineRow(if (voiceAdvancedOpen) "收起高级选项" else "高级选项")' in ordinary
+    assert 'EngineRow("跟随系统默认"' not in ordinary and "applyEngine(" not in ordinary
+    assert 'EngineRow("语音与麦克风检测")' not in ordinary and "VOICE_INPUT_SETTINGS" not in ordinary
+    assert 'EngineRow("跟随系统默认"' in advanced and 'EngineRow("语音与麦克风检测")' in advanced
+    assert "VOICE_INPUT_SETTINGS" in advanced
+    route = CHAT.split('if (destination == "voice-input") {', 1)[1].split("} else {", 1)[0]
+    assert "voiceCurrent(voiceOrigin)" in route and "!voice.listening" in route
+    assert "!voice.finalizing" in route and "voiceAdvancedOpen = false" in route
+    assert "engineCands = null" in route and "enginePickerOpen = true" in route
+    assert "if (!enginePickerOpen || !voiceAdvancedOpen) return@LaunchedEffect" in CHAT
+
+
+def test_voice_diagnostic_settings_do_not_survive_session_switch_or_unmount():
+    for state in ("enginePickerOpen", "voiceAdvancedOpen", "engineCands", "voiceCheckOpen", "voiceCheck"):
+        assert f"var {state} by remember(navigationStore, sessionId, sessionEpoch)" in CHAT
+    picker = CHAT.split("if (enginePickerOpen) {", 1)[1].split("// 语音诊断依次显示", 1)[0]
+    assert ('if (voiceCurrent(voiceOrigin)) {\n'
+            '                                                    applyEngine(null)') in picker
+    assert ('if (voiceCurrent(voiceOrigin)) {\n'
+            '                                                        applyEngine(info)') in picker
+    assert "voiceCurrent(voiceOrigin)" in picker.split('EngineRow("打开系统语音设置")', 1)[1]
+    assert "voiceCurrent(lease.origin)) sendRecognized(t, lease)" in CHAT
+
+
+def test_voice_failures_stay_visible_but_have_no_persistent_technical_button():
+    assert 'voice.onError = { m -> if (takePress() != null) setStatus(m, true) }' in CHAT
+    assert '"语音暂时不可用，再按住试一次；仍失败可到设置中检查。", true' in CHAT
+    assert 'LaunchedEffect(status)' in CHAT and 'delay(6000)' in CHAT
+    composer = CHAT.split("private fun InputCard(", 1)[1].split("internal class PopupTextToolbar", 1)[0]
+    assert "语音帮助" not in composer and "高级选项" not in composer and "换个语音引擎" not in composer
+    assert "Text(status," in composer and "if (status.isNotEmpty()" in composer
