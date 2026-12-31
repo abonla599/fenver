@@ -175,6 +175,7 @@ def _issue_ticket(c, sid, headers=None):
     res = c.post(f"/v1/sessions/{sid}/export-ticket", headers=headers or {})
     assert res.status_code == 200, res.text
     body = res.json()
+    assert "no-store" in res.headers["Cache-Control"]
     assert body["expires_in"] == 300
     assert body["path"].startswith(EXPORT_PATH_PREFIX), body
     assert TICKET_ID_RE.fullmatch(body["path"][len(EXPORT_PATH_PREFIX):]), \
@@ -197,6 +198,7 @@ def test_export_ticket_redeems_the_frontends_markdown_verbatim(client):
     got = client.get(path)
     assert got.status_code == 200, got.text
     assert got.headers["content-type"] == "text/markdown; charset=utf-8"
+    assert "no-store" in got.headers["Cache-Control"]
     cd = got.headers["content-disposition"]
     assert "attachment" in cd and "filename*=" in cd
     assert cd == ("attachment; filename=\"chat.md\"; "
@@ -224,6 +226,7 @@ def test_export_ticket_is_single_use(client):
     assert client.get(path).status_code == 200
     second = client.get(path)
     assert second.status_code == 404, "同一张票据兑换第二次必须不再成交"
+    assert "no-store" in second.headers["Cache-Control"]
 
 
 def test_used_up_never_issued_and_orphaned_tickets_answer_word_for_word_the_same(client):
@@ -262,6 +265,25 @@ def test_cannot_sign_an_export_ticket_for_a_foreign_session(client, enforced):
     absent = client.post("/v1/sessions/nonexistent-id/export-ticket", headers=stranger)
     assert (absent.status_code, absent.json()) == (404, {"detail": "会话不存在"}), absent.text
     assert absent.text == foreign.text, "「不是你的」与「不存在」必须逐字相同"
+
+
+def test_web_export_expected_owner_receipt_and_legacy_issue(client, enforced):
+    owner = enforced("导出归属核对")
+    sid = _make_session(client, [{"role": "user", "content": "合成导出"}], headers=owner)
+    uid = client.get("/v1/auth/me", headers=owner).json()["user_id"]
+    route = f"/v1/sessions/{sid}/export-ticket"
+    refused = client.post(route, headers={**owner, "X-Fenver-Expected-Owner": "other"})
+    assert refused.status_code == 409
+    assert "no-store" in refused.headers["Cache-Control"]
+    current = client.post(route, headers={**owner, "X-Fenver-Expected-Owner": uid})
+    assert current.status_code == 200
+    assert current.headers["X-Fenver-Export-Owner"] == uid
+    assert "no-store" in current.headers["Cache-Control"]
+    legacy = client.post(route, headers=owner)
+    assert legacy.status_code == 200
+    assert "X-Fenver-Export-Owner" not in legacy.headers
+    assert set(current.json()) == set(legacy.json()) == {"path", "expires_in"}
+    assert client.get(current.json()["path"]).status_code == 200
 
 
 def test_redemption_reaches_without_credentials_issuance_does_not(client, enforced):
