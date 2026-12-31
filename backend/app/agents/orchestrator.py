@@ -19,6 +19,7 @@ from .task_store import _lock as _store_lock
 # task_store 里那一张表的**别名**，不是第二份。生产代码判占位请走公共函数。
 from .task_store import _EXECUTING as _EXECUTING  # noqa: F401
 from .planner import Planner
+from .plan_contract import validate_plan
 from .executor import Executor
 from .task_agent import TaskNeedsUser
 from . import task_followups
@@ -285,7 +286,8 @@ class Orchestrator:
             _charge_once()
             try:
                 with bind_provider(user_id, provider_id, admitted=admitted_provider) as plan_binding:
-                    plan = self.planner.plan(goal, user_id=user_id, provider_id=provider_id)
+                    plan = validate_plan(self.planner.plan(
+                        goal, user_id=user_id, provider_id=provider_id))
             except Exception as e:
                 error_msg = scrub_secrets(f"{type(e).__name__}: {e}")
                 flow_log("orchestrator", "planning_error", error=e)
@@ -337,11 +339,8 @@ class Orchestrator:
             # are written to task state, and every model call checks that exact ID.
             scope.enter_context(bind_provider(task.user_id, task.provider_id, prior=prior_binding))
             if task.phase == "plan":
-                plan = self.planner.plan(task.goal, user_id=task.user_id,
-                                         provider_id=task.provider_id)
-                if not (isinstance(plan, list) and 1 <= len(plan) <= 5
-                        and all(isinstance(step, str) and step.strip() for step in plan)):
-                    raise ValueError("没有得到可执行的计划，请重试或把目标写得更具体。")
+                plan = validate_plan(self.planner.plan(
+                    task.goal, user_id=task.user_id, provider_id=task.provider_id))
                 checkpoint(task, subtasks=plan, phase="step")
 
             # --- 2.5  从工具断点接上（只在带着用户答案回来时发生）---

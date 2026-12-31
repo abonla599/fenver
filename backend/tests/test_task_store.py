@@ -114,13 +114,19 @@ def test_the_file_lives_where_the_env_says_and_starts_empty(isolated):
 def test_the_orchestrator_bills_the_task_to_whoever_asked_for_it(monkeypatch):
     """Task 现在要求归属人，那创建它的那条路就必须把"谁"传下来。
 
-    空计划是让编排器跑到建任务就停的最短路径——不碰 planner 的提示词，也不碰 LLM。
+    使用合法单步骤合成计划，并把执行和汇总替换为本地桩：不碰 LLM。
     """
     from app.agents.orchestrator import Orchestrator
 
     orch = Orchestrator()
     monkeypatch.setattr(orch.planner, "plan",
-                        lambda goal, user_id=None, provider_id=None: [])
+                        lambda goal, user_id=None, provider_id=None: ["合成步骤"])
+    # A real plan must contain a step. Keep both the executor and summary
+    # synthetic so this identity-only regression never calls an external model.
+    monkeypatch.setattr(orch.executor, "execute_task",
+                        lambda subtask, user_id=None, provider_id=None, **kw: "合成步骤结果")
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response",
+                        lambda *args, **kwargs: "合成汇总")
     result = orch.run(goal="随便排一下", user_id="u-9")
     tid = result.get("task_id")
     assert tid, result
@@ -136,3 +142,24 @@ def test_the_endpoint_forwards_the_caller_instead_of_dropping_it():
     assert "principal" in params, f"端点没接住当前这个人：{list(params)}"
     src = inspect.getsource(orchestrate_task)
     assert "user_id=principal.user_id" in src, src
+
+
+def test_invalid_new_plan_does_not_create_a_task(monkeypatch):
+    """Invalid plan must fail before a Task can be persisted or executed."""
+    from app.agents.orchestrator import Orchestrator
+
+    orch = Orchestrator()
+    before = set(ts.task_store)
+    calls = []
+    def invalid(goal, user_id=None, provider_id=None):
+        calls.append((user_id, provider_id))
+        return []
+    def refused(*args, **kwargs):
+        pytest.fail("invalid plan invoked execution or summary")
+    monkeypatch.setattr(orch.planner, "plan", invalid)
+    monkeypatch.setattr(orch.executor, "execute_task", refused)
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response", refused)
+    result = orch.run(goal="合成目标", user_id="fixture-owner")
+    assert result["status"] == "failed" and result["task_id"] is None
+    assert set(ts.task_store) == before
+    assert calls == [("fixture-owner", None)]

@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))  # backend 目录
 
 from app.core.llm_client import get_llm_response
 from app.core import task_progress
-import json
+from app.agents.plan_contract import parse_plan_response
 
 class Planner:
     def __init__(self, model: str = None):
@@ -29,22 +29,4 @@ class Planner:
             {"role": "user", "content": prompt}
         ], provider_id=provider_id, user_id=user_id)
 
-        # 解析 JSON
-        try:
-            clean = response.strip()
-            if clean.startswith("```"):
-                lines = clean.split("\n")
-                clean = "\n".join(lines[1:-1])
-            plan = json.loads(clean)
-            if isinstance(plan, list) and len(plan) > 0:
-                return plan
-        except:
-            pass
-
-        # 降级：按行拆分
-        lines = []
-        for line in response.splitlines():
-            stripped = line.strip("-* 1234567890.、 ")
-            if stripped and len(stripped) > 2:
-                lines.append(stripped)
-        return lines[:5]
+        return parse_plan_response(response)
