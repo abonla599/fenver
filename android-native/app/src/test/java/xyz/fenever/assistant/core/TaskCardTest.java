@@ -199,4 +199,23 @@ public class TaskCardTest {
     public void suspendPrefixIsTheOnlyThingTheStreamContributes() {
         assertEquals("⏸ ", TaskCard.SUSPEND_PREFIX);
     }
+    @Test public void progressRejectsInvalidOrContradictoryCursor() {
+        Object[] invalid = {null, "", false, " ", -1, 1.5, 4, "0x1", "1e0", Double.NaN};
+        for (Object v : invalid) {
+            java.util.Map<String,Object> cursor = new java.util.HashMap<>();
+            cursor.put("subtask_index", v);
+            cursor.put("subtask_total", 4);
+            assertEquals(String.valueOf(v), "", TaskCard.progressLine(cursor));
+        }
+        java.util.Map<String,Object> cursor = new java.util.HashMap<>();
+        cursor.put("subtask_index", 0);
+        for (Object total : new Object[] {0, 2.5, 9007199254740992L, null, "NaN"}) {
+            cursor.put("subtask_total", total);
+            assertEquals("", TaskCard.progressLine(cursor));
+        }
+        cursor.put("subtask_index", "0"); cursor.put("subtask_total", "4");
+        assertEquals("第 1 / 4 步", TaskCard.progressLine(cursor));
+        cursor.put("subtask_index", 3);
+        assertEquals("第 4 / 4 步", TaskCard.progressLine(cursor));
+    }
 }

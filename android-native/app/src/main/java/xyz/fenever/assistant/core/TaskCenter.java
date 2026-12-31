@@ -224,7 +224,9 @@ public final class TaskCenter {
             steps = texts(record.get("subtasks"));
             results = texts(record.get("step_results") instanceof List
                     ? record.get("step_results") : record.get("results"));
-            done = Math.min(steps.size(), count(record.get("current_subtask")));
+            Long cursor = TaskCard.progressNumber(record.get("current_subtask"));
+            // -1 means unknown, not zero completed steps.
+            done = cursor != null && cursor <= steps.size() ? cursor.intValue() : -1;
             String phase = text(record, "phase");
             boolean uncertain = "tool".equals(phase) || "answer".equals(phase);
             boolean paused = row.interrupted || "failed".equals(row.status);
@@ -239,7 +241,8 @@ public final class TaskCenter {
                 if ("summary".equals(phase)) state = "正在汇总";
                 if ("answer".equals(phase)) state = "正在处理回答";
             } else if ("cancelled".equals(row.status)) state = card.state;
-            statusLine = state + (steps.isEmpty() ? "" : " · 已完成 " + done + " / " + steps.size() + " 步");
+            statusLine = state + (steps.isEmpty() ? "" : done < 0 ? " · 步骤进度尚未确认"
+                    : " · 已完成 " + done + " / " + steps.size() + " 步");
             outcome = text(record, "final_answer");
             Map<?, ?> publication = record.get("result_publication") instanceof Map
                     ? (Map<?, ?>) record.get("result_publication") : Collections.emptyMap();

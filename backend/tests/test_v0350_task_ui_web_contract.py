@@ -1723,3 +1723,36 @@ def test_after_auth_reloads_an_open_task_page_after_the_epoch_bump():
     # 设置页已关/已切到别的页时白打一枪。
     assert '$("settings")' in helper and 'data-page="tasks"' in helper \
         and "hidden" in helper, f"tasksPageOpen 的可见性判据不完整：{helper}"
+
+
+def test_task_progress_only_uses_valid_integer_bounds():
+    out = _run_node(_task_module_source(), r"""
+      const rows = [[null,4],["",4],[false,4],[" ",4],[-1,4],[1.5,4],[4,4],
+        [0,0],[0,2.5],[0,9007199254740992],["0x1",4],["1e0",4],["0","4"],[3,4]];
+      return rows.map(([subtask_index,subtask_total]) =>
+        taskProgressLine({resume_cursor:{subtask_index,subtask_total}}));
+    """)
+    assert out == [""] * 12 + ["第 1 / 4 步", "第 4 / 4 步"]
+
+
+def test_task_detail_does_not_invent_completion_for_unknown_cursor():
+    out = _run_tasks(r"""
+      const cases = [undefined,null,-1,1.5,3,false,"",1,"1",2];
+      let result = [];
+      for (const cursor of cases) {
+        API.getTask = async id => ({...wait(id), status:"running", background:true,
+          subtasks:["第一步","第二步"], current_subtask:cursor, step_results:["已有记录"]});
+        await loadTasks();
+        const steps = $("taskSteps")._children;
+        result.push([$("taskSummary").textContent,steps.map(x=>x.className),
+          steps[0]._children.length > 0]);
+      }
+      return result;
+    """)
+    for summary, classes, has_result in out[:7]:
+        assert "步骤进度尚未确认" in summary and "已完成" not in summary
+        assert classes == ["", ""]
+        assert has_result
+    assert out[7][0].endswith("已完成 1 / 2 步") and out[7][1] == ["done","current"]
+    assert out[8] == out[7]
+    assert out[9][0].endswith("已完成 2 / 2 步") and out[9][1] == ["done","done"]

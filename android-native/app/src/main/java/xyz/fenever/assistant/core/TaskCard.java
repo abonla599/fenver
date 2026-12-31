@@ -182,9 +182,9 @@ public final class TaskCard {
     /** 进度只在游标真的给了两个数时才说；缺一个就当没说（猜出来的"第 1 / 0 步"比空白更坏）。 */
     static String progressLine(Map<?, ?> cursor) {
         if (cursor == null) return "";
-        Long index = asLong(cursor.get("subtask_index"));
-        Long total = asLong(cursor.get("subtask_total"));
-        if (index == null || total == null || total <= 0) return "";
+        Long index = progressNumber(cursor.get("subtask_index"));
+        Long total = progressNumber(cursor.get("subtask_total"));
+        if (index == null || total == null || index >= total) return "";
         return "第 " + (index + 1) + " / " + total + " 步";
     }
 
@@ -285,19 +285,15 @@ public final class TaskCard {
         return v instanceof Boolean && (Boolean) v;
     }
 
-    private static Long asLong(Object v) {
-        if (v instanceof Number) {
-            double d = ((Number) v).doubleValue();
-            if (Double.isNaN(d) || Double.isInfinite(d)) return null;
-            return (long) d;
-        }
-        if (v instanceof String) {
-            try {
-                return (long) Double.parseDouble((String) v);
-            } catch (NumberFormatException e) {
-                return null;
-            }
-        }
-        return null;
+    /** JSON-safe non-negative integral progress (legacy decimal strings accepted). */
+    static Long progressNumber(Object v) {
+        double d;
+        if (v instanceof Number) d = ((Number) v).doubleValue();
+        else if (v instanceof String && ((String) v).matches("[0-9]{1,16}"))
+            d = Double.parseDouble((String) v);
+        else return null;
+        if (Double.isNaN(d) || Double.isInfinite(d) || d < 0
+                || d > 9_007_199_254_740_991d || d != Math.floor(d)) return null;
+        return (long) d;
     }
 }

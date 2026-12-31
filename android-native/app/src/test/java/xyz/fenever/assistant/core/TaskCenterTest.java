@@ -282,4 +282,21 @@ public class TaskCenterTest {
         assertThrows(IllegalArgumentException.class, () -> TaskCenter.acceptedId("{}"));
         assertThrows(IllegalArgumentException.class, () -> TaskCenter.page("[]", "u"));
     }
+    @Test public void detailShowsUnknownForMissingOrInvalidStepCursor() {
+        String prefix = OWNER + "\"status\":\"running\",\"subtasks\":[\"a\",\"b\"],\"step_results\":[\"result\"]";
+        for (String value : new String[] {"", ",\"current_subtask\":null", ",\"current_subtask\":-1",
+                ",\"current_subtask\":1.5", ",\"current_subtask\":3", ",\"current_subtask\":false",
+                ",\"current_subtask\":\"\""}) {
+            TaskCenter.Detail d = TaskCenter.detail(prefix + value + "}", "u", "task-1");
+            assertEquals(-1, d.done);
+            assertTrue(d.statusLine.contains("步骤进度尚未确认"));
+            assertEquals("result", d.results.get(0));
+        }
+        for (String v : new String[] {"1", "\"1\""}) {
+            TaskCenter.Detail d = TaskCenter.detail(prefix + ",\"current_subtask\":" + v + "}", "u", "task-1");
+            assertEquals(1, d.done);
+            assertTrue(d.statusLine.endsWith("已完成 1 / 2 步"));
+        }
+        assertEquals(2, TaskCenter.detail(prefix + ",\"current_subtask\":2}", "u", "task-1").done);
+    }
 }

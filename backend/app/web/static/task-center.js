@@ -70,9 +70,11 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
   /** 进度只在游标真的给了两个数时才说。缺任何一个就当没说：猜出来的"第 1 / 0 步"比空白更坏。 */
   function taskProgressLine(detail) {
     const cursor = (detail && detail.resume_cursor) || {};
-    const idx = Number(cursor.subtask_index);
-    const total = Number(cursor.subtask_total);
-    if (!Number.isFinite(idx) || !Number.isFinite(total) || total <= 0) return "";
+    const progressNumber = value => typeof value === "number" ? value
+      : typeof value === "string" && /^[0-9]{1,16}$/.test(value) ? Number(value) : NaN;
+    const idx = progressNumber(cursor.subtask_index);
+    const total = progressNumber(cursor.subtask_total);
+    if (!Number.isSafeInteger(idx) || !Number.isSafeInteger(total) || idx < 0 || idx >= total) return "";
     return "第 " + (idx + 1) + " / " + total + " 步";
   }
 
@@ -249,8 +251,13 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
     const active = d.status === "running" && !d.interrupted_by_restart;
     const busy = state.taskPending.has(d.task_id);
     const steps = Array.isArray(d.subtasks) ? d.subtasks : [];
-    const results = d.step_results || d.results || [];
-    const done = Number(d.current_subtask || 0);
+    const results = Array.isArray(d.step_results) ? d.step_results : Array.isArray(d.results) ? d.results : [];
+    // A missing or contradictory cursor is not evidence of zero or all steps done.
+    const rawDone = d.current_subtask;
+    const parsedDone = typeof rawDone === "number" ? rawDone
+      : typeof rawDone === "string" && /^[0-9]{1,16}$/.test(rawDone) ? Number(rawDone) : NaN;
+    const done = Number.isSafeInteger(parsedDone) && parsedDone >= 0 && parsedDone <= steps.length
+      ? parsedDone : -1;
     const phases = { plan: "正在规划", summary: "正在汇总", answer: "正在处理回答" };
     const approval = d.background && d.status === "waiting_user" && d.approval;
     const label = d.interrupted_by_restart ? "服务重启，任务已中断"
@@ -258,7 +265,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       : d.stop_requested ? "当前步骤结束后停止"
       : active && phases[d.phase] || taskStatusLine(detail, false);
     $("taskTitle").textContent = String(d.goal || "");
-    $("taskSummary").textContent = label + (steps.length ? " · 已完成 " + done + " / " + steps.length + " 步" : "");
+    $("taskSummary").textContent = label + (steps.length ? (done < 0
+      ? " · 步骤进度尚未确认" : " · 已完成 " + done + " / " + steps.length + " 步") : "");
     $("taskOutcome").textContent = String(d.final_answer || "");
     const publication = $("taskPublication"), publicationLine = taskPublicationView(detail).line;
     if (publication) {
@@ -286,8 +294,8 @@ function createTaskCenter({ $, API, NetMinder, needsAuth, ownerId, providerId, s
       const item = document.createElement("li");
       const current = i === done && (active || d.status === "waiting_user");
       item.className = i < done ? "done" : current ? "current" : "";
-      const title = (i < done ? "已完成" : current ? label : "未完成") + " · " + step;
-      if (i < done && results[i]) {
+      const title = (done < 0 ? "步骤状态未确认" : i < done ? "已完成" : current ? label : "未完成") + " · " + step;
+      if ((i < done || done < 0) && typeof results[i] === "string" && results[i]) {
         const part = document.createElement("details");
         part.stepIndex = i;
         part.open = expanded.has(i);

@@ -492,6 +492,7 @@ private fun TaskDetailCard(task: TaskCenter.Detail, busy: Boolean, receiptLine: 
             var expanded by remember(index) { mutableStateOf(false) }
             val result = task.results.getOrNull(index).orEmpty()
             val label = when {
+                task.done < 0 -> "步骤状态未确认"
                 index < task.done -> "已完成"
                 index == task.done && (task.row.running || task.row.waiting) -> task.row.label
                 else -> "未完成"
