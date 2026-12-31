@@ -138,6 +138,8 @@ class VoiceRecorder(context: Context) {
     private var watchdog: Runnable? = null
     private var finalTimeout: Runnable? = null
     private var retryStart: Runnable? = null
+    // A new recognizer ticket never extends the original physical press.
+    private var pressDeadlineMs = 0L
 
     private fun clearRetryStart() {
         retryStart?.let { mainHandler.removeCallbacks(it) }
@@ -160,12 +162,17 @@ class VoiceRecorder(context: Context) {
         val ticket = attempts.begin() ?: return
         listening = true; holding = true; heard = ""; level = 0.15f; keepSend = true
         pending = null; pendingError = null
+        pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS
         startAttempt(ticket)
     }
 
     /** The listener belongs to one new recognizer; never relabel delayed callbacks. */
     @Suppress("DEPRECATION")
     private fun startAttempt(ticket: VoiceAttemptGate.Ticket) {
+        if (!attempts.accepts(ticket)) return
+        // If the main queue was busy beyond the press deadline, close before
+        // creating a recorder, even if the retry callback is dispatched first.
+        armWatchdog(ticket)
         if (!attempts.accepts(ticket)) return
         // Permission may disappear between the gesture and a service retry.
         if (!requireMicForPress()) return
@@ -219,7 +226,8 @@ class VoiceRecorder(context: Context) {
             onError?.invoke("这轮语音到时自动结束了，没有发送，再按住试一次")
         }
         watchdog = wd
-        mainHandler.postDelayed(wd, MAX_SESSION_MS)
+        val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        if (remaining == 0L || !mainHandler.postDelayed(wd, remaining)) wd.run()
     }
 
     /** Call only after the recognition ticket is invalidated or replaced. */
@@ -235,6 +243,7 @@ class VoiceRecorder(context: Context) {
         clearRetryStart()
         clearWatchdog()
         clearFinalTimeout()
+        pressDeadlineMs = 0L
         pending = null; pendingError = null
         listening = false; holding = false; heard = ""; level = 0.15f
         finalizing = false
@@ -386,20 +395,22 @@ class VoiceRecorder(context: Context) {
                 reportError(error)
                 return
             }
-            // Some system recognizers fail at the client/binder boundary even
-            // after RECORD_AUDIO was granted. Rebind once only before speech or
-            // text, while the original physical press still owns this attempt.
-            // Never silently restart a partial utterance or retry a released one.
-            val earlyClientError = error == SpeechRecognizer.ERROR_CLIENT &&
+            // Some system recognizers terminate before any speech or text:
+            // client/binder interruption, no match, or speech timeout. Only a
+            // still-held physical press may rebind once. This does not change
+            // microphone gain, and never restarts a known partial utterance.
+            val earlyNoSpeechError = (error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
                 !speechStarted && heard.isBlank() && pending.isNullOrBlank()
-            if ((error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || earlyClientError) &&
+            if ((error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || earlyNoSpeechError) &&
                 keepSend && holding) {
                 val retry = attempts.retry(ticket)
                 if (retry != null) {
                     releaseRecognizer()
                     clearWatchdog()
                     pending = null; heard = ""; level = 0.15f
-                    if (earlyClientError) {
+                    if (earlyNoSpeechError) {
                         // Give the old binder time to release. Keep the actual
                         // error until the new attempt starts, so release during
                         // this window reports the interruption rather than sending.
@@ -413,6 +424,9 @@ class VoiceRecorder(context: Context) {
                         if (!mainHandler.postDelayed(resume, CLIENT_RETRY_DELAY_MS)) {
                             closePress()
                             reportError(error)
+                        } else {
+                            // Also cover the gap while the old binder is gone.
+                            armWatchdog(retry)
                         }
                     } else {
                         pendingError = null
@@ -479,7 +493,7 @@ class VoiceRecorder(context: Context) {
     /** 错码 → 一句日常话。自检界面也读它，别在两处各写一份说法。 */
     fun errText(code: Int): String = when (code) {
         SpeechRecognizer.ERROR_AUDIO -> "没收到声音，凑近麦克风再说一次"
-        SpeechRecognizer.ERROR_CLIENT -> "系统语音识别服务中断了，再按住试一次；仍失败请检查系统语音输入服务"
+        SpeechRecognizer.ERROR_CLIENT -> "语音识别中断了，再按住试一次"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
             "还没允许用麦克风，点「允许」之后就能按住说话"
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
@@ -487,7 +501,7 @@ class VoiceRecorder(context: Context) {
         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "没听清，再说一遍"
         SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "上一条还在识别，稍等一下"
         SpeechRecognizer.ERROR_SERVER -> "识别服务开了个小差，稍后再试"
-        else -> "语音识别没成功（$code）"
+        else -> "语音没识别成功，再试一次"
     }
 
     companion object {
@@ -606,7 +620,7 @@ fun rememberSystemVoiceFallback(onText: (String) -> Unit, onFail: (String) -> Un
         if (res.resultCode == android.app.Activity.RESULT_OK && !txt.isNullOrBlank()) onText(txt)
         // 第 6 轮改口径：这条路和长按用的是**同一个**识别引擎，它挂了这里也挂——
         // 再喊"去开麦克风"就是误导（真机：开完权限照样白框「似乎出错了呢(2)」）。
-        else onFail("系统语音输入也没成——它和长按用的是同一个引擎，点「换个语音引擎」挑一个再试")
+        else onFail("系统语音输入也没识别成功；它和长按用的是同一个引擎，可在设置中检查。")
     }
     return {
         runCatching {
@@ -615,7 +629,7 @@ fun rememberSystemVoiceFallback(onText: (String) -> Unit, onFail: (String) -> Un
                     RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
                 .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1))
-        }.onFailure { onFail("这台手机连系统语音界面都起不来，只能去给语音服务开麦克风") }
+        }.onFailure { onFail("系统语音输入打不开，请在设置中检查，或先打字。") }
     }
 }
 
