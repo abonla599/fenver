@@ -67,7 +67,9 @@ def test_early_client_interruption_rebind_is_bounded_to_the_original_hold():
     voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
     listener = voice.split("private fun listener(", 1)[1].split("private fun reportError", 1)[0]
     assert "if (attempts.accepts(ticket) && holding) speechStarted = true" in listener
-    assert "error == SpeechRecognizer.ERROR_CLIENT &&" in listener
+    assert "error == SpeechRecognizer.ERROR_CLIENT ||" in listener
+    assert "error == SpeechRecognizer.ERROR_NO_MATCH ||" in listener
+    assert "error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)" in listener
     assert "!speechStarted && heard.isBlank() && pending.isNullOrBlank()" in listener
     assert "keepSend && holding)" in listener
     assert listener.index("val retry = attempts.retry(ticket)") < listener.index("releaseRecognizer()", listener.index("val retry = attempts.retry(ticket)"))
@@ -80,3 +82,33 @@ def test_early_client_interruption_rebind_is_bounded_to_the_original_hold():
     assert close.index("attempts.close()") < close.index("clearRetryStart()") < close.index("releaseRecognizer()")
     start = voice.split("private fun startAttempt(", 1)[1].split("private fun armWatchdog(", 1)[0]
     assert start.index("if (!requireMicForPress()) return") < start.index("SpeechRecognizer.createSpeechRecognizer")
+
+def test_rebinding_keeps_original_physical_deadline_even_when_handler_is_late():
+    voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
+    physical_start = voice.split("fun start() {", 1)[1].split("private fun startAttempt(", 1)[0]
+    start_attempt = voice.split("private fun startAttempt(", 1)[1].split("private fun armWatchdog(", 1)[0]
+    watchdog = voice.split("private fun armWatchdog(", 1)[1].split("private fun releaseRecognizer(", 1)[0]
+    assert "pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS" in physical_start
+    assert "pressDeadlineMs =" not in start_attempt
+    assert start_attempt.index("armWatchdog(ticket)") < start_attempt.index("SpeechRecognizer.createSpeechRecognizer")
+    assert "val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)" in watchdog
+    assert "remaining == 0L || !mainHandler.postDelayed(wd, remaining)" in watchdog
+    assert "closePress()" in watchdog and "onFinal?.invoke" not in watchdog
+    listener = voice.split("private fun listener(", 1)[1].split("private fun reportError", 1)[0]
+    assert "armWatchdog(retry)" in listener
+    assert "remaining == 0L" not in listener  # Deadline gating stays centralized.
+    assert "const val MAX_SESSION_MS = 60_000L" in voice
+    assert "const val FINAL_RESULT_WAIT_MS = 1_200L" in voice
+
+
+def test_silence_recovery_shares_the_one_retry_gate_and_no_text_guard():
+    voice = (UI / "VoiceUi.kt").read_text(encoding="utf-8")
+    listener = voice.split("private fun listener(", 1)[1].split("private fun reportError", 1)[0]
+    gate = (UI / "VoiceAttemptGate.kt").read_text(encoding="utf-8")
+    early = listener.split("val earlyNoSpeechError =", 1)[1].split("val retry = attempts.retry(ticket)", 1)[0]
+    assert all(f"SpeechRecognizer.ERROR_{code}" in early for code in ("CLIENT","NO_MATCH","SPEECH_TIMEOUT"))
+    assert "!speechStarted && heard.isBlank() && pending.isNullOrBlank()" in early
+    assert "keepSend && holding)" in early
+    assert listener.index("if (attempts.isFinalWait(ticket))") < listener.index("val earlyNoSpeechError =")
+    assert "if (!accepts(ticket) || retried || isFinalWait(ticket)) return null" in gate
+    assert "retried = true" in gate

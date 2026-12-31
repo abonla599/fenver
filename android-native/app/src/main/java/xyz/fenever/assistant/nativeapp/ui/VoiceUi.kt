@@ -138,6 +138,8 @@ class VoiceRecorder(context: Context) {
     private var watchdog: Runnable? = null
     private var finalTimeout: Runnable? = null
     private var retryStart: Runnable? = null
+    // A new recognizer ticket never extends the original physical press.
+    private var pressDeadlineMs = 0L
 
     private fun clearRetryStart() {
         retryStart?.let { mainHandler.removeCallbacks(it) }
@@ -160,12 +162,17 @@ class VoiceRecorder(context: Context) {
         val ticket = attempts.begin() ?: return
         listening = true; holding = true; heard = ""; level = 0.15f; keepSend = true
         pending = null; pendingError = null
+        pressDeadlineMs = SystemClock.uptimeMillis() + MAX_SESSION_MS
         startAttempt(ticket)
     }
 
     /** The listener belongs to one new recognizer; never relabel delayed callbacks. */
     @Suppress("DEPRECATION")
     private fun startAttempt(ticket: VoiceAttemptGate.Ticket) {
+        if (!attempts.accepts(ticket)) return
+        // If the main queue was busy beyond the press deadline, close before
+        // creating a recorder, even if the retry callback is dispatched first.
+        armWatchdog(ticket)
         if (!attempts.accepts(ticket)) return
         // Permission may disappear between the gesture and a service retry.
         if (!requireMicForPress()) return
@@ -219,7 +226,8 @@ class VoiceRecorder(context: Context) {
             onError?.invoke("这轮语音到时自动结束了，没有发送，再按住试一次")
         }
         watchdog = wd
-        mainHandler.postDelayed(wd, MAX_SESSION_MS)
+        val remaining = (pressDeadlineMs - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        if (remaining == 0L || !mainHandler.postDelayed(wd, remaining)) wd.run()
     }
 
     /** Call only after the recognition ticket is invalidated or replaced. */
@@ -235,6 +243,7 @@ class VoiceRecorder(context: Context) {
         clearRetryStart()
         clearWatchdog()
         clearFinalTimeout()
+        pressDeadlineMs = 0L
         pending = null; pendingError = null
         listening = false; holding = false; heard = ""; level = 0.15f
         finalizing = false
@@ -386,20 +395,22 @@ class VoiceRecorder(context: Context) {
                 reportError(error)
                 return
             }
-            // Some system recognizers fail at the client/binder boundary even
-            // after RECORD_AUDIO was granted. Rebind once only before speech or
-            // text, while the original physical press still owns this attempt.
-            // Never silently restart a partial utterance or retry a released one.
-            val earlyClientError = error == SpeechRecognizer.ERROR_CLIENT &&
+            // Some system recognizers terminate before any speech or text:
+            // client/binder interruption, no match, or speech timeout. Only a
+            // still-held physical press may rebind once. This does not change
+            // microphone gain, and never restarts a known partial utterance.
+            val earlyNoSpeechError = (error == SpeechRecognizer.ERROR_CLIENT ||
+                error == SpeechRecognizer.ERROR_NO_MATCH ||
+                error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
                 !speechStarted && heard.isBlank() && pending.isNullOrBlank()
-            if ((error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || earlyClientError) &&
+            if ((error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS || earlyNoSpeechError) &&
                 keepSend && holding) {
                 val retry = attempts.retry(ticket)
                 if (retry != null) {
                     releaseRecognizer()
                     clearWatchdog()
                     pending = null; heard = ""; level = 0.15f
-                    if (earlyClientError) {
+                    if (earlyNoSpeechError) {
                         // Give the old binder time to release. Keep the actual
                         // error until the new attempt starts, so release during
                         // this window reports the interruption rather than sending.
@@ -413,6 +424,9 @@ class VoiceRecorder(context: Context) {
                         if (!mainHandler.postDelayed(resume, CLIENT_RETRY_DELAY_MS)) {
                             closePress()
                             reportError(error)
+                        } else {
+                            // Also cover the gap while the old binder is gone.
+                            armWatchdog(retry)
                         }
                     } else {
                         pendingError = null
