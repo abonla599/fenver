@@ -827,6 +827,9 @@ private fun SettingsList(onOpenPage: (String?) -> Unit,
         SetRow(FenverIcon.Haptic, "触感反馈", trailing = null, valSlot = {
             SetSwitch(hapticsOn) { v -> hapticsOn = v; Prefs.hapticsEnabled = v }
         }) { hapticsOn = !hapticsOn; Prefs.hapticsEnabled = hapticsOn }
+        SetRow(FenverIcon.Mic, "语音输入") {
+            if (accountCurrent()) onOpenPage("voice-input")
+        }
         SetRow(FenverIcon.Notification, "消息通知设置", divider = false, valSlot = {
             SetValText(if (notifGranted) "已开启" else "已关闭")
         }) {

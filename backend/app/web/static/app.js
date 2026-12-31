@@ -5,6 +5,7 @@
 /* release-marker-v0.50.0 */
 /* release-marker-v0.49.0 */
 /* release-marker-v0.48.0 */
+/* release-marker-v0.47.1 */
 /* release-marker-v0.47.0 */
 /* release-marker-v0.46.1 */
 /* release-marker-v0.46.0 */
