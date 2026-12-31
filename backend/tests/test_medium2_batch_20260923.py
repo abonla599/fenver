@@ -121,7 +121,13 @@ def _stub_orchestrator(monkeypatch):
     # 形参跟着真函数长（v0.25 R1 起 plan 收 user_id/provider_id）：桩少一个
     # 参数，红出来的就不是产品坏了，是这条用例自己的口径旧了。
     monkeypatch.setattr(orch.planner, "plan",
-                        lambda goal, user_id=None, provider_id=None: [])
+                        lambda goal, user_id=None, provider_id=None: ["合成步骤"])
+    # A real plan must contain a step. Keep both the executor and summary
+    # synthetic so this identity-only regression never calls an external model.
+    monkeypatch.setattr(orch.executor, "execute_task",
+                        lambda subtask, user_id=None, provider_id=None, **kw: "合成步骤结果")
+    monkeypatch.setattr("app.agents.orchestrator.get_llm_response",
+                        lambda *args, **kwargs: "合成汇总")
     return orch
 
 
