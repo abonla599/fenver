@@ -365,10 +365,11 @@ const API = (() => {
     const memoryScope = (method === "GET" && path.startsWith("/v1/memory/list?limit=")) ||
       (method === "POST" && (path === "/v1/memory/search" || path === "/v1/memory/add")) ||
       (method === "DELETE" && path === "/v1/memory/delete");
-    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope;
+    const exportScope = method === "POST" && /^\/v1\/sessions\/[^/]+\/export-ticket$/.test(path);
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || exportScope;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        ((composerRequest || followupScope || automationChat || memoryScope) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat || memoryScope || exportScope) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -433,6 +434,15 @@ const API = (() => {
       if (res.status !== 200 || res.headers?.get("X-Fenver-Memory-Scope") !== "owner-bound-v1" ||
           !cacheControl.split(",").some(v => v.trim().toLowerCase() === "no-store")) {
         throw Object.assign(new Error("记忆操作结果未核对，请刷新后重试"), { status: 502 });
+      }
+      NetMinder.ok();
+      return res.json();
+    }
+    if (exportScope) {
+      const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
+      if (res.status !== 200 || res.headers?.get("X-Fenver-Export-Owner") !== expectedOwner ||
+          !cc.includes("no-store") || cc.some(v => !["no-store","private","no-cache","must-revalidate"].includes(v))) {
+        throw Object.assign(new Error("导出链接未核对，请重试"), { status: 502 });
       }
       NetMinder.ok();
       return res.json();
@@ -1100,7 +1110,7 @@ const API = (() => {
     deleteSession: (id) => request("/v1/sessions/" + encodeURIComponent(id), { method: "DELETE" }),
     /* 导出：换一张一次性下载票据。壳里的 WebView 收不到 blob 下载、也不会给下载
        请求带 Authorization，所以文件必须由服务端给一个真实的 https 链接。 */
-    exportTicket: (id) => request(`/v1/sessions/${encodeURIComponent(id)}/export-ticket`, { method: "POST" }),
+    exportTicket: (id, expectedOwner) => request(`/v1/sessions/${encodeURIComponent(id)}/export-ticket`, { method: "POST", expectedOwner }),
     replaceMessages: (id, messages, baseRevision) => {
       if (!/^[0-9a-f]{64}$/.test(baseRevision || ""))
         return Promise.reject(Object.assign(Error("历史版本未确认"), { status: 409 }));
