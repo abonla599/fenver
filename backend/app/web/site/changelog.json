@@ -2,6 +2,28 @@
   "generated_from": "docs/releases/*.md",
   "releases": [
     {
+      "version": "0.47.1",
+      "server_only": true,
+      "title": "v0.47.1 更新说明",
+      "intro": "",
+      "sections": [
+        {
+          "heading": "修复了什么",
+          "items": [
+            "官网更新接口为使用旧安装包名称的客户端保留兼容条目，仍使用同一份经校验的官方安装包和固定下载地址。",
+            "不改安装包签名、版本号、用户数据或代理信任规则。"
+          ]
+        },
+        {
+          "heading": "升级说明",
+          "items": [
+            "本次仅更新服务端。Android 正式安装包仍为 0.47.0，已安装用户无需重装。",
+            "旧设备实际升级体验仍待补充验证。"
+          ]
+        }
+      ]
+    },
+    {
       "version": "0.47.0",
       "server_only": false,
       "title": "v0.47.0 更新说明",
