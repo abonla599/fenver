@@ -26,6 +26,7 @@ PDF 与 .docx 在上传时即抽取为纯文本再落盘，因此下游的预览
 "知道 id"就等于"拿到文件"，所以读、下载、删除都必须先过归属。
 """
 import base64
+import codecs
 import io
 import json
 import os
@@ -478,6 +479,42 @@ def detect_kind(filename: str, blob: bytes):
         f"文档支持 {', '.join(sorted(DOC_EXTS))}")
 
 
+def _decode_plain_attachment(blob: bytes) -> str:
+    """Decode bounded plain-text attachments without changing stored bytes.
+
+    Explicit Unicode BOMs win (UTF-32 before UTF-16 because LE overlaps).
+    Otherwise prefer strict UTF-8; GB18030 is the legacy Chinese text fallback.
+    This is not a general-purpose encoding detector. If neither works, retain
+    the old replacement view but explicitly warn that it may be inaccurate.
+    """
+    if blob.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        encoding = "utf-32"
+    elif blob.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif blob.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    else:
+        encoding = None
+    warning = "（文本编码未识别或不完整，以下内容可能有乱码）\n"
+    if encoding:
+        try:
+            text = blob.decode(encoding)
+        except UnicodeError:
+            text = warning + blob.decode(encoding, errors="replace")
+    else:
+        try:
+            text = blob.decode("utf-8")
+        except UnicodeError:
+            try:
+                text = blob.decode("gb18030")
+                if any(ord(ch) < 32 and ch not in "\t\r\n" for ch in text):
+                    raise UnicodeError("not plain text")
+            except UnicodeError:
+                text = warning + blob.decode("utf-8", errors="replace")
+    # Match the original text-mode universal newline handling.
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 class UploadStore:
     # 与 SessionStore 同一个常量：迁移只负责把历史数据认给 bootstrap 身份，
     # 它不是任何方法的默认参数（见 save/get/delete 的 owner）。
@@ -663,8 +700,20 @@ class UploadStore:
         path = self._resolve_within_dir(record)
         if not path:
             return ""
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            text = f.read(max_chars + 1)
+        # Documents have already been extracted into UTF-8, potentially larger
+        # than a raw text upload. Keep their existing bounded text-reader path.
+        # Plain text admission is capped at MAX_TEXT_BYTES; do not rewrite the
+        # original file or its index (downloads must preserve original bytes).
+        ext = os.path.splitext(record.get("name", ""))[1].lower()
+        text = None
+        if ext in TEXT_EXTS:
+            with open(path, "rb") as f:
+                raw = f.read(MAX_TEXT_BYTES + 1)
+            if len(raw) <= MAX_TEXT_BYTES:
+                text = _decode_plain_attachment(raw)
+        if text is None:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                text = f.read(max_chars + 1)
         if len(text) > max_chars:
             return text[:max_chars] + f"\n…（已截断，原文件 {record['size']} 字节）"
         return text
