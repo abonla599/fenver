@@ -3028,7 +3028,8 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         voiceMode = on
         attachOpen = false
         modelMenuOpen = false
-        if (on) { readAloud.stop(); stashIme() }
+        if (on) readAloud.stop()
+        if (on) stashIme()
     }
 
     fun sendFeedback(rendered: UiMsg, rating: Int) {
