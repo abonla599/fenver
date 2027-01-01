@@ -151,6 +151,16 @@ jobs:
                   or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
               raise SystemExit("Expected exactly one passing session content search test")
           PY
+          report="$RUNNER_TEMP/session-archive.xml"
+          python -m pytest backend/tests/test_task_delivery_browser_backend_e2e.py::test_browser_archives_and_restores_owner_session -q -rs --tb=short --junitxml="$report"
+          python - "$report" <<'PYTHON'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if (len(cases) != 1 or cases[0].get("name") != "test_browser_archives_and_restores_owner_session"
+                  or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
+              raise SystemExit("Expected exactly one passing session archive test")
+          PYTHON
       - name: Verify plan offsets and followup receipts in Chromium
         env:
           FENVER_REQUIRE_WEB_BROWSER: '1'
