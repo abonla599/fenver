@@ -3311,6 +3311,7 @@ function syncTopTitle() {
 }
 
 function renderMessages(historyRecovery = false, previousRows = null) {
+  globalThis.FenverReadAloud?.stop();
   closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
@@ -4426,6 +4427,7 @@ function clearReplyDraft() {
   $("replyDraftText").textContent = "";
 }
 function resetMessageScope() {
+  globalThis.FenverReadAloud?.stop();
   if (typeof scheduledChatCards !== "undefined") scheduledChatCards?.reset?.();
   if (typeof resetComposerPrediction === "function") resetComposerPrediction();
   if (state.regeneration) releaseRegeneration(state.regeneration);
@@ -4713,6 +4715,15 @@ function messageNode(m, index) {
   }
   if (m.role === "user") tools.querySelector('[data-act="edit"]').classList.toggle("hidden",
     !complete || !(canEditLastUser(index) || canEditAnsweredUser(index)));
+  // Existing long-press/keyboard message menu only. The old cached HTML
+  // needs no new node; missing local read-aloud module hides the action.
+  if (complete && m.role === "assistant" && !isServerEvent(m) &&
+      m.content?.trim() && !m.ref_unverified && globalThis.FenverReadAloud?.supported()) {
+    const read = document.createElement("button");
+    read.type = "button"; read.dataset.act = "readLocal";
+    read.textContent = "本机朗读";
+    tools.insertBefore(read, tools.querySelector('[data-act="copy"]'));
+  }
   if (complete) bindMessageMenu(node, m, index, tools);
   const label = complete && messageTimeLabel(m);
   if (label) {
@@ -4806,6 +4817,39 @@ async function onTool(act, index, btn, expected, scope) {
     closeMessageMenu();
     const range = document.createRange(); range.selectNodeContents(body);
     selected.removeAllRanges(); selected.addRange(range);
+  }
+  else if (act === "readLocal") {
+    const reader = globalThis.FenverReadAloud;
+    if (!reader?.supported() || m.role !== "assistant" || isServerEvent(m) ||
+        m.ref_unverified || voice.armed || voice.active) return;
+    const route = composerScope();
+    const current = () => sameComposerRoute(route) && !state.composerAuthBlocked && !state.switching &&
+      state.messages[index] === m && !state.streaming && !m.transient &&
+      btn.isConnected && document.visibilityState !== "hidden";
+    const stopControl = $("readAloudStop");
+    const showStop = show => {
+      if (stopControl) {
+        stopControl.hidden = !show;
+        stopControl.classList.toggle("hidden", !show);
+        stopControl.onclick = show ? () => reader.stop() : null;
+      }
+    };
+    const failures = {
+      no_local_voice: "当前设备没有可用的本机朗读语音，不会改用联网语音。",
+      invalid: "这条回答为空或过长，暂不能朗读。",
+      error: "本机朗读未能继续，请稍后重试。",
+      unavailable: "这台设备暂不支持本机朗读。"
+    };
+    const result = reader.start(m, m.content, current, reason => {
+      if (btn.isConnected) btn.textContent = "本机朗读";
+      showStop(false);
+      if (current() && failures[reason]) setStatus(failures[reason], true);
+    });
+    if (result === "started") {
+      btn.textContent = "停止朗读";
+      showStop(true);
+    }
+    else if (failures[result]) setStatus(failures[result], true);
   }
   else if (act === "copy") {
     try { await navigator.clipboard.writeText(m.content); btn.textContent = "已复制"; }
@@ -5222,6 +5266,7 @@ async function sendComposerIntent(text, queuedItem) {
   const inputAtSend = $("input").value;
   const attachments = (queuedItem ? queuedItem.attachments || [] : state.pending).slice();
   if (!text && !attachments.length) return false;
+  globalThis.FenverReadAloud?.stop();
   if (replyDraft && !sameMessageScope(replyDraft)) clearReplyDraft();
   const draftAtSend = queuedItem ? null : replyDraft;
   if (draftAtSend && attachments.length) { setStatus("引用回复暂不支持同时发送附件，请移除附件或取消引用",true); return false; }
@@ -7042,6 +7087,7 @@ function voiceFinish(rec, scope) {
 
 function voiceStart(scope) {
   if (!VOICE_SR || !voiceScopeCurrent(scope)) return false;
+  globalThis.FenverReadAloud?.stop();
 
   let rec;
   try { rec = new VOICE_SR(); }

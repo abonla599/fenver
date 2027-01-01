@@ -2647,3 +2647,122 @@ def test_voice_and_picker_reduced_motion_css(engine):
             assert page.locator("#voiceBars i").evaluate("e => e.offsetHeight") > 0
             page.emulate_media(reduced_motion="no-preference")
             assert page.evaluate(read) == ["voiceBar", "pop", "pop"]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_read_aloud_message_action_real_browser(engine):
+    """Shipping Web UI and browser events with a simulated local speech engine.
+
+    Real Chromium/WebKit DOM interaction only, not physical audio/voice QA.
+    """
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Playwright required for local read-aloud fixture")
+        pytest.skip("Playwright not installed")
+    origin = "https://fenver-read-aloud-fixture.invalid"
+    sid = "11111111-1111-4111-8111-111111111111"
+    owner = "synthetic-read-aloud"
+    summary = {"session_id": sid, "title": "合成会话", "model": "fixture-model",
+               "created_at": "2027-01-01T00:00:00Z"}
+    rows = [
+        {"role": "user", "content": "测试问题",
+         "message_ref": "00000000-0000-4000-8000-000000000001"},
+        {"role": "assistant", "content": "合成本机朗读回答。",
+         "message_ref": "00000000-0000-4000-8000-000000000002",
+         "message_id": "10000000-0000-4000-8000-000000000002"},
+    ]
+    with playwright.sync_playwright() as pw:
+        kind = getattr(pw, engine)
+        exe = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE") or kind.executable_path)
+        if not exe.is_file():
+            if required:
+                pytest.fail(f"Required {engine} binary unavailable")
+            pytest.skip(f"{engine} binary not installed")
+        browser = kind.launch(executable_path=str(exe), headless=True)
+        ctx = browser.new_context(viewport={"width": 390 if engine == "webkit" else 1440,
+                                           "height": 900}, service_workers="block", reduced_motion="reduce")
+        denied, errors = [], []
+        try:
+            ctx.add_init_script("""
+localStorage.setItem('currentId','synthetic-read-aloud');
+localStorage.setItem('identities',JSON.stringify([{userId:'synthetic-read-aloud',
+ username:'合成验收',role:'user',lastSessionId:'11111111-1111-4111-8111-111111111111',
+ providerId:'fixture-model'}]));
+const local={voiceURI:'fixture-local',name:'fixture-local',lang:'zh-CN',localService:true};
+const remote={voiceURI:'fixture-remote',name:'fixture-remote',lang:'zh-CN',localService:false,default:true};
+window.fixtureSpeech={voices:[remote,local],spoken:[],cancelled:0};
+Object.defineProperty(window,'speechSynthesis',{configurable:true,value:{
+ getVoices:()=>window.fixtureSpeech.voices,
+ speak:u=>window.fixtureSpeech.spoken.push(u),
+ cancel:()=>{window.fixtureSpeech.cancelled++}
+}});
+Object.defineProperty(window,'SpeechSynthesisUtterance',{configurable:true,
+ value:class {constructor(text){this.text=text}}});
+""")
+            def respond(route):
+                req = route.request
+                url = urlparse(req.url)
+                path = unquote(url.path)
+                if f"{url.scheme}://{url.netloc}" != origin or req.method not in ("GET", "HEAD"):
+                    denied.append((req.method, path))
+                    return route.abort()
+                if path.startswith("/app/"):
+                    name = path[len("/app/"):] or "index.html"
+                    asset = (STATIC / name).resolve()
+                    if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                        return route.fulfill(status=404, body="")
+                    mime = ("text/html; charset=utf-8" if name == "index.html" else
+                            mimetypes.guess_type(name)[0] or "application/octet-stream")
+                    return route.fulfill(content_type=mime, body=_recovery_fixture_asset_bytes(asset))
+                if path == "/v1/auth/me":
+                    return route.fulfill(json={"username": "合成验收", "user_id": owner, "role": "user"})
+                if path == "/v1/models":
+                    return route.fulfill(json={"models": [{"id": "fixture-model", "name": "fixture",
+                        "usable": True, "supports_vision": False}], "default": "fixture-model", "presets": {}})
+                if path == "/v1/sessions":
+                    return route.fulfill(json={"sessions": [summary]})
+                if path == f"/v1/sessions/{sid}":
+                    return route.fulfill(headers={"X-Fenver-History-Revision": "a" * 64},
+                                         json={**summary, "messages": rows})
+                return route.fulfill(status=404, json={"detail": "fixture only"})
+
+            ctx.route("**/*", respond)
+            page = ctx.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(origin + "/app/", wait_until="load")
+            page.wait_for_function("state.messages.length === 2 && state.composerReady")
+            expect = playwright.expect
+            answer = page.locator(".msg[data-index='1']")
+            action = answer.locator('[data-act="readLocal"]')
+            stop = page.locator("#readAloudStop")
+            expect(page.locator(".msg.user [data-act='readLocal']")).to_have_count(0)
+            expect(action).to_be_hidden()
+            expect(stop).to_be_hidden()
+            answer.focus()
+            page.keyboard.press("Shift+F10")
+            expect(action).to_be_visible()
+            action.click()
+            expect(stop).to_be_visible()
+            expect(action).to_have_text("停止朗读")
+            assert page.evaluate("fixtureSpeech.spoken.length") == 1
+            assert page.evaluate("fixtureSpeech.spoken[0].voice.voiceURI") == "fixture-local"
+            assert page.evaluate("fixtureSpeech.spoken[0].text") == rows[1]["content"]
+            stop.click()
+            expect(stop).to_be_hidden()
+            assert page.evaluate("fixtureSpeech.cancelled") == 1
+            # A remote-only environment must never receive the answer.
+            page.evaluate("fixtureSpeech.voices=fixtureSpeech.voices.filter(v=>!v.localService)")
+            answer.focus()
+            page.keyboard.press("Shift+F10")
+            action.click()
+            expect(stop).to_be_hidden()
+            expect(page.locator("#statusHint")).to_contain_text("不会改用联网语音")
+            assert page.evaluate("fixtureSpeech.spoken.length") == 1
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            assert not denied and not errors, (denied, errors)
+        finally:
+            ctx.close()
+            browser.close()

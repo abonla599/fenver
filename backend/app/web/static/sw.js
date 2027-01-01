@@ -15,6 +15,7 @@ const NAV = ["./", "index.html"];
 const ASSETS = [
   "style.css",
   "app.js",
+  "read-aloud.js",
   "readonly-display.js",
   "profile-avatar.js",
   "home-deck.css",

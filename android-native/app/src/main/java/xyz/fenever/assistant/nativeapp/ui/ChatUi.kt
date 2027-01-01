@@ -2769,6 +2769,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         navigation.current(it, ::identityCurrent)
     }
     val voice = key(voiceOrigin) { rememberVoiceRecorder() }
+    val readAloud = remember(voiceOrigin) { AndroidReadAloud(ctx) }
+    var readingLocalId by remember(voiceOrigin) { mutableStateOf<Long?>(null) }
+    DisposableEffect(readAloud, lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) readAloud.stop()
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(observer)
+            readAloud.stop()
+        }
+    }
+    LaunchedEffect(readAloud, foreground, busy, preparingSend, streamVisible, settingsPage, voice.listening) {
+        if (!foreground || busy || preparingSend || streamVisible || settingsPage != null || voice.listening)
+            readAloud.stop()
+    }
     val pressSlot = remember(voiceOrigin) { ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>() }
     val micSlot = remember(navigationStore) { ExternalInputSlot<VoiceOrigin>() }
     val systemVoiceSlot = remember(navigationStore) { ExternalInputSlot<VoiceComposerLease<VoiceOrigin, TextFieldValue, AttItem>>() }
@@ -2992,6 +3008,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 requestMicPermission()
             } else {
                 if (!pressSlot.begin(captureVoiceComposer())) return@start
+                readAloud.stop()
                 voiceCancel = false
                 // 语音门控生效时文本框不挂载；额外隐藏键盘覆盖重组与 IME 动画间隙。
                 voiceGestureTick++
@@ -3011,7 +3028,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         voiceMode = on
         attachOpen = false
         modelMenuOpen = false
-        if (on) stashIme()
+        if (on) { readAloud.stop(); stashIme() }
     }
 
     fun sendFeedback(rendered: UiMsg, rating: Int) {
@@ -3204,6 +3221,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
             return
         }
         if (currentFocus == null || currentFocus.mode != HomeRecommendationMode.BODY) {
+            readAloud.stop()
             sendComposer(text, rendered, origin)
             return
         }
@@ -3686,6 +3704,22 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                     feedbackEnabled = modelFeedbackPending[m.localId] == null &&
                                         modelFeedbackUnconfirmed[m.localId] != true,
                                     onFeedback = { if (currentRow()) sendFeedback(m, it) },
+                                    readAloudAvailable = currentRow() && foreground && !m.isServerEvent &&
+                                        m.role == "assistant" && !m.transient && m.content.isNotBlank(),
+                                    readingAloud = readingLocalId == m.localId,
+                                    onReadAloud = {
+                                        fun readCurrent() = currentRow() && foreground && voiceCurrent(voiceOrigin) &&
+                                            !busy && !preparingSend && !streamVisible && settingsPage == null &&
+                                            !voice.listening && !voice.finalizing && !m.transient && !m.isServerEvent &&
+                                            m.role == "assistant" && messages.getOrNull(index)?.content == m.content
+                                        if (readCurrent()) {
+                                            if (readAloud.active(m.localId)) readAloud.stop()
+                                            else if (readAloud.start(m.localId, m.content, ::readCurrent) { error ->
+                                                    readingLocalId = null
+                                                    if (error != null && readCurrent()) setStatus(error, true)
+                                                }) readingLocalId = m.localId
+                                        }
+                                    },
                                     onToggleTrace = {
                                         // 人点过就尊重人的选择（落定时的"自动折叠"只没被碰过的面板）
                                         if (currentRow() && !voice.listening) messages = messages.map { x ->
@@ -3905,6 +3939,12 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                     .graphicsLayer { alpha = if (voice.listening) 0f else 1f }
                     .padding(horizontal = 12.dp)
                     .padding(top = 4.dp, bottom = 12.dp)) {
+                    if (readingLocalId != null) Row(Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("本机朗读", color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        ToolBtn("停止朗读") { readAloud.stop() }
+                    }
                     renderedReply?.takeUnless { replyFocusVisible }?.let { selection ->
                         val target = selection.target
                         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceVariant,

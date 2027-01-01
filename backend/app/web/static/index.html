@@ -223,6 +223,7 @@
             <button type="button" class="icon-btn only-mobile hidden" id="voiceComposeBtn" aria-label="按住说话，松手发送" title="按住说话"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-mic"/></svg></button>
             <button type="button" class="icon-btn plus-btn" id="attachBtn" aria-label="添加附件" title="添加附件"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-plus"/></svg></button>
             <span class="hint" id="statusHint" role="status" aria-live="polite"></span>
+            <button type="button" class="btn hidden" id="readAloudStop" aria-label="停止本机朗读" hidden>停止朗读</button>
             <!-- 模型芯片已搬到顶栏（见上）。这里只剩停止与发送：输入脚是窄屏上
                  最贵的一行，只放每轮都要按的东西。 -->
             <button type="button" class="btn hidden" id="stopBtn" aria-label="停止生成" title="停止生成"><svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true"><use href="#fv-stop"/></svg></button>
@@ -1076,6 +1077,7 @@
   <script src="profile-avatar.js"></script>
   <script src="home-deck.js"></script>
   <script src="readonly-display.js"></script>
+  <script src="read-aloud.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
