@@ -2773,8 +2773,14 @@ def test_transcript_is_named_focusable_and_tracks_stream_busy():
     elements.feed(HTML)
     tag, attrs = one_element(elements, "messages")
     assert tag == "section"
-    assert attrs.get("role") == "log" and attrs.get("aria-label") == "对话记录"
-    assert attrs.get("tabindex") == "0" and attrs.get("aria-live") == "polite"
+    # Preserve the existing empty-home focus sequence. The log becomes
+    # tabbable only when there are actual history rows.
+    assert "tabindex" not in attrs and attrs.get("aria-live") == "polite"
+    assert 'host.setAttribute?.("role", "log")' in JS
+    assert 'host.setAttribute?.("aria-label", "对话记录")' in JS
+    assert 'host.setAttribute?.("tabindex", "0")' in JS
+    assert 'host.removeAttribute?.("tabindex")' in JS
+    assert '$("messages").addEventListener("keydown", handleTranscriptBoundaryKey)' in JS
     assert attrs.get("aria-busy") == "false"
     assert re.search(r"\.messages:focus-visible\s*\{[^}]*outline-offset:\s*-2px", CSS)
     transitions = list(re.finditer(r"state\.streaming\s*=\s*(?:true|false);", JS))
@@ -2782,6 +2788,33 @@ def test_transcript_is_named_focusable_and_tracks_stream_busy():
     for match in transitions:
         after = JS[match.end():].lstrip()
         assert after.startswith('$("messages")?.setAttribute?.("aria-busy", String(state.streaming));')
+
+
+def test_transcript_boundary_keys_do_not_steal_child_or_modified_events():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node not installed")
+    source = JS[JS.index("function handleTranscriptBoundaryKey("):JS.index("\nfunction renderMessages(")]
+    script = source + """
+const assert = require("node:assert/strict");
+const host = {tabIndex:0,scrollHeight:1600,scrollTop:500};
+function event(key, extra={}) { return {key,currentTarget:host,target:host,
+    preventDefault(){this.prevented=true;},...extra}; }
+let e=event("Home"); handleTranscriptBoundaryKey(e);
+assert.equal(host.scrollTop,0); assert.equal(e.prevented,true);
+e=event("End"); handleTranscriptBoundaryKey(e);
+assert.equal(host.scrollTop,1600); assert.equal(e.prevented,true);
+for(const x of [{target:{}},{ctrlKey:true},{metaKey:true},{altKey:true},
+    {shiftKey:true},{isComposing:true},{defaultPrevented:true}]) {
+    host.scrollTop=500; e=event("Home",x); handleTranscriptBoundaryKey(e);
+    assert.equal(host.scrollTop,500); assert.equal(e.prevented,undefined);
+}
+host.tabIndex=-1; e=event("Home"); handleTranscriptBoundaryKey(e);
+assert.equal(host.scrollTop,500); assert.equal(e.prevented,undefined);
+host.tabIndex=0; e=event("PageDown"); handleTranscriptBoundaryKey(e);
+assert.equal(host.scrollTop,500); assert.equal(e.prevented,undefined);
+"""
+    subprocess.run([node,"-e",script], check=True, capture_output=True, text=True)
 
 
 @pytest.mark.parametrize("engine", ENGINES)

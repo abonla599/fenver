@@ -3310,11 +3310,32 @@ function syncTopTitle() {
   $("openSidebar")?.setAttribute?.("aria-label", "打开会话列表，当前会话：" + $("topTitle").textContent);
 }
 
+// The transcript itself, not its interactive descendants, owns boundary keys.
+function handleTranscriptBoundaryKey(e) {
+  const host = e.currentTarget;
+  if (!host || host.tabIndex !== 0 || e.target !== host || e.defaultPrevented ||
+      e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+  if (e.key !== "Home" && e.key !== "End") return;
+  e.preventDefault();
+  host.scrollTop = e.key === "Home" ? 0 : host.scrollHeight;
+}
+
 function renderMessages(historyRecovery = false, previousRows = null) {
   globalThis.FenverReadAloud?.stop();
   closeMessageMenu();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
+  // Empty home keeps its original focus order; only a real conversation
+  // adds a navigable named transcript to the tab sequence.
+  if (state.messages.length) {
+    host.setAttribute?.("role", "log");
+    host.setAttribute?.("aria-label", "对话记录");
+    host.setAttribute?.("tabindex", "0");
+  } else {
+    host.removeAttribute?.("role");
+    host.removeAttribute?.("aria-label");
+    host.removeAttribute?.("tabindex");
+  }
   // Ordinary stream settlement rebuilds the DOM after authoritative history
   // arrives. Decide from the *current* viewport, not the one at send time.
   // A stable old row also survives height changes or inserts above it.
@@ -7218,6 +7239,7 @@ function bindVoiceHold() {
 function bind() {
   initializePageModules();
   syncSidebarFocus();
+  $("messages").addEventListener("keydown", handleTranscriptBoundaryKey);
   sidebarQuery?.addEventListener?.("change", syncSidebarFocus);
   $("openSidebar").addEventListener("pointerdown", () => { sidebarPointerOpening = true; });
   $("openSidebar").addEventListener("pointercancel", () => { sidebarPointerOpening = false; });
