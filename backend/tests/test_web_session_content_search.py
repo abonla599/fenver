@@ -222,3 +222,43 @@ const tick=()=>new Promise(r=>setImmediate(r));
  state.me=null;refreshSessionArchiveAfterAuthReady();assert.equal(reads.length,1);
 })().catch(e=>{console.error(e);process.exit(1)})
 """)
+
+
+def test_session_catalogue_latest_request_wins_and_old_failures_are_ignored(tmp_path):
+    harness = r"""
+const assert=require('node:assert/strict');
+const pref={userId:'a'};
+const location={origin:'https://fixture.invalid'};
+const state={me:{user_id:'a'},composerAuthGeneration:1,sessions:[{session_id:'previous'}]};
+const reads=[], paints=[];
+let archiveReads=0;
+const API={listSessions:owner=>new Promise((resolve,reject)=>reads.push({owner,resolve,reject}))};
+const renderSessions=()=>paints.push(state.sessions.map(s=>s.session_id));
+const refreshSessionArchive=async()=>{archiveReads++};
+"""
+    run_node(tmp_path, harness + extract("loadSessions") + r"""
+(async()=>{
+  const older=loadSessions(), newer=loadSessions();
+  reads[1].resolve({sessions:[{session_id:'fresh'}]});await newer;
+  reads[0].resolve({sessions:[{session_id:'deleted'}]});await older;
+  assert.deepEqual(state.sessions,[{session_id:'fresh'}]);
+  assert.deepEqual(paints,[['fresh']]);assert.equal(archiveReads,1);
+  const staleFailure=loadSessions(), latest=loadSessions();
+  reads[3].resolve({sessions:[{session_id:'latest'}]});await latest;
+  reads[2].reject(new Error('obsolete failure'));await staleFailure;
+  const currentFailure=loadSessions();reads[4].reject(new Error('current failure'));
+  await assert.rejects(currentFailure,/current failure/);
+  assert.deepEqual(state.sessions,[{session_id:'latest'}]);
+  assert.equal(archiveReads,2);
+  const oldAuth=loadSessions();state.composerAuthGeneration++;
+  reads[5].reject(new Error('old auth failure'));await oldAuth;
+  const oldOwner=loadSessions();
+  pref.userId='b';state.me={user_id:'b'};state.composerAuthGeneration++;
+  const newOwner=loadSessions();
+  reads[7].resolve({sessions:[{session_id:'b1'}]});await newOwner;
+  reads[6].resolve({sessions:[{session_id:'a1'}]});await oldOwner;
+  assert.deepEqual(state.sessions,[{session_id:'b1'}]);
+  assert.deepEqual(paints,[['fresh'],['latest'],['b1']]);
+  assert.deepEqual(reads.map(r=>r.owner),['a','a','a','a','a','a','a','b']);
+})().catch(e=>{console.error(e);process.exit(1)})
+""")

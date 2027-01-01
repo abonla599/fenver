@@ -260,6 +260,7 @@ const pref = {
 
 const state = {
   sessions: [],
+  sessionListRequest: null,
   messages: [],
   providers: [],          // /v1/models 派生的清单
   serverDefault: null,    // /v1/models 报的"不给 id 时服务端会用哪个"；唯一答案
@@ -2915,9 +2916,21 @@ async function loadSessions() {
   const owner = pref.userId;
   const origin = location.origin, authGen = state.composerAuthGeneration || 0;
   if (!owner || owner !== state.me?.user_id) return;
-  const data = await API.listSessions(owner);
-  if (owner !== pref.userId || owner !== state.me?.user_id || origin !== location.origin ||
-      authGen !== (state.composerAuthGeneration || 0)) return;
+  // Overlapping reads for the same account must not resurrect an older
+  // catalogue after a new session, deletion or reply has already refreshed it.
+  const ticket = {};
+  state.sessionListRequest = ticket;
+  const current = () => state.sessionListRequest === ticket &&
+    owner === pref.userId && owner === state.me?.user_id && origin === location.origin &&
+    authGen === (state.composerAuthGeneration || 0);
+  let data;
+  try {
+    data = await API.listSessions(owner);
+  } catch (error) {
+    if (current()) throw error;
+    return;
+  }
+  if (!current()) return;
   state.sessions = data.sessions || [];
   renderSessions();
   refreshSessionArchive().catch(() => {});
@@ -6462,6 +6475,7 @@ function resetViewForIdentity() {
   state.me = null;
   state.messages = [];
   state.sessions = [];
+  state.sessionListRequest = null;
   state.pending = [];
   // v0.39.x 驾驶舱两张表（Task 4）：校准锚点与整理 offset 都是"这个人这个会话"的
   // 内存态。换身份不清，上一个人的用量锚点会校准到新会话头上。
