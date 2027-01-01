@@ -556,13 +556,18 @@ class UploadStore:
         改名留证 + 显式告警。
         """
         backup = self.index_path + ".corrupt"
+        # The first historical backup keeps its familiar name. A later damaged
+        # index must not replace it, even within the same second.
+        if os.path.lexists(backup):
+            backup += "-" + uuid.uuid4().hex
+        if os.path.lexists(backup):
+            raise OSError("附件索引备份目标已存在，已停止加载")
         try:
             os.replace(self.index_path, backup)
             print(f"⚠️ {why}，已备份为 {backup}，历史附件本次不可见，"
                   f"请从该备份文件恢复后再重启（数据文件 {self.index_path}）")
         except OSError as e:
-            print(f"⚠️ {why}，但备份失败（{e}）：{self.index_path} 未被挪走，"
-                  "请先手工复制一份出来再重启，否则下一次上传会覆盖它")
+            raise OSError(f"附件索引隔离失败，保留原件并停止加载：{self.index_path}") from e
 
     def _backfill_owner(self):
         """身份层之前的附件都是本机管理员自己传的，认给他。
@@ -641,9 +646,6 @@ class UploadStore:
         if _within_dir(self.dir, stored) is None:
             raise UploadError(f"{filename} 无法安全落盘（落点在上传目录之外），已拒绝")
 
-        with open(stored, "wb") as f:
-            f.write(blob)
-
         record = {
             "id": upload_id,
             "name": os.path.basename(filename or "unnamed"),
@@ -655,8 +657,29 @@ class UploadStore:
             "created_at": datetime.now().isoformat(),
         }
         with self._lock:
-            self._index[upload_id] = record
-            self._flush()
+            # The index and the exact generated destination are both unique.
+            # An unexpected collision must not replace an existing attachment.
+            if upload_id in self._index:
+                raise UploadError("附件编号冲突，请重新上传")
+            created = False
+            try:
+                with open(stored, "xb") as f:
+                    created = True
+                    f.write(blob)
+                    f.flush()
+                    os.fsync(f.fileno())
+                self._index[upload_id] = record
+                self._flush()
+            except BaseException:
+                self._index.pop(upload_id, None)
+                if created:
+                    try:
+                        os.remove(stored)
+                    except OSError:
+                        # No accessible index entry for an uncommitted file.
+                        # Preserve the original failure; disk cleanup is best effort.
+                        pass
+                raise
         return self.public(record)
 
     def get(self, upload_id: str, owner: str):
@@ -746,17 +769,30 @@ class UploadStore:
         if self.get(upload_id, owner) is None:
             return False
         with self._lock:
-            path = self._resolve_within_dir(self._index.get(upload_id))
+            record = self._index.get(upload_id)
+            if not record or record.get("owner") != owner:
+                return False
+            path = self._resolve_within_dir(record)
             if not path:
                 return False
-            record = self._index.pop(upload_id, None)
-            if record is None:
-                return False
+            # A failed index commit must leave both the original record and
+            # the actual file intact. Never irreversibly unlink first.
+            self._index.pop(upload_id)
+            try:
+                self._flush()
+            except BaseException:
+                self._index[upload_id] = record
+                raise
             try:
                 os.remove(path)
-            except OSError:
+            except FileNotFoundError:
                 pass
-            self._flush()
+            except OSError:
+                # The file still exists. Restore its index and report the
+                # actual deletion failure, rather than claiming success.
+                self._index[upload_id] = record
+                self._flush()
+                raise
             return True
 
 
