@@ -53,6 +53,7 @@ private val SELF_HEAL_EXEMPT = setOf("/v1/auth/login", "/v1/auth/register",
 @Serializable data class SessionSummary(val session_id: String = "", val title: String = "新对话",
                                         val created_at: String = "", val model: String = "")
 @Serializable data class SessionsList(val sessions: List<SessionSummary> = emptyList())
+@Serializable internal data class SessionSearchReply(val sessions: List<SessionSummary>, val complete: Boolean)
 @Serializable data class ChatMessageDto(val role: String, val content: String)
 @Serializable data class AttachmentDto(val id: String = "", val name: String = "",
                                        val kind: String = "", val size: Long = 0)
@@ -511,6 +512,13 @@ object Api {
     suspend fun listSessions(): List<SessionSummary> = sessionApi.listSessions(null)
     internal suspend fun listSessions(identity: RenewalIdentity): List<SessionSummary> =
         sessionApi.listSessions(identity)
+    internal suspend fun searchSessionContent(query: String, identity: RenewalIdentity): SessionSearchReply {
+        val scope = messageScope(identity.owner, identity.server)
+        if (scope.renewal?.identity != identity || !scope.current()) throw ApiException(409, "账户已变化")
+        val result = sessionApi.searchSessionContent(query, scope)
+        if (!scope.current()) throw ApiException(409, "账户已变化")
+        return result
+    }
     internal suspend fun createSession(model: String?, identity: RenewalIdentity): SessionDetail =
         sessionApi.createSession(model, identity)
     internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail {

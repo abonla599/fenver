@@ -18,6 +18,34 @@ class SessionApiTest {
 
     private data class Request(val path: String, val method: String, val body: String?)
 
+    @Test fun contentSearchUsesPrivateBodyFixedScopeAndExplicitCompleteness() = runBlocking {
+        var response = """{"sessions":[{"session_id":"s","title":"匹配"}],"complete":false}"""
+        var calls = 0
+        val api = SessionApi(json, call = { _, _, _ -> error("search used renewable catalogue") },
+            messageRequest = { path, body, method, captured ->
+                assertSame(scope, captured)
+                assertEquals("/v1/session-search", path)
+                assertEquals("POST", method)
+                assertEquals(JsonPrimitive("图书馆"), json.parseToJsonElement(body!!).jsonObject["query"])
+                calls++
+                response
+            })
+        val found = api.searchSessionContent(" 图书馆 ", scope)
+        assertEquals("s", found.sessions.single().session_id)
+        assertFalse(found.complete)
+        for (bad in listOf("", " ", "x".repeat(129))) {
+            assertTrue(runCatching { api.searchSessionContent(bad, scope) }.isFailure)
+        }
+        assertEquals(1, calls)
+        for (bad in listOf("""{"sessions":[]}""",
+            """{"sessions":[{"session_id":"s"},{"session_id":"s"}],"complete":true}""",
+            """{"sessions":[{}],"complete":true}""")) {
+            response = bad
+            assertTrue(runCatching { api.searchSessionContent("图书馆", scope) }.isFailure)
+        }
+        assertEquals(4, calls)
+    }
+
     @Test fun catalogueAndTicketUseOnlyRenewableIdentityBoundCalls() = runBlocking {
         val calls = mutableListOf<Triple<String, String, RenewalIdentity?>>()
         val api = SessionApi(json, call = { path, method, captured ->

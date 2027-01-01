@@ -25,6 +25,17 @@ internal class SessionApi(
     suspend fun listSessions(identity: RenewalIdentity?): List<SessionSummary> =
         json.decodeFromString<SessionsList>(call("/v1/sessions", "GET", identity)).sessions
 
+    // Read-only request with a private body and the exact fixed account scope.
+    suspend fun searchSessionContent(query: String, scope: MessageScope): SessionSearchReply {
+        require(query.isNotBlank() && query.length <= 128)
+        val body = buildJsonObject { put("query", JsonPrimitive(query.trim())) }.toString()
+        val reply = json.decodeFromString<SessionSearchReply>(
+            messageRequest("/v1/session-search", body, "POST", scope))
+        require(reply.sessions.size <= 50 && reply.sessions.all { it.session_id.isNotBlank() }
+            && reply.sessions.map { it.session_id }.distinct().size == reply.sessions.size)
+        return reply
+    }
+
     suspend fun createSession(model: String?, identity: RenewalIdentity): SessionDetail =
         json.decodeFromString(call("/v1/sessions" + (if (model.isNullOrEmpty()) ""
             else "?model=" + enc(model)), "POST", identity))

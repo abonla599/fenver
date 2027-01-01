@@ -3281,6 +3281,7 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         // 录音占有手势期间禁止抽屉滑动，结束后恢复；使用当前 Material3 版本参数名。
         gesturesEnabled = !voice.listening && settingsPage == null,
         drawerContent = {
+            androidx.compose.runtime.key(catalogIdentity) {
             SessionDrawer(
                 tick = drawerTick,
                 currentId = sessionId,
@@ -3316,8 +3317,16 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 onCancelDelete = { sessionCatalog.cancelDelete(it.ticket) },
                 onDeleteConfirmed = ::deleteConfirmedSession,
                 onRefreshSessions = { refreshSessionsNow() },
+                searchIdentity = catalogIdentity,
+                onSearchContent = { query ->
+                    if (!drawerCurrent()) throw CancellationException("会话已切换")
+                    val found = Api.searchSessionContent(query, catalogIdentity)
+                    if (!drawerCurrent()) throw CancellationException("会话已切换")
+                    found
+                },
                 onClose = { closeDrawer() },
             )
+            }
         },
     ) {
         // Paint the whole window, then emulate the old system-fitted viewport inside

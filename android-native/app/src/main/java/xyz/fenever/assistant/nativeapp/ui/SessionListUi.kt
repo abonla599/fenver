@@ -46,7 +46,11 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import xyz.fenever.assistant.nativeapp.RenewalIdentity
+import xyz.fenever.assistant.nativeapp.SessionSearchReply
 import xyz.fenever.assistant.nativeapp.SessionSummary
 
 /* 左侧会话抽屉：surface 全高面板，品牌行 + 导航 + 搜索 + 按日分组的会话 + 底部设置/新对话。
@@ -62,11 +66,32 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                   deleteIntentCurrent: (SessionDeleteIntent) -> Boolean,
                   onCancelDelete: (SessionDeleteIntent) -> Unit,
                   onDeleteConfirmed: suspend (SessionDeleteIntent) -> String?,
-                  onRefreshSessions: suspend () -> String?, onClose: () -> Unit) {
+                  onRefreshSessions: suspend () -> String?,
+                  searchIdentity: RenewalIdentity, onSearchContent: suspend (String) -> SessionSearchReply,
+                  onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(sessions.isEmpty()) }
     var error by remember { mutableStateOf<String?>(null) }
     var search by remember { mutableStateOf("") }
+    // A different query, drawer opening or account gets a fresh result slot.
+    // A cancelled/late request cannot publish into the new slot.
+    var remoteSearch by remember(searchIdentity, tick, search) { mutableStateOf<SessionSearchReply?>(null) }
+    var searchUnavailable by remember(searchIdentity, tick, search) { mutableStateOf(false) }
+    LaunchedEffect(searchIdentity, tick, search) {
+        val query = search.trim()
+        if (query.isEmpty() || !hostCurrent()) return@LaunchedEffect
+        if (query.length > 128) { searchUnavailable = true; return@LaunchedEffect }
+        delay(350)
+        if (!hostCurrent()) return@LaunchedEffect
+        try {
+            val reply = onSearchContent(query)
+            if (hostCurrent() && search.trim() == query) remoteSearch = reply
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (hostCurrent() && search.trim() == query) searchUnavailable = true
+        }
+    }
     var pendingDelete by remember { mutableStateOf<SessionDeleteIntent?>(null) }
 
     // Render the mounted catalog directly; refresh does not own another list.
@@ -88,8 +113,14 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
             }
         }
     }
+    val remoteIds = remoteSearch?.sessions?.map { it.session_id }?.toSet().orEmpty()
+    val catalogIds = sessions.map { it.session_id }.toSet()
+    val missingCatalog = remoteIds.any { it !in catalogIds }
+    val completeSearch = remoteSearch?.complete == true && !missingCatalog
     val matches = { s: SessionSummary ->
-        kw.isEmpty() || s.title.lowercase().contains(kw) || s.session_id.lowercase().contains(kw)
+        val titleMatches = s.title.lowercase().contains(kw) || s.session_id.lowercase().contains(kw)
+        kw.isEmpty() || s.session_id in remoteIds ||
+            (remoteSearch?.complete != true && titleMatches)
     }
     val groupedList = if (kw.isEmpty()) groupedListAll
     else LinkedHashMap<String, MutableList<SessionSummary>>().apply {
@@ -149,7 +180,7 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                     FenverTextField(
                         value = search,
                         onValueChange = { search = it },
-                        placeholder = "搜索会话",
+                        placeholder = "搜索会话标题或正文",
                         placeholderColor = xyz.fenever.assistant.nativeapp.theme.text3Color(),
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
                         imeAction = ImeAction.Search,
@@ -169,9 +200,20 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                     Text(shownError, fontSize = 13.sp, color = MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
                 }
+                if (kw.isNotEmpty() && !completeSearch) item(key = "drawer-search-status") {
+                    Text(when {
+                        search.length > 128 -> "正文关键词最多128字，仅显示标题匹配"
+                        searchUnavailable -> "正文搜索暂不可用，仅显示标题匹配"
+                        missingCatalog -> "部分匹配会话尚未载入，请重新打开会话列表"
+                        remoteSearch != null -> "仅显示部分匹配结果"
+                        else -> "正在搜索正文，暂显示标题匹配"
+                    }, fontSize = 12.sp, color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                }
                 if (visibleCount == 0) item {
                     // 网页 renderSessions 的空态文案；预取未回来时先说在读取。
                     Text(if (loading && kw.isEmpty()) "正在读取会话…"
+                         else if (kw.isNotEmpty() && !completeSearch) "暂未找到匹配会话"
                          else if (kw.isNotEmpty()) "没有匹配的会话" else "还没有会话",
                         fontSize = 12.sp,
                         color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
