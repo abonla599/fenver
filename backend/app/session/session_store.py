@@ -29,6 +29,13 @@ from app.session.message_time import message_created_now, public_message_created
 REACTION_EMOJI = frozenset(("❤️", "👍", "👎", "‼️", "😂", "✅"))
 REPLY_EXCERPT_CHARS = 500
 MAX_TASK_RESULT_RECEIPTS = 2000
+# Bound the read-only search; callers must distinguish a partial scan from
+# a complete empty result. No new history index or additional stored text.
+SEARCH_MAX_QUERY_CHARS = 128
+SEARCH_MAX_SESSIONS = 500
+SEARCH_MAX_MESSAGES = 4000
+SEARCH_MAX_CHARS = 2_000_000
+SEARCH_MAX_RESULTS = 50
 # Internal association, deliberately absent from the public message projection.
 ORDINARY_ANSWER_BINDING = "_ordinary_answer_binding"
 ORDINARY_REPLAY_CONTEXT = "_ordinary_replay_context"
@@ -239,6 +246,53 @@ class SessionStore:
                          if data.get("owner") == owner]
         summaries.sort(key=lambda x: x["created_at"], reverse=True)
         return summaries
+
+    def search_summaries(self, owner: str, query: str) -> dict:
+        """Search only the authenticated owner's persisted chat text.
+
+        Return the same public summary shape as the catalog, never matched
+        excerpts, trace, memory context or raw records. Search is read-only
+        and bounded; complete=False means more history may match.
+        """
+        if not isinstance(query, str) or not query.strip() or len(query) > SEARCH_MAX_QUERY_CHARS:
+            raise ValueError("请输入有效的搜索关键词")
+        keyword = query.strip().casefold()
+        results = []
+        remaining_chars = SEARCH_MAX_CHARS
+        remaining_messages = SEARCH_MAX_MESSAGES
+        with self._lock:
+            candidates = [(sid, data) for sid, data in self._sessions.items()
+                          if isinstance(data, dict) and data.get("owner") == owner]
+            candidates.sort(key=lambda pair: str(pair[1].get("created_at") or ""), reverse=True)
+            for index, (sid, data) in enumerate(candidates):
+                if index >= SEARCH_MAX_SESSIONS or len(results) >= SEARCH_MAX_RESULTS:
+                    return {"sessions": results, "complete": False}
+                title = data.get("title")
+                matched = (isinstance(title, str) and keyword in title.casefold()
+                           or keyword in sid.casefold())
+                if not matched:
+                    rows = data.get("messages")
+                    if not isinstance(rows, list):
+                        rows = []
+                    for row in reversed(rows):
+                        if remaining_messages <= 0 or remaining_chars <= 0:
+                            return {"sessions": results, "complete": False}
+                        remaining_messages -= 1
+                        if not isinstance(row, dict) or row.get("role") not in ("user", "assistant"):
+                            continue
+                        content = row.get("content")
+                        if not isinstance(content, str):
+                            continue
+                        excerpt = content[:remaining_chars]
+                        remaining_chars -= len(excerpt)
+                        if keyword in excerpt.casefold():
+                            matched = True
+                            break
+                        if len(excerpt) < len(content):
+                            return {"sessions": results, "complete": False}
+                if matched:
+                    results.append(self._summary(sid, data))
+        return {"sessions": results, "complete": True}
 
     def get(self, session_id: str, owner: str):
         """只认属主；别人的会话与不存在的会话返回同一个 None，不制造枚举信道。"""

@@ -16,7 +16,7 @@ from app.core.authz import CurrentPrincipal, Principal
 from app.core.limits import MAX_SESSION_MESSAGES
 from app.core.pathmask import hide_paths
 from app.session.session_store import (REACTION_EMOJI, SessionLimitError, SessionStore,
-                                       SessionMessageConflict)
+                                       SessionMessageConflict, SEARCH_MAX_QUERY_CHARS)
 
 
 class SessionMessagesRequest(BaseModel):
@@ -32,6 +32,11 @@ class SessionMessagesRequest(BaseModel):
     # or before their next mutation. No change to the legacy JSON shape.
     base_revision: Optional[str] = Field(default=None, min_length=64, max_length=64,
                                          pattern=r"^[0-9a-f]{64}$")
+
+
+class SessionSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=SEARCH_MAX_QUERY_CHARS, strict=True)
 
 
 class MessageReactionRequest(BaseModel):
@@ -68,6 +73,7 @@ class SessionRoutes:
         self.router = APIRouter()
         self.router.add_api_route("/v1/sessions", self.create_session, methods=["POST"])
         self.router.add_api_route("/v1/sessions", self.list_sessions, methods=["GET"])
+        self.router.add_api_route("/v1/session-search", self.search_sessions, methods=["POST"])
         self.router.add_api_route("/v1/sessions/{session_id}", self.get_session, methods=["GET"])
         self.router.add_api_route("/v1/sessions/{session_id}", self.delete_session, methods=["DELETE"])
         self.router.add_api_route("/v1/sessions/{session_id}/messages",
@@ -97,6 +103,14 @@ class SessionRoutes:
     def list_sessions(self, http: Request, principal: Principal = CurrentPrincipal):
         self._check_expected_owner(http, principal)
         return {"sessions": self._get_store().list_summaries(principal.user_id)}
+
+    def search_sessions(self, req: SessionSearchRequest, response: Response, http: Request,
+                        principal: Principal = CurrentPrincipal):
+        self._check_expected_owner(http, principal)
+        if not req.query.strip():
+            raise HTTPException(status_code=422, detail="请输入有效的搜索关键词")
+        response.headers["Cache-Control"] = "private, no-store"
+        return self._get_store().search_summaries(principal.user_id, req.query)
 
     def get_session(self, session_id: str, response: Response, http: Request,
                     principal: Principal = CurrentPrincipal):
