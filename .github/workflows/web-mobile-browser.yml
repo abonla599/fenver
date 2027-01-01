@@ -125,7 +125,7 @@ jobs:
           # typing-extensions is already hash-locked by the backend.
           python -m pip install --only-binary=:all: --no-deps playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5
           python -m playwright install --with-deps chromium
-      - name: Verify task delivery through Chromium and the loopback backend
+      - name: Verify task delivery and session content search through Chromium and the loopback backend
         env:
           FENVER_REQUIRE_WEB_BROWSER: '1'
         run: |
@@ -140,6 +140,16 @@ jobs:
           if (len(cases) != 1 or cases[0].get("name") != "test_browser_reads_durable_task_receipt"
                   or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
               raise SystemExit("Expected exactly one passing task delivery test")
+          PY
+          report="$RUNNER_TEMP/session-content-search.xml"
+          python -m pytest backend/tests/test_task_delivery_browser_backend_e2e.py::test_browser_reads_owner_session_content_search -q -rs --tb=short --junitxml="$report"
+          python - "$report" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if (len(cases) != 1 or cases[0].get("name") != "test_browser_reads_owner_session_content_search"
+                  or any(child.tag in {"skipped", "failure", "error"} for child in cases[0])):
+              raise SystemExit("Expected exactly one passing session content search test")
           PY
       - name: Verify plan offsets and followup receipts in Chromium
         env:

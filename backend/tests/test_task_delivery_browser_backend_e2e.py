@@ -132,3 +132,112 @@ def test_browser_reads_durable_task_receipt(product_browser, delivery_origin, en
     assert saved["task_result_receipts"] == {tid: ref}
     row, = saved["messages"]
     assert row["message_ref"] == ref and row["content"] == task.final_answer
+
+
+def test_browser_reads_owner_session_content_search(product_browser, delivery_origin, enforced, outbox, monkeypatch):
+    """FEI-79: real drawer and loopback search route, synthetic accounts only."""
+    from app.session import session_store
+
+    browser, expect = product_browser
+    sessions, _, _, root = outbox
+    origin = delivery_origin
+    owner, other = enforced("正文检索甲"), enforced("正文检索乙")
+    keyword = "仅在正文的图书馆"
+    common = "共享合成关键词"
+    search_path = "/v1/session-search"
+
+    def cookie(context, headers):
+        context.add_cookies([dict(name=SESSION_COOKIE, url=origin,
+                                 value=headers["Authorization"].removeprefix("Bearer "), httpOnly=True)])
+        response = context.request.get(origin + "/v1/auth/me", max_redirects=0)
+        assert response.status == 200
+        return response.json()["user_id"]
+
+    def add_chat(uid, title, body):
+        sid = sessions.create("fake-model", uid)["session_id"]
+        assert sessions.add_message(sid, uid, "user", title)
+        assert sessions.add_message(sid, uid, "assistant", body)
+        return sid
+
+    with browser.new_context(service_workers="block", viewport={"width": 1440, "height": 900}) as ctx, \
+            browser.new_context(service_workers="block") as second:
+        uid, foreign_uid = cookie(ctx, owner), cookie(second, other)
+        assert uid != foreign_uid
+        initial = add_chat(uid, "初始会话", common)
+        matched = add_chat(uid, "历史文档", keyword + common)
+        foreign = add_chat(foreign_uid, "外国账户会话", keyword)
+        before = (root / "sessions.json").read_bytes()
+        blocked, errors, requests = [], [], []
+        old_server = False
+
+        def local_read(route):
+            req = route.request
+            url = urlsplit(req.url)
+            if f"{url.scheme}://{url.netloc}" != origin:
+                blocked.append((req.method, url.path))
+                return route.abort()
+            if req.method == "GET":
+                return route.continue_()
+            if req.method == "POST" and url.path == search_path:
+                requests.append((req.post_data_json, req.headers.get("x-fenver-expected-owner")))
+                if old_server:
+                    return route.fulfill(status=404, json={"detail": "Not Found"})
+                return route.continue_()
+            blocked.append((req.method, url.path))
+            return route.abort()
+
+        ctx.route("**/*", local_read)
+        page = ctx.new_page()
+        page.set_default_timeout(10000)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        identity = dict(userId=uid, lastSessionId=initial, providerId="fake-model")
+        page.add_init_script(f"""
+            localStorage.currentId = {json.dumps(uid)};
+            localStorage.identities = JSON.stringify([{json.dumps(identity)}]);
+        """)
+        with page.expect_response(origin + f"/v1/sessions/{initial}"):
+            page.goto(origin + "/app/")
+        drawer = page.locator("#sessionGroups")
+        search = page.locator("#sessionSearch")
+        expect(drawer.locator(".sb-item", has_text="历史文档")).to_be_visible()
+        with page.expect_response(origin + search_path) as result:
+            search.fill(keyword)
+        assert result.value.status == 200
+        assert "no-store" in result.value.headers["cache-control"]
+        data = result.value.json()
+        assert data["complete"] is True
+        assert [row["session_id"] for row in data["sessions"]] == [matched]
+        assert keyword not in json.dumps(data, ensure_ascii=False)
+        expect(drawer.locator(".sb-item")).to_have_count(1)
+        expect(drawer.locator(".sb-item", has_text="历史文档")).to_be_visible()
+        expect(drawer).not_to_contain_text("外国账户会话")
+        with page.expect_response(origin + f"/v1/sessions/{matched}"):
+            drawer.locator(".sb-item", has_text="历史文档").locator("button.title").click()
+        expect(page.locator("#messages .msg.assistant")).to_contain_text(keyword)
+
+        # A bounded result is clear about incompleteness, rather than a false
+        # no-match answer. Only the server-defined limited result is shown.
+        monkeypatch.setattr(session_store, "SEARCH_MAX_RESULTS", 1)
+        with page.expect_response(origin + search_path) as capped:
+            search.fill(common)
+        assert capped.value.json()["complete"] is False
+        expect(drawer.get_by_role("status")).to_have_text("仅显示部分匹配结果")
+        expect(drawer.locator(".sb-item")).to_have_count(1)
+
+        # An older deployed backend cannot perform content search. The same
+        # drawer remains usable for title matching, with a truthful status.
+        old_server = True
+        with page.expect_response(origin + search_path) as legacy:
+            search.fill("初始会话")
+        assert legacy.value.status == 404
+        expect(drawer.get_by_role("status")).to_have_text("正文搜索暂不可用，仅显示标题匹配")
+        expect(drawer.locator(".sb-item", has_text="初始会话")).to_be_visible()
+        assert requests == [({"query": keyword}, uid), ({"query": common}, uid), ({"query": "初始会话"}, uid)]
+        assert not blocked and not errors
+
+        # Independent synthetic identity, same endpoint and search text.
+        res = second.request.post(origin + search_path, data={"query": keyword},
+                                  headers={"X-Fenver-Expected-Owner": foreign_uid, "X-CSRF": "1"}, max_redirects=0)
+        assert res.status == 200
+        assert [row["session_id"] for row in res.json()["sessions"]] == [foreign]
+        assert (root / "sessions.json").read_bytes() == before
