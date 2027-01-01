@@ -82,6 +82,63 @@ class TaskWriteTransportTest {
         "HTTP/1.1 $status\r\nConnection: close\r\nContent-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n" +
                 headers + "\r\n" + body
 
+    @Test fun archiveCatalogueAndMutationUsePrivateOwnerBoundWire() {
+        val json = kotlinx.serialization.json.Json
+        val path = SessionArchiveWire.path
+        val payload = SessionArchiveWire.body("s-a", true)
+        Loopback({ req ->
+            response("200 OK", "Cache-Control: private, no-store\r\n",
+                if (req.line.startsWith("GET ")) """{"archived_session_ids":["s-a"]}"""
+                else """{"session_id":"s-a","archived":true}""")
+        }).use { server ->
+            val catalogue = transport.exchangeExpectedOwner(path, null, server.origin, "fixture-a",
+                "GET", "owner-a", maxResponseBytes = 1024) { true }
+            assertEquals(setOf("s-a"), SessionArchiveWire.ids(json, catalogue))
+            val ack = transport.exchangeExpectedOwner(path, payload, server.origin, "fixture-a",
+                "PUT", "owner-a", maxResponseBytes = 1024) { true }
+            SessionArchiveWire.confirm(json, ack, "s-a", true)
+            assertEquals(listOf("GET $path HTTP/1.1", "PUT $path HTTP/1.1"), server.received.map { it.line })
+            assertEquals(listOf("", payload), server.received.map { it.body })
+            for (request in server.received) {
+                assertEquals("owner-a", request.headers["x-fenver-expected-owner"])
+                assertEquals("Bearer fixture-a", request.headers["authorization"])
+                assertEquals("no-store", request.headers["cache-control"])
+            }
+        }
+    }
+
+    @Test fun archiveUnknownOrMalformedIsNeverAnEmptyCatalogue() {
+        val json = kotlinx.serialization.json.Json
+        val good = TaskWriteTransport.Result(200, """{"archived_session_ids":[]}""", "private, no-store")
+        assertTrue(SessionArchiveWire.ids(json, good).isEmpty())
+        for (bad in listOf(good.copy(code=404), good.copy(cacheControl=null),
+            good.copy(cacheControl="public, private, no-store"),
+            good.copy(cacheControl="private, no-store, max-age=10"),
+            good.copy(text="""{"archived_session_ids":[],"archived_session_ids":["x"]}"""),
+            good.copy(text="""{"archived_session_ids":[1]}"""),
+            good.copy(text="""{"archived_session_ids":["x","x"]}"""),
+            good.copy(text="""{"archived_session_ids":[null]}"""),
+            good.copy(text="""{"archived_session_ids":[" "]}"""))) {
+            assertTrue(runCatching { SessionArchiveWire.ids(json, bad) }.isFailure)
+        }
+        val ack = good.copy(text="""{"session_id":"s-a","archived":false}""")
+        SessionArchiveWire.confirm(json, ack, "s-a", false)
+        assertTrue(runCatching { SessionArchiveWire.confirm(json, ack, "s-b", false) }.isFailure)
+        assertTrue(runCatching { SessionArchiveWire.confirm(json, ack, "s-a", true) }.isFailure)
+        assertTrue(runCatching { SessionArchiveWire.confirm(json,
+            ack.copy(text="""{"session_id":"s-a","archived":"false"}"""), "s-a", false) }.isFailure)
+    }
+
+    @Test fun archiveLostMutationReceiptDoesNotReplay() {
+        Loopback({ "" }).use { server ->
+            assertThrows(java.io.IOException::class.java) {
+                transport.exchangeExpectedOwner(SessionArchiveWire.path, SessionArchiveWire.body("s-a", true),
+                    server.origin, "fixture-a", "PUT", "owner-a", maxResponseBytes = 1024) { true }
+            }
+            assertEquals(1, server.received.size)
+        }
+    }
+
     @Test fun acceptedMutationUsesCapturedTargetCredentialAndPayload() {
         Loopback({ response("200 OK", body = "{\"accepted\":true}") }).use { server ->
             val path = "/v1/tasks/task-a/resume"

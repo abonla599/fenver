@@ -519,6 +519,35 @@ object Api {
         if (!scope.current()) throw ApiException(409, "账户已变化")
         return result
     }
+    // Archived IDs are a separate private metadata catalogue. No renew/replay on a lost PUT receipt.
+    internal suspend fun listSessionArchive(identity: RenewalIdentity,
+                                            stillCurrent: () -> Boolean): Set<String> =
+        SessionArchiveWire.ids(json, sessionArchiveExchange(identity, null, "GET", stillCurrent))
+
+    internal suspend fun setSessionArchive(id: String, archived: Boolean, identity: RenewalIdentity,
+                                           stillCurrent: () -> Boolean) {
+        val response = sessionArchiveExchange(identity, SessionArchiveWire.body(id, archived), "PUT", stillCurrent)
+        SessionArchiveWire.confirm(json, response, id, archived)
+    }
+
+    private suspend fun sessionArchiveExchange(identity: RenewalIdentity, body: String?, method: String,
+                                               stillCurrent: () -> Boolean): TaskWriteTransport.Result {
+        val scope = messageScope(identity.owner, identity.server)
+        fun current() = scope.renewal?.identity == identity && scope.current() && stillCurrent()
+        if (!current()) throw ApiException(409, "账户已变化")
+        val response = try {
+            withContext(Dispatchers.IO) {
+                personalUsageTransport.exchangeExpectedOwner(SessionArchiveWire.path, body, scope.server, scope.token,
+                    method, scope.owner, maxResponseBytes = 1024L * 1024L, current = ::current)
+            }
+        } catch (_: TaskWriteScopeChanged) {
+            throw ApiException(409, "账户已变化")
+        }
+        if (!current()) throw ApiException(409, "账户已变化")
+        if (response.code != 200) throw ApiException(response.code, "暂时无法核对归档")
+        return response
+    }
+
     internal suspend fun createSession(model: String?, identity: RenewalIdentity): SessionDetail =
         sessionApi.createSession(model, identity)
     internal suspend fun getSession(id: String, identity: RenewalIdentity): SessionDetail {

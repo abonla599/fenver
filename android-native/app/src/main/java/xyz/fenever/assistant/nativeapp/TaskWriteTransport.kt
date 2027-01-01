@@ -63,7 +63,8 @@ internal class TaskWriteTransport(baseClient: OkHttpClient) {
             .apply {
                 if (expectedOwner != null) header("X-Fenver-Expected-Owner", expectedOwner)
                 if (expectedOwner != null && (path == "/v1/me/usage" ||
-                        path.startsWith("/v1/me/usage?day="))) header("Cache-Control", "no-store")
+                        path.startsWith("/v1/me/usage?day=") || path == "/v1/session-archive"))
+                    header("Cache-Control", "no-store")
                 if (deviceId != null) header("X-Fenver-Device-Id", deviceId)
             }
             .method(method, if (method == "GET") null else oneShot).build()
