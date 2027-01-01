@@ -357,10 +357,23 @@ def test_browser_archives_and_restores_owner_session(product_browser, delivery_o
         assert not sessions.archived_session_ids(uid)
 
         # An older server must never make legacy conversations disappear.
+        # End the modern page first. Its final drawer refresh may still be in
+        # flight, and a reload listener could otherwise capture that old 200.
+        page.close()
         old_server = True
-        with page.expect_response(origin + archive_path) as legacy:
-            page.reload()
+        legacy_page = ctx.new_page()
+        legacy_page.set_default_timeout(10000)
+        legacy_page.on("pageerror", lambda error: errors.append(str(error)))
+        legacy_page.add_init_script(f"""
+            localStorage.currentId = {json.dumps(uid)};
+            localStorage.identities = JSON.stringify([{json.dumps(identity)}]);
+        """)
+        with legacy_page.expect_response(origin + archive_path) as legacy:
+            legacy_page.goto(origin + "/app/")
         assert legacy.value.status == 404
+        drawer = legacy_page.locator("#sessionGroups")
+        row = drawer.locator(".sb-item", has_text="归档目标会话")
+        toggle = legacy_page.locator("#sessionArchiveToggle")
         expect(drawer.get_by_role("status")).to_have_text("归档状态暂不可用，显示全部会话")
         expect(toggle).to_be_hidden()
         expect(row).to_be_visible()
