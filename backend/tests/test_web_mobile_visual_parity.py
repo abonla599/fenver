@@ -2906,3 +2906,99 @@ localStorage.setItem('identities',JSON.stringify([{userId:'synthetic-transcript'
         finally:
             ctx.close()
             browser.close()
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_single_answer_markdown_download_real_browser(engine):
+    """Real browser file download, synthetic confirmed history; no server writes."""
+    required = os.environ.get("FENVER_REQUIRE_WEB_BROWSER") == "1"
+    try:
+        import playwright.sync_api as playwright
+    except ImportError:
+        if required:
+            pytest.fail("Playwright required for single answer download fixture")
+        pytest.skip("Playwright not installed")
+    origin = "https://fenver-answer-download-fixture.invalid"
+    sid = "11111111-1111-4111-8111-111111111111"
+    owner = "synthetic-download-owner"
+    summary = {"session_id": sid, "title": "合成会话", "model": "fixture-model",
+               "created_at": "2027-01-01T00:00:00Z"}
+    rows = [
+        {"role": "user", "content": "测试问题",
+         "message_ref": "00000000-0000-4000-8000-000000000001"},
+        {"role": "assistant", "content": "# 合成报告\n\n正文🙂\n第二段",
+         "message_ref": "00000000-0000-4000-8000-000000000002",
+         "message_id": "10000000-0000-4000-8000-000000000002"},
+    ]
+    with playwright.sync_playwright() as pw:
+        kind = getattr(pw, engine)
+        exe = Path(os.environ.get(f"FENVER_QA_{engine.upper()}_EXECUTABLE") or kind.executable_path)
+        if not exe.is_file():
+            if required:
+                pytest.fail(f"Required {engine} binary unavailable")
+            pytest.skip(f"{engine} binary not installed")
+        browser = kind.launch(executable_path=str(exe), headless=True)
+        ctx = browser.new_context(viewport={"width": 390 if engine == "webkit" else 1440,
+                                           "height": 900}, service_workers="block", reduced_motion="reduce")
+        denied, errors = [], []
+        try:
+            ctx.add_init_script("""
+localStorage.setItem('currentId','synthetic-download-owner');
+localStorage.setItem('identities',JSON.stringify([{userId:'synthetic-download-owner',
+ username:'合成验收',role:'user',lastSessionId:'11111111-1111-4111-8111-111111111111',
+ providerId:'fixture-model'}]));
+""")
+            def respond(route):
+                req = route.request
+                url = urlparse(req.url)
+                path = unquote(url.path)
+                if f"{url.scheme}://{url.netloc}" != origin or req.method not in ("GET", "HEAD"):
+                    denied.append((req.method, path))
+                    return route.abort()
+                if path.startswith("/app/"):
+                    name = path[len("/app/"):] or "index.html"
+                    asset = (STATIC / name).resolve()
+                    if not asset.is_relative_to(STATIC.resolve()) or not asset.is_file():
+                        return route.fulfill(status=404, body="")
+                    mime = ("text/html; charset=utf-8" if name == "index.html" else
+                            mimetypes.guess_type(name)[0] or "application/octet-stream")
+                    return route.fulfill(content_type=mime, body=_recovery_fixture_asset_bytes(asset))
+                if path == "/v1/auth/me":
+                    return route.fulfill(json={"username": "合成验收", "user_id": owner, "role": "user"})
+                if path == "/v1/models":
+                    return route.fulfill(json={"models": [{"id": "fixture-model", "name": "fixture",
+                        "usable": True, "supports_vision": False}], "default": "fixture-model", "presets": {}})
+                if path == "/v1/sessions":
+                    return route.fulfill(json={"sessions": [summary]})
+                if path == f"/v1/sessions/{sid}":
+                    return route.fulfill(headers={"X-Fenver-History-Revision": "a" * 64},
+                                         json={**summary, "messages": rows})
+                return route.fulfill(status=404, json={"detail": "fixture only"})
+
+            ctx.route("**/*", respond)
+            page = ctx.new_page()
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto(origin + "/app/", wait_until="load")
+            page.wait_for_function("state.messages.length === 2 && state.composerReady")
+            expect = playwright.expect
+            answer = page.locator(".msg[data-index='1']")
+            action = answer.locator('[data-act="downloadAnswer"]')
+            expect(page.locator(".msg.user [data-act='downloadAnswer']")).to_have_count(0)
+            expect(action).to_be_hidden()
+            answer.focus()
+            page.keyboard.press("Shift+F10")
+            expect(action).to_be_visible()
+            # Test the browser's real download rather than merely clicking a fake anchor.
+            with page.expect_download() as downloaded:
+                action.click()
+            file = downloaded.value
+            assert file.suggested_filename == "Fenver-回答.md"
+            assert file.path().read_bytes() == rows[1]["content"].encode("utf-8")
+            expect(page.locator("#statusHint")).to_contain_text("已交给浏览器下载")
+            # Old shell bridge cannot handle blob downloads; must not offer the action.
+            page.evaluate("window.AssistantShell={}; renderMessages()")
+            expect(page.locator("[data-act='downloadAnswer']")).to_have_count(0)
+            assert not denied and not errors, (denied,errors)
+        finally:
+            ctx.close()
+            browser.close()

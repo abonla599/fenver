@@ -4805,6 +4805,13 @@ function messageNode(m, index) {
       b.setAttribute("aria-pressed", String(selected));
     });
   }
+  if (complete && canDownloadAnswer(m)) {
+    const download = document.createElement("button");
+    download.type = "button";
+    download.dataset.act = "downloadAnswer";
+    download.textContent = "下载回答";
+    tools.appendChild(download);
+  }
   tools.querySelectorAll("button[data-act]").forEach((btn) => {
     btn.onclick = () => onTool(btn.dataset.act, index, btn, m, scopeAtRender);
   });
@@ -4815,6 +4822,42 @@ function messageNode(m, index) {
     if (draft) mountAnsweredEditDraft(node, index, m, draft);
   }
   return node;
+}
+
+// A selected, confirmed assistant reply can be saved as an ordinary local
+// Markdown document. Never call a model, issue a ticket or include other rows.
+function canDownloadAnswer(m) {
+  return !!m && m.role === "assistant" && !m.transient && !m.ref_unverified &&
+    !!m.message_ref && !!m.message_id && !isServerEvent(m) &&
+    typeof m.content === "string" && !!m.content.trim() && m.content.length <= 200000 &&
+    !/[\uD800-\uDFFF]/u.test(m.content) &&
+    typeof SHELL !== "undefined" && !SHELL.present && typeof window !== "undefined" &&
+    typeof window.AssistantShell === "undefined" &&
+    typeof Blob === "function" && typeof URL.createObjectURL === "function" &&
+    typeof URL.revokeObjectURL === "function" && "download" in document.createElement("a");
+}
+function downloadAnswerFile(content) {
+  let url = null, anchor = null;
+  try {
+    url = URL.createObjectURL(new Blob([content], {type:"text/markdown;charset=utf-8"}));
+    anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = "Fenver-回答.md";
+    anchor.rel = "noopener noreferrer";
+    anchor.hidden = true;
+    document.body.appendChild(anchor);
+    anchor.click();
+    // Do not revoke synchronously: some browsers start reading after click.
+    const accepted = url;
+    setTimeout(() => URL.revokeObjectURL(accepted), 30000);
+    url = null;
+    return true;
+  } catch (_) {
+    return false;
+  } finally {
+    anchor?.remove();
+    if (url !== null) URL.revokeObjectURL(url);
+  }
 }
 
 function scrollBottom() {
@@ -4872,6 +4915,16 @@ async function onTool(act, index, btn, expected, scope) {
       showStop(true);
     }
     else if (failures[result]) setStatus(failures[result], true);
+  }
+  else if (act === "downloadAnswer") {
+    // The button's rendered identity and current confirmed account/session
+    // must still match; never export a pending or stale row.
+    const route = composerScope();
+    if (!scope || expected !== m || !sameComposerScope(route) ||
+        state.composerAuthBlocked || state.switching ||
+        document.visibilityState === "hidden" || !canDownloadAnswer(m)) return;
+    if (downloadAnswerFile(m.content)) setStatus("已交给浏览器下载。");
+    else setStatus("未能下载这条回答，请稍后重试。", true);
   }
   else if (act === "copy") {
     try { await navigator.clipboard.writeText(m.content); btn.textContent = "已复制"; }
