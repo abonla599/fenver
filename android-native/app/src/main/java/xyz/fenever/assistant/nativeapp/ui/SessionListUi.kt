@@ -48,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.launch
 import xyz.fenever.assistant.nativeapp.RenewalIdentity
 import xyz.fenever.assistant.nativeapp.SessionSearchReply
@@ -68,6 +70,9 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                   onDeleteConfirmed: suspend (SessionDeleteIntent) -> String?,
                   onRefreshSessions: suspend () -> String?,
                   searchIdentity: RenewalIdentity, onSearchContent: suspend (String) -> SessionSearchReply,
+                  archiveOpened: Boolean, archiveCurrent: () -> Boolean,
+                  onReadArchive: suspend () -> Set<String>,
+                  onWriteArchive: suspend (String, Boolean) -> Unit,
                   onClose: () -> Unit) {
     val scope = rememberCoroutineScope()
     var loading by remember { mutableStateOf(sessions.isEmpty()) }
@@ -93,6 +98,37 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
         }
     }
     var pendingDelete by remember { mutableStateOf<SessionDeleteIntent?>(null) }
+
+    // Opening/closing or switching accounts retires the previous catalogue.
+    // A mutation stays busy across drawer re-open until its one-shot result returns.
+    var archive by remember(searchIdentity) { mutableStateOf(SessionArchiveDrawerState()) }
+    var archivedOnly by remember(searchIdentity, tick) { mutableStateOf(false) }
+    var archiveNotice by remember(searchIdentity, tick) { mutableStateOf<String?>(null) }
+    var archiveMenu by remember(searchIdentity, tick) { mutableStateOf<Pair<String, Boolean>?>(null) }
+    val archiveBusy = archive.mutation != null
+    LaunchedEffect(searchIdentity, tick, archiveOpened, archiveBusy) {
+        if (!archiveOpened) {
+            archiveMenu = null
+            archive = archive.leave()
+            return@LaunchedEffect
+        }
+        if (tick == 0 || !archiveCurrent()) return@LaunchedEffect
+        archive = archive.enter(tick)
+        if (archiveBusy) return@LaunchedEffect
+        val ticket = ArchiveReadTicket(tick)
+        archive = archive.beginRead(ticket)
+        try {
+            val ids = onReadArchive()
+            coroutineContext.ensureActive()
+            if (archiveCurrent()) archive = archive.finishRead(ticket, ids)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (archiveCurrent()) archive = archive.finishRead(ticket, null)
+        }
+    }
+    val confirmedArchive = archive.known(tick)
+
 
     // Render the mounted catalog directly; refresh does not own another list.
     LaunchedEffect(tick) {
@@ -122,10 +158,12 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
         kw.isEmpty() || s.session_id in remoteIds ||
             (remoteSearch?.complete != true && titleMatches)
     }
-    val groupedList = if (kw.isEmpty()) groupedListAll
+    val groupedList = if (kw.isEmpty() && confirmedArchive == null) groupedListAll
     else LinkedHashMap<String, MutableList<SessionSummary>>().apply {
         groupedListAll.forEach { (label, list) ->
-            val f = list.filter(matches)
+            val f = list.filter { item ->
+                matches(item) && archive.visible(tick, item.session_id, kw.isNotEmpty(), archivedOnly)
+            }
             if (f.isNotEmpty()) put(label, f.toMutableList())
         }
     }
@@ -192,6 +230,22 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                         modifier = Modifier.fillMaxWidth()
                             .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp))
                 }
+                if (confirmedArchive != null && kw.isEmpty()) item(key = "drawer-archive-toggle") {
+                    TextButton(onClick = { archivedOnly = !archivedOnly },
+                        modifier = Modifier.padding(horizontal = 8.dp)) {
+                        Text(if (archivedOnly) "返回会话" else "已归档")
+                    }
+                }
+                if (confirmedArchive == null && archiveOpened && tick != 0) item(key = "drawer-archive-status") {
+                    Text(if (archiveBusy || archive.read != null) "正在核对归档，暂显示全部会话"
+                        else "归档暂不可用，显示全部会话", fontSize = 12.sp,
+                        color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                }
+                archiveNotice?.let { notice -> item(key = "drawer-archive-notice") {
+                    Text(notice, fontSize = 12.sp, color = scheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
+                } }
                 // Compose 在组合退出时用这条取消文案结束抽屉的协程；它已经在 catch 里
                 // 按 CancellationException 重新抛出。这里再挡一层：任何路径把这条无害的
                 // 取消消息写进 error 时都不该长成给用户看的红字。
@@ -214,7 +268,9 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                     // 网页 renderSessions 的空态文案；预取未回来时先说在读取。
                     Text(if (loading && kw.isEmpty()) "正在读取会话…"
                          else if (kw.isNotEmpty() && !completeSearch) "暂未找到匹配会话"
-                         else if (kw.isNotEmpty()) "没有匹配的会话" else "还没有会话",
+                         else if (kw.isNotEmpty()) "没有匹配的会话"
+                         else if (confirmedArchive != null && archivedOnly) "还没有归档会话"
+                         else "还没有会话",
                         fontSize = 12.sp,
                         color = xyz.fenever.assistant.nativeapp.theme.text3Color(),
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp))
@@ -228,7 +284,14 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                     }
                     items(list, key = { it.session_id }) { s ->
                         SessionDrawerRow(s, active = s.session_id == currentId,
+                            archived = confirmedArchive?.contains(s.session_id) == true,
                             onOpen = { onOpen(s.session_id); onClose() },
+                            onActions = {
+                                if (archiveCurrent() && !archiveBusy) {
+                                    if (confirmedArchive == null) pendingDelete = onPrepareDelete(s.session_id)
+                                    else archiveMenu = s.session_id to (s.session_id in confirmedArchive)
+                                }
+                            },
                             onDelete = { pendingDelete = onPrepareDelete(s.session_id) })
                     }
                 }
@@ -267,6 +330,48 @@ internal fun SessionDrawer(tick: Int, currentId: String, currentTitle: String, s
                 }
             }
         }
+    }
+
+    archiveMenu?.let { (id, wasArchived) ->
+        if (archiveOpened && archiveCurrent() && id in catalogIds) AlertDialog(
+            onDismissRequest = { archiveMenu = null },
+            title = { Text("会话操作") },
+            confirmButton = {
+                Column {
+                    TextButton(enabled = !archiveBusy && confirmedArchive != null &&
+                        ((id in confirmedArchive) == wasArchived), onClick = {
+                        archiveMenu = null
+                        if (archiveCurrent()) {
+                            val intent = ArchiveMutation(id, !wasArchived)
+                            val next = archive.beginMutation(tick, intent)
+                            if (next.mutation === intent) {
+                                archive = next
+                                archiveNotice = null
+                                scope.launch {
+                                    try {
+                                        onWriteArchive(id, intent.archived)
+                                        if (archiveCurrent()) archiveNotice =
+                                            if (intent.archived) "已归档" else "已恢复"
+                                    } catch (cancel: CancellationException) {
+                                        throw cancel
+                                    } catch (_: Exception) {
+                                        if (archiveCurrent()) archiveNotice = "未能确认操作结果，正在重新核对"
+                                    } finally {
+                                        // No replay or speculative hiding: refresh real metadata.
+                                        archive = archive.finishMutation(intent)
+                                    }
+                                }
+                            }
+                        }
+                    }) { Text(if (wasArchived) "恢复会话" else "归档会话") }
+                    TextButton(onClick = {
+                        archiveMenu = null
+                        if (archiveCurrent()) pendingDelete = onPrepareDelete(id)
+                    }) { Text("删除会话", color = scheme.error) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { archiveMenu = null }) { Text("取消") } },
+        )
     }
 
     pendingDelete?.let { target ->
@@ -309,14 +414,15 @@ private fun DrawerNav(ico: FenverIcon, label: String, onClick: () -> Unit) {
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 private fun SessionDrawerRow(s: xyz.fenever.assistant.nativeapp.SessionSummary,
-                             active: Boolean, onOpen: () -> Unit, onDelete: () -> Unit) {
+                             active: Boolean, archived: Boolean, onOpen: () -> Unit,
+                             onActions: () -> Unit, onDelete: () -> Unit) {
     val title = s.title.ifBlank { "新对话" }
     val scheme = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 1.dp).heightIn(min = 48.dp)
         .clip(RoundedCornerShape(14.dp))
         .then(if (active) Modifier.background(scheme.primaryContainer) else Modifier)
         .semantics { selected = active }
-        .combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onDelete)
+        .combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onActions)
         .padding(start = 12.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis,
@@ -324,6 +430,8 @@ private fun SessionDrawerRow(s: xyz.fenever.assistant.nativeapp.SessionSummary,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
             color = scheme.onSurface,
             modifier = Modifier.weight(1f).padding(vertical = 12.dp))
+        if (archived) Text("已归档", fontSize = 11.sp, color = scheme.onSurfaceVariant,
+            modifier = Modifier.padding(horizontal = 4.dp))
         if (active) {
             Box(Modifier.size(48.dp).clip(CircleShape)
                 .clickable(role = Role.Button, onClick = onDelete)

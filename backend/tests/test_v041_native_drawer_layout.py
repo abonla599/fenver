@@ -66,8 +66,11 @@ def test_drawer_search_open_delete_and_modal_gesture_wiring_preserved():
     assert "onDeleteConfirmed(target)" in DRAWER and "Api.deleteSession(" not in DRAWER
     assert "Api.deleteSession(ticket.sessionId, requestScope)" in CHAT
     assert "sessionCatalog.completeDelete(ticket, sessions, Prefs.requestIdentity())" in CHAT
-    assert "combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onDelete)" in DRAWER
+    assert "combinedClickable(role = Role.Button, onClick = onOpen, onLongClick = onActions)" in DRAWER
     assert ".semantics { selected = active }" in DRAWER
+    assert ".clickable(role = Role.Button, onClick = onDelete)" in DRAWER
+    assert "pendingDelete = onPrepareDelete(id)" in DRAWER
+    assert "if (confirmedArchive == null) pendingDelete = onPrepareDelete(s.session_id)" in DRAWER
     assert "onRefreshSessions()" in DRAWER and "Api.listSessions(" not in DRAWER
     assert "gesturesEnabled = !voice.listening" in CHAT
     assert 'onSettings = { openSettingsCenter(fromDrawer = true) }' in CHAT
@@ -220,3 +223,15 @@ def test_edge_to_edge_keeps_activity_bars_visible_and_content_safe():
         broken[index] = broken[index].replace(before, after, 1)
         with pytest.raises(AssertionError):
             assert_edge_to_edge(*broken)
+
+
+def test_archive_uses_verified_catalogue_and_open_drawer_owner_only():
+    assert "remember(searchIdentity)" in DRAWER
+    assert "archive.visible(tick, item.session_id, kw.isNotEmpty(), archivedOnly)" in DRAWER
+    assert "archive.finishRead(ticket, ids)" in DRAWER
+    assert "archive.finishRead(ticket, null)" in DRAWER
+    assert "archive.finishMutation(intent)" in DRAWER
+    assert "onWriteArchive(id, intent.archived)" in DRAWER
+    assert "drawerState.currentValue == DrawerValue.Open && drawerTick == archiveTick" in CHAT
+    assert "Api.listSessionArchive(catalogIdentity, archiveCurrent)" in CHAT
+    assert "Api.setSessionArchive(id, archived, catalogIdentity, archiveCurrent)" in CHAT

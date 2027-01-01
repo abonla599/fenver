@@ -3282,6 +3282,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
         gesturesEnabled = !voice.listening && settingsPage == null,
         drawerContent = {
             androidx.compose.runtime.key(catalogIdentity) {
+            val archiveTick = drawerTick
+            val archiveCurrent = {
+                drawerCurrent() && drawerState.currentValue == DrawerValue.Open && drawerTick == archiveTick
+            }
             SessionDrawer(
                 tick = drawerTick,
                 currentId = sessionId,
@@ -3317,6 +3321,10 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                 onCancelDelete = { sessionCatalog.cancelDelete(it.ticket) },
                 onDeleteConfirmed = ::deleteConfirmedSession,
                 onRefreshSessions = { refreshSessionsNow() },
+                archiveOpened = drawerState.currentValue == DrawerValue.Open,
+                archiveCurrent = archiveCurrent,
+                onReadArchive = { Api.listSessionArchive(catalogIdentity, archiveCurrent) },
+                onWriteArchive = { id, archived -> Api.setSessionArchive(id, archived, catalogIdentity, archiveCurrent) },
                 searchIdentity = catalogIdentity,
                 onSearchContent = { query ->
                     if (!drawerCurrent()) throw CancellationException("会话已切换")
