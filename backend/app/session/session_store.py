@@ -247,6 +247,44 @@ class SessionStore:
         summaries.sort(key=lambda x: x["created_at"], reverse=True)
         return summaries
 
+    def archived_session_ids(self, owner: str) -> list:
+        """Only archive metadata, separate from the legacy catalog and search."""
+        with self._lock:
+            return sorted(sid for sid, session in self._sessions.items()
+                          if isinstance(session, dict) and session.get("owner") == owner
+                          and session.get("archived") is True)
+
+    def set_archived(self, session_id: str, owner: str, archived: bool) -> bool:
+        """Archive is reversible organization, not a history mutation or deletion.
+
+        Keep legacy clients able to find every session. New clients can filter
+        using the separate archive catalog; existing pending task deliveries and
+        history revisions continue to refer to the same durable session.
+        """
+        if not isinstance(archived, bool):
+            raise ValueError("archive state must be a boolean")
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if not isinstance(session, dict) or session.get("owner") != owner:
+                return False
+            if (session.get("archived") is True) == archived:
+                return True
+            had_flag = "archived" in session
+            previous = session.get("archived")
+            if archived:
+                session["archived"] = True
+            else:
+                session.pop("archived", None)
+            try:
+                self._flush()
+            except Exception:
+                if had_flag:
+                    session["archived"] = previous
+                else:
+                    session.pop("archived", None)
+                raise
+            return True
+
     def search_summaries(self, owner: str, query: str) -> dict:
         """Search only the authenticated owner's persisted chat text.
 

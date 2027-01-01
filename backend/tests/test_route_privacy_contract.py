@@ -25,6 +25,8 @@ GET /v1/approval/{ticket_id}
 POST /v1/sessions
 GET /v1/sessions
 POST /v1/session-search
+GET /v1/session-archive
+PUT /v1/session-archive
 GET /v1/sessions/{session_id}
 DELETE /v1/sessions/{session_id}
 PUT /v1/sessions/{session_id}/messages

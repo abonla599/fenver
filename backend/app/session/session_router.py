@@ -39,6 +39,12 @@ class SessionSearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=SEARCH_MAX_QUERY_CHARS, strict=True)
 
 
+class SessionArchiveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    session_id: str = Field(min_length=1, max_length=128, strict=True)
+    archived: bool = Field(strict=True)
+
+
 class MessageReactionRequest(BaseModel):
     emoji: Optional[str] = Field(..., max_length=8)
 
@@ -74,6 +80,8 @@ class SessionRoutes:
         self.router.add_api_route("/v1/sessions", self.create_session, methods=["POST"])
         self.router.add_api_route("/v1/sessions", self.list_sessions, methods=["GET"])
         self.router.add_api_route("/v1/session-search", self.search_sessions, methods=["POST"])
+        self.router.add_api_route("/v1/session-archive", self.list_archived_sessions, methods=["GET"])
+        self.router.add_api_route("/v1/session-archive", self.set_session_archive, methods=["PUT"])
         self.router.add_api_route("/v1/sessions/{session_id}", self.get_session, methods=["GET"])
         self.router.add_api_route("/v1/sessions/{session_id}", self.delete_session, methods=["DELETE"])
         self.router.add_api_route("/v1/sessions/{session_id}/messages",
@@ -111,6 +119,27 @@ class SessionRoutes:
             raise HTTPException(status_code=422, detail="请输入有效的搜索关键词")
         response.headers["Cache-Control"] = "private, no-store"
         return self._get_store().search_summaries(principal.user_id, req.query)
+
+    @staticmethod
+    def _require_archive_owner(http: Request, principal: Principal) -> None:
+        # Only archive-aware clients use these endpoints. Require their bound
+        # identity rather than letting a stale UI apply a change to a new login.
+        if http.headers.getlist("x-fenver-expected-owner") != [principal.user_id]:
+            raise HTTPException(status_code=409, detail="登录身份已变更，请刷新后重试。")
+
+    def list_archived_sessions(self, response: Response, http: Request,
+                               principal: Principal = CurrentPrincipal):
+        self._require_archive_owner(http, principal)
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"archived_session_ids": self._get_store().archived_session_ids(principal.user_id)}
+
+    def set_session_archive(self, req: SessionArchiveRequest, response: Response, http: Request,
+                            principal: Principal = CurrentPrincipal):
+        self._require_archive_owner(http, principal)
+        if not self._get_store().set_archived(req.session_id, principal.user_id, req.archived):
+            raise HTTPException(status_code=404, detail="会话不存在")
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"session_id": req.session_id, "archived": req.archived}
 
     def get_session(self, session_id: str, response: Response, http: Request,
                     principal: Principal = CurrentPrincipal):
