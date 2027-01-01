@@ -81,7 +81,3 @@ class TextAttachmentEncodingTest(unittest.TestCase):
             rec = self.store.save("sample.pdf", b"%PDF-1.4\n", owner="alice")
         self.assertEqual(rec["preview"], "第1页\n正文")
         self.assertEqual(self.store.read_text(rec["id"], owner="alice"), "第1页\n正文")
-
-
-if __name__ == "__main__":
-    unittest.main()
