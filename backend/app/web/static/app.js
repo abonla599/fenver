@@ -3932,6 +3932,7 @@ function retireComposerRoute() {
   if (state.controller) state.controller.abort();
   state.controller = null;
   state.streaming = false;
+  $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
   state.currentRunId = null;
   $("stopBtn").classList.add("hidden");
   $("sendBtn").classList.remove("hidden");
@@ -5019,6 +5020,7 @@ function releaseRegeneration(job) {
   if (state.controller !== job.controller) return;
   state.controller = null;
   state.streaming = false;
+  $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
   $("stopBtn").classList.add("hidden");
   $("sendBtn").classList.remove("hidden");
   updateSendEnabled();
@@ -5053,6 +5055,7 @@ async function regenerate(index) {
   state.regeneration = job;
   state.controller = controller;
   state.streaming = true;
+  $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
   closeMessageMenu();
   $("sendBtn").classList.add("hidden");
   $("stopBtn").classList.remove("hidden");
@@ -5130,6 +5133,7 @@ async function regenerateAnswered(index, editDraft = null) {
   job.opts=opts;
   historyWriteReceipt=null;
   state.regeneration=job;state.controller=controller;state.streaming=true;
+  $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
   closeMessageMenu();
   $("sendBtn").classList.add("hidden");$("stopBtn").classList.remove("hidden");
   setStatus(edit ? "正在保存并重新生成…" : "正在重新生成回答…");
@@ -5395,6 +5399,7 @@ const STREAM_PAINT_MS = 50;
 
 async function runStream(holder) {
   state.streaming = true;
+  $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
   state.controller = new AbortController();
   const controllerAtSend = state.controller;
   $("sendBtn").classList.remove("hidden");
@@ -5610,6 +5615,7 @@ async function runStream(holder) {
     // Identity switch may already have started a new controller; only release our own.
     if (state.controller !== controllerAtSend) return { normal: false };
     state.streaming = false;
+    $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
     state.controller = null;
     state.currentRunId = null;
     $("stopBtn").classList.add("hidden");
@@ -6598,6 +6604,7 @@ async function switchTo(userId) {
     if (state.controller) state.controller.abort();
     state.controller = null;
     state.streaming = false;
+    $("messages")?.setAttribute?.("aria-busy", String(state.streaming));
     closeSettings();
     showAuth("login");
     $("authUser").value = hit.username || "";
