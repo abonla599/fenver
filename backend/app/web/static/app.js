@@ -271,6 +271,9 @@ const state = {
   controller: null,
   filter: "",
   sessionContentSearch: null,
+  sessionArchive: null,
+  sessionArchiveView: false,
+  sessionArchiveMutation: null,
   memoryQuery: "",
   editingProvider: null,
   editingScope: null,     // "admin"=改共享条目（管理员面）| "mine"=我的模型 | null=表单没开
@@ -2917,6 +2920,78 @@ async function loadSessions() {
       authGen !== (state.composerAuthGeneration || 0)) return;
   state.sessions = data.sessions || [];
   renderSessions();
+  refreshSessionArchive().catch(() => {});
+}
+
+function sessionArchiveScope() {
+  return { owner: pref.userId, origin: location.origin, authGen: state.composerAuthGeneration || 0 };
+}
+
+function currentSessionArchive(ticket) {
+  return !!ticket && !!ticket.owner && ticket.owner === pref.userId && ticket.owner === state.me?.user_id &&
+    ticket.origin === location.origin && ticket.authGen === (state.composerAuthGeneration || 0) &&
+    !state.composerAuthBlocked;
+}
+
+function retireSessionArchive() {
+  state.sessionArchive?.controller?.abort();
+  state.sessionArchiveMutation?.controller?.abort();
+  state.sessionArchive = null;
+  state.sessionArchiveMutation = null;
+  state.sessionArchiveView = false;
+}
+
+async function refreshSessionArchive() {
+  if (state.sessionArchiveMutation) return;
+  const scope = sessionArchiveScope();
+  if (!currentSessionArchive(scope)) return;
+  const old = state.sessionArchive;
+  old?.controller?.abort();
+  const ticket = { ...scope, controller: new AbortController(),
+    ids: currentSessionArchive(old) ? old.ids : null, failed: false };
+  state.sessionArchive = ticket;
+  try {
+    const ids = await API.listSessionArchive(ticket.owner, ticket.controller.signal);
+    if (state.sessionArchive !== ticket || !currentSessionArchive(ticket)) return;
+    ticket.ids = new Set(ids);
+  } catch (_) {
+    if (state.sessionArchive !== ticket || !currentSessionArchive(ticket)) return;
+    ticket.ids = null; ticket.failed = true; state.sessionArchiveView = false;
+  }
+  if (state.sessionArchive === ticket && currentSessionArchive(ticket)) renderSessions();
+}
+
+async function changeSessionArchive(sessionId, archived, catalog) {
+  if (state.sessionArchiveMutation || state.sessionArchive !== catalog || !currentSessionArchive(catalog) ||
+      !catalog.ids || catalog.ids.has(sessionId) === archived ||
+      !state.sessions.some(row => row.session_id === sessionId)) return;
+  const ticket = { ...sessionArchiveScope(), controller: new AbortController() };
+  state.sessionArchiveMutation = ticket;
+  catalog.controller?.abort();
+  // The read and write have separate identities: an earlier read may never paint after a mutation.
+  state.sessionArchive = { ...ticket, ids: catalog.ids, failed: false };
+  renderSessions();
+  try {
+    await API.setSessionArchive(sessionId, archived, ticket.owner, ticket.controller.signal);
+    if (state.sessionArchiveMutation !== ticket || !currentSessionArchive(ticket)) return;
+    const ids = new Set(catalog.ids);
+    if (archived) ids.add(sessionId); else ids.delete(sessionId);
+    state.sessionArchive.ids = ids;
+  } catch (_) {
+    if (state.sessionArchiveMutation !== ticket || !currentSessionArchive(ticket)) return;
+    state.sessionArchive.ids = null;
+    state.sessionArchive.failed = true;
+    state.sessionArchiveView = false;
+    setStatus("归档操作结果未确认，正在重新核对，请勿重复操作", true);
+  } finally {
+    if (state.sessionArchiveMutation === ticket) {
+      state.sessionArchiveMutation = null;
+      if (currentSessionArchive(ticket)) {
+        renderSessions();
+        await refreshSessionArchive();
+      }
+    }
+  }
 }
 
 function groupLabel(iso) {
@@ -2990,7 +3065,24 @@ function renderSessions() {
   const catalogue = new Set(state.sessions.map(row => row.session_id));
   const missing = [...ids].some(id => !catalogue.has(id));
   const complete = result?.complete === true && !missing;
-  const list = state.sessions.filter(s => !kw || ids.has(s.session_id) ||
+  const archive = currentSessionArchive(state.sessionArchive) ? state.sessionArchive : null;
+  const archiveIds = archive?.ids;
+  const archiveToggle = $("sessionArchiveToggle");
+  if (archiveToggle) {
+    archiveToggle.hidden = !archiveIds;
+    archiveToggle.classList.toggle("hidden", !archiveIds);
+    archiveToggle.textContent = state.sessionArchiveView ? "返回会话列表" : "已归档 (" + (archiveIds?.size || 0) + ")";
+    archiveToggle.setAttribute("aria-pressed", String(!!state.sessionArchiveView));
+  }
+  if (!kw && archive?.failed) {
+    const status = document.createElement("div");
+    status.className = "sb-group";
+    status.setAttribute("role", "status");
+    status.textContent = "归档状态暂不可用，显示全部会话";
+    box.appendChild(status);
+  }
+  const list = state.sessions.filter(s => kw || !archiveIds ||
+    archiveIds.has(s.session_id) === !!state.sessionArchiveView).filter(s => !kw || ids.has(s.session_id) ||
     (result?.complete !== true && ((s.title || "").toLowerCase().includes(kw) ||
       (s.session_id || "").toLowerCase().includes(kw))));
   if (kw && !complete) {
@@ -3009,7 +3101,7 @@ function renderSessions() {
   if (!list.length) {
     const p = document.createElement("div");
     p.className = "sb-group";
-    p.textContent = kw ? (complete ? "没有匹配的会话" : "暂未找到匹配会话") : "还没有会话";
+    p.textContent = kw ? (complete ? "没有匹配的会话" : "暂未找到匹配会话") : (archiveIds && state.sessionArchiveView ? "还没有归档会话" : "还没有会话");
     box.appendChild(p);
     return;
   }
@@ -3060,6 +3152,22 @@ function sessionItem(s) {
     await loadSessions();
     closeSidebar();
   };
+  const archive = currentSessionArchive(state.sessionArchive) ? state.sessionArchive : null;
+  if (archive?.ids) {
+    const archived = archive.ids.has(s.session_id);
+    if (archived) btn.textContent += " · 已归档";
+    const action = document.createElement("button");
+    action.type = "button";
+    action.className = "icon-btn";
+    action.textContent = archived ? "恢复" : "归档";
+    action.setAttribute("aria-label", archived ? "恢复会话" : "归档会话");
+    action.disabled = !!state.sessionArchiveMutation;
+    action.onclick = ev => {
+      ev.stopPropagation();
+      changeSessionArchive(s.session_id, !archived, archive);
+    };
+    ops.appendChild(action);
+  }
   ops.appendChild(del);
 
   el.append(btn, ops);
@@ -3809,6 +3917,7 @@ function retireComposerRoute() {
 }
 function invalidateComposerAuth() {
   if (typeof retireSessionContentSearch === "function") retireSessionContentSearch(true);
+  if (typeof retireSessionArchive === "function") retireSessionArchive();
   if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof resetMemoryView === "function") resetMemoryView();
   globalThis.FenverHomeDeck?.reset();
@@ -7059,6 +7168,13 @@ function bind() {
     if (state.me?.user_id && state.me.user_id === pref.userId) openSettings(undefined, true);
   };
   $("sessionSearch").oninput = (e) => setSessionContentQuery(e.target.value);
+  $("sessionArchiveToggle").onclick = () => {
+    if (!currentSessionArchive(state.sessionArchive) || !state.sessionArchive?.ids) return;
+    state.sessionArchiveView = !state.sessionArchiveView;
+    retireSessionContentSearch(true);
+    renderSessions();
+    refreshSessionArchive().catch(() => {});
+  };
 
   $("modelSel").onchange = (e) => {
     const picked = state.providers.find((p) => p.id === e.target.value);

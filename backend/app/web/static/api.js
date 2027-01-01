@@ -381,10 +381,11 @@ const API = (() => {
     const personalUsage = method === "GET" && (path === "/v1/me/usage" || path.startsWith("/v1/me/usage?day="));
     const exportScope = method === "POST" && /^\/v1\/sessions\/[^/]+\/export-ticket$/.test(path);
     const sessionSearch = method === "POST" && path === "/v1/session-search";
-    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch;
+    const sessionArchive = (method === "GET" || method === "PUT") && path === "/v1/session-archive";
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch || sessionArchive;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        ((composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch || sessionArchive) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -453,6 +454,25 @@ const API = (() => {
       }
       NetMinder.ok();
       return res.json();
+    }
+    if (sessionArchive) {
+      const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
+      if (res.status !== 200 || !cc.includes("private") || !cc.includes("no-store"))
+        throw Object.assign(new Error("归档状态未核对"), { status: 502 });
+      const data = await res.json();
+      if (method === "PUT") {
+        if (data?.session_id !== body?.session_id || typeof data?.archived !== "boolean" ||
+            data.archived !== body?.archived)
+          throw Object.assign(new Error("归档操作结果未核对"), { status: 502 });
+        NetMinder.ok();
+        return data;
+      }
+      const ids = data?.archived_session_ids;
+      if (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !id.trim()) ||
+          new Set(ids).size !== ids.length)
+        throw Object.assign(new Error("归档状态未核对"), { status: 502 });
+      NetMinder.ok();
+      return ids;
     }
     if (sessionSearch) {
       const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
@@ -1149,6 +1169,9 @@ const API = (() => {
     listSessions: expectedOwner => request("/v1/sessions", { expectedOwner }),
     searchSessionContent: (query, expectedOwner, signal) => request("/v1/session-search",
       { method: "POST", body: { query }, expectedOwner, signal }),
+    listSessionArchive: (expectedOwner, signal) => request("/v1/session-archive", { expectedOwner, signal }),
+    setSessionArchive: (sessionId, archived, expectedOwner, signal) => request("/v1/session-archive",
+      { method: "PUT", body: { session_id: sessionId, archived }, expectedOwner, signal }),
     historyDisplay: row => historyDisplays.get(row),
     getSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { expectedOwner }),
     setMessageReaction: (sid, ref, emoji) => request(

@@ -85,7 +85,7 @@ const calls=[],API={searchSessionContent:(q,o,signal)=>new Promise((resolve,reje
 const texts=()=>nodes.sessionGroups.children.map(x=>x.textContent);
 """
     actual = "\n".join(extract(name) for name in ("retireSessionContentSearch",
-        "currentSessionContentSearch","setSessionContentQuery","fetchSessionContentSearch","renderSessions"))
+        "currentSessionContentSearch","setSessionContentQuery","fetchSessionContentSearch","currentSessionArchive","renderSessions"))
     run_node(tmp_path, harness + actual + r"""
 (async()=>{
   setSessionContentQuery('甲'); assert(texts().includes('a1')); assert.equal(calls.length,0);
@@ -108,5 +108,83 @@ const texts=()=>nodes.sessionGroups.children.map(x=>x.textContent);
   assert.equal(state.filter,'');assert(texts().includes('b1'));assert(!texts().includes('a2'));
   setSessionContentQuery('x'.repeat(129));flush();assert.equal(calls.length,6);
   assert(texts().includes('正文关键词最多128字，仅显示标题匹配'));
+})().catch(e=>{console.error(e);process.exit(1)})
+""")
+
+
+def test_archive_owner_bound_read_write_and_strict_response(tmp_path):
+    harness = r"""
+const assert=require('node:assert/strict');
+let calls=[], response;
+const fetch=async(path,init)=>{calls.push({path,init});return response};
+const authHeaders=()=>({});const csrfHeaders=()=>({});const NetMinder={ok(){},note(){}};
+const parseError=async r=>Object.assign(new Error('error'),{status:r.status});
+const answer=(data,cc='private, no-store')=>({ok:true,status:200,headers:{get:k=>cc},json:async()=>data});
+"""
+    run_node(tmp_path, harness + extract("request", API) + r"""
+(async()=>{
+ const get=owner=>request('/v1/session-archive',{expectedOwner:owner});
+ const put=owner=>request('/v1/session-archive',{method:'PUT',expectedOwner:owner,body:{session_id:'s',archived:true}});
+ await assert.rejects(()=>get(undefined));await assert.rejects(()=>put(''));assert.equal(calls.length,0);
+ response=answer({archived_session_ids:['s']});assert.deepEqual(await get('owner-a'),['s']);
+ response=answer({session_id:'s',archived:true});assert.deepEqual(await put('owner-a'),{session_id:'s',archived:true});
+ for(const {path,init} of calls){ assert.equal(path,'/v1/session-archive');assert.equal(init.headers['X-Fenver-Expected-Owner'],'owner-a');assert.equal(init.redirect,'error');assert.equal(init.cache,'no-store');}
+ assert.deepEqual(JSON.parse(calls[1].init.body),{session_id:'s',archived:true});
+ for(const bad of [answer({archived_session_ids:['s','s']}),answer({archived_session_ids:[null]}),
+ answer({archived_session_ids:[]},'no-store'),answer({archived_session_ids:[]},'private')]){
+ response=bad;await assert.rejects(()=>get('owner-a'));
+ }
+ for(const bad of [answer({session_id:'other',archived:true}),answer({session_id:'s',archived:false}),answer({session_id:'s',archived:'true'}),answer({archived_session_ids:['s']})]){
+ response=bad;await assert.rejects(()=>put('owner-a'));
+ }
+ const n=calls.length;response={ok:false,status:401};await assert.rejects(()=>put('owner-a'));assert.equal(calls.length,n+1);
+})().catch(e=>{console.error(e);process.exit(1)})
+""")
+
+
+def test_archive_catalogue_filters_fallback_stale_and_no_write_replay(tmp_path):
+    harness = r"""
+const assert=require('node:assert/strict');
+const pref={userId:'a',sessionId:'a1'};
+const state={me:{user_id:'a'},composerAuthGeneration:1,filter:'',sessions:[
+{session_id:'a1',title:'甲'},{session_id:'a2',title:'乙'}],sessionArchive:null,sessionArchiveView:false,sessionArchiveMutation:null};
+const location={origin:'https://fixture.invalid'};
+const tick=()=>new Promise(r=>setImmediate(r));
+const get=[],put=[],notices=[];
+const API={listSessionArchive:(o,signal)=>new Promise((resolve,reject)=>get.push({o,signal,resolve,reject})),
+setSessionArchive:(s,a,o,signal)=>new Promise((resolve,reject)=>put.push({s,a,o,signal,resolve,reject}))};
+function node(){return {textContent:'',children:[],attrs:{},classList:{toggle(){}},
+set innerHTML(v){this.children=[]},appendChild(x){this.children.push(x)},setAttribute(k,v){this.attrs[k]=v}}}
+const nodes={sessionGroups:node(),sessionArchiveToggle:node()};
+const $=id=>nodes[id],document={createElement:node};
+const groupLabel=()=> '今天',sessionItem=s=>({textContent:s.session_id});
+const currentSessionContentSearch=()=>false,setStatus=m=>notices.push(m);
+const texts=()=>nodes.sessionGroups.children.map(x=>x.textContent);
+"""
+    actual = "\n".join(extract(name) for name in ("sessionArchiveScope","currentSessionArchive",
+        "retireSessionArchive","refreshSessionArchive","changeSessionArchive","renderSessions"))
+    run_node(tmp_path, harness + actual + r"""
+(async()=>{
+ renderSessions();assert(texts().includes('a1')&&texts().includes('a2'));
+ refreshSessionArchive();get[0].resolve(['a2']);await tick();
+ assert(texts().includes('a1')&&!texts().includes('a2'));
+ state.sessionArchiveView=true;renderSessions();assert(!texts().includes('a1')&&texts().includes('a2'));
+ state.filter='甲';renderSessions();assert(texts().includes('a1'));state.filter='';
+ state.sessionArchiveView=false;
+ const pending=refreshSessionArchive();const old=get[1];
+ const mutation=changeSessionArchive('a1',true,state.sessionArchive);
+ assert(old.signal.aborted);assert.equal(put[0].o,'a');assert.equal(put[0].s,'a1');
+ await changeSessionArchive('a2',false,state.sessionArchive);assert.equal(put.length,1);
+ old.resolve([]);await pending;put[0].resolve({session_id:'a1',archived:true});await tick();
+ assert.equal(pref.sessionId,'a1');assert(!texts().includes('a1'));get[2].resolve(['a1','a2']);await mutation;
+ state.sessionArchiveView=true;
+ const unknown=changeSessionArchive('a1',false,state.sessionArchive);
+ put[1].reject(new Error('offline'));await tick();assert.equal(put.length,2);assert(notices.length);
+ assert(texts().includes('a1')&&texts().includes('a2'));
+ get[3].reject(new Error('legacy'));await unknown;
+ assert(texts().includes('归档状态暂不可用，显示全部会话'));
+ refreshSessionArchive();const late=get[4];retireSessionArchive();state.composerAuthGeneration++;
+ pref.userId='b';state.me={user_id:'b'};state.sessions=[{session_id:'b1',title:'新账号'}];renderSessions();
+ assert(late.signal.aborted);late.resolve(['b1']);await tick();assert(texts().includes('b1'));
 })().catch(e=>{console.error(e);process.exit(1)})
 """)
