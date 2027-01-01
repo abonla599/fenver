@@ -270,6 +270,7 @@ const state = {
   switching: false,       // 切换在途：双击清单会并发跑两套"清屏 + 重取"，后到的盖住先到的
   controller: null,
   filter: "",
+  sessionContentSearch: null,
   memoryQuery: "",
   editingProvider: null,
   editingScope: null,     // "admin"=改共享条目（管理员面）| "mine"=我的模型 | null=表单没开
@@ -2932,18 +2933,83 @@ function groupLabel(iso) {
   return "更早";
 }
 
+function retireSessionContentSearch(clearQuery = false) {
+  const old = state.sessionContentSearch;
+  state.sessionContentSearch = null;
+  if (old) { clearTimeout(old.timer); old.controller?.abort(); }
+  if (clearQuery) {
+    state.filter = "";
+    const input = $("sessionSearch");
+    if (input) input.value = "";
+  }
+}
+
+function currentSessionContentSearch(ticket) {
+  return !!ticket && state.sessionContentSearch === ticket &&
+    !!ticket.owner && ticket.owner === pref.userId && ticket.owner === state.me?.user_id &&
+    ticket.origin === location.origin && ticket.authGen === (state.composerAuthGeneration || 0) &&
+    ticket.query === state.filter.trim() && !state.composerAuthBlocked;
+}
+
+function setSessionContentQuery(value) {
+  retireSessionContentSearch();
+  state.filter = value;
+  const query = value.trim();
+  if (!query || !pref.userId || pref.userId !== state.me?.user_id || state.composerAuthBlocked) {
+    renderSessions(); return;
+  }
+  const ticket = { query, owner: pref.userId, origin: location.origin,
+    authGen: state.composerAuthGeneration || 0, result: null, failed: query.length > 128,
+    controller: null, timer: null };
+  state.sessionContentSearch = ticket;
+  if (!ticket.failed) ticket.timer = setTimeout(() => fetchSessionContentSearch(ticket), 350);
+  renderSessions();
+}
+
+async function fetchSessionContentSearch(ticket) {
+  if (!currentSessionContentSearch(ticket)) return;
+  ticket.controller = new AbortController();
+  try {
+    const data = await API.searchSessionContent(ticket.query, ticket.owner, ticket.controller.signal);
+    if (!currentSessionContentSearch(ticket)) return;
+    ticket.result = data;
+  } catch (_) {
+    if (!currentSessionContentSearch(ticket)) return;
+    ticket.failed = true;
+  }
+  if (currentSessionContentSearch(ticket)) renderSessions();
+}
+
 function renderSessions() {
   const box = $("sessionGroups");
   box.innerHTML = "";
   const kw = state.filter.trim().toLowerCase();
-  const list = state.sessions.filter((s) => !kw
-    || (s.title || "").toLowerCase().includes(kw)
-    || (s.session_id || "").toLowerCase().includes(kw));
+  const ticket = currentSessionContentSearch(state.sessionContentSearch) ? state.sessionContentSearch : null;
+  const result = ticket?.result;
+  const ids = new Set((result?.sessions || []).map(row => row.session_id));
+  const catalogue = new Set(state.sessions.map(row => row.session_id));
+  const missing = [...ids].some(id => !catalogue.has(id));
+  const complete = result?.complete === true && !missing;
+  const list = state.sessions.filter(s => !kw || ids.has(s.session_id) ||
+    (result?.complete !== true && ((s.title || "").toLowerCase().includes(kw) ||
+      (s.session_id || "").toLowerCase().includes(kw))));
+  if (kw && !complete) {
+    const status = document.createElement("div");
+    status.className = "sb-group";
+    status.setAttribute("role", "status");
+    status.textContent = state.filter.trim().length > 128 ? "正文关键词最多128字，仅显示标题匹配"
+      : ticket?.failed ? "正文搜索暂不可用，仅显示标题匹配"
+      : missing ? "部分匹配会话尚未载入，请重新打开会话列表"
+      : result ? "仅显示部分匹配结果"
+      : ticket ? "正在搜索正文，暂显示标题匹配"
+      : "仅显示标题匹配";
+    box.appendChild(status);
+  }
 
   if (!list.length) {
     const p = document.createElement("div");
     p.className = "sb-group";
-    p.textContent = kw ? "没有匹配的会话" : "还没有会话";
+    p.textContent = kw ? (complete ? "没有匹配的会话" : "暂未找到匹配会话") : "还没有会话";
     box.appendChild(p);
     return;
   }
@@ -3742,6 +3808,7 @@ function retireComposerRoute() {
   $("sendBtn").classList.remove("hidden");
 }
 function invalidateComposerAuth() {
+  if (typeof retireSessionContentSearch === "function") retireSessionContentSearch(true);
   if (typeof personalUsagePage !== "undefined") personalUsagePage?.reset();
   if (typeof resetMemoryView === "function") resetMemoryView();
   globalThis.FenverHomeDeck?.reset();
@@ -6991,7 +7058,7 @@ function bind() {
   if (topAvatarButton) topAvatarButton.onclick = () => {
     if (state.me?.user_id && state.me.user_id === pref.userId) openSettings(undefined, true);
   };
-  $("sessionSearch").oninput = (e) => { state.filter = e.target.value; renderSessions(); };
+  $("sessionSearch").oninput = (e) => setSessionContentQuery(e.target.value);
 
   $("modelSel").onchange = (e) => {
     const picked = state.providers.find((p) => p.id === e.target.value);

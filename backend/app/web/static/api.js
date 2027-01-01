@@ -380,10 +380,11 @@ const API = (() => {
       (method === "DELETE" && path === "/v1/memory/delete");
     const personalUsage = method === "GET" && (path === "/v1/me/usage" || path.startsWith("/v1/me/usage?day="));
     const exportScope = method === "POST" && /^\/v1\/sessions\/[^/]+\/export-ticket$/.test(path);
-    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope;
+    const sessionSearch = method === "POST" && path === "/v1/session-search";
+    const ownerBound = deviceContext || composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch;
     if ((deviceContext && (typeof expectedOwner !== "string" || !expectedOwner
         || expectedOwner !== expectedOwner.trim())) ||
-        ((composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
+        ((composerRequest || followupScope || automationChat || memoryScope || personalUsage || exportScope || sessionSearch) && (typeof expectedOwner !== "string" || !/^[!-~]{1,256}$/.test(expectedOwner)))) {
       throw Object.assign(new Error("无法确认当前账号身份"), { status: 409 });
     }
     let res;
@@ -452,6 +453,20 @@ const API = (() => {
       }
       NetMinder.ok();
       return res.json();
+    }
+    if (sessionSearch) {
+      const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
+      if (res.status !== 200 || !cc.includes("private") || !cc.includes("no-store")) {
+        throw Object.assign(new Error("会话搜索结果未核对"), { status: 502 });
+      }
+      const data = await res.json();
+      if (typeof data?.complete !== "boolean" || !Array.isArray(data.sessions) || data.sessions.length > 50 ||
+          data.sessions.some(row => typeof row?.session_id !== "string" || !row.session_id.trim()) ||
+          new Set(data.sessions.map(row => row.session_id)).size !== data.sessions.length) {
+        throw Object.assign(new Error("会话搜索结果未核对"), { status: 502 });
+      }
+      NetMinder.ok();
+      return { sessions: data.sessions, complete: data.complete };
     }
     if (exportScope) {
       const cc = (res.headers?.get("Cache-Control") || "").split(",").map(v => v.trim().toLowerCase());
@@ -1132,6 +1147,8 @@ const API = (() => {
 
     createSession: (model, expectedOwner) => request("/v1/sessions?model=" + encodeURIComponent(model), { method: "POST", expectedOwner }),
     listSessions: expectedOwner => request("/v1/sessions", { expectedOwner }),
+    searchSessionContent: (query, expectedOwner, signal) => request("/v1/session-search",
+      { method: "POST", body: { query }, expectedOwner, signal }),
     historyDisplay: row => historyDisplays.get(row),
     getSession: (id, expectedOwner) => request("/v1/sessions/" + encodeURIComponent(id), { expectedOwner }),
     setMessageReaction: (sid, ref, emoji) => request(
