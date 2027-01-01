@@ -2941,6 +2941,13 @@ function retireSessionArchive() {
   state.sessionArchiveView = false;
 }
 
+// Cold boot loads conversation summaries while the neutral auth overlay is
+// still active. Do not weaken the archive identity guard; start its request
+// once confirmed auth is ready, unless loadSessions already started one.
+function refreshSessionArchiveAfterAuthReady() {
+  if (!currentSessionArchive(state.sessionArchive)) refreshSessionArchive().catch(() => {});
+}
+
 async function refreshSessionArchive() {
   if (state.sessionArchiveMutation) return;
   const scope = sessionArchiveScope();
@@ -7764,6 +7771,7 @@ async function boot() {
   if (state.me) hideAuth();          /* 令牌有效，含冷启动先盖了中性层那一路 */
   else if (unreachable) hideAuth();
   else showAuth(currentEntry() ? "login" : "register");   /* 记着人却被拒才换登录面；谁的会话都没有的仍停在注册 */
+  refreshSessionArchiveAfterAuthReady();
   renderMessages();
   syncPersonaChip();
   sdSummaryVal();   // 设置列表里「搜索源」那行的角标：本机那半现在就准，服务端那半等进页再刷

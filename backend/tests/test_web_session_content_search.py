@@ -188,3 +188,37 @@ const texts=()=>nodes.sessionGroups.children.map(x=>x.textContent);
  assert(late.signal.aborted);late.resolve(['b1']);await tick();assert(texts().includes('b1'));
 })().catch(e=>{console.error(e);process.exit(1)})
 """)
+
+
+def test_archive_cold_boot_waits_for_confirmed_auth_and_loads_once(tmp_path):
+    boot = extract("boot")
+    auth_ready = boot.index("if (state.me) hideAuth()")
+    assert auth_ready < boot.index("refreshSessionArchiveAfterAuthReady()")
+    harness = r"""
+const assert=require('node:assert/strict');
+const pref={userId:'a'};
+const state={me:{user_id:'a'},composerAuthGeneration:1,composerAuthBlocked:true,
+ sessionArchive:null,sessionArchiveMutation:null,sessionArchiveView:false,sessions:[]};
+const location={origin:'https://fixture.invalid'};
+const list=[],reads=[];
+const API={listSessions:async o=>{list.push(o);return {sessions:[{session_id:'s'}]}},
+listSessionArchive:(o,s)=>new Promise(resolve=>reads.push({o,s,resolve}))};
+const renderSessions=()=>{};
+const tick=()=>new Promise(r=>setImmediate(r));
+"""
+    actual = "\n".join(extract(name) for name in ("loadSessions","sessionArchiveScope",
+        "currentSessionArchive","refreshSessionArchive","refreshSessionArchiveAfterAuthReady"))
+    run_node(tmp_path, harness + actual + r"""
+(async()=>{
+ // Cold boot reads the owner catalog during the neutral auth overlay,
+ // but cannot paint archive metadata until the overlay is retired.
+ await loadSessions();assert.deepEqual(list,['a']);assert.equal(reads.length,0);
+ refreshSessionArchiveAfterAuthReady();assert.equal(reads.length,0);
+ state.composerAuthBlocked=false;
+ refreshSessionArchiveAfterAuthReady();refreshSessionArchiveAfterAuthReady();
+ assert.equal(reads.length,1);assert.equal(reads[0].o,'a');
+ reads[0].resolve(['s']);await tick();assert(state.sessionArchive.ids.has('s'));
+ refreshSessionArchiveAfterAuthReady();assert.equal(reads.length,1);
+ state.me=null;refreshSessionArchiveAfterAuthReady();assert.equal(reads.length,1);
+})().catch(e=>{console.error(e);process.exit(1)})
+""")
