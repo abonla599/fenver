@@ -393,11 +393,88 @@ def _docx_simple_table_rows(table: ET.Element) -> list[list[str]] | None:
     return rows
 
 
+def _docx_merged_table_rows(table: ET.Element) -> list[dict] | None:
+    """Only explicit, consistent Word grids; all ambiguous layouts fall back.
+
+    Represent each anchor once, with one-based column and explicit spans.
+    Vertical continuation must cover exactly the preceding anchor and carry
+    no additional text. The bounded grid never expands duplicate cell values.
+    """
+    w = DOCX_NS
+    if any(child.tag not in {w + "tblPr", w + "tblGrid", w + "tr"} for child in table):
+        return None
+    grids = table.findall(w + "tblGrid")
+    if len(grids) != 1 or any(node.tag != w + "gridCol" for node in grids[0]):
+        return None
+    width = len(grids[0])
+    rows = table.findall(w + "tr")
+    if not 1 <= width <= 1000 or not rows or width * len(rows) > 100000:
+        return None
+    unsupported = {w + name for name in ("hMerge", "gridBefore", "gridAfter")}
+    if any(node.tag in unsupported for node in table.iter()):
+        return None
+    merge_tags = {w + "gridSpan", w + "vMerge"}
+    merge_count = sum(node.tag in merge_tags for node in table.iter())
+    if not merge_count:
+        return None
+    observed_merges = 0
+    result = []
+    active = {}
+    for row_number, row in enumerate(rows, 1):
+        if any(child.tag not in {w + "trPr", w + "tc"} for child in row):
+            return None
+        column = 1
+        next_active = {}
+        anchors = []
+        for cell in row.findall(w + "tc"):
+            if any(child.tag not in {w + "tcPr", w + "p"} for child in cell):
+                return None
+            props = cell.findall(w + "tcPr")
+            if len(props) > 1:
+                return None
+            spans = props[0].findall(w + "gridSpan") if props else []
+            vertical = props[0].findall(w + "vMerge") if props else []
+            if len(spans) > 1 or len(vertical) > 1:
+                return None
+            observed_merges += len(spans) + len(vertical)
+            span_value = spans[0].get(w + "val") if spans else "1"
+            if span_value is None or not re.fullmatch(r"[0-9]{1,4}", span_value):
+                return None
+            span = int(span_value)
+            if span < 1 or column + span - 1 > width:
+                return None
+            merge = vertical[0].get(w + "val", "continue") if vertical else None
+            if merge not in (None, "restart", "continue"):
+                return None
+            paragraphs = cell.findall(w + "p")
+            if any(sum(1 for _ in para.iter(w + "p")) != 1 for para in paragraphs):
+                return None
+            text = "\n".join(_docx_paragraph_text(para) for para in paragraphs)
+            if merge == "continue":
+                previous = active.get(column)
+                if previous is None or previous["跨列"] != span or text.strip():
+                    return None
+                previous["跨行"] += 1
+                next_active[column] = previous
+            else:
+                anchor = {"列": column, "跨列": span, "跨行": 1, "文字": text}
+                anchors.append(anchor)
+                if merge == "restart":
+                    next_active[column] = anchor
+            column += span
+        if column != width + 1:
+            return None
+        active = next_active
+        result.append({"行": row_number, "单元格": anchors})
+    return result if observed_merges == merge_count else None
+
+
 def _docx_text(blob: bytes) -> str:
     """Extract ordered paragraphs and unambiguous table rows, using stdlib only.
 
     Preserve blank cells and paragraph boundaries with one JSON array per row.
-    Complex tables retain the previous paragraph extraction with an explicit
+    Explicit, consistent merged grids preserve anchor coordinates and spans.
+    Ambiguous complex tables retain paragraph extraction with an explicit
     limitation, rather than implying an incorrect relationship between cells.
     No new parser dependency, format limit or permission changes.
     """
@@ -420,9 +497,16 @@ def _docx_text(blob: bytes) -> str:
         if node.tag == DOCX_NS + "tbl":
             rows = _docx_simple_table_rows(node)
             if rows is None:
-                text = _docx_paragraph_lines(node)
-                if text:
-                    lines.extend(["〔复杂表格：按段落提取，单元格关系未保留〕", *text])
+                merged = _docx_merged_table_rows(node)
+                if merged is not None:
+                    if any(cell["文字"].strip() for row in merged for cell in row["单元格"]):
+                        lines.append("〔合并表格：行列坐标从1开始，跨行跨列为原表范围〕")
+                        lines.extend(json.dumps(row, ensure_ascii=False) for row in merged)
+                        lines.append("〔表格结束〕")
+                else:
+                    text = _docx_paragraph_lines(node)
+                    if text:
+                        lines.extend(["〔复杂表格：按段落提取，单元格关系未保留〕", *text])
             elif any(cell.strip() for row in rows for cell in row):
                 lines.append("〔表格：每行按原单元格顺序〕")
                 lines.extend(json.dumps(row, ensure_ascii=False) for row in rows)

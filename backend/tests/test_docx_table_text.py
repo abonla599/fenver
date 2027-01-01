@@ -77,3 +77,65 @@ def test_nonrectangular_or_merged_rows_never_guess_positions(body):
     parsed = _docx_text(document(body))
     assert parsed.startswith("〔复杂表格：按段落提取，单元格关系未保留〕\n")
     assert "甲" in parsed and "〔表格：每行按原单元格顺序〕" not in parsed
+
+
+def grid_table(columns, *rows):
+    return "<w:tbl><w:tblGrid>" + "<w:gridCol/>" * columns + "</w:tblGrid>" + "".join(rows) + "</w:tbl>"
+
+
+def merge_cell(text, span=1, vertical=None):
+    props = (f'<w:gridSpan w:val="{span}"/>' if span != 1 else "")
+    if vertical is not None:
+        props += '<w:vMerge/>' if vertical == "continue-default" else f'<w:vMerge w:val="{vertical}"/>'
+    return "<w:tcPr>" + props + "</w:tcPr>" + p(text)
+
+
+def test_explicit_grid_horizontal_and_vertical_merges_keep_anchors(tmp_path, monkeypatch):
+    fixture = document(p("前") + grid_table(3,
+        row(merge_cell("类别", 2, "restart"), p("数量")),
+        row(merge_cell("", 2, "continue-default"), p("2")),
+        row(p("甲"), p("乙"), p("3")),
+    ) + p("后"))
+    local = UploadStore(directory=str(tmp_path / "uploads"))
+    rec = local.save("合并表.docx", fixture, owner="fixture")
+    result = local.read_text(rec["id"], owner="fixture").splitlines()
+    assert result[0] == "前" and result[-1] == "后"
+    assert result[1] == "〔合并表格：行列坐标从1开始，跨行跨列为原表范围〕"
+    rows = [json.loads(line) for line in result[2:-2]]
+    assert rows == [
+        {"行": 1, "单元格": [{"列": 1, "跨列": 2, "跨行": 2, "文字": "类别"},
+                              {"列": 3, "跨列": 1, "跨行": 1, "文字": "数量"}]},
+        {"行": 2, "单元格": [{"列": 3, "跨列": 1, "跨行": 1, "文字": "2"}]},
+        {"行": 3, "单元格": [{"列": 1, "跨列": 1, "跨行": 1, "文字": "甲"},
+                              {"列": 2, "跨列": 1, "跨行": 1, "文字": "乙"},
+                              {"列": 3, "跨列": 1, "跨行": 1, "文字": "3"}]},
+    ]
+    assert result[-2] == "〔表格结束〕"
+    monkeypatch.setattr(uploads, "store", local)
+    assert "\n".join(result) in uploads.build_user_content("阅读此表", [rec["id"]], False, "fixture")
+
+
+def test_horizontal_merge_keeps_empty_cells_and_span_without_duplicate_text():
+    result = _docx_text(document(grid_table(3, row(merge_cell("一", 2), p(""))))).splitlines()
+    row_info = json.loads(result[1])
+    assert row_info["单元格"] == [
+        {"列": 1, "跨列": 2, "跨行": 1, "文字": "一"},
+        {"列": 3, "跨列": 1, "跨行": 1, "文字": ""},
+    ]
+
+
+@pytest.mark.parametrize("body", [
+    grid_table(3, row(merge_cell("甲", 2, "continue"), p("乙"))),
+    grid_table(3, row(merge_cell("甲", 2, "restart"), p("乙")),
+               row(merge_cell("", 1, "continue"), p("丙"), p("丁"))),
+    grid_table(2, row(merge_cell("甲", 2, "restart")), row(merge_cell("不能丢失", 2, "continue"))),
+    grid_table(2, row(merge_cell("甲", 3))),
+    grid_table(2, row(merge_cell("甲", 0), p("乙"))),
+    grid_table(2, row(merge_cell("甲", 2, "unknown"))),
+])
+def test_inconsistent_or_ambiguous_declared_grid_falls_back_without_losing_text(body):
+    result = _docx_text(document(body))
+    assert result.startswith("〔复杂表格：按段落提取，单元格关系未保留〕\n")
+    assert "甲" in result
+    if "不能丢失" in body:
+        assert "不能丢失" in result
