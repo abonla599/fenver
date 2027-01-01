@@ -24,6 +24,7 @@ POST /v1/approval/confirm
 GET /v1/approval/{ticket_id}
 POST /v1/sessions
 GET /v1/sessions
+POST /v1/session-search
 GET /v1/sessions/{session_id}
 DELETE /v1/sessions/{session_id}
 PUT /v1/sessions/{session_id}/messages
@@ -260,6 +261,17 @@ def test_private_record_sentinels_are_invisible_to_other_user_and_admin(client, 
                 foreign = client.get(path, headers=headers)
                 assert foreign.status_code == 404 and sentinel not in foreign.text
         assert secrets["memory"] in client.get("/v1/memory/list", headers=owner).text
+        # The new read-only search is private even to an authenticated administrator.
+        # Only summaries are returned; a user's private keyword never becomes another
+        # account's match. Keep the existing explicit route guard inventory closed.
+        search = {"query": secrets["session"]}
+        mine = client.post("/v1/session-search", headers=owner, json=search)
+        assert mine.status_code == 200 and mine.headers["Cache-Control"] == "private, no-store"
+        assert [row["session_id"] for row in mine.json()["sessions"]] == [sid]
+        for headers in (other, BOOT):
+            foreign = client.post("/v1/session-search", headers=headers, json=search)
+            assert foreign.status_code == 200
+            assert sid not in foreign.text and secrets["session"] not in foreign.text
         for headers in (other, BOOT):
             for path in ("/v1/sessions", "/v1/memory/list"):
                 result = client.get(path, headers=headers)
