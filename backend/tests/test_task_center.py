@@ -248,9 +248,22 @@ def test_owner_filter_and_usage_do_not_mix_in_concurrent_jobs(
         client, owner, enforced, monkeypatch):
     other = enforced("后台任务乙")
     key = str(uuid.uuid4())
+    first_goal, second_goal = "技术甲独立目标", "乙独立目标"
+    observed = {first_goal: [], second_goal: []}
+    observed_lock = threading.Lock()
 
     def create_response(**kw):
-        count = 10 if "技术" in str(kw["messages"]) else 5
+        tracked = task_progress.current_task()
+        assert tracked is not None and tracked.goal in observed
+        prompt = str(kw["messages"])
+        # All three requests (plan, actual step, summary) must include the
+        # correct durable goal; no neighboring owner's goal can reach them.
+        assert tracked.goal in prompt
+        other_goal = second_goal if tracked.goal == first_goal else first_goal
+        assert other_goal not in prompt
+        count = 10 if "技术" in prompt else 5
+        with observed_lock:
+            observed[tracked.goal].append((tracked.user_id, count))
         response = SimpleNamespace(usage=SimpleNamespace(total_tokens=count, prompt_tokens=count-1,
                                                         completion_tokens=1),
                                    choices=[SimpleNamespace(message=SimpleNamespace(content="形成简报"))])
@@ -258,12 +271,15 @@ def test_owner_filter_and_usage_do_not_mix_in_concurrent_jobs(
 
     monkeypatch.setattr(llm_client, "build_client", lambda _: SimpleNamespace(
         chat=SimpleNamespace(completions=SimpleNamespace(create=create_response))))
-    first = create(client, owner, request_id=key, goal="技术")
-    second = create(client, other, request_id=key)
+    first = create(client, owner, request_id=key, goal=first_goal)
+    second = create(client, other, request_id=key, goal=second_goal)
     assert first != second
     task_center.pool.shutdown()
-    for headers, tid, total in ((owner, first, 25), (other, second, 15)):
+    for headers, tid, goal, per_call in ((owner, first, first_goal, 10),
+                                         (other, second, second_goal, 5)):
         info = read(client, headers, tid)
+        assert observed[goal] == [(info["user_id"], per_call)] * 3
+        total = per_call * 3
         assert info["task_usage"] == {"calls": 3, "total_tokens": total,
                                      "credits": None, "unknown_usage": 0}
         page = client.get("/v1/tasks?mine=true&status=completed&limit=1", headers=headers).json()

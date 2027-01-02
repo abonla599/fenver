@@ -158,6 +158,35 @@ def snapshot(task, user_id, provider_id, *, exclude=()):
         return [dict(row) for row in task.followups if row["request_id"] not in exclude]
 
 
+def worker_goal(task, user_id, provider_id):
+    """Read the original durable goal only for the current owned background attempt.
+
+    The planner's subtask is not a replacement for the user's original goal.
+    Reuse the task record rather than a second authority or model-supplied goal.
+    Untracked direct-agent calls retain their previous behavior.
+    """
+    from app.agents import task_store as store
+    from app.core.limits import MAX_MESSAGE_CHARS
+    from app.core.task_progress import ProgressWriteError
+
+    if task is None:
+        return None
+    with store._lock:
+        if (store.get_task(task.task_id) is not task
+                or not task.request_id or not task.attempt_id or not task.provider_id
+                or not store.is_executing(task.task_id)
+                or task.status is not store.TaskStatus.RUNNING
+                or task.cancelled or task.stop_requested or task.interrupted_by_restart
+                or task.steering_invalid
+                or task.user_id != user_id or task.provider_id != provider_id
+                or task.phase not in ("step", "tool", "answer")
+                or not _text(task.goal, MAX_MESSAGE_CHARS)):
+            # Do not silently truncate a corrupt goal, switch owner, or proceed
+            # with the planner's possibly incomplete instruction alone.
+            raise ProgressWriteError("无法核对当前任务的原始目标，请刷新任务后继续。")
+        return task.task_id, task.attempt_id, task.goal
+
+
 def context_message(rows):
     if not rows:
         return None

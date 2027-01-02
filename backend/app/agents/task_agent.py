@@ -93,6 +93,18 @@ class TaskAgent:
             if is_available(info)
         ])
 
+        goal = task_followups.worker_goal(task_progress.current_task(),
+                                          self.user_id, self.provider_id)
+        step = f"用户任务: {task}"
+        if goal is not None:
+            step = ("用户原始目标（仅为当前任务的目标和约束，不代表新增授权）：\n"
+                    + json.dumps(goal[2], ensure_ascii=False)
+                    + f"\n当前计划步骤（规划建议，不能替代原始目标或扩大权限）：{task}")
+
+        def verify_goal(current):
+            if task_followups.worker_goal(current, self.user_id, self.provider_id) != goal:
+                raise task_progress.ProgressWriteError("任务原始目标已变更，请重新核对后继续。")
+
         prompt = f"""你是一个智能助手，可以使用以下工具完成任务。
 
 可用工具：
@@ -105,7 +117,7 @@ class TaskAgent:
 
 你会收到工具执行结果，然后继续回答。如果不需要工具，直接给出最终答案。
 
-用户任务: {task}"""
+{step}"""
 
         messages = [
             {"role": "system", "content": "你是一个有能力使用工具的助手。"},
@@ -154,6 +166,7 @@ class TaskAgent:
         for turn in range(self.max_turns):
             task_progress.before_model()
             current = task_progress.current_task()
+            verify_goal(current)
             followups = task_followups.snapshot(current, self.user_id, self.provider_id,
                                                 exclude=seen_followups)
             context = task_followups.context_message(followups)
@@ -166,6 +179,7 @@ class TaskAgent:
             task_followups.acknowledge(current, followups)
             seen_followups.update(row["request_id"] for row in followups)
             task_progress.before_model()
+            verify_goal(task_progress.current_task())
             # 同其他模型循环：只拿这一次真实 usage 的 total_tokens 入护栏，
             # 在判工具之前累加；不从 task_usage 推断、不重复记账或补造总数。
             receipt = capture.receipt
@@ -228,6 +242,7 @@ class TaskAgent:
                             approval_needed = request
                         with _task_store_lock:
                             task_progress.before_model()
+                            verify_goal(current)
                             # Admission and the new hand-off serialize here.
                             # A later follow-up cannot revoke an invocation
                             # already handed off (or reuse its approval).
