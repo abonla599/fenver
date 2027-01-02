@@ -353,6 +353,9 @@ button:focus-visible, a:focus-visible, select:focus-visible,
 .msg-tools button.on { color: var(--accent); background: var(--accent-soft); }
 
 .edit-box { width: 100%; max-width: 82%; border: 1px solid var(--accent); border-radius: var(--fv-radius-xs); padding: 9px 12px; background: var(--surface); resize: vertical; }
+.answer-copy-editor { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; max-width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: var(--fv-radius-xs); background: var(--surface); }
+.answer-copy-editor p { flex: 0 0 100%; margin: 0; font-size: 13px; color: var(--text-2); }
+.answer-copy-editor .edit-box { flex: 0 0 100%; width: 100%; max-width: 100%; min-height: 9em; box-sizing: border-box; font: inherit; line-height: 1.5; }
 
 /* v0.30 与原生对齐：光标从字形 ▋ 改成画的竖条。原生那台设备根本没这个字形，
    真机截图里就剩一块实心绿方块（"空气泡里的豆腐块"）；网页这边浏览器一般都有，

@@ -3323,6 +3323,7 @@ function handleTranscriptBoundaryKey(e) {
 function renderMessages(historyRecovery = false, previousRows = null) {
   globalThis.FenverReadAloud?.stop();
   closeMessageMenu();
+  if (state.answerCopyDraft && !state.messages.some(m => sameAnswerCopyRow(state.answerCopyDraft, m))) retireAnswerCopyEditor();
   syncTopTitle();          /* 换会话、改名、首条消息之后都从这里过一次，标题不会漏 */
   const host = $("messages");
   // Empty home keeps its original focus order; only a real conversation
@@ -4450,6 +4451,8 @@ function clearReplyDraft() {
 }
 function resetMessageScope() {
   globalThis.FenverReadAloud?.stop();
+  if (state.answerCopyDraft) retireAnswerCopyEditor();
+  state.answerCopyDraft = null;
   if (typeof scheduledChatCards !== "undefined") scheduledChatCards?.reset?.();
   if (typeof resetComposerPrediction === "function") resetComposerPrediction();
   if (state.regeneration) releaseRegeneration(state.regeneration);
@@ -4811,6 +4814,11 @@ function messageNode(m, index) {
     download.dataset.act = "downloadAnswer";
     download.textContent = "下载回答";
     tools.appendChild(download);
+    const editCopy = document.createElement("button");
+    editCopy.type = "button";
+    editCopy.dataset.act = "editAnswerCopy";
+    editCopy.textContent = "编辑文稿副本";
+    tools.appendChild(editCopy);
   }
   tools.querySelectorAll("button[data-act]").forEach((btn) => {
     btn.onclick = () => onTool(btn.dataset.act, index, btn, m, scopeAtRender);
@@ -4821,6 +4829,7 @@ function messageNode(m, index) {
     const draft = answeredEditDrafts.get(answeredEditKey(messageScope(), m.message_ref));
     if (draft) mountAnsweredEditDraft(node, index, m, draft);
   }
+  if (state.answerCopyDraft) mountAnswerCopyEditor(node, index, m);
   return node;
 }
 
@@ -4858,6 +4867,88 @@ function downloadAnswerFile(content) {
     anchor?.remove();
     if (url !== null) URL.revokeObjectURL(url);
   }
+}
+
+// A temporary document copy is separate from ordinary history and composer
+// drafts. It has no save/sync/send operation and never changes the original.
+function sameAnswerCopyRow(draft, row) {
+  return !!draft && !!row && sameComposerRoute(draft.route) &&
+    canDownloadAnswer(row) && row.message_ref === draft.ref &&
+    row.message_id === draft.id && row.content === draft.source;
+}
+function retireAnswerCopyEditor() {
+  const old = state.answerCopyDraft;
+  state.answerCopyDraft = null;
+  if (old?.panel) {
+    const box = old.panel.querySelector(".edit-box");
+    if (box) box.value = "";
+    old.panel.remove();
+  }
+}
+function beginAnswerCopyEdit(node, index, row, scope) {
+  const route = composerScope();
+  if (!node?.isConnected || !scope || !sameMessageScope(scope) ||
+      !sameComposerScope(route) || state.composerAuthBlocked || state.switching ||
+      state.streaming || document.visibilityState === "hidden" ||
+      state.messages[index] !== row || !canDownloadAnswer(row)) return false;
+  if (state.answerCopyDraft) {
+    if (sameAnswerCopyRow(state.answerCopyDraft, row)) {
+      const box = state.answerCopyDraft.panel?.querySelector(".edit-box");
+      if (box?.isConnected) { closeMessageMenu(); box.focus(); return true; }
+    }
+    setStatus("请先下载或取消正在编辑的文稿。", true);
+    return false;
+  }
+  closeMessageMenu();
+  state.answerCopyDraft = {route, ref:row.message_ref, id:row.message_id,
+    source:row.content, text:row.content, panel:null};
+  const box = mountAnswerCopyEditor(node, index, row);
+  box?.focus();
+  return !!box;
+}
+function mountAnswerCopyEditor(node, index, row) {
+  const draft = state.answerCopyDraft;
+  if (!sameAnswerCopyRow(draft, row)) return null;
+  const panel = document.createElement("div");
+  panel.className = "answered-edit-draft answer-copy-editor";
+  panel.setAttribute("role", "group");
+  panel.setAttribute("aria-label", "临时文稿副本");
+  const note = document.createElement("p");
+  note.textContent = "只编辑本页副本，不修改原回答。请在换会话或刷新前下载。";
+  const box = document.createElement("textarea");
+  box.className = "edit-box"; box.rows = 8; box.maxLength = 200000;
+  box.value = draft.text;
+  box.setAttribute("aria-label", "编辑文稿副本");
+  const save = document.createElement("button"), dismiss = document.createElement("button");
+  save.type = dismiss.type = "button";
+  save.className = "btn btn-small btn-primary"; dismiss.className = "btn btn-small btn-ghost";
+  save.textContent = "下载文稿"; dismiss.textContent = "取消编辑";
+  // Check both the live scope and the exact mounted panel. A stale callback
+  // from a replaced DOM cannot read/export the new editor or its contents.
+  const current = () => state.answerCopyDraft === draft && draft.panel === panel &&
+    node.isConnected && panel.isConnected && state.messages[index] === row &&
+    sameAnswerCopyRow(draft, row) && sameComposerScope(draft.route) &&
+    !state.composerAuthBlocked && !state.switching && document.visibilityState !== "hidden";
+  box.oninput = () => { if (current()) draft.text = box.value; };
+  save.onclick = () => {
+    if (!current() || state.streaming) return;
+    const text = box.value;
+    if (typeof text !== "string" || !text.trim() || text.length > 200000 ||
+        /[\uD800-\uDFFF]/u.test(text)) {
+      setStatus("文稿为空、过长或含无效字符，请检查后重试。", true); return;
+    }
+    draft.text = text;
+    if (downloadAnswerFile(text)) setStatus("已交给浏览器下载，原回答未改变。");
+    else setStatus("未能下载文稿，编辑内容仍保留。", true);
+  };
+  dismiss.onclick = () => {
+    if (!current()) return;
+    retireAnswerCopyEditor(); node.focus?.({preventScroll:true});
+  };
+  panel.append(note,box,save,dismiss);
+  node.appendChild(panel);
+  draft.panel = panel;
+  return box;
 }
 
 function scrollBottom() {
@@ -4915,6 +5006,10 @@ async function onTool(act, index, btn, expected, scope) {
       showStop(true);
     }
     else if (failures[result]) setStatus(failures[result], true);
+  }
+  else if (act === "editAnswerCopy") {
+    if (!scope || expected !== m) return;
+    beginAnswerCopyEdit(btn.closest(".msg"), index, m, scope);
   }
   else if (act === "downloadAnswer") {
     // The button's rendered identity and current confirmed account/session
@@ -7789,7 +7884,7 @@ function checkBuild(local, decide) {
 // 草稿和排队消息可能留在别的会话里，跳转前必须重新看，不能沿用探测时的快照。
 function webBuildBusy() {
   return $("input").value || state.pending.length || replyDraft || composerTextDrafts.size ||
-    attachmentDrafts.size || attachmentOperationsBusy() || answeredEditDrafts.size ||
+    attachmentDrafts.size || attachmentOperationsBusy() || answeredEditDrafts.size || state.answerCopyDraft ||
     $("messages").querySelector(".edit-box") || state.streaming || state.controller ||
     state.currentRunId || state.composerPreparing || state.regeneration || state.pendingDispatch ||
     Object.values(state.queues || {}).some(q => q.items.length || q.sendingId) ||
