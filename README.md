@@ -6,7 +6,7 @@
 <p align="center">
   <a href="https://ai.fenever.xyz/">官网</a> ·
   <a href="https://ai.fenever.xyz/app/">网页版</a> ·
-  <a href="https://github.com/abonla599/fenver/releases">Android 下载</a> ·
+  <a href="https://ai.fenever.xyz/site/download/android.apk">Android 下载</a> ·
   <a href="https://ai.fenever.xyz/changelog">更新日志</a>
 </p>
 
@@ -30,7 +30,7 @@ Fenver 提供 Android 原生客户端和网页版，支持自选模型、长期�
 
 ## 使用 Fenver
 
-- **在线使用：** iPhone、iPad 或电脑可直接打开[网页版](https://ai.fenever.xyz/app/)；Android 也可从 [Releases](https://github.com/abonla599/fenver/releases) 获取正式安装包。各平台浏览器功能以实际权限和支持情况为准。
+- **在线使用：** iPhone、iPad 或电脑可直接打开[网页版](https://ai.fenever.xyz/app/)；Android 也可从[官网下载](https://ai.fenever.xyz/site/download/android.apk)获取正式安装包。各平台浏览器功能以实际权限和支持情况为准。
 - **自行部署：** 支持 Python 3.12 源码运行或 Docker Compose。详细配置见[安装指南](docs/INSTALL.md)。
 
 Windows 源码部署示例：
@@ -77,10 +77,19 @@ venv\Scripts\python.exe run_backend.py
 
 **0.47.0** 改进 Android 下载进度反馈、网页版定时计划卡片和空闲自动更新，并加强会话导出隐私保护。模型路由适配仍为离线组件，实体设备体验待补充。
 
+**0.47.1（仅服务端）** 恢复旧版安装包名称的兼容下载入口，保留原有签名与下载校验。
+
+**0.48.0** 改进离线建议去重、简化按住说话界面，并在持续按压且尚未识别到语音时提供一次有界的提前超时恢复；真实设备低音量识别效果仍待补验。
+
+**0.49.0** 加强会话记忆范围和明确拒绝自动记忆的自动化回归保障，继承已有产品能力。
+
 正式安装包以 [Fenver 官网下载](https://ai.fenever.xyz/site/download/android.apk) 为准；GitHub Releases 为独立归档。独立测试包不作正式升级使用。
 
 0.43.0 的自主定时唤醒和服务端推送提醒尚未实现，已有任务记录持久化不是定时调度。0.44 的经确认定时提醒与监控结果写入关联会话，不等同于系统推送，后台执行取决于服务端配置。
 
+- [0.49 更新说明](docs/releases/v0.49.0.md)
+- [0.48 更新说明](docs/releases/v0.48.0.md)
+- [0.47.1 服务端更新说明](docs/releases/v0.47.1.md)
 - [0.47 更新说明](docs/releases/v0.47.0.md)
 - [0.46.1 热修复说明](docs/releases/v0.46.1.md)
 - [0.46 更新说明](docs/releases/v0.46.0.md)
