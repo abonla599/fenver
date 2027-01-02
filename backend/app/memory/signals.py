@@ -103,9 +103,10 @@ _READ_ZH_PREFIX = (
 )
 _READ_ZH_TARGET = (
     r"(?:(?:我的|用户的)?(?:长期记忆|历史记忆|以前的记忆|已保存的记忆|记忆库|"
-    r"历史偏好|已保存的偏好|过去的偏好|过去偏好|偏好摘要)|我的记忆)"
+    r"历史偏好|已保存的偏好|过去的偏好|过去偏好|偏好摘要)|我的记忆|"
+    r"我(?:以前|之前|过去)(?:保存的|的)(?:长期)?记忆)"
 )
-_READ_ZH_VERB = r"(?:读取|使用|参考|检索|调用|查询|访问|调取|利用|引入|注入|加载|依赖|基于|结合|遵循|依据|根据|用)"
+_READ_ZH_VERB = r"(?:读取|使用|参考|检索|调用|查询|访问|调取|利用|动用|引入|注入|加载|依赖|基于|结合|遵循|依据|根据|用)"
 _READ_ZH_NEG = r"(?:不要|别|不用|不必|无需|不需要|请勿|勿)\s*(?:你\s*)?(?:再\s*)?(?:自动\s*)?"
 _NO_READ_ZH = re.compile(
     _READ_ZH_PREFIX + r"(?:"
@@ -115,9 +116,9 @@ _NO_READ_ZH = re.compile(
     + r"|" + _READ_ZH_NEG + r"(?:把|将)\s*" + _READ_ZH_TARGET + r"\s*(?:注入|引入|加载|加入|带入)"
     + r")"
 )
-_READ_EN_PREFIX = r"(?:^|[.,;!?\n\r])\s*(?:please\s+)?"
+_READ_EN_PREFIX = r"(?:^|[.,;!?\n\r])\s*(?:(?:for\s+this\s+turn|this\s+turn)\s+)?(?:please\s+)?"
 _READ_EN_TARGET = (
-    r"(?:my\s+(?:(?:long[- ]term|stored|saved|historical|past)\s+)?memor(?:y|ies)"
+    r"(?:(?:any\s+of\s+)?my\s+(?:(?:long[- ]term|stored|saved|historical|past)\s+)?memor(?:y|ies)"
     r"|(?:my\s+)?(?:long[- ]term|stored|saved|historical|past)\s+(?:memor(?:y|ies)|preferences?))\b"
 )
 _READ_EN_VERB = r"(?:use|read|consult|retrieve|access|look\s+up|reference|load|refer\s+to|apply)"
