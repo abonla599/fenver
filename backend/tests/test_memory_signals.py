@@ -239,7 +239,7 @@ def test_read_optout_http_keeps_history_and_never_touches_saved_personalization(
         seen.append(deepcopy(messages))
         yield "（测试回复）"
 
-    monkeypatch.setattr(pipeline_mod, "memory_manager", mm)
+    monkeypatch.setattr(pipeline_mod.memory_backend, "memory_manager", mm)
     monkeypatch.setattr(mm, "search_memory", spy_search)
     monkeypatch.setattr(pipeline_mod, "read_preference", spy_pref)
     monkeypatch.setattr(pipeline_mod, "build_client", lambda _: SimpleNamespace(

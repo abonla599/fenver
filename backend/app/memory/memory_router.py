@@ -3,11 +3,13 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from typing import Optional, List
 import uuid
+from threading import Lock
 from app.core.authz import (CurrentPrincipal, Principal, RequireAdmin, RequireAdminReauth,
                             _header_credential, _cookie_credential)
 from app.core.auth_router import throttle_paid_upstream
 from app.core.providers import scrub_secrets
-from app.memory.memory_manager import MemoryManager
+from app.memory.memory_manager import MemoryManager, is_transient_embedding_failure
+from app.memory.recovery import MemoryRecoveryWorker
 from app.memory.ranking import weighted_rank
 
 router = APIRouter(prefix="/v1/memory", tags=["记忆管理"])
@@ -38,7 +40,48 @@ else:
         # 与"真的坏了"分开（见 app/core/selfcheck.py）。转成字符串就只剩文案，
         # 判据只能退回字符串匹配。f-string 与 _client_detail 对异常对象照样工作。
         memory_init_error = e
-        print(f"❌ MemoryManager 初始化失败，记忆接口将返回 503: {e}")
+        print("❌ MemoryManager 初始化失败，记忆接口将返回 503:", type(e).__name__)
+
+_recovery_guard = Lock()
+_recovery_worker = None
+
+
+def start_memory_recovery():
+    """Only a verified transient configured-cloud startup failure may retry."""
+    global _recovery_worker
+    with _recovery_guard:
+        if (use_fake_store or memory_manager is not None or _recovery_worker is not None
+                or not getattr(memory_init_error, "retryable_cloud_startup", False)):
+            return False
+
+        def publish(manager):
+            global memory_manager, memory_init_error
+            # No request is allowed to substitute the fake store meanwhile.
+            if memory_manager is None:
+                memory_manager = manager
+                memory_init_error = None
+
+        def report_failure(error):
+            global memory_init_error
+            if memory_manager is None:
+                memory_init_error = error
+                print("⚠️ 记忆后端恢复尝试失败（仅异常类型）:", type(error).__name__)
+
+        _recovery_worker = MemoryRecoveryWorker(
+            lambda: MemoryManager(recover_existing=True), publish, report_failure,
+            is_transient_embedding_failure,
+        )
+        return _recovery_worker.start()
+
+
+def stop_memory_recovery():
+    global _recovery_worker
+    # Join while the lifespan still owns the exclusive data-root lock.
+    with _recovery_guard:
+        if _recovery_worker is not None:
+            _recovery_worker.stop()
+            _recovery_worker = None
+
 
 # ---------- 用于 CI 环境的简易内存存储（始终创建） ----------
 class FakeMemoryStore:

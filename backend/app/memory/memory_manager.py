@@ -3,7 +3,7 @@ import uuid
 import traceback
 import chromadb
 import httpx
-from openai import OpenAI
+from openai import OpenAI, APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
 
 from app.core.paths import data_root, load_project_env
 from app.core import logsanitizer
@@ -49,12 +49,23 @@ class EmbeddingDimConflict(RuntimeError):
     dim_conflict = True
 
 
+def is_transient_embedding_failure(error):
+    """Only transient upstream conditions may trigger bounded automatic retry."""
+    return isinstance(error, (APIConnectionError, APITimeoutError,
+                              InternalServerError, RateLimitError))
+
+
 class MemoryManager:
     """记忆管理器：负责存储和检索用户记忆"""
 
-    def __init__(self, collection_name="user_memories", persist_dir=None, embedding_fn=None):
+    def __init__(self, collection_name="user_memories", persist_dir=None, embedding_fn=None, *, recover_existing=False):
         self.persist_dir = os.path.abspath(persist_dir or _default_persist_dir())
+        self._recover_existing = recover_existing
+        self._cloud_probe_transient_failure = False
+        self._cloud_probe_succeeded = False
         try:
+            if recover_existing and embedding_fn is not None:
+                raise ValueError("Recovery may not use an injected embedding")
             self.use_local_embed = False
             self._dummy_embed = False   # 伪嵌入标记
             self._injected_embed = embedding_fn
@@ -135,14 +146,27 @@ class MemoryManager:
                         # 启动时就打一发：地址写错、key 作废、模型名不存在，这些都要在
                         # 这里露出来，而不是等到第一次写记忆时才发现库是空的。
                         # 探发单独用宽超时（with_options），聊天请求仍走 EMBED_TIMEOUT 快断。
-                        self.client.with_options(timeout=EMBED_PROBE_TIMEOUT) \
+                        self.client.with_options(timeout=EMBED_TIMEOUT if recover_existing else EMBED_PROBE_TIMEOUT) \
                             .embeddings.create(model=embed_model, input=["test"])
+                        self._cloud_probe_succeeded = True
                         # 嵌入模型名同样是"哪家在做推理"的一部分：只进打码后的日志。
                         print(f"✅ 使用云端嵌入模型 {logsanitizer.redact(embed_model)}")
                     except Exception as e:
+                        if recover_existing:
+                            raise
+                        self._cloud_probe_transient_failure = is_transient_embedding_failure(e)
+                        # An existing durable store must not fall back to a different
+                        # embedding space on a transient configured-cloud outage.
+                        # Leave it unopened; the lifespan can retry the same backend.
+                        if (self._cloud_probe_transient_failure
+                                and os.path.isfile(os.path.join(self.persist_dir, "chroma.sqlite3"))):
+                            e.retryable_cloud_startup = True
+                            raise
                         print(f"⚠️ 云端嵌入不可用: {logsanitizer.redact(str(e))}，尝试本地模型")
                         self._init_local_embed()
                 else:
+                    if recover_existing:
+                        raise RuntimeError("Recovery requires the configured cloud embedding")
                     print("⚠️ 未配置云端嵌入（嵌入密钥——EMBEDDINGS_PROVIDER_ID 指向的"
                           "可用 provider、或 .env 的 api_key——与 EMBEDDINGS_BASE_URL / "
                           "EMBEDDINGS_MODEL 缺任意一项），尝试本地模型")
@@ -153,6 +177,8 @@ class MemoryManager:
                           "请配好嵌入密钥与地址、模型名三项（provider 或 .env 皆可），"
                           "或安装 sentence-transformers。")
 
+            if recover_existing and not os.path.isfile(os.path.join(self.persist_dir, "chroma.sqlite3")):
+                raise RuntimeError("Existing memory storage is unavailable; recovery will not create it")
             self.chroma_client = chromadb.PersistentClient(path=self.persist_dir)
             self.collection = self._open_collection(collection_name)
 
@@ -167,9 +193,17 @@ class MemoryManager:
             print(f"✅ MemoryManager 初始化完成 (集合: {collection_name}, 嵌入方式: {mode}, "
                   f"维度: {self.embed_dim}, 库路径: {self.persist_dir})")
         except Exception as e:
-            print("❌ MemoryManager 初始化失败，详细异常如下：")
-            traceback.print_exc()
-            raise e
+            # A fallback dimension conflict is retryable only when the configured
+            # remote probe genuinely failed transiently; actual model/dimension
+            # incompatibility must remain fail-closed. The second dimension probe
+            # may itself fail transiently after the first probe succeeded.
+            if ((isinstance(e, EmbeddingDimConflict) and self._cloud_probe_transient_failure)
+                    or (self._cloud_probe_succeeded and is_transient_embedding_failure(e))):
+                e.retryable_cloud_startup = True
+            if not recover_existing and not getattr(e, "retryable_cloud_startup", False):
+                print("❌ MemoryManager 初始化失败，详细异常如下：")
+                traceback.print_exc()
+            raise
 
     def _open_collection(self, name: str):
         """打开 collection，并校验它记录的嵌入后端与当前后端是否一致。
@@ -187,7 +221,10 @@ class MemoryManager:
             "hnsw:space": "cosine",
         }
 
-        collection = self.chroma_client.get_or_create_collection(name=name, metadata=expected)
+        if self._recover_existing:
+            collection = self.chroma_client.get_collection(name=name)
+        else:
+            collection = self.chroma_client.get_or_create_collection(name=name, metadata=expected)
         stored = collection.metadata or {}
         stored_dim = stored.get("embedding_dim")
         stored_model = stored.get("embedding_model")
@@ -217,6 +254,8 @@ class MemoryManager:
                 "失真，请固定使用同一嵌入后端，或重建记忆库（会丢失已有记忆）；"
                 "具体模型名见服务端日志。"
             )
+        if self._recover_existing and (not stored_model or not stored_dim):
+            raise RuntimeError("Existing memory metadata is incomplete; recovery will not modify it")
         if not stored_model or not stored_dim:
             try:
                 collection.modify(metadata=expected)

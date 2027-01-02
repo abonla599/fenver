@@ -49,7 +49,7 @@ def current(client,monkeypatch,tmp_path):
     def preference(owner):
         spy["preference"].append(owner)
         return "SECRET SYNTHETIC PREFERENCE"
-    monkeypatch.setattr(pipeline,"memory_manager",types.SimpleNamespace(search_memory=search))
+    monkeypatch.setattr(pipeline.memory_backend,"memory_manager",types.SimpleNamespace(search_memory=search))
     monkeypatch.setattr(pipeline,"read_preference",preference)
     monkeypatch.setattr(pipeline.ChatPipeline,"save_interaction",lambda self,text:spy["save"].append(text))
     ar._CHATS.clear()

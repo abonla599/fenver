@@ -154,7 +154,13 @@ async def lifespan(app: FastAPI):
         task_center.pool.configure_result_reconciliation(lambda: sessions_store)
     scheduled_actions.enable_scheduler(lambda: sessions_store, scheduled_owner_active)
     start_background_scheduler()
-    yield
+    from app.memory.memory_router import start_memory_recovery, stop_memory_recovery
+    start_memory_recovery()
+    try:
+        yield
+    finally:
+        import asyncio
+        await asyncio.to_thread(stop_memory_recovery)
     # 关闭时执行（如果需要清理资源）
     print("服务正在关闭...")
     import asyncio
