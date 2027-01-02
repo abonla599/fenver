@@ -218,6 +218,7 @@ import xyz.fenever.assistant.nativeapp.TaskFollowupRepository
 import xyz.fenever.assistant.nativeapp.TaskFollowupStartLatch
 import xyz.fenever.assistant.nativeapp.TaskFollowupOutcome
 import xyz.fenever.assistant.nativeapp.TaskFollowupStatus
+import xyz.fenever.assistant.core.AnswerMarkdownPayload
 import xyz.fenever.assistant.core.TaskCard
 import xyz.fenever.assistant.core.TaskCenter
 import xyz.fenever.assistant.nativeapp.theme.AiBrandMark
@@ -272,6 +273,8 @@ data class UiMsg(val role: String, val content: String,
                  val readonlyDisplaySource: String? = null) {
     val isServerEvent: Boolean get() = taskResultId != null || automationId != null || automationEventId != null
 }
+
+private data class LocalAnswerDocumentLease(val origin: VoiceOrigin, val payload: AnswerMarkdownPayload)
 
 /** token 原值 → K（四舍五入，与网页 Math.round(used/1000) 同一口径）。 */
 private fun roundK(tokens: Int): Int = Math.round(tokens / 1000.0).toInt()
@@ -2768,6 +2771,53 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
     fun voiceCurrent(origin: VoiceOrigin) = origin.current(Prefs.requestIdentity()) {
         navigation.current(it, ::identityCurrent)
     }
+    // The platform picker is an explicit user-chosen destination; this is not
+    // the whole-session ticket export and needs no server exchange or storage permission.
+    val answerDocumentSlot = remember(navigationStore) { ExternalInputSlot<LocalAnswerDocumentLease>() }
+    DisposableEffect(answerDocumentSlot) { onDispose { answerDocumentSlot.dispose() } }
+    fun answerDocumentCurrent(lease: LocalAnswerDocumentLease): Boolean {
+        if (!voiceCurrent(lease.origin) || !hostCurrent() || busy || preparingSend ||
+            streamVisible || sessionLoading || awaitingReplySync || historyWritesBlocked()) return false
+        val row = messages.singleOrNull {
+            lease.payload.matches(it.role, it.transient, it.isServerEvent, it.localSend != null,
+                it.messageRef, it.messageId, it.localId, it.content)
+        } ?: return false
+        return messages.count { it.messageRef == row.messageRef } == 1 &&
+            messages.count { it.messageId == row.messageId } == 1
+    }
+    val answerDocumentPicker = key(navigationStore) {
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
+            // Consume the original registration; a late callback cannot be
+            // attached to any new account or different answer.
+            val lease = answerDocumentSlot.consume()
+            if (lease != null && uri != null && answerDocumentCurrent(lease)) {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        val saved = withContext(Dispatchers.IO) {
+                            if (!answerDocumentCurrent(lease) || uri.scheme != "content" ||
+                                ctx.checkUriPermission(uri, android.os.Process.myPid(), android.os.Process.myUid(),
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION) != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                                return@withContext false
+                            val bytes = lease.payload.bytes()
+                            if (!answerDocumentCurrent(lease)) return@withContext false
+                            val output = ctx.contentResolver.openOutputStream(uri, "w") ?: return@withContext false
+                            output.use {
+                                if (!answerDocumentCurrent(lease)) return@withContext false
+                                it.write(bytes); it.flush()
+                            }
+                            true
+                        }
+                        if (answerDocumentCurrent(lease)) {
+                            if (saved) setStatus("回答已保存为文稿") else setStatus("未能保存回答，请重新选择位置", true)
+                        }
+                    } catch (cancel: CancellationException) { throw cancel }
+                    catch (_: Exception) {
+                        if (answerDocumentCurrent(lease)) setStatus("未能保存回答，请重新选择位置", true)
+                    }
+                }
+            }
+        }
+    }
     val voice = key(voiceOrigin) { rememberVoiceRecorder() }
     val readAloud = remember(voiceOrigin) { AndroidReadAloud(ctx) }
     var readingLocalId by remember(voiceOrigin) { mutableStateOf<Long?>(null) }
@@ -3557,6 +3607,11 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                 val answered = replacementOffer?.takeIf { foreground && replacementRow() && !it.lease.edit &&
                                     it.lease.route == turnScope() && it.lease.localId == m.localId &&
                                     it.lease.ref == m.messageRef && it.grant.assistantRef == m.messageRef }
+                                val answerPayload = remember(m.role, m.transient, m.isServerEvent,
+                                    m.localSend, m.messageRef, m.messageId, m.localId, m.content) {
+                                    AnswerMarkdownPayload.capture(m.role, m.transient, m.isServerEvent,
+                                        m.localSend != null, m.messageRef, m.messageId, m.localId, m.content)
+                                }
                                 MessageRow(
                                     m = m,
                                     active = live && !voice.listening && focusMessage == null,
@@ -3719,6 +3774,20 @@ fun ChatScreen(onRequireAuth: (String) -> Unit, onLoggedOut: () -> Unit,
                                                     readingLocalId = null
                                                     if (error != null && readCurrent()) setStatus(error, true)
                                                 }) readingLocalId = m.localId
+                                        }
+                                    },
+                                    answerDownloadAvailable = currentRow() && foreground && answerPayload != null &&
+                                        answerDocumentCurrent(LocalAnswerDocumentLease(voiceOrigin, answerPayload)),
+                                    onDownloadAnswer = {
+                                        if (currentRow() && foreground && answerPayload != null) {
+                                            val lease = LocalAnswerDocumentLease(voiceOrigin, answerPayload)
+                                            if (answerDocumentCurrent(lease) && answerDocumentSlot.begin(lease)) {
+                                                try { answerDocumentPicker.launch(AnswerMarkdownPayload.FILE_NAME) }
+                                                catch (_: Exception) {
+                                                    answerDocumentSlot.cancel(lease)
+                                                    if (answerDocumentCurrent(lease)) setStatus("无法打开保存位置", true)
+                                                }
+                                            }
                                         }
                                     },
                                     onToggleTrace = {

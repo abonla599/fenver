@@ -903,7 +903,9 @@ def build_user_content(text: str, attachment_ids: list, supports_vision: bool,
     body = (text or "").strip()
     images = []
 
-    for upload_id in attachment_ids or []:
+    # One exact attachment ID per request, in first-selection order.
+    # Distinct IDs remain distinct; owner checks still run for every unique ID.
+    for upload_id in dict.fromkeys(attachment_ids or []):
         record = store.get(upload_id, owner)
         if record is None:
             raise UploadError(f"附件不存在或已清理：{upload_id}")

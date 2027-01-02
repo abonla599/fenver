@@ -708,15 +708,17 @@ def _prepare_chat(request: ChatRequest, principal: Principal):
     raw = last.get("content")
     text = raw if isinstance(raw, str) else ChatPipeline.text_of(raw)
 
-    content = build_user_content(text, request.attachments, provider["supports_vision"],
+    # Keep the model prompt and visible history on the same request-local list.
+    attachment_ids = list(dict.fromkeys(request.attachments or []))
+    content = build_user_content(text, attachment_ids, provider["supports_vision"],
                                  principal.user_id)
     messages[-1] = {**last, "content": content}
 
     history_text = text
-    if request.attachments:
+    if attachment_ids:
         names = "、".join(
             (upload_store.get(a, owner=principal.user_id) or {}).get("name", a)
-            for a in request.attachments)
+            for a in attachment_ids)
         history_text = (text + "\n" if text else "") + f"[附件] {names}"
 
     return provider, messages, history_text, thinking_index

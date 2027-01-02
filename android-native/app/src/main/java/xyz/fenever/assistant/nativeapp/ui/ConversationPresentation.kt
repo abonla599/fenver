@@ -126,6 +126,7 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
                        feedbackAvailable: Boolean, feedbackEnabled: Boolean,
                        onFeedback: (Int) -> Unit,
                        readAloudAvailable: Boolean, readingAloud: Boolean, onReadAloud: () -> Unit,
+                       answerDownloadAvailable: Boolean, onDownloadAnswer: () -> Unit,
                        onToggleTrace: () -> Unit, onOpenUrl: (String) -> Unit) {
     val mine = m.role == "user"
     val scheme = MaterialTheme.colorScheme
@@ -268,7 +269,8 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
             DisposableEffect(menuToken) { onDispose { latestDismiss(menuToken) } }
         }
         MessageActionsDialog(m, streaming, reactionPending, retryUnanswered, replaceAnswered, currentChatReplacement, editAnswered,
-            feedbackAvailable, feedbackEnabled, readAloudAvailable, readingAloud,
+            feedbackAvailable, feedbackEnabled, readAloudAvailable, readingAloud, answerDownloadAvailable,
+            onDownloadAnswer = { menuOpen = false; onDownloadAnswer() },
             onReadAloud = { menuOpen = false; onReadAloud() },
             onReply = { menuOpen = false; onReply() },
             onReaction = { emoji -> menuOpen = false; onReaction(emoji) },
@@ -310,7 +312,8 @@ internal fun MessageRow(m: UiMsg, active: Boolean, retryUnanswered: Boolean,
 private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: Boolean,
                                  retryUnanswered: Boolean, replaceAnswered: Boolean, currentChatReplacement: Boolean, editAnswered: Boolean,
                                  feedbackAvailable: Boolean, feedbackEnabled: Boolean,
-                                 readAloudAvailable: Boolean, readingAloud: Boolean, onReadAloud: () -> Unit,
+                                 readAloudAvailable: Boolean, readingAloud: Boolean, answerDownloadAvailable: Boolean,
+                                 onDownloadAnswer: () -> Unit, onReadAloud: () -> Unit,
                                  onReply: () -> Unit, onReaction: (String) -> Unit,
                                  onClose: () -> Unit, onSelect: () -> Unit,
                                  onCopy: () -> Unit,
@@ -352,6 +355,7 @@ private fun MessageActionsDialog(m: UiMsg, streaming: Boolean, reactionPending: 
                         MessageMenuAction("删除", enabled = !streaming, icon = FenverIcon.Trash, onClick = onDelete)
                     }
                     if (m.role == "assistant") {
+                        if (answerDownloadAvailable) MessageMenuAction("下载回答", enabled = !streaming, onClick = onDownloadAnswer)
                         if (readAloudAvailable) MessageMenuAction(
                             if (readingAloud) "停止朗读" else "本机朗读", enabled = !streaming, onClick = onReadAloud)
                         if (replaceAnswered && currentChatReplacement) MessageMenuAction("按当前对话重新生成", enabled = supported && !streaming,
